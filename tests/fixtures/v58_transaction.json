@@ -1,0 +1,253 @@
+{
+  "type": "document",
+  "state": {
+    "total": 0,
+    "selected": "",
+    "show": true
+  },
+  "datasets": {
+    "runs": {
+      "schema": {
+        "score": "number"
+      },
+      "capacity": 3,
+      "rows": [
+        {
+          "id": "a",
+          "values": {
+            "score": 2
+          }
+        },
+        {
+          "id": "b",
+          "values": {
+            "score": 5
+          }
+        }
+      ]
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Review queue",
+      "children": [
+        {
+          "type": "metrics",
+          "items": [
+            {
+              "label": "Processed score",
+              "value": {
+                "var": "total"
+              }
+            },
+            {
+              "label": "Last selected",
+              "value": {
+                "var": "selected"
+              }
+            }
+          ]
+        },
+        {
+          "type": "repeat",
+          "source": "runs",
+          "alias": "run",
+          "children": [
+            {
+              "type": "box",
+              "style": {
+                "background": "panel",
+                "padding": 12,
+                "radius": 12,
+                "gap": 8
+              },
+              "children": [
+                {
+                  "type": "computed_text",
+                  "value": {
+                    "op": "concat",
+                    "args": [
+                      {
+                        "var": "item_run_id"
+                      },
+                      {
+                        "op": "concat",
+                        "args": [
+                          ": ",
+                          {
+                            "var": "item_run_score"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "type": "if",
+                  "condition": {
+                    "var": "show"
+                  },
+                  "then": [
+                    {
+                      "type": "button",
+                      "label": {
+                        "op": "concat",
+                        "args": [
+                          "Advance ",
+                          {
+                            "var": "item_run_id"
+                          }
+                        ]
+                      },
+                      "action": {
+                        "kind": "transaction",
+                        "values": {
+                          "total": {
+                            "op": "add",
+                            "args": [
+                              {
+                                "var": "total"
+                              },
+                              {
+                                "var": "item_run_score"
+                              }
+                            ]
+                          },
+                          "selected": {
+                            "var": "item_run_id"
+                          }
+                        },
+                        "edits": [
+                          {
+                            "dataset": "runs",
+                            "edit": {
+                              "op": "update",
+                              "id": {
+                                "var": "item_run_id"
+                              },
+                              "values": {
+                                "score": {
+                                  "op": "add",
+                                  "args": [
+                                    {
+                                      "op": "add",
+                                      "args": [
+                                        {
+                                          "var": "item_run_score"
+                                        },
+                                        {
+                                          "var": "total"
+                                        }
+                                      ]
+                                    },
+                                    1
+                                  ]
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "dataset": "runs",
+                            "edit": {
+                              "op": "move",
+                              "id": {
+                                "var": "item_run_id"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Invalid transaction",
+              "action": {
+                "kind": "transaction",
+                "values": {
+                  "total": {
+                    "op": "add",
+                    "args": [
+                      {
+                        "var": "total"
+                      },
+                      100
+                    ]
+                  }
+                },
+                "edits": [
+                  {
+                    "dataset": "runs",
+                    "edit": {
+                      "op": "remove",
+                      "id": "a"
+                    }
+                  },
+                  {
+                    "dataset": "runs",
+                    "edit": {
+                      "op": "remove",
+                      "id": "missing"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "type": "button",
+              "label": "Remove A",
+              "action": {
+                "kind": "transaction",
+                "values": {
+                  "total": {
+                    "op": "add",
+                    "args": [
+                      {
+                        "var": "total"
+                      },
+                      10
+                    ]
+                  }
+                },
+                "edits": [
+                  {
+                    "dataset": "runs",
+                    "edit": {
+                      "op": "remove",
+                      "id": "a"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "type": "button",
+              "label": "Toggle actions",
+              "action": {
+                "kind": "set",
+                "var": "show",
+                "value": {
+                  "op": "not",
+                  "args": [
+                    {
+                      "var": "show"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

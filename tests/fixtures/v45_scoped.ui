@@ -1,0 +1,20 @@
+<Document state={{updates:0,show_beta:true}} datasets={{runs:{schema:{name:"text",weight:"number"},capacity:3,rows:[{id:"alpha",values:{name:"Alpha",weight:1}},{id:"beta",values:{name:"Beta",weight:2}}]}}}>
+  <Define name="Run" state={{enabled:false,count:0,note:""}}>
+    <Box style={{background:"panel",padding:12,radius:10}}>
+      <Text tone="heading">{{item_name}}</Text>
+      <Checkbox var={bind("enabled")} label="Enabled" on_change={{"local.count":local.count+item_weight,updates:updates+1}} />
+      <Value label="Local count" value={local.count} />
+      <Input var={bind("note")} label="Notes" placeholder="Per-row state" />
+      <Row>
+        <Button label="Move" action={{kind:"edit_collection",dataset:"runs",edit:{op:"move",id:item_id}}} />
+        <Button label="Remove" action={{kind:"edit_collection",dataset:"runs",edit:{op:"remove",id:item_id}}} />
+      </Row>
+    </Box>
+  </Define>
+  <Value label="Shared updates" value={updates} />
+  <Checkbox var="show_beta" label="Show Beta" />
+  <Repeat dataset="runs" filter={show_beta || item_id != "beta"} style={{direction:"grid",columns:2,gap:10}}>
+    <Component name="Run" id="run" />
+  </Repeat>
+  <Button label="Restore Alpha" action={{kind:"edit_collection",dataset:"runs",edit:{op:"insert",id:"alpha",values:{name:"Alpha",weight:1}}}} />
+</Document>

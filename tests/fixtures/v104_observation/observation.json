@@ -1,0 +1,34 @@
+{
+  "vendor-rune/rune-motion-0.1.0/src/scene.rs": {
+    "before": "b0a4c716637e28c3a1916ca828353e2caf4e4744be1fc7ad6bc728157b034c28",
+    "after": "3d3cb68d60034137f0bdd30de729e49cad5fe538036a67298e2928367de0f7b5"
+  },
+  "vendor-rune/rune-motion-0.1.0/src/scene/frame.rs": {
+    "before": "8f929a1d91016886e3fd069b47c2a3f8b138829fc2cc1d2ec1070c55bf2a6365",
+    "after": "9149d1206f5e7b9d180c28dfab7555e20df1ff4ecdcf2ab88857711a75742fe1"
+  },
+  "vendor-rune/rune/src/runtime/paint/pixel_snap.rs": {
+    "before": "a939f0840ce7d75958fc5d7b150b384fa50ac63194a9fce68e6d038154b16c7c",
+    "after": "8faeac071d88a462ce63fdd25e36d980dd25af4f31e51b87e9b17cd57b3579b7"
+  },
+  "vendor-rune/rune/src/runtime/paint/inh.rs": {
+    "before": "cbc0b6b3d7560e04b7f6249709d061148189190ded631ac7c573a2091622fcba",
+    "after": "1d16a910637f84148dbff326b7a204d0cc1cc768c86d6607fffeff647fcf1e95"
+  },
+  "vendor-rune/rune/src/runtime/paint/keep.rs": {
+    "before": "cb85bc22541c8147c083d4e70a352713627280b19390eda036eedba460aa51b9",
+    "after": "8e5301ec6503257c35989f1a8084e95a30b098fb97b4c6b0bdd45f3702941b3b"
+  },
+  "vendor-rune/rune/src/runtime/frame/motion.rs": {
+    "before": "d31c85cbd461efcc692d305449fd549c373571a1e4519df65aa709e9c2e8da29",
+    "after": "a2a1496924bda054a6cb1988a0cc8e38d1e2e999618dc1c973d90e1ff2d8ddfe"
+  },
+  "vendor-rune/rune/src/runtime/paint/state.rs": {
+    "before": "71ece66eee1dd34cce4c314bf82e096b5e5c734e224f4b1e364b7a74ee9bbc00",
+    "after": "4ba7fb53984ad8288500c887a79558f6de124b916bba4cf2a915ee04ca987116"
+  },
+  "vendor-rune/rune/src/runtime/paint/build.rs": {
+    "before": "fb872658962a64614b06392925cb8652ab387744c658b9b5fba8e6e17a2fbea8",
+    "after": "1afbccf17d772fefd2e1cdf7bf6cf0a4f0e2771b0a6422323ffdce2bbff002ba"
+  }
+}

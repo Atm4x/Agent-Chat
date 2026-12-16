@@ -1,0 +1,402 @@
+//! Local composer metadata and advisory questions. Neither contains execution grants.
+use super::*;
+use serde::Deserialize;
+
+pub(crate) const MAX_ATTACHMENTS: usize = 16;
+const MAX_PATH_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct QuestionAnswer {
+    pub question_id: String,
+    pub request_id: String,
+    pub question: String,
+    pub option_index: Option<usize>,
+    pub answer: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct QuestionRequest {
+    pub question_id: String,
+    pub request_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub status: String,
+    pub response_message_id: Option<i64>,
+}
+
+/// These are user-disclosed path strings, not file contents, snapshots or read grants.
+pub(crate) fn merge_paths(
+    existing: &[String],
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
+    let mut result = existing.to_vec();
+    for path in paths {
+        let p = path
+            .to_str()
+            .ok_or("File path is not representable as UTF-8")?;
+        if !path.is_absolute() || p.chars().any(|c| c == '\0') || p.len() > 4096 {
+            return Err("Expected an absolute local path up to 4096 bytes".into());
+        }
+        if !result.iter().any(|old| old == p) {
+            result.push(p.to_owned());
+        }
+    }
+    if result.len() > MAX_ATTACHMENTS || json(&result)?.len() > MAX_PATH_BYTES {
+        return Err("Too many attached paths (16 files / 16 KiB maximum)".into());
+    }
+    Ok(result)
+}
+
+impl Store {
+    pub(super) fn init_composer(db: &Connection) -> Result<()> {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS message_composer(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, attachments TEXT NOT NULL DEFAULT '[]', question_answer TEXT); CREATE TABLE IF NOT EXISTS chat_questions(question_id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, session_id TEXT NOT NULL, request_id TEXT NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL, response_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(agent,session_id,request_id)); CREATE INDEX IF NOT EXISTS chat_questions_pending ON chat_questions(agent,status,created_at); UPDATE chat_questions SET status='expired' WHERE status='pending';").map_err(err)
+    }
+    pub(super) fn expire_questions(db: &Connection, agent: &str) -> Result<()> {
+        db.execute(
+            "UPDATE chat_questions SET status='expired' WHERE agent=?1 AND status='pending'",
+            [agent],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+    fn question_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuestionRequest> {
+        Ok(QuestionRequest {
+            question_id: r.get(0)?,
+            request_id: r.get(1)?,
+            question: r.get(2)?,
+            options: decode(r.get(3)?, 3)?,
+            status: r.get(4)?,
+            response_message_id: r.get(5)?,
+        })
+    }
+    pub(crate) fn ask_question(
+        &self,
+        id: &str,
+        t: &str,
+        key: &str,
+        question: &str,
+        options: Vec<String>,
+    ) -> Result<QuestionRequest> {
+        if key.is_empty()
+            || key.len() > 128
+            || question.trim().is_empty()
+            || question.len() > 2048
+            || !(2..=8).contains(&options.len())
+            || options
+                .iter()
+                .any(|o| o.trim().is_empty() || o.len() > 512 || o.chars().any(|c| c.is_control()))
+            || options
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != options.len()
+        {
+            return Err("Expected a question and 2–8 distinct nonempty options".into());
+        }
+        let mut conn = self.0.lock().unwrap();
+        let db = conn.transaction().map_err(err)?;
+        Self::auth(&db, id, t)?;
+        let session = approval::session_id(t);
+        if let Some(old)=db.query_row("SELECT question_id,request_id,question,options,status,response_message_id FROM chat_questions WHERE agent=?1 AND session_id=?2 AND request_id=?3",params![id,session,key],Self::question_row).optional().map_err(err)? {
+            if old.question!=question || old.options!=options {return Err("request_id collision (question)".into());}
+            return Ok(old);
+        }
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM chat_questions WHERE agent=?1 AND status='pending'",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if count >= 4 {
+            return Err("At most four outstanding questions per chat".into());
+        }
+        let q = QuestionRequest {
+            question_id: Uuid::new_v4().to_string(),
+            request_id: key.into(),
+            question: question.into(),
+            options,
+            status: "pending".into(),
+            response_message_id: None,
+        };
+        db.execute("INSERT INTO chat_questions(question_id,agent,session_id,request_id,question,options,status) VALUES(?1,?2,?3,?4,?5,?6,'pending')",params![q.question_id,id,session,key,question,json(&q.options)?]).map_err(err)?;
+        db.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(q)
+    }
+    pub(crate) fn local_questions(&self, id: &str) -> Result<Vec<QuestionRequest>> {
+        let db = self.0.lock().unwrap();
+        let mut stmt=db.prepare("SELECT question_id,request_id,question,options,status,response_message_id FROM chat_questions WHERE agent=?1 AND status='pending' ORDER BY created_at,rowid").map_err(err)?;
+        stmt.query_map([id], Self::question_row)
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
+    }
+    pub(crate) fn answer_question(
+        &self,
+        id: &str,
+        qid: &str,
+        option: Option<usize>,
+        custom: &str,
+    ) -> Result<i64> {
+        let mut conn = self.0.lock().unwrap();
+        let db = conn.transaction().map_err(err)?;
+        let token: String = db
+            .query_row("SELECT session FROM agents WHERE id=?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .map_err(err)?
+            .ok_or("Agent disconnected")?;
+        let session = approval::session_id(&token);
+        let q=db.query_row("SELECT question_id,request_id,question,options,status,response_message_id FROM chat_questions WHERE agent=?1 AND session_id=?2 AND question_id=?3 AND status='pending'",params![id,session,qid],Self::question_row).optional().map_err(err)?.ok_or("Question is no longer pending in this chat")?;
+        let answer = match option {
+            Some(i) => q.options.get(i).cloned().ok_or("Unknown option")?,
+            None => custom.trim().to_owned(),
+        };
+        if answer.is_empty() || answer.len() > 4096 {
+            return Err("Answer must contain 1–4096 bytes".into());
+        }
+        let response = QuestionAnswer {
+            question_id: q.question_id.clone(),
+            request_id: q.request_id,
+            question: q.question,
+            option_index: option,
+            answer: answer.clone(),
+        };
+        let mid = Self::append(&db, id, "user", &answer, &Uuid::new_v4().to_string())?;
+        db.execute(
+            "INSERT INTO message_composer(message_id,question_answer) VALUES(?1,?2)",
+            params![mid, json(&response)?],
+        )
+        .map_err(err)?;
+        db.execute("UPDATE chat_questions SET status='answered',response_message_id=?2 WHERE question_id=?1",params![qid,mid]).map_err(err)?;
+        Self::invalidate_steered_mutations(&db, id)?;
+        self.commit_local_message(db, id, Some(&token), mid, &answer)?;
+        Ok(mid)
+    }
+    pub(crate) fn send_user_attachments(
+        &self,
+        id: &str,
+        text: &str,
+        paths: &[String],
+    ) -> Result<i64> {
+        self.send_user_composed(id,text,paths,None)
+    }
+    pub(crate) fn send_user_composed(&self,id:&str,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64>{
+        self.send_user_composed_to(id,None,text,paths,image)
+    }
+    pub(crate) fn send_user_composed_to(&self,id:&str,assignment:Option<&str>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64>{
+        let paths = merge_paths(
+            &[],
+            &paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>(),
+        )?;
+        if paths.is_empty() && image.is_none() {
+            if assignment.is_none() { return self.send_user(id,text); }
+            if text.trim().is_empty() { return Err("Message cannot be empty".into()); }
+        }
+        if text.len() > 65536 {
+            return Err("Invalid message size".into());
+        }
+        let mut conn = self.0.lock().unwrap();
+        let db = conn.transaction().map_err(err)?;
+        Self::check_pool_outbound(&db,id,assignment)?;
+        let (resume,session):(String,Option<String>)=db.query_row("SELECT resume,session FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        if image.is_some_and(|(target,_)|target!=resume){return Err("Chat was replaced before sending image".into());}
+        // Attachment-only messages are legitimate; do not fabricate body text.
+        db.execute(
+            "INSERT INTO messages(agent,role,text,request_id) VALUES(?1,'user',?2,?3)",
+            params![id, text, Uuid::new_v4().to_string()],
+        )
+        .map_err(err)?;
+        let mid = db.last_insert_rowid();
+        if let Some(assignment)=assignment{Self::record_pool_outbound(&db,mid,assignment)?;}
+        db.execute(
+            "INSERT INTO message_composer(message_id,attachments) VALUES(?1,?2)",
+            params![mid, json(&paths)?],
+        )
+        .map_err(err)?;
+        if let Some((_,image))=image{Self::insert_image(&db,mid,image.info.local_path.as_deref().unwrap_or(""),image)?;}
+        Self::invalidate_steered_mutations(&db, id)?;
+        self.commit_local_message(db, id, session.as_deref(), mid, text)?;
+        Ok(mid)
+    }
+}
+
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
+    s: String,
+    column: usize,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn attachments_are_metadata_and_survive_delivery() {
+        let s = Store::open(Path::new(":memory:")).unwrap();
+        let a = s.connect("a", "A", None).unwrap();
+        let b = s.connect("b", "B", None).unwrap();
+        let p = std::env::temp_dir()
+            .join("does not exist.zip")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mid = s
+            .send_user_attachments("a", "", &[p.clone(), p.clone()])
+            .unwrap();
+        let m = s.history("a").unwrap().pop().unwrap();
+        assert_eq!(m.id, mid);
+        assert_eq!(m.text, "");
+        assert_eq!(m.attachments, vec![p.clone()]);
+        assert_eq!(
+            s.inbox_page("a", &a.session_token, None, 32, None, true)
+                .unwrap()["messages"][0]["attachments"],
+            serde_json::json!([p])
+        );
+        assert_eq!(
+            s.pull("a", &a.session_token, 0)
+                .unwrap()
+                .unwrap()
+                .attachments,
+            m.attachments
+        );
+        assert!(s.pull("b", &b.session_token, 0).unwrap().is_none());
+        assert!(
+            s.send_user_attachments("a", "x", &["relative".into()])
+                .is_err()
+        );
+    }
+    #[test]
+    fn persisted_attachment_and_question_response_survive_restart() {
+        let db_path = std::env::temp_dir().join(format!("composer-{}.sqlite", Uuid::new_v4()));
+        let s = Store::open(&db_path).unwrap();
+        let a = s.connect("a", "A", None).unwrap();
+        let t = &a.session_token;
+        let path = std::env::temp_dir()
+            .join("file with spaces.bin")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mid = s
+            .send_user_attachments("a", "Inspect this", &[path.clone()])
+            .unwrap();
+        let q = s
+            .ask_question("a", t, "q", "Which?", vec!["A".into(), "B".into()])
+            .unwrap();
+        let reply = s.answer_question("a", &q.question_id, None, "C").unwrap();
+        s.ask_question(
+            "a",
+            t,
+            "unanswered",
+            "Next?",
+            vec!["Yes".into(), "No".into()],
+        )
+        .unwrap();
+        let page = s.inbox_page("a", t, None, 32, None, false).unwrap();
+        assert_eq!(
+            page["messages"][0]["attachments"],
+            serde_json::json!([path])
+        );
+        assert_eq!(page["messages"][1]["question_answer"]["answer"], "C");
+        drop(s);
+        let s = Store::open(&db_path).unwrap();
+        let a = s.connect("a", "A", Some(&a.resume_token)).unwrap();
+        let rows = s
+            .history_page("a", super::super::HistoryRequest::Latest, &[])
+            .unwrap()
+            .0;
+        assert_eq!(rows[0].id, mid);
+        assert_eq!(rows[0].attachments, vec![path]);
+        assert_eq!(rows[1].id, reply);
+        assert_eq!(
+            rows[1].question_answer.as_ref().unwrap().question_id,
+            q.question_id
+        );
+        assert!(s.local_questions("a").unwrap().is_empty());
+        let page = s
+            .inbox_page("a", &a.session_token, None, 32, None, true)
+            .unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            page["messages"][1]["question_answer"]["option_index"],
+            serde_json::Value::Null
+        );
+        drop(s);
+        let _ = std::fs::remove_file(db_path);
+    }
+    #[test]
+    fn questions_are_correlated_idempotent_and_not_approvals() {
+        let s = Store::open(Path::new(":memory:")).unwrap();
+        let a = s.connect("a", "A", None).unwrap();
+        let b = s.connect("b", "B", None).unwrap();
+        let t = &a.session_token;
+        let options = vec!["A".into(), "B".into()];
+        let q = s
+            .ask_question("a", t, "q", "Which?", options.clone())
+            .unwrap();
+        assert_eq!(
+            q,
+            s.ask_question("a", t, "q", "Which?", options.clone())
+                .unwrap()
+        );
+        assert!(
+            s.ask_question("a", t, "q", "Changed?", options.clone())
+                .is_err()
+        );
+        assert!(s.answer_question("b", &q.question_id, Some(0), "").is_err());
+        assert!(
+            s.ask_question("a", &b.session_token, "b", "Which?", options.clone())
+                .is_err()
+        );
+        assert!(s.answer_question("a", &q.question_id, Some(9), "").is_err());
+        let mid = s.answer_question("a", &q.question_id, Some(1), "").unwrap();
+        assert!(
+            s.answer_question("a", &q.question_id, None, "other")
+                .is_err()
+        );
+        let page = s.inbox_page("a", t, None, 32, None, true).unwrap();
+        assert_eq!(page["messages"][0]["question_answer"]["option_index"], 1);
+        assert_eq!(page["messages"][0]["content"][0]["text"], "B");
+        assert_eq!(
+            s.ask_question("a", t, "q", "Which?", options.clone())
+                .unwrap()
+                .response_message_id,
+            Some(mid)
+        );
+        assert!(s.authenticated_inbox("a", t).unwrap().pending());
+        let q = s
+            .ask_question("a", t, "custom", "Which?", options.clone())
+            .unwrap();
+        s.answer_question("a", &q.question_id, None, "custom answer")
+            .unwrap();
+        assert_eq!(
+            s.history("a")
+                .unwrap()
+                .last()
+                .unwrap()
+                .question_answer
+                .as_ref()
+                .unwrap()
+                .answer,
+            "custom answer"
+        );
+        let q = s.ask_question("a", t, "stale", "Which?", options).unwrap();
+        let _a = s.connect("a", "A", Some(&a.resume_token)).unwrap();
+        assert!(s.local_questions("a").unwrap().is_empty());
+        assert!(s.answer_question("a", &q.question_id, Some(0), "").is_err());
+        s.delete_chat("a").unwrap();
+        assert_eq!(
+            s.0.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM chat_questions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

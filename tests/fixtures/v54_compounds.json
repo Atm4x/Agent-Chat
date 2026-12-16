@@ -1,0 +1,315 @@
+{
+  "type": "document",
+  "state": {
+    "runs": [
+      {
+        "record": {
+          "name": "Baseline",
+          "ms": 12,
+          "ok": true
+        }
+      },
+      {
+        "record": {
+          "name": "Candidate",
+          "ms": 8,
+          "ok": true
+        }
+      },
+      {
+        "record": {
+          "name": "Control",
+          "ms": 8,
+          "ok": false
+        }
+      }
+    ],
+    "threshold": 10,
+    "saved": {
+      "array_type": "text",
+      "items": []
+    }
+  },
+  "derived": {
+    "selected": {
+      "each": "filter",
+      "input": {
+        "var": "runs"
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "and",
+        "args": [
+          {
+            "op": "field",
+            "args": [
+              {
+                "bound": "row"
+              },
+              "ok"
+            ]
+          },
+          {
+            "op": "le",
+            "args": [
+              {
+                "op": "field",
+                "args": [
+                  {
+                    "bound": "row"
+                  },
+                  "ms"
+                ]
+              },
+              {
+                "var": "threshold"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "ordered": {
+      "each": "sort_by",
+      "input": {
+        "var": "selected"
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "row"
+          },
+          "ms"
+        ]
+      }
+    },
+    "times": {
+      "each": "map",
+      "input": {
+        "var": "runs"
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "row"
+          },
+          "ms"
+        ]
+      }
+    },
+    "names": {
+      "each": "map",
+      "input": {
+        "var": "ordered"
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "row"
+          },
+          "name"
+        ]
+      }
+    },
+    "total": {
+      "each": "reduce",
+      "input": {
+        "var": "selected"
+      },
+      "params": [
+        "acc",
+        "row"
+      ],
+      "body": {
+        "op": "add",
+        "args": [
+          {
+            "bound": "acc"
+          },
+          {
+            "op": "field",
+            "args": [
+              {
+                "bound": "row"
+              },
+              "ms"
+            ]
+          }
+        ]
+      },
+      "seed": 0
+    },
+    "emptyNames": {
+      "each": "map",
+      "input": {
+        "each": "filter",
+        "input": {
+          "var": "runs"
+        },
+        "params": [
+          "row"
+        ],
+        "body": {
+          "op": "lt",
+          "args": [
+            {
+              "op": "field",
+              "args": [
+                {
+                  "bound": "row"
+                },
+                "ms"
+              ]
+            },
+            0
+          ]
+        }
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "row"
+          },
+          "name"
+        ]
+      }
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Benchmark query",
+      "children": [
+        {
+          "type": "value",
+          "label": "Qualified runs",
+          "value": {
+            "op": "length",
+            "args": [
+              {
+                "var": "selected"
+              }
+            ]
+          }
+        },
+        {
+          "type": "value",
+          "label": "Total ms",
+          "value": {
+            "var": "total"
+          }
+        },
+        {
+          "type": "value",
+          "label": "Ordered names",
+          "value": {
+            "var": "names"
+          }
+        },
+        {
+          "type": "line_chart",
+          "title": "Measured latency",
+          "labels": [
+            "Baseline",
+            "Candidate",
+            "Control"
+          ],
+          "series": [
+            {
+              "name": "ms",
+              "values": {
+                "var": "times"
+              }
+            }
+          ],
+          "height": 160
+        },
+        {
+          "type": "value",
+          "label": "Saved names",
+          "value": {
+            "var": "saved"
+          }
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Improve baseline",
+              "action": {
+                "kind": "set",
+                "var": "runs",
+                "value": {
+                  "op": "replace_at",
+                  "args": [
+                    {
+                      "var": "runs"
+                    },
+                    0,
+                    {
+                      "op": "with_field",
+                      "args": [
+                        {
+                          "op": "at",
+                          "args": [
+                            {
+                              "var": "runs"
+                            },
+                            0
+                          ]
+                        },
+                        "ms",
+                        8
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "button",
+              "label": "Save result",
+              "action": {
+                "kind": "set",
+                "var": "saved",
+                "value": {
+                  "var": "names"
+                }
+              }
+            },
+            {
+              "type": "button",
+              "label": "Clear saved",
+              "action": {
+                "kind": "set",
+                "var": "saved",
+                "value": {
+                  "var": "emptyNames"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

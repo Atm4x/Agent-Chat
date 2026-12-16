@@ -1,0 +1,181 @@
+{
+  "type": "document",
+  "state": {
+    "threshold": 20,
+    "unrelated": false,
+    "runs": [
+      {
+        "record": {
+          "label": "Baseline",
+          "value": 12,
+          "unit": "ms",
+          "tone": "neutral",
+          "name": "Baseline",
+          "values": [
+            12,
+            11,
+            12
+          ]
+        }
+      },
+      {
+        "record": {
+          "label": "Candidate",
+          "value": 8,
+          "unit": "ms",
+          "tone": "success",
+          "name": "Candidate",
+          "values": [
+            9,
+            8,
+            7
+          ]
+        }
+      },
+      {
+        "record": {
+          "label": "Optimized",
+          "value": 5,
+          "unit": "ms",
+          "tone": "success",
+          "name": "Optimized",
+          "values": [
+            6,
+            5,
+            4
+          ]
+        }
+      }
+    ]
+  },
+  "derived": {
+    "visible": {
+      "each": "sort_by",
+      "input": {
+        "each": "filter",
+        "input": {
+          "var": "runs"
+        },
+        "params": [
+          "r"
+        ],
+        "body": {
+          "op": "le",
+          "args": [
+            {
+              "op": "field",
+              "args": [
+                {
+                  "bound": "r"
+                },
+                "value"
+              ]
+            },
+            {
+              "var": "threshold"
+            }
+          ]
+        }
+      },
+      "params": [
+        "r"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "r"
+          },
+          "value"
+        ]
+      }
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Dynamic benchmark",
+      "children": [
+        {
+          "type": "slider",
+          "var": "threshold",
+          "label": "Maximum latency (ms)",
+          "min": 0,
+          "max": 20,
+          "step": 1
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Filter",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 6
+              }
+            },
+            {
+              "type": "button",
+              "label": "Empty",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 0
+              }
+            },
+            {
+              "type": "button",
+              "label": "Reset",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 20
+              },
+              "tone": "primary"
+            }
+          ]
+        },
+        {
+          "type": "metrics",
+          "items": {
+            "var": "visible"
+          }
+        },
+        {
+          "type": "bars",
+          "title": "Latency by implementation",
+          "items": {
+            "var": "visible"
+          }
+        },
+        {
+          "type": "donut",
+          "title": "Relative latency",
+          "items": {
+            "var": "visible"
+          }
+        },
+        {
+          "type": "line_chart",
+          "title": "Trial history",
+          "labels": [
+            "Run 1",
+            "Run 2",
+            "Run 3"
+          ],
+          "series": {
+            "var": "visible"
+          },
+          "height": 120
+        },
+        {
+          "type": "checkbox",
+          "var": "unrelated",
+          "label": "Unrelated toggle"
+        }
+      ]
+    }
+  ]
+}

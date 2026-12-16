@@ -1,0 +1,187 @@
+{
+  "type": "document",
+  "state": {
+    "sample": 8,
+    "limit": 10,
+    "count": 0,
+    "previous": 0
+  },
+  "derived": {
+    "step": {
+      "op": "if",
+      "args": [
+        {
+          "op": "gt",
+          "args": [
+            {
+              "var": "limit"
+            },
+            5
+          ]
+        },
+        1,
+        0.5
+      ]
+    },
+    "domain": [
+      {
+        "op": "sub",
+        "args": [
+          0,
+          {
+            "var": "limit"
+          }
+        ]
+      },
+      {
+        "var": "limit"
+      }
+    ],
+    "height": {
+      "op": "if",
+      "args": [
+        {
+          "op": "gt",
+          "args": [
+            {
+              "var": "limit"
+            },
+            5
+          ]
+        },
+        245,
+        150
+      ]
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Reactive sampling range",
+      "children": [
+        {
+          "type": "text",
+          "tone": "muted",
+          "text": "Adjust the sampling range without changing the saved sample."
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Narrow",
+              "action": {
+                "kind": "set",
+                "var": "limit",
+                "value": 4
+              }
+            },
+            {
+              "type": "button",
+              "label": "Invalid range",
+              "action": {
+                "kind": "set",
+                "var": "limit",
+                "value": 0
+              }
+            },
+            {
+              "type": "button",
+              "label": "Reset range",
+              "action": {
+                "kind": "set",
+                "var": "limit",
+                "value": 10
+              },
+              "tone": "primary"
+            }
+          ]
+        },
+        {
+          "type": "metrics",
+          "items": [
+            {
+              "label": "Saved sample",
+              "value": {
+                "var": "sample"
+              }
+            },
+            {
+              "label": "Upper bound",
+              "value": {
+                "var": "limit"
+              }
+            },
+            {
+              "label": "Changes",
+              "value": {
+                "var": "count"
+              }
+            }
+          ]
+        },
+        {
+          "type": "slider",
+          "label": "Sample position",
+          "var": "sample",
+          "min": 0,
+          "max": {
+            "var": "limit"
+          },
+          "step": {
+            "var": "step"
+          },
+          "on_change": {
+            "count": {
+              "op": "add",
+              "args": [
+                {
+                  "var": "count"
+                },
+                1
+              ]
+            },
+            "previous": {
+              "var": "event_previous"
+            }
+          }
+        },
+        {
+          "type": "progress",
+          "label": "Range utilization",
+          "value": {
+            "var": "sample"
+          },
+          "max": {
+            "var": "limit"
+          }
+        },
+        {
+          "type": "plot",
+          "title": "Sine wave",
+          "x_label": "x",
+          "y_label": "sin(x)",
+          "domain": {
+            "var": "domain"
+          },
+          "height": {
+            "var": "height"
+          },
+          "series": [
+            {
+              "name": "sin(x)",
+              "value": {
+                "op": "sin",
+                "args": [
+                  {
+                    "var": "x"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

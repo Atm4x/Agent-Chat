@@ -1,0 +1,6 @@
+{
+  "type":"document",
+  "state":{"chosen":"","clicks":0,"ids":["a","b"]},
+  "datasets":{"audit":{"schema":{"revision":"number"},"capacity":2,"rows":[{"id":"a","values":{"revision":0}},{"id":"b","values":{"revision":0}}]}},
+  "children":[{"type":"graphics","spec":{"nodes":[{"type":"group","each":{"var":"ids"},"alias":"id","capacity":2,"key":{"var":"id"},"nodes":[{"type":"block","id":"cell","value":{"var":"id"},"on_click":{"kind":"transaction","values":{"chosen":{"var":"id"},"clicks":{"op":"add","args":[{"var":"clicks"},1]}},"edits":[{"dataset":"audit","edit":{"op":"update","id":{"var":"id"},"values":{"revision":{"op":"add","args":[{"var":"clicks"},1]}}}},{"dataset":"audit","edit":{"op":"move","id":{"var":"id"}}}]}}]}]}}]
+}

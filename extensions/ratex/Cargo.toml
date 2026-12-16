@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["crates/ratex-types", "crates/ratex-font", "crates/ratex-lexer", "crates/ratex-parser", "crates/ratex-layout"]
+
+[workspace.package]
+version = "0.1.16"
+edition = "2021"
+authors = ["RaTeX Contributors"]
+license = "MIT"
+repository = "https://github.com/erweixin/RaTeX"
+homepage = "https://github.com/erweixin/RaTeX"
+documentation = "https://github.com/erweixin/RaTeX#readme"
+
+[workspace.dependencies]
+ratex-types  = { path = "crates/ratex-types", version = "0.1.16" }
+ratex-font   = { path = "crates/ratex-font", version = "0.1.16" }
+ratex-lexer  = { path = "crates/ratex-lexer", version = "0.1.16" }
+# `default-features = false` so each member can forward `mhchem` (see the crates' `[features]`).
+ratex-parser = { path = "crates/ratex-parser", version = "0.1.16", default-features = false }
+ratex-layout = { path = "crates/ratex-layout", version = "0.1.16", default-features = false }
+ratex-katex-fonts = { path = "crates/ratex-katex-fonts", version = "0.1.16" }
+ratex-font-loader = { path = "crates/ratex-font-loader", version = "0.1.16" }
+ratex-cairo  = { path = "crates/ratex-cairo", version = "0.1.16" }
+ratex-svg    = { path = "crates/ratex-svg", version = "0.1.16" }
+ratex-pdf    = { path = "crates/ratex-pdf", version = "0.1.16" }
+ratex-unicode-font = { path = "crates/ratex-unicode-font", version = "0.1.16" }
+
+phf        = { version = "0.13", features = ["macros"] }
+thiserror  = "1.0"
+serde      = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+lto = true            # Full cross-crate link-time optimization, eliminates dead code
+codegen-units = 1     # Single codegen unit for maximum optimization
+panic = "abort"       # Remove unwinding machinery (gimli, addr2line, miniz_oxide, regex_lite)
+strip = "symbols"     # Strip all symbol tables from output binaries

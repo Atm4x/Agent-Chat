@@ -1,0 +1,226 @@
+{
+  "type": "document",
+  "state": {
+    "selected": "a",
+    "threshold": 20,
+    "reverse": false,
+    "count": 0,
+    "previous": "",
+    "runs": [
+      {
+        "record": {
+          "value": "a",
+          "label": "Baseline",
+          "description": "Original implementation · 12 ms",
+          "ms": 12
+        }
+      },
+      {
+        "record": {
+          "value": "b",
+          "label": "Candidate",
+          "description": "Reduced allocation · 8 ms",
+          "ms": 8
+        }
+      },
+      {
+        "record": {
+          "value": "c",
+          "label": "Optimized",
+          "description": "Fast path · 5 ms",
+          "ms": 5
+        }
+      }
+    ]
+  },
+  "derived": {
+    "visible": {
+      "each": "sort_by",
+      "input": {
+        "each": "filter",
+        "input": {
+          "var": "runs"
+        },
+        "params": [
+          "r"
+        ],
+        "body": {
+          "op": "le",
+          "args": [
+            {
+              "op": "field",
+              "args": [
+                {
+                  "bound": "r"
+                },
+                "ms"
+              ]
+            },
+            {
+              "var": "threshold"
+            }
+          ]
+        }
+      },
+      "params": [
+        "r"
+      ],
+      "body": {
+        "op": "if",
+        "args": [
+          {
+            "var": "reverse"
+          },
+          {
+            "op": "sub",
+            "args": [
+              0,
+              {
+                "op": "field",
+                "args": [
+                  {
+                    "bound": "r"
+                  },
+                  "ms"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "field",
+            "args": [
+              {
+                "bound": "r"
+              },
+              "ms"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Choose an implementation",
+      "children": [
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Filter",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 8
+              }
+            },
+            {
+              "type": "button",
+              "label": "Reverse",
+              "action": {
+                "kind": "set",
+                "var": "reverse",
+                "value": {
+                  "op": "not",
+                  "args": [
+                    {
+                      "var": "reverse"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "button",
+              "label": "Empty",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 0
+              }
+            },
+            {
+              "type": "button",
+              "label": "Reset",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 20
+              },
+              "tone": "primary"
+            }
+          ]
+        },
+        {
+          "type": "radio",
+          "label": "Available implementations",
+          "var": "selected",
+          "options": {
+            "var": "visible"
+          },
+          "on_change": {
+            "count": {
+              "op": "add",
+              "args": [
+                {
+                  "var": "count"
+                },
+                1
+              ]
+            },
+            "previous": {
+              "var": "event_previous"
+            }
+          }
+        },
+        {
+          "type": "select",
+          "label": "Quick selection",
+          "var": "selected",
+          "options": {
+            "var": "visible"
+          },
+          "on_change": {
+            "count": {
+              "op": "add",
+              "args": [
+                {
+                  "var": "count"
+                },
+                1
+              ]
+            },
+            "previous": {
+              "var": "event_previous"
+            }
+          }
+        },
+        {
+          "type": "metrics",
+          "items": [
+            {
+              "label": "Selected ID",
+              "value": {
+                "var": "selected"
+              }
+            },
+            {
+              "label": "Previous ID",
+              "value": {
+                "var": "previous"
+              }
+            },
+            {
+              "label": "Changes",
+              "value": {
+                "var": "count"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

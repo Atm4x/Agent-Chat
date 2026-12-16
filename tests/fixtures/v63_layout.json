@@ -1,0 +1,329 @@
+{
+  "type": "document",
+  "state": {
+    "compact": false,
+    "trackCount": 3,
+    "low": 30,
+    "high": 260,
+    "unrelated": false
+  },
+  "derived": {
+    "spacing": {
+      "op": "if",
+      "args": [
+        {
+          "var": "compact"
+        },
+        4,
+        16
+      ]
+    },
+    "weight": {
+      "op": "if",
+      "args": [
+        {
+          "var": "compact"
+        },
+        1,
+        2
+      ]
+    },
+    "edge": {
+      "op": "if",
+      "args": [
+        {
+          "var": "compact"
+        },
+        "#62d1b3",
+        "#78b6fa"
+      ]
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Responsive layout",
+      "children": [
+        {
+          "type": "row",
+          "gap": {
+            "var": "spacing"
+          },
+          "children": [
+            {
+              "type": "button",
+              "label": "Toggle density",
+              "action": {
+                "kind": "batch",
+                "values": {
+                  "compact": {
+                    "op": "not",
+                    "args": [
+                      {
+                        "var": "compact"
+                      }
+                    ]
+                  },
+                  "trackCount": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "var": "compact"
+                      },
+                      3,
+                      1
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "button",
+              "label": "Invalid bounds",
+              "action": {
+                "kind": "set",
+                "var": "low",
+                "value": 500
+              }
+            },
+            {
+              "type": "button",
+              "label": "Reset bounds",
+              "action": {
+                "kind": "set",
+                "var": "low",
+                "value": 30
+              }
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "style": {
+            "direction": "row",
+            "gap": {
+              "var": "spacing"
+            },
+            "padding": {
+              "var": "spacing"
+            },
+            "background": "panel",
+            "radius": 12
+          },
+          "children": [
+            {
+              "type": "box",
+              "style": {
+                "flex": {
+                  "var": "weight"
+                },
+                "min_width": {
+                  "var": "low"
+                },
+                "max_width": {
+                  "var": "high"
+                },
+                "height": 70,
+                "radius": 8,
+                "background": "info_soft",
+                "border": {
+                  "color": {
+                    "var": "edge"
+                  },
+                  "width": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "var": "compact"
+                      },
+                      2,
+                      1
+                    ]
+                  }
+                }
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Primary"
+                }
+              ]
+            },
+            {
+              "type": "box",
+              "style": {
+                "flex": 1,
+                "height": 70,
+                "radius": 8,
+                "background": "success_soft"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Secondary"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": {
+            "var": "trackCount"
+          },
+          "children": [
+            {
+              "type": "box",
+              "style": {
+                "height": 46,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "One"
+                }
+              ]
+            },
+            {
+              "type": "box",
+              "style": {
+                "height": 46,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Two"
+                }
+              ]
+            },
+            {
+              "type": "box",
+              "style": {
+                "height": 46,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "Three"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "style": {
+            "direction": "grid",
+            "min_column_width": {
+              "op": "if",
+              "args": [
+                {
+                  "var": "compact"
+                },
+                220,
+                100
+              ]
+            },
+            "gap": {
+              "var": "spacing"
+            }
+          },
+          "children": [
+            {
+              "type": "box",
+              "style": {
+                "height": 34,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "A"
+                }
+              ]
+            },
+            {
+              "type": "box",
+              "style": {
+                "height": 34,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "B"
+                }
+              ]
+            },
+            {
+              "type": "box",
+              "style": {
+                "height": 34,
+                "radius": 8,
+                "background": "panel"
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "text": "C"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "column",
+          "gap": {
+            "var": "spacing"
+          },
+          "children": [
+            {
+              "type": "computed_text",
+              "tone": "muted",
+              "value": {
+                "op": "concat",
+                "args": [
+                  "Spacing: ",
+                  {
+                    "op": "concat",
+                    "args": [
+                      {
+                        "var": "spacing"
+                      },
+                      " pt"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "type": "computed_text",
+              "value": {
+                "op": "concat",
+                "args": [
+                  "Columns: ",
+                  {
+                    "var": "trackCount"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "type": "checkbox",
+          "var": "unrelated",
+          "label": "Unrelated toggle"
+        }
+      ]
+    }
+  ]
+}

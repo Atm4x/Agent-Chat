@@ -1,0 +1,78 @@
+{
+  "vendor-rune/rune/src/render/instance.rs": {
+    "before": "f68c4aa71e7d97e044b0dd9d8e1503d05e120b0d2bdb5c51e05c0888f0434f82",
+    "after": "e208f16065de37f892211cbb805dcd78d836e8e4d09e9a8410b0287fe4412304"
+  },
+  "vendor-rune/rune/src/render.rs": {
+    "before": "c1b34b65f53f7c8aae4bf706fbfcb074e94a5c6985a34c4d13da28572a901e19",
+    "after": "e02c39f63e75e80e1bd07dd881845582950726cd6945d373f065cb6e1e722809"
+  },
+  "vendor-rune/rune/src/runtime/paint/build/finish.rs": {
+    "before": "87d1d4466f76739d3427cdb00a329277b52a1f88ea622c26476a65ce36ef6f76",
+    "after": "1f5a22ffd873dad813d42a226ba9664eb34e175451b1a1e5c63129b4b2ab011a"
+  },
+  "vendor-rune/rune/src/runtime/input/help.rs": {
+    "before": "2bba09cfc846f3337533430e83161eeb1ac852897ced7e52742355e333f796f3",
+    "after": "9983c428412cf6b49b5f857746923c40bf1d6447d653b1e7f42d763046478e22"
+  },
+  "vendor-rune/rune/src/runtime/paint/helpers.rs": {
+    "before": "f3f750b34885c98a518731ac7cbc1ba5af50202836861457a2dfd9a7db861b66",
+    "after": "c2781a99a8670518cc32c3fa70b2e1b8b3063ba01b881cfe795b3e3ed841e6e4"
+  },
+  "vendor-rune/rune/src/runtime/paint/border.rs": {
+    "before": "9832ac6982a6eb0664381a89fc53eb62f6cf5fa1b086d49c91c4b0cffda27587",
+    "after": "8e3ab4e2f1490c1bea11928aad90b1beb7f8e519d7d23f09c1a7300362608882"
+  },
+  "vendor-rune/rune/src/runtime/paint/blend.rs": {
+    "before": "891e60966601a461eb63abacbe15ee529bd1e5d568342c553cbe817b5871d8e7",
+    "after": "fb9b41b3b3cb36f7bdb378250e9fa00ee41e9137fa3334caadc1d3144965406b"
+  },
+  "vendor-rune/rune/src/runtime/paint/shape.rs": {
+    "before": "68a72a5423adb9877f7e82c5d97477c5061e27c2436a0f10fb530e5f2924b6b8",
+    "after": "365d740d7a72883447a81234fa8909416d68c5f87fc9f553a70aaea3a8619d76"
+  },
+  "vendor-rune/rune/src/runtime/paint/shadow.rs": {
+    "before": "60444d4b54328f46cb4cc54cc1a26350c19349fedce96d70c93b7108e4195e3f",
+    "after": "e40b0268d5c7302b52b74161b145ced86026b82c6e7019fbfc6c908203c198bb"
+  },
+  "vendor-rune/rune/src/runtime/paint/grid.rs": {
+    "before": "da2e2c6b190d301d282ce58c5c2266ab97e05a821653dd208ddb06edc3779b9a",
+    "after": "d890de6918c295613c2b94809b8d3bf6337aed53bed28a6c8ffdbf2c707d1d2f"
+  },
+  "vendor-rune/rune/src/runtime/paint/build/primitives.rs": {
+    "before": "3610c68494b5f6f1c9c25d42e8359aaa4726a1de2dc259a5669d65bee34f1d0a",
+    "after": "b2589644a44ec3dc0929e061e80986585f6f868098b6e7a6dc68d1901ab9890a"
+  },
+  "vendor-rune/rune/src/runtime/paint/build/drag_preview.rs": {
+    "before": "32eabd0badf23c98300ec188a7c1127d8207b53cdb29202dd96f691e83b7becf",
+    "after": "482ef37d43dda73cfc6e7518df83203110288f550f511c76f18e49b09d15f0ef"
+  },
+  "vendor-rune/rune/src/runtime/paint/build/subtree.rs": {
+    "before": "1d9162da92de2b7082aee391ffceeebc7dcb5fb79b923fba94afa81215cb04f2",
+    "after": "5706a110878c481f5431712a28c09d7bd0aab4579f9eab99eb33ec27c94afaeb"
+  },
+  "vendor-rune/rune/src/runtime/paint/shape/gradient.rs": {
+    "before": "30f6d1926f9328db30fa0500fbc33668375bd35edc1cf1816b1f013e51ae0d42",
+    "after": "ae406f784f68a4192e19cbb289db32aa19f658122bd3f03ab17627bd9d808dc4"
+  },
+  "vendor-rune/rune/src/runtime/paint/content/icon.rs": {
+    "before": "d9fe883fdfe2dfd3b07eedd63c34d29a7a2f79247bac595481e749127392e73a",
+    "after": "91f45932872d84634aa0f9752d8d7bded6887fa85ce8a458aa3f616a091d6a61"
+  },
+  "vendor-rune/rune/src/runtime/paint/content/shape.rs": {
+    "before": "cf19f6e42c3e16084d0490c47fd25d0de9cb1286c77acd9aeca7603178902606",
+    "after": "f5fbc3f23dc20fe746932e30b594db43df16a6bab093031b7fd6edd7ea6c8cdf"
+  },
+  "vendor-rune/rune/src/runtime/paint/content/text/mod.rs": {
+    "before": "1e7c77dc87d7a57562c805a456c493842e12831a0f5195d37c31743d9a8533f7",
+    "after": "a24afb37a6f6f871d09dbeb7e186904c9439ddcf3d043713009fa6402087c47f"
+  },
+  "vendor-rune/rune/src/runtime/paint/content/text/deco.rs": {
+    "before": "69516baeb3fa78b55e17ab3f0d94c622c0af85a07c75f04477e6e51ecc5f01a9",
+    "after": "b6e046136efbaa58a8cde271edac5eb200c5c4a942b8ad0d68d81739e364a868"
+  },
+  "vendor-rune/rune/src/runtime/paint/content/text/gradient.rs": {
+    "before": "417ee0d312e85e54923108cc723bb1f5b50dd7f347efe5733da2338ae2efe9b9",
+    "after": "0976177810675e64e55eb99a7701837cac32e82f8ec23b364b273dfae6051764"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "vendor-rune/rune/src/runtime/commit/text_layout.rs": {
+    "before": "e1821ea8a0bae19195de97b033d304b3711f59c26c43de3ef5504c9179b2bb44",
+    "after": "06eb86905a09a5d09a7cd3a72cfb474eaf6dc9fc5dbaf27218c301bd25c8f89d"
+  },
+  "vendor-rune/rune/src/runtime/commit/memo_reuse.rs": {
+    "before": "00dfe407a25a938911649ea041e994044e8d9249f1550b00a66518b49e37380b",
+    "after": "c2d5ea3137aad26dcd39d33ba3dd9b1bdb25fd977804b3bcccb5dff8aa8926af"
+  }
+}

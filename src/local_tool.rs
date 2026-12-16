@@ -1,0 +1,376 @@
+use serde::{Deserialize, Serialize};
+use std::{io::Read, path::{Path, PathBuf, Component}, process::{Command, Stdio}, time::{Duration, Instant}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
+pub enum Operation { GitStatus, GitFetchOrigin, DeleteFile { path: String }, ReadFile { path: String }, ReadFiles { files: Vec<crate::file_read::ReadSpec> }, ApplyPatch { patch: String }, RestoreCheckpoint { checkpoint_id: i64 }, Terminal { backend: crate::terminal::Backend, command: String, timeout_seconds: u64 } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub operation: Operation, pub root: String, pub status: String, pub expires_at: u64,
+    pub stdout: String, pub stderr: String, pub exit_code: Option<i32>, pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub output: Option<OutputSummary>,
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub cancel_requested: bool,
+}
+impl Operation {
+    pub(crate) fn captures_process_output(&self)->bool{matches!(self,Self::Terminal{..}|Self::GitStatus|Self::GitFetchOrigin)}
+    pub fn supports_running_cancel(&self)->bool{
+        if !self.captures_process_output(){return false;}
+        #[cfg(unix)] { true }
+        #[cfg(windows)] { crate::windows_process::enabled() && !matches!(self, Self::Terminal{backend:crate::terminal::Backend::Wsl,..}) }
+        #[cfg(not(any(unix,windows)))] { false }
+    }
+    pub fn read_only(&self)->bool{matches!(self,Self::ReadFile{..}|Self::ReadFiles{..})}
+    pub fn display(&self) -> String { match self { Self::GitStatus=>"git status --short".into(),Self::GitFetchOrigin=>"git fetch --no-recurse-submodules origin".into(),Self::DeleteFile{path}=>format!("Remove file: {path}"),Self::ReadFile{path}=>format!("Read file: {path}"),Self::ReadFiles{files}=>if let [file]=files.as_slice(){format!("Read {}",file.label())}else{format!("Read {} files",files.len())},Self::ApplyPatch{patch}=>format!("Apply patch · {} bytes",patch.len()),Self::RestoreCheckpoint{checkpoint_id}=>format!("Restore checkpoint #{checkpoint_id}"),Self::Terminal{backend,command,..}=>{let first=command.lines().next().unwrap_or_default();let short:String=first.chars().take(100).collect();format!("{} · {}{}",backend.label(),short,if first.chars().count()>100||command.contains('\n'){"…"}else{""})} } }
+    pub fn validate(&self)->Result<(),String>{match self{Self::DeleteFile{path}|Self::ReadFile{path}=>{relative(path)?;},Self::ReadFiles{files}=>crate::file_read::validate(files)?,Self::ApplyPatch{patch}=>crate::patch::validate(patch)?,Self::RestoreCheckpoint{checkpoint_id} if *checkpoint_id<=0=>return Err("Invalid checkpoint ID".into()),Self::Terminal{command,timeout_seconds,..}=>crate::terminal::validate(command,*timeout_seconds)?,_=>{}} Ok(())}
+}
+pub(crate) fn relative(path:&str)->Result<&Path,String>{
+    if crate::navigation::relative_path(path).as_deref()!=Some(path)||path.is_empty()||path.len()>1024||path.contains(['\\',':','\0'])||path.chars().any(|c|c.is_control())||path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".git")||p.ends_with(['.',' '])||p.contains(['<','>','|','?','*','"'])) {return Err("Use a regular project-relative path with / separators".into());}
+    let p=Path::new(path); if p.components().any(|c|!matches!(c,Component::Normal(_))){return Err("Path escapes project".into());} Ok(p)
+}
+pub(crate) fn file_target(root:&Path,path:&str)->Result<PathBuf,String>{
+    let mut target=root.to_path_buf(); for c in relative(path)?.components(){target.push(c);let m=std::fs::symlink_metadata(&target).map_err(|e|e.to_string())?;if m.file_type().is_symlink(){return Err("Symbolic links are not allowed".into());}}
+    let canonical=crate::project_context::canonical_existing(&target)?;
+    if !canonical.starts_with(root)||canonical!=target||!std::fs::symlink_metadata(&target).map_err(|e|e.to_string())?.is_file(){return Err("Only a regular file inside the project is allowed".into());} Ok(target)
+}
+fn git(root:&Path,op:&Operation,progress:&mut impl FnMut(Progress),runtime:&ProcessRuntime,admit:&mut impl FnMut()->Result<(),String>)->Result<RunOutput,String>{
+    if !root.join(".git").exists(){return Err("Configured directory must be the repository root".into());}
+    let mut cmd=Command::new("git");cmd.current_dir(root).args(["-c","core.fsmonitor=false","-c","protocol.ext.allow=never","--no-optional-locks"]);
+    match op{Operation::GitStatus=>{cmd.args(["status","--short"]);},Operation::GitFetchOrigin=>{cmd.args(["fetch","--no-recurse-submodules","origin"]);},_=>unreachable!()};
+    for (k,_) in std::env::vars_os(){if k.to_string_lossy().starts_with("GIT_"){cmd.env_remove(k);}}
+    cmd.env("GIT_TERMINAL_PROMPT","0");
+    run_command_with_runtime(cmd,60,8192,progress,runtime,true,admit)
+}
+// A command has one execution record, a bounded live preview and immutable raw
+// output at settlement. Live byte pages borrow the same bounded buffers.
+pub const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSummary {
+    pub observed_bytes: u64,
+    pub stored_bytes: usize,
+    pub complete: bool,
+    pub utf8_text: bool,
+    pub sha256: Option<String>,
+    pub limitation: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSummary { pub stdout: StreamSummary, pub stderr: StreamSummary }
+#[derive(Default)]
+struct Captured { bytes: Vec<u8>, observed: u64, done: bool, read_error: bool, frozen: bool }
+impl Captured {
+    fn text(&self, finished:bool, preview_limit:usize)->String {
+        let prefix=&self.bytes[..self.bytes.len().min(preview_limit)];
+        let mut s=String::from_utf8_lossy(prefix).into_owned();
+        if self.observed>prefix.len() as u64 {s.push_str("\n[output truncated; use recorded output if available]");}
+        if finished && !self.done {s.push_str("\n[output incomplete: pipe still open]");}
+        if self.read_error {s.push_str("\n[output read error]");}
+        s
+    }
+    fn snapshot(&mut self)->CapturedStream {
+        self.frozen=true;
+        CapturedStream { bytes:self.bytes.clone(), observed:self.observed,
+            limitation:if self.read_error{Some("pipe_read_error")}else if !self.done{Some("pipe_still_open")}else if self.observed>self.bytes.len() as u64{Some("capture_limit")}else{None} }
+    }
+}
+#[derive(Debug)]
+pub struct CapturedStream { pub bytes:Vec<u8>, pub observed:u64, pub limitation:Option<&'static str> }
+#[derive(Debug)]
+pub struct CapturedOutput { pub stdout:CapturedStream, pub stderr:CapturedStream }
+impl CapturedStream {
+    pub fn summary(&self, stored:bool)->StreamSummary {
+        let digest=stored.then(||ring::digest::digest(&ring::digest::SHA256,&self.bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect());
+        StreamSummary{observed_bytes:self.observed,stored_bytes:if stored{self.bytes.len()}else{0},complete:stored&&self.limitation.is_none(),utf8_text:stored&&std::str::from_utf8(&self.bytes).is_ok()&&!self.bytes.contains(&0),sha256:digest,limitation:if stored{self.limitation.map(str::to_owned)}else{Some("chat_storage_quota".into())}}
+    }
+}
+#[derive(Default)]
+pub(crate) struct ProcessRuntime {
+    pub(crate) cancel: AtomicBool,
+    stdout: Arc<Mutex<Captured>>,
+    stderr: Arc<Mutex<Captured>>,
+}
+impl ProcessRuntime {
+    pub(crate) fn new(cancelled:bool)->Self {
+        Self{cancel:AtomicBool::new(cancelled),..Self::default()}
+    }
+    pub(crate) fn page(&self,stream:&str,offset:usize,limit:usize)->Result<(Vec<u8>,usize,u64,Option<&'static str>),String> {
+        let buffer=match stream {"stdout"=>&self.stdout,"stderr"=>&self.stderr,_=>return Err("Invalid output stream".into())};
+        let g=buffer.lock().unwrap();
+        if offset>g.bytes.len(){return Err("Output offset exceeds available length".into());}
+        let end=offset.saturating_add(limit).min(g.bytes.len());
+        let limitation=if g.read_error{Some("pipe_read_error")}else if g.observed>g.bytes.len() as u64{Some("capture_limit")}else if g.frozen&&!g.done{Some("pipe_still_open")}else{Some("capture_in_progress")};
+        Ok((g.bytes[offset..end].to_vec(),g.bytes.len(),g.observed,limitation))
+    }
+}
+fn capture_into(mut reader:impl Read+Send+'static,limit:usize,target:Arc<Mutex<Captured>>){
+    // A detached descendant may keep a pipe open after settlement. Continue
+    // draining as before, but do not retain or extend a finalized capture.
+    let target=Arc::downgrade(&target);
+    std::thread::spawn(move||{let mut buf=[0;4096];loop{match reader.read(&mut buf){
+        Ok(0)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.done=true;}}break;},
+        Ok(n)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.observed=out.observed.saturating_add(n as u64);let keep=n.min(limit.saturating_sub(out.bytes.len()));out.bytes.extend_from_slice(&buf[..keep]);}}},
+        Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+        Err(_)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.done=true;out.read_error=true;}}break;}
+    }}});
+}
+#[cfg(test)]
+fn capture(reader:impl Read+Send+'static,limit:usize)->Arc<Mutex<Captured>>{
+    let buffer=Arc::new(Mutex::new(Captured::default()));capture_into(reader,limit,buffer.clone());buffer
+}
+struct RunOutput {code:Option<i32>,stdout:String,stderr:String,unknown:bool,cancelled:bool, captured:Option<CapturedOutput>}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {pub stdout:String,pub stderr:String,pub elapsed_ms:u64}
+#[cfg(test)]
+fn run_command(cmd:Command,timeout_seconds:u64,limit:usize)->Result<RunOutput,String>{
+    run_command_live(cmd,timeout_seconds,limit,&mut |_|{})
+}
+#[cfg(test)]
+fn run_command_live(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress))->Result<RunOutput,String>{
+    run_command_cancellable(cmd,timeout_seconds,limit,progress,&AtomicBool::new(false))
+}
+
+#[derive(Default)]
+struct ProcessControl {
+    #[cfg(windows)]
+    job: Option<crate::windows_process::Job>,
+}
+
+impl ProcessControl {
+    fn spawn(mut cmd: Command, _native_windows: bool, cancel: &AtomicBool, admit: &mut impl FnMut()->Result<(),String>) -> Result<(std::process::Child, Self),String> {
+        let mut before_start = || -> Result<(),String> {
+            if cancel.load(Ordering::Acquire) { return Err("CANCELLED_BEFORE_START".into()); }
+            admit()?;
+            if cancel.load(Ordering::Acquire) { return Err("CANCELLED_BEFORE_START".into()); }
+            Ok(())
+        };
+        #[cfg(windows)]
+        if _native_windows && crate::windows_process::enabled() {
+            let executable=std::env::current_exe().map_err(|e|e.to_string())?;
+            let (child, job)=crate::windows_process::Job::spawn(&cmd,&executable,before_start)?;
+            return Ok((child,Self{job:Some(job)}));
+        }
+        #[cfg(unix)] {use std::os::unix::process::CommandExt;cmd.process_group(0);}
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        before_start()?;
+        let child=cmd.spawn().map_err(|e|e.to_string())?;
+        Ok((child,Self::default()))
+    }
+
+    /// The Unix leader is owned and unreaped when signalling its process group.
+    /// A Windows job is identified by its private handle, never by a cached PID.
+    fn terminate(&self,child:&mut std::process::Child)->(bool,Option<std::process::ExitStatus>) {
+        #[cfg(unix)] {
+            let pgid=child.id() as libc::pid_t;
+            let signalled=unsafe{libc::kill(-pgid,libc::SIGKILL)}==0;
+            if !signalled {let _=child.kill();}
+            (signalled,child.wait().ok())
+        }
+        #[cfg(not(unix))] {
+            #[cfg(windows)]
+            if let Some(job)=&self.job {return job.terminate(child);}
+            let _=child.kill();(false,child.wait().ok())
+        }
+    }
+
+    fn confirmed_cancel(&self,signalled:bool,status:Option<std::process::ExitStatus>)->bool {
+        #[cfg(unix)] { use std::os::unix::process::ExitStatusExt;signalled&&status.is_some_and(|s|s.signal()==Some(libc::SIGKILL)) }
+        #[cfg(windows)] {self.job.is_some()&&signalled&&status.and_then(|s|s.code()).is_some_and(|c|c as u32==crate::windows_process::CANCEL_EXIT_CODE)}
+        #[cfg(not(any(unix,windows)))] {let _=(signalled,status);false}
+    }
+
+    fn cancellation_unverified(&self,signalled:bool)->bool {
+        #[cfg(windows)] {self.job.is_some()&&!signalled}
+        #[cfg(not(windows))] {let _=signalled;false}
+    }
+}
+#[cfg(test)]
+fn run_command_cancellable(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress),cancel:&AtomicBool)->Result<RunOutput,String>{
+    run_command_capture(cmd,timeout_seconds,limit,progress,cancel,&ProcessRuntime::default(),true,&mut ||Ok(()))
+}
+fn run_command_with_runtime(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress),runtime:&ProcessRuntime,native_windows:bool,admit:&mut impl FnMut()->Result<(),String>)->Result<RunOutput,String>{
+    run_command_capture(cmd,timeout_seconds,limit,progress,&runtime.cancel,runtime,native_windows,admit)
+}
+fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress),cancel:&AtomicBool,runtime:&ProcessRuntime,native_windows:bool,admit:&mut impl FnMut()->Result<(),String>)->Result<RunOutput,String>{
+    if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
+    let (mut child, control)=ProcessControl::spawn(cmd,native_windows,cancel,admit)?;
+    let out=&runtime.stdout;let err=&runtime.stderr;
+    capture_into(child.stdout.take().unwrap(),MAX_STREAM_BYTES,out.clone());capture_into(child.stderr.take().unwrap(),MAX_STREAM_BYTES,err.clone());
+    let started=Instant::now();let deadline=started+Duration::from_secs(timeout_seconds);
+    let mut last_publish=started;let mut previous=(String::new(),String::new());
+    let (code,detail,mut cancelled,mut unknown)=loop{
+        if cancel.load(Ordering::Acquire){
+            // Check before reaping: an owned, unreaped leader's PID cannot
+            // have been reused for an unrelated process group.
+            let (signalled,status)=control.terminate(&mut child);
+            let code=status.and_then(|s|s.code());
+            let stopped=control.confirmed_cancel(signalled,status);
+            if stopped {break(None,Some("Cancellation confirmed for the managed process scope; effects remain; external or detached processes may survive".to_owned()),true,false);}
+            if control.cancellation_unverified(signalled){break(None,Some("Cancellation attempted; job termination could not be verified; effects may be unknown".to_owned()),false,true);}
+            if let Some(code)=code{break(Some(code),Some("Cancellation raced with process exit; recorded actual exit code; effects may remain".to_owned()),false,false);}
+            break(None,Some("Cancellation attempted; termination or effects may be unknown".to_owned()),false,true);
+        }
+        let now=Instant::now();
+        if now.duration_since(last_publish)>=Duration::from_millis(250){
+            let stdout=out.lock().unwrap().text(false,limit);let stderr=err.lock().unwrap().text(false,limit);
+            if stdout!=previous.0||stderr!=previous.1||now.duration_since(last_publish)>=Duration::from_secs(1){
+                previous=(stdout.clone(),stderr.clone());last_publish=now;
+                progress(Progress{stdout,stderr,elapsed_ms:now.duration_since(started).as_millis() as u64});
+            }
+        }
+        match child.try_wait(){
+        Ok(Some(s))=>break(s.code(),None,false,false),
+        Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
+        Ok(None)=>{let _=control.terminate(&mut child);break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
+        Err(e)=>{break(None,Some(format!("Process status unavailable; effects may be unknown: {e}")),false,true);}
+    }};
+    // A native Windows job owns descendants for the entire call lifetime.
+    // Closing it kills remaining members before pipe drainage.
+    drop(control);
+    let drain_deadline=Instant::now()+Duration::from_secs(1);
+    while Instant::now()<drain_deadline && !(out.lock().unwrap().done&&err.lock().unwrap().done) {std::thread::sleep(Duration::from_millis(10));}
+    let (stdout,stdout_raw)={let mut g=out.lock().unwrap();(g.text(true,limit),g.snapshot())};
+    let (mut stderr,stderr_raw)={let mut g=err.lock().unwrap();(g.text(true,limit),g.snapshot())};
+    if cancelled && (stdout_raw.limitation==Some("pipe_still_open")||stderr_raw.limitation==Some("pipe_still_open")){cancelled=false;unknown=true;stderr.push_str("\n[Cancellation incomplete: output pipe remains open]");}
+    if let Some(detail)=detail{if !stderr.is_empty(){stderr.push('\n');}stderr.push_str(&format!("[{detail}]"));}
+    Ok(RunOutput{code,stdout,stderr,unknown,cancelled,captured:Some(CapturedOutput{stdout:stdout_raw,stderr:stderr_raw})})
+}
+pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:impl FnMut()->Result<(),String>,mut managed:impl FnMut(&Path,&Operation)->Result<String,String>,runtime:&ProcessRuntime)->(Call,Option<CapturedOutput>){
+    let started=Instant::now();let result=(||{let root=crate::project_context::canonical_directory(Path::new(&call.root))?;if root!=Path::new(&call.root){return Err("Local project scope changed".into());}match &call.operation{Operation::DeleteFile{..}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}=>{let stdout=managed(&root,&call.operation)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFile{path}=>{let path=file_target(&root,path)?;admit()?;let f=std::fs::File::open(path).map_err(|e|e.to_string())?;let m=f.metadata().map_err(|e|e.to_string())?;if !m.is_file()||m.len()>65536{return Err("Read requires a regular UTF-8 file of at most 64 KiB".into());}let mut b=Vec::new();f.take(65537).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>65536{return Err("Read exceeds 64 KiB".into());}let stdout=String::from_utf8(b).map_err(|_|"Read requires UTF-8")?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFiles{files}=>{let stdout=crate::file_read::execute(&root,files,&mut admit)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::Terminal{backend,command,timeout_seconds}=>{call.operation.validate()?;let cmd=crate::terminal::command(*backend,&root,command)?;run_command_with_runtime(cmd,*timeout_seconds,65536,&mut progress,runtime,*backend!=crate::terminal::Backend::Wsl,&mut admit)},op=>{git(&root,op,&mut progress,runtime,&mut admit)}}})();
+    call.elapsed_ms=Some(started.elapsed().as_millis() as u64);let mut captured=None;match result{Ok(out)=>{call.status=if out.unknown{"unknown"}else if out.cancelled{"cancelled"}else if out.code==Some(0){"succeeded"}else{"failed"}.into();call.exit_code=out.code;call.stdout=out.stdout;call.stderr=out.stderr;captured=out.captured;},Err(e)=>{call.status=if e=="CANCELLED_BEFORE_START"{"cancelled"}else if e.contains("effects may be unknown"){"unknown"}else if e.starts_with("STEERING_REQUIRED"){"expired"}else{"failed"}.into();call.stderr=if e=="CANCELLED_BEFORE_START"{"Cancelled before process start".into()}else{e};}}(call,captured)
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn rejects_paths(){for p in ["../x","a/../x","/x","C:/x",".git/config","a//b","a/.","a\\b","a:stream"]{assert!(relative(p).is_err(),"{p}");}assert!(relative("src/main.rs").is_ok());}#[test]fn bounds_output(){let c=capture(std::io::Cursor::new(vec![b'a';12000]),8192);for _ in 0..100 {if c.lock().unwrap().done{break;}std::thread::sleep(Duration::from_millis(5));}let s=c.lock().unwrap().text(true,8192);assert!(s.contains("[output truncated;"));assert!(s.len()<8300);}#[test]fn file_scope(){let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());std::fs::create_dir(&root).unwrap();let root=crate::project_context::canonical_directory(&root).unwrap();std::fs::write(root.join("x"),b"x").unwrap();assert_eq!(file_target(&root,"x").unwrap(),root.join("x"));assert!(file_target(&root,"missing").is_err());#[cfg(unix)]{std::os::unix::fs::symlink(root.join("x"),root.join("link")).unwrap();assert!(file_target(&root,"link").is_err());}std::fs::remove_dir_all(root).unwrap();}}
+
+#[cfg(all(test,unix))]
+#[test]
+fn captures_output_before_timeout(){
+    let mut cmd=Command::new("/bin/sh");cmd.args(["-c","printf 'before timeout'; exec sleep 10"]);
+    let r=run_command(cmd,1,65536).unwrap();assert!(r.unknown);assert_eq!(r.stdout,"before timeout");assert!(r.stderr.contains("timed out"));assert!(r.code.is_none());
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn live_output_precedes_exit() {
+    let mut cmd=Command::new("/bin/sh");
+    cmd.args(["-c","printf 'first\\n'; sleep 1; printf 'second\\n' >&2; sleep 1; printf 'done\\n'"]);
+    let mut updates=Vec::new();
+    let result=run_command_live(cmd,10,65536,&mut |p|updates.push(p)).unwrap();
+    assert!(updates.iter().any(|p|p.stdout=="first\n"&&p.stderr.is_empty()));
+    assert!(updates.iter().any(|p|p.stderr=="second\n"&&!p.stdout.contains("done")));
+    assert!(updates.windows(2).all(|p|p[0].elapsed_ms<=p[1].elapsed_ms));
+    assert!(updates.iter().all(|p|!p.stdout.contains("[output incomplete")));
+    assert_eq!(result.stdout,"first\ndone\n");assert_eq!(result.stderr,"second\n");
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn process_capture_is_bounded_and_preserves_binary_tail_and_exit_code(){
+    let mut cmd=Command::new("/bin/sh");cmd.args(["-c","head -c 2097153 /dev/zero; printf '\\377A' >&2; exit 7"]);
+    let result=run_command(cmd,10,8192).unwrap();assert_eq!(result.code,Some(7));assert!(!result.unknown);assert!(result.stdout.contains("[output truncated;"));
+    let raw=result.captured.unwrap();assert_eq!(raw.stdout.bytes.len(),MAX_STREAM_BYTES);assert_eq!(raw.stdout.observed,MAX_STREAM_BYTES as u64+1);assert_eq!(raw.stdout.limitation,Some("capture_limit"));assert_eq!(raw.stderr.bytes,vec![255,b'A']);assert!(raw.stderr.limitation.is_none());
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn cancellation_stops_managed_descendants_and_keeps_captured_output() {
+    use std::sync::Arc;
+    let root=std::env::temp_dir().join(format!("ac-process-stop-{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();
+    let worker_root=root.clone();
+    let worker=std::thread::spawn(move||{
+        let mut cmd=Command::new("/bin/sh");cmd.current_dir(worker_root).args(["-c","(printf 'child started\n'; touch ready; sleep 2; touch escaped) & wait"]);
+        run_command_cancellable(cmd,10,65536,&mut |_|{},&worker_cancel).unwrap()
+    });
+    let start=Instant::now();while !root.join("ready").exists(){assert!(start.elapsed()<Duration::from_secs(5));std::thread::sleep(Duration::from_millis(10));}
+    cancel.store(true,Ordering::Release);
+    let result=worker.join().unwrap();
+    assert!(result.cancelled,"{}",result.stderr);assert!(!result.unknown);assert!(result.code.is_none());
+    assert!(result.stdout.contains("child started"));assert!(result.captured.unwrap().stdout.limitation.is_none());
+    std::thread::sleep(Duration::from_millis(2200));assert!(!root.join("escaped").exists(),"descendant kept executing");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn cancellation_before_spawn_has_no_effects() {
+    let root=std::env::temp_dir().join(format!("ac-process-not-started-{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let mut cmd=Command::new("/bin/sh");cmd.current_dir(&root).args(["-c","touch unexpected"]);
+    let result=run_command_cancellable(cmd,10,65536,&mut |_|{},&AtomicBool::new(true));
+    assert_eq!(result.err().as_deref(),Some("CANCELLED_BEFORE_START"));assert!(!root.join("unexpected").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn live_byte_pages_are_exact_and_share_the_settled_prefix(){
+    let root=std::env::temp_dir().join(format!("ac-live-output-{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let runtime=Arc::new(ProcessRuntime::default());let worker_runtime=runtime.clone();let worker_root=root.clone();
+    let worker=std::thread::spawn(move||{
+        let mut cmd=Command::new("/bin/sh");cmd.current_dir(worker_root).args(["-c",r"head -c 100000 /dev/zero; printf '\377A' >&2; touch ready; while [ ! -f release ]; do sleep 0.05; done; printf 'tail' "]);
+        run_command_with_runtime(cmd,10,8192,&mut |_|{},&worker_runtime,true,&mut ||Ok(())).unwrap()
+    });
+    let start=Instant::now();let mut recovered=Vec::new();
+    while recovered.len()<100000 {
+        let page=runtime.page("stdout",recovered.len(),32768).unwrap();
+        recovered.extend_from_slice(&page.0);
+        assert!(start.elapsed()<Duration::from_secs(8));
+        if page.0.is_empty(){std::thread::sleep(Duration::from_millis(10));}
+    }
+    assert_eq!(recovered,vec![0;100000]);
+    assert!(runtime.page("stdout",100001,1).is_err());
+    assert_eq!(runtime.page("stdout",100000,1).unwrap().0,Vec::<u8>::new());
+    std::fs::write(root.join("release"),b"").unwrap();
+    let result=worker.join().unwrap();let raw=result.captured.unwrap();
+    assert_eq!(result.code,Some(0));assert_eq!(raw.stdout.bytes[..100000],recovered);
+    assert_eq!(raw.stdout.bytes[100000..],*b"tail");
+    assert_eq!(runtime.page("stdout",100000,10).unwrap().0,b"tail");
+    assert_eq!(runtime.page("stderr",0,10).unwrap().0,vec![255,b'A']);
+    assert!(raw.stdout.limitation.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn frozen_capture_does_not_expose_late_bytes(){
+    use std::{io::Write,os::unix::net::UnixStream};
+    let (reader,mut writer)=UnixStream::pair().unwrap();let target=Arc::new(Mutex::new(Captured::default()));
+    capture_into(reader,1024,target.clone());writer.write_all(b"prefix").unwrap();
+    let start=Instant::now();let snapshot=loop{let mut g=target.lock().unwrap();if g.bytes==b"prefix"{break g.snapshot();}drop(g);assert!(start.elapsed()<Duration::from_secs(3));std::thread::sleep(Duration::from_millis(5));};
+    assert_eq!(snapshot.limitation,Some("pipe_still_open"));writer.write_all(b"late").unwrap();drop(writer);
+    std::thread::sleep(Duration::from_millis(50));let g=target.lock().unwrap();assert_eq!(g.bytes,b"prefix");assert_eq!(g.observed,6);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn process_start_rechecks_admission_and_cancellation_without_effects() {
+    let root = std::env::temp_dir().join(format!("ac-process-admission-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let command = || {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&root).args(["-c", "touch unexpected"]);
+        cmd
+    };
+    let cancel = AtomicBool::new(false);
+    let denied = ProcessControl::spawn(command(), true, &cancel, &mut || Err("STEERING_REQUIRED: fixture".into()));
+    assert_eq!(denied.err().as_deref(), Some("STEERING_REQUIRED: fixture"));
+    assert!(!root.join("unexpected").exists());
+    let cancelled = ProcessControl::spawn(command(), true, &cancel, &mut || {
+        cancel.store(true, Ordering::Release);
+        Ok(())
+    });
+    assert_eq!(cancelled.err().as_deref(), Some("CANCELLED_BEFORE_START"));
+    assert!(!root.join("unexpected").exists());
+    cancel.store(false, Ordering::Release);
+    let mut admitted = 0;
+    let (mut child, control) = ProcessControl::spawn(command(), true, &cancel, &mut || {
+        admitted += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(admitted, 1);
+    assert!(child.wait().unwrap().success());
+    drop(control);
+    assert!(root.join("unexpected").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

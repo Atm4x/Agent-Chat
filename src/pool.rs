@@ -1,0 +1,179 @@
+//! Public, token-free projections for the managed agent pool.
+use serde::{Deserialize, Serialize};
+
+pub const SLOT_COUNT: i64 = 6;
+pub const WORKER_LIMIT: usize = SLOT_COUNT as usize - 1;
+pub const INVITATION_SECONDS: i64 = 15 * 60;
+pub const SESSION_SECONDS: i64 = 24 * 60 * 60;
+pub const HEARTBEAT_SECONDS: i64 = 90;
+
+pub const MODELS: &[(&str, &str)] = &[
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+];
+pub const WORKER: &str = "worker";
+pub const LEADER: &str = "leader";
+pub const FIRST_IDLE_SECONDS: i64 = 20 * 60;
+pub const NEXT_IDLE_SECONDS: i64 = 15 * 60;
+
+pub fn model_label(id: &str) -> &str {
+    MODELS.iter().find(|m| m.0 == id).map_or(id, |m| m.1)
+}
+pub fn role_label(id: &str) -> &str {
+    if id == LEADER { "Leader" } else { "Worker" }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub slots: Vec<Slot>,
+    pub recent: Vec<Event>,
+    pub device: DeviceView,
+    pub control: Vec<ControlEvent>,
+    pub controller_paired: bool,
+    pub orchestrator_preference: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceView {
+    pub enrolled: bool,
+    pub lease_expires_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Slot {
+    pub slot: i64,
+    pub run_id: String,
+    pub model: String,
+    pub role: String,
+    pub phase: String,
+    pub requested_chat: Option<String>,
+    pub chat_id: Option<String>,
+    pub chat_title: Option<String>,
+    pub assignment_id: Option<String>,
+    pub connected_at: Option<i64>,
+    pub lease_expires_at: Option<i64>,
+    pub duration_minutes: i64,
+    pub last_seen: Option<i64>,
+    pub listening: bool,
+    pub stale: bool,
+    pub active_reads: i64,
+    pub activity: Option<String>,
+    pub access_root: Option<String>,
+    pub stop_phase: Option<String>,
+    pub worker_state: Option<String>,
+    pub idle_deadline: Option<i64>,
+    pub replacement_in_progress: bool,
+}
+
+impl Slot {
+    pub fn status(&self) -> &'static str {
+        if self.replacement_in_progress {
+            return "Awaiting Dot · session change";
+        }
+        if self.stop_phase.as_deref() == Some("pending") {
+            return "Stop requested";
+        }
+        if self.stop_phase.as_deref() == Some("accepted") {
+            return "Stop accepted · awaiting host";
+        }
+        match self.phase.as_str() {
+            "legacy" if self.listening => "Listening · legacy",
+            "legacy" if self.stale => "No recent signal · legacy",
+            "legacy" => "Legacy connection",
+            "pending" => "Awaiting Dot",
+            "accepted" => "Accepted · not connected",
+            "reconcile" => "Connection expired",
+            "connected" if self.stale => "No recent signal",
+            "connected" if self.active_reads > 0 => "Reading project",
+            "connected" if self.listening && self.chat_id.is_some() => "Listening",
+            "connected" if self.role == LEADER => "Controller channel ready",
+            "connected" if self.worker_state.as_deref() == Some("working") => "Working",
+            "connected" if self.chat_id.is_none() => "Available",
+            "connected" => "In chat",
+            _ => "Unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Event {
+    pub at: i64,
+    pub run_id: String,
+    pub slot: i64,
+    pub model: String,
+    pub role: String,
+    pub assignment_id: Option<String>,
+    pub chat_id: Option<String>,
+    pub event: String,
+    pub source: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Assignment {
+    pub id: String,
+    pub chat_id: String,
+    pub chat_title: String,
+    pub after_id: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Credentials {
+    pub run_id: String,
+    pub runtime_token: String,
+    pub lease_expires_at: i64,
+    pub assignment: Option<Assignment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub run_id: String,
+    pub assignment_id: String,
+    pub model: String,
+    pub role: String,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InboxEntry {
+    pub id: i64,
+    pub text: String,
+    pub attachments: Vec<String>,
+    pub image: Option<crate::attachments::ImageInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceChallenge {
+    pub device_id: String,
+    pub instance_id: String,
+    pub fingerprint: String,
+    pub challenge_nonce: String,
+    pub expires_at: i64,
+    pub lease_expires_at: i64,
+}
+
+impl DeviceChallenge {
+    pub fn challenge(&self) -> crate::store::Result<String> {
+        let mut bytes = b"agent-chat/pool/project-read-device-authorization/v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(self).map_err(|e| e.to_string())?);
+        Ok(crate::approval::b64(&crate::approval::hash(&bytes)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ControlEvent {
+    pub seq: i64,
+    pub revision: i64,
+    pub is_current: bool,
+    pub id: String,
+    pub kind: String,
+    pub run_id: String,
+    pub replacement_run_id: Option<String>,
+    pub requested_model: String,
+    pub role: String,
+    pub chat_id: Option<String>,
+    pub state: String,
+    pub source: String,
+    pub detail: String,
+    pub at: i64,
+}

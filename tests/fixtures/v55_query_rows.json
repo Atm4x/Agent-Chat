@@ -1,0 +1,256 @@
+{
+  "type": "document",
+  "state": {
+    "runs": [
+      {
+        "record": {
+          "id": "a",
+          "name": "Baseline",
+          "ms": 12
+        }
+      },
+      {
+        "record": {
+          "id": "b",
+          "name": "Candidate",
+          "ms": 8
+        }
+      },
+      {
+        "record": {
+          "id": "c",
+          "name": "Control",
+          "ms": 18
+        }
+      }
+    ],
+    "threshold": 15,
+    "selected": "",
+    "total": 0
+  },
+  "derived": {
+    "visible": {
+      "each": "sort_by",
+      "input": {
+        "each": "filter",
+        "input": {
+          "var": "runs"
+        },
+        "params": [
+          "row"
+        ],
+        "body": {
+          "op": "le",
+          "args": [
+            {
+              "op": "field",
+              "args": [
+                {
+                  "bound": "row"
+                },
+                "ms"
+              ]
+            },
+            {
+              "var": "threshold"
+            }
+          ]
+        }
+      },
+      "params": [
+        "row"
+      ],
+      "body": {
+        "op": "field",
+        "args": [
+          {
+            "bound": "row"
+          },
+          "ms"
+        ]
+      }
+    }
+  },
+  "components": {
+    "Run": {
+      "parameters": [],
+      "state": {
+        "count": 0
+      },
+      "derived": {},
+      "children": [
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "computed_text",
+              "value": {
+                "var": "item_run_name"
+              }
+            },
+            {
+              "type": "value",
+              "label": "ms",
+              "value": {
+                "var": "item_run_ms"
+              }
+            },
+            {
+              "type": "value",
+              "label": "Count",
+              "value": {
+                "local": "count"
+              }
+            },
+            {
+              "type": "button",
+              "label": "Accumulate",
+              "action": {
+                "kind": "batch",
+                "values": {
+                  "local.count": {
+                    "op": "add",
+                    "args": [
+                      {
+                        "local": "count"
+                      },
+                      1
+                    ]
+                  },
+                  "total": {
+                    "op": "add",
+                    "args": [
+                      {
+                        "var": "total"
+                      },
+                      {
+                        "var": "item_run_ms"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Expression rows",
+      "children": [
+        {
+          "type": "value",
+          "label": "Total",
+          "value": {
+            "var": "total"
+          }
+        },
+        {
+          "type": "value",
+          "label": "Selection",
+          "value": {
+            "var": "selected"
+          }
+        },
+        {
+          "type": "data_table",
+          "source": {
+            "items": {
+              "var": "visible"
+            },
+            "capacity": 3
+          },
+          "columns": [
+            {
+              "field": "name",
+              "label": "Name"
+            },
+            {
+              "field": "ms",
+              "label": "Latency",
+              "unit": " ms"
+            }
+          ],
+          "selection": "selected"
+        },
+        {
+          "type": "repeat",
+          "source": {
+            "items": {
+              "var": "visible"
+            },
+            "capacity": 3
+          },
+          "alias": "run",
+          "children": [
+            {
+              "type": "component",
+              "name": "Run",
+              "id": "run",
+              "args": {}
+            }
+          ]
+        },
+        {
+          "type": "row",
+          "children": [
+            {
+              "type": "button",
+              "label": "Narrow",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 10
+              }
+            },
+            {
+              "type": "button",
+              "label": "Widen",
+              "action": {
+                "kind": "set",
+                "var": "threshold",
+                "value": 20
+              }
+            },
+            {
+              "type": "button",
+              "label": "Improve",
+              "action": {
+                "kind": "set",
+                "var": "runs",
+                "value": {
+                  "op": "replace_at",
+                  "args": [
+                    {
+                      "var": "runs"
+                    },
+                    0,
+                    {
+                      "op": "with_field",
+                      "args": [
+                        {
+                          "op": "at",
+                          "args": [
+                            {
+                              "var": "runs"
+                            },
+                            0
+                          ]
+                        },
+                        "ms",
+                        5
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+<Document state={{slide:"latency",samples:4,root:true,detail:false}}>
+  <Carousel var="slide">
+    <Slide label="Latency" value="latency">
+      <Box style={{background:"panel",padding:14,radius:10}}>
+        <Tooltip text="Median latency in milliseconds">
+          <Value label="Median latency" value={2.4} unit="ms" />
+        </Tooltip>
+        <Value label="Samples" value={samples} />
+        <Popover label="Configure samples">
+          <Text tone="heading">Sampling configuration</Text>
+          <Slider var="samples" label="Samples" min={1} max={10} step={1} />
+          <Button label="Set to eight" action={{kind:"set",var:"samples",value:8}} />
+        </Popover>
+      </Box>
+    </Slide>
+    <Slide label="Evidence" value="evidence">
+      <Disclosure var="root" title="Experiment" indent={true}>
+        <Value label="Samples" value={samples} />
+        <Disclosure var="detail" title="Raw observations" indent={true}>
+          <Table columns={["Trial","Result"]} rows={[["A",2.4],["B",2.6]]} />
+        </Disclosure>
+      </Disclosure>
+    </Slide>
+  </Carousel>
+</Document>

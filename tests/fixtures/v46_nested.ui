@@ -1,0 +1,24 @@
+<Document state={{scale:2,updates:0}} derived={{factor:scale+1}} datasets={{groups:{schema:{weight:"number"},capacity:2,rows:[{id:"A",values:{weight:2}},{id:"B",values:{weight:5}}]},runs:{schema:{cost:"number"},capacity:2,rows:[{id:"X",values:{cost:3}},{id:"Y",values:{cost:4}}]}}}>
+  <Define name="Run" state={{enabled:false,count:0}} derived={{cost:item_group_weight*item_run_cost*factor,score:local.cost+local.count}}>
+    <Box style={{background:"panel",padding:10,radius:8,gap:5}}>
+      <Text tone="heading">{{item_group_id}} / {{item_run_id}}</Text>
+      <Value label="Score" value={local.score}/>
+      <Checkbox var={bind("enabled")} label="Accumulate" on_change={{"local.count":local.score,updates:updates+1}}/>
+      <Button label="Add score" action={{kind:"set",var:bind("count"),value:local.score}}/>
+    </Box>
+  </Define>
+  <Slider var="scale" label="Scale" min={1} max={4} step={1}/>
+  <Value label="Changes" value={updates}/>
+  <Repeat dataset="groups" alias="group" style={{direction:"grid",columns:2,gap:10}}>
+    <Card title="Group {{item_group_id}}">
+      <Repeat dataset="runs" alias="run">
+        <Component name="Run" id="cell"/>
+      </Repeat>
+      <Row>
+        <Button label="Move group" action={{kind:"edit_collection",dataset:"groups",edit:{op:"move",id:item_group_id}}}/>
+        <Button label="Remove group" action={{kind:"edit_collection",dataset:"groups",edit:{op:"remove",id:item_group_id}}}/>
+      </Row>
+    </Card>
+  </Repeat>
+  <Button label="Restore A" action={{kind:"edit_collection",dataset:"groups",edit:{op:"insert",id:"A",values:{weight:2}}}}/>
+</Document>

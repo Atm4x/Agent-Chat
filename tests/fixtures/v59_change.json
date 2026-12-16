@@ -1,0 +1,196 @@
+{
+  "type": "document",
+  "state": {
+    "count": 0,
+    "threshold": 2,
+    "previous": 0,
+    "enabled": false,
+    "note": "",
+    "sorting": "",
+    "query": "",
+    "selected": ""
+  },
+  "datasets": {
+    "rows": {
+      "schema": {
+        "score": "number",
+        "label": "text"
+      },
+      "capacity": 3,
+      "rows": [
+        {
+          "id": "a",
+          "values": {
+            "score": 2,
+            "label": "Baseline"
+          }
+        },
+        {
+          "id": "b",
+          "values": {
+            "score": 5,
+            "label": "Candidate"
+          }
+        }
+      ]
+    }
+  },
+  "children": [
+    {
+      "type": "card",
+      "title": "Review controls",
+      "children": [
+        {
+          "type": "slider",
+          "var": "threshold",
+          "label": "Threshold",
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "on_change": {
+            "kind": "transaction",
+            "values": {
+              "count": {
+                "op": "add",
+                "args": [
+                  {
+                    "var": "count"
+                  },
+                  1
+                ]
+              },
+              "previous": {
+                "var": "event_previous"
+              }
+            },
+            "edits": [
+              {
+                "dataset": "rows",
+                "edit": {
+                  "op": "update",
+                  "id": "a",
+                  "values": {
+                    "score": {
+                      "var": "event_value"
+                    }
+                  }
+                }
+              },
+              {
+                "dataset": "rows",
+                "edit": {
+                  "op": "move",
+                  "id": "a"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "checkbox",
+          "var": "enabled",
+          "label": "Reject this change",
+          "on_change": {
+            "kind": "transaction",
+            "values": {
+              "count": {
+                "op": "add",
+                "args": [
+                  {
+                    "var": "count"
+                  },
+                  100
+                ]
+              }
+            },
+            "edits": [
+              {
+                "dataset": "rows",
+                "edit": {
+                  "op": "update",
+                  "id": "b",
+                  "values": {
+                    "score": 9
+                  }
+                }
+              },
+              {
+                "dataset": "rows",
+                "edit": {
+                  "op": "remove",
+                  "id": "missing"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "input",
+          "var": "note",
+          "label": "Note",
+          "on_change": {
+            "kind": "transaction",
+            "values": {},
+            "edits": [
+              {
+                "dataset": "rows",
+                "edit": {
+                  "op": "update",
+                  "id": "a",
+                  "values": {
+                    "label": {
+                      "var": "event_value"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "metrics",
+          "items": [
+            {
+              "label": "Accepted edits",
+              "value": {
+                "var": "count"
+              }
+            },
+            {
+              "label": "Previous threshold",
+              "value": {
+                "var": "previous"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "source": "rows",
+          "columns": [
+            {
+              "field": "label",
+              "label": "Run"
+            },
+            {
+              "field": "score",
+              "label": {
+                "op": "concat",
+                "args": [
+                  "Score · ",
+                  {
+                    "var": "threshold"
+                  }
+                ]
+              },
+              "unit": " pts"
+            }
+          ],
+          "query": "query",
+          "sort": "sorting",
+          "selection": "selected"
+        }
+      ]
+    }
+  ]
+}
