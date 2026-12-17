@@ -226,7 +226,7 @@ impl State {
             Err(e) => { self.error=e;return true; }
         }
         let pool_changed=match self.store.pool_snapshot(){
-            Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;true},
+            Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;self.reconcile_pool_handoff();true},
             Ok(_)=>false,Err(e)=>{self.error=e;true},
         };
         self.image_drafts.retain(|id,_|self.agents.iter().any(|a|&a.id==id));

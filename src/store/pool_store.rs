@@ -11,7 +11,7 @@ use crate::{
 };
 use serde_json::Value;
 
-const ACTIVE: &str = "'pending','accepted','connected','reconcile'";
+pub(super) const ACTIVE: &str = "'pending','accepted','connected','reconcile'";
 
 fn now() -> i64 {
     approval::now() as i64
@@ -102,6 +102,8 @@ impl Store {
             );
             CREATE UNIQUE INDEX IF NOT EXISTS pool_one_run_per_slot ON pool_runs(slot)
                 WHERE phase IN ('pending','accepted','connected','reconcile');
+            CREATE UNIQUE INDEX IF NOT EXISTS pool_one_active_leader ON pool_runs(role)
+                WHERE role='leader' AND phase IN ('pending','accepted','connected','reconcile');
             CREATE UNIQUE INDEX IF NOT EXISTS pool_one_launch_per_chat ON pool_runs(requested_chat)
                 WHERE requested_chat IS NOT NULL AND phase IN ('pending','accepted');
             CREATE TABLE IF NOT EXISTS pool_assignments(
@@ -160,6 +162,14 @@ impl Store {
             DELETE FROM pool_device_lease;
             DELETE FROM pool_legacy_slots;
         ").map_err(err)?;
+        // Older builds let an owner uncheck orchestration while a Leader still held a slot.
+        // Preserve that session/request and reconcile the setting to the visible occupied seat.
+        tx.execute(
+            &format!("INSERT INTO pool_orchestrator(singleton,enabled)
+              SELECT 1,1 WHERE EXISTS(SELECT 1 FROM pool_runs WHERE role='leader' AND phase IN ({ACTIVE}))
+              ON CONFLICT(singleton) DO UPDATE SET enabled=1 WHERE enabled=0"),
+            [],
+        ).map_err(err)?;
         control::init(&tx)?;
         tx.commit().map_err(err)?;
         Ok(())
@@ -183,7 +193,30 @@ impl Store {
     }
 
     pub(crate) fn create_pool_chat(&self, title: &str, main: bool) -> Result<String> {
+        self.create_pool_chat_bound(title, main, None)
+    }
+
+    pub(crate) fn create_pool_chat_in_project(&self, title: &str, root: &str) -> Result<String> {
+        self.create_pool_chat_bound(title, false, Some(root))
+    }
+
+    fn create_pool_chat_bound(
+        &self,
+        title: &str,
+        main: bool,
+        root: Option<&str>,
+    ) -> Result<String> {
         self.require_pool_owner()?;
+        if let Some(root) = root {
+            let path = Path::new(root);
+            if crate::project_context::canonical_directory(path)
+                .ok()
+                .as_deref()
+                != Some(path)
+            {
+                return Err("This project directory is unavailable.".into());
+            }
+        }
         let title = title.trim();
         if !good_text(title, 160) {
             return Err("Enter a chat title (1–160 bytes)".into());
@@ -201,6 +234,20 @@ impl Store {
                 return Ok(id);
             }
         }
+        if let Some(root) = root {
+            let current = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_projects p
+                 LEFT JOIN pool_chats c ON c.id=p.agent
+                 WHERE p.root=?1 AND COALESCE(c.archived,0)=0 AND COALESCE(c.is_main,0)=0)",
+                    [root],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(err)?;
+            if !current {
+                return Err("This project is no longer in the chat list.".into());
+            }
+        }
         let id = format!("chat-{}", Uuid::new_v4().simple());
         tx.execute(
             "INSERT INTO agents(id,name,resume) VALUES(?1,?2,?3)",
@@ -212,6 +259,14 @@ impl Store {
             params![id, main],
         )
         .map_err(err)?;
+        if let Some(root) = root {
+            // A directory binding is metadata only. New chats receive no runtime or grants.
+            tx.execute(
+                "INSERT INTO chat_projects(agent,root) VALUES(?1,?2)",
+                params![id, root],
+            )
+            .map_err(err)?;
+        }
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(id)
@@ -1745,12 +1800,15 @@ mod tests {
                 .map(|j| j.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 4);
-        assert_eq!(s.pool_snapshot().unwrap().slots.len(), pool::WORKER_LIMIT);
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
+        assert_eq!(
+            s.pool_snapshot().unwrap().slots.len(),
+            pool::SLOT_COUNT as usize
+        );
         s.forget_pool_runtime(&stale).unwrap();
         assert_eq!(
             s.pool_snapshot().unwrap().slots.len(),
-            pool::WORKER_LIMIT - 1
+            pool::SLOT_COUNT as usize - 1
         );
     }
 
@@ -2118,20 +2176,22 @@ pub(super) fn free_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as u
     Ok(open)
 }
 
-/// Preserve one physical slot for the optional Leader. Existing deployments may
-/// temporarily have all six occupied; no session is moved or stopped.
+pub(super) fn has_active_leader(db: &Connection) -> Result<bool> {
+    db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pool_runs WHERE role='leader' AND phase IN ({ACTIVE}))"
+        ),
+        [],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// Reserve the highest vacant physical slot only while orchestration is on.
+/// Once a Leader occupies a seat, its own run already counts against the six.
 pub(super) fn free_worker_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as usize]> {
     let mut open = free_slots(db)?;
-    let has_leader = db
-        .query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM pool_runs WHERE role='leader' AND phase IN ({ACTIVE}))"
-            ),
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(err)?;
-    if !has_leader {
+    if control::orchestrator_preference(db)? == Some(true) && !has_active_leader(db)? {
         if let Some(reserved) = open.iter().rposition(|v| *v) {
             open[reserved] = false;
         }
@@ -2205,7 +2265,7 @@ mod control_tests {
                 "m",
             )
             .unwrap();
-        for _ in 0..(pool::WORKER_LIMIT - 1) {
+        for _ in 0..(pool::SLOT_COUNT as usize - 1) {
             s.queue_pool_launch(
                 &Uuid::new_v4().to_string(),
                 None,
@@ -2217,7 +2277,7 @@ mod control_tests {
             .unwrap();
         }
         let slots = s.pool_snapshot().unwrap().slots;
-        assert_eq!(slots.len(), pool::WORKER_LIMIT);
+        assert_eq!(slots.len(), pool::SLOT_COUNT as usize);
         assert!(
             slots
                 .iter()

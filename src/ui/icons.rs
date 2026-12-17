@@ -9,9 +9,9 @@ pub(super) enum Icon {
     Search,
     Close,
     Folder,
+    FolderOpen,
     Panel,
     Down,
-    Right,
     Plus,
     Check,
     More,
@@ -109,6 +109,27 @@ impl Icon {
                 [3.5, 7.],
                 [5., 5.5],
             ]],
+            FolderOpen => &[
+                &[
+                    [3.5, 17.],
+                    [3.5, 7.],
+                    [5., 5.5],
+                    [9.5, 5.5],
+                    [12., 8.],
+                    [18., 8.],
+                    [19.5, 9.5],
+                    [19.5, 10.8],
+                ],
+                &[
+                    [3.5, 17.],
+                    [6.8, 10.8],
+                    [21., 10.8],
+                    [18.5, 17.],
+                    [17., 18.5],
+                    [5., 18.5],
+                    [3.5, 17.],
+                ],
+            ],
             Panel => &[
                 &[
                     [5.5, 4.5],
@@ -124,7 +145,6 @@ impl Icon {
                 &[[9., 5.], [9., 19.]],
             ],
             Down => &[&[[7., 10.], [12., 15.], [17., 10.]]],
-            Right => &[&[[10., 7.], [15., 12.], [10., 17.]]],
             Check => &[&[[5., 12.], [10., 17.], [19., 7.]]],
             Plus => &[&[[6., 12.], [18., 12.]], &[[12., 6.], [12., 18.]]],
             More | MoreVertical => &[],
@@ -401,8 +421,12 @@ impl Icon {
     }
 
     pub(super) fn button(self, label: &str) -> El {
+        self.button_sized(label, 32., 17.)
+    }
+
+    pub(super) fn button_sized(self, label: &str, size: f32, glyph: f32) -> El {
         col()
-            .size(32., 32.)
+            .size(size, size)
             .shrink()
             .radius(7.)
             .items_center()
@@ -413,6 +437,6 @@ impl Icon {
             .focusable(true)
             .label(label)
             .help(label)
-            .child(self.draw(17., MUTED))
+            .child(self.draw(glyph, MUTED))
     }
 }

@@ -1,6 +1,6 @@
 # Agent Chat: Workers and an optional Leader
 
-Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune version do not change; migration adds control tables without rewriting chat history. There are exactly two managed roles. A **Worker** handles a conversation. At most one optional **Leader** listens to typed control events, not a chat. Five slots are for Workers or legacy connections; the sixth slot is reserved for the Leader. A Leader occupies one of the six local slots. A legacy MCP connection remains pinned to its original conversation and also counts toward the six-slot limit.
+Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune version do not change; migration adds control tables without rewriting chat history. There are exactly two managed roles. A **Worker** handles a conversation. At most one optional **Leader** listens to typed control events, not a chat. When orchestration is off, all six slots accept Workers or legacy connections. Turning it on reserves one of the six slots for the Leader; five slots remain available to Workers or legacy connections. A legacy MCP connection remains pinned to its original conversation and also counts toward the six-slot limit.
 
 ## Desktop workflow
 
@@ -14,7 +14,7 @@ Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune versio
 
 ## Set up Dot and the optional Leader
 
-- Enable **Enable orchestrator** in the agent panel to allow new Leader nominations. Copy the request from the Leader slot and give it to a Dot that can already reach this local app over a supported path. Dot still decides and launches only with owner authorization. Disabling orchestration blocks new requests; it does not stop or revoke the existing Leader. The endpoint is loopback `/mcp`, normally `http://127.0.0.1:8765/mcp`. Do not expose it as an unauthenticated relay.
+- Enable **Enable orchestrator** in the agent panel to allow new Leader nominations. Copy the request from the Leader slot and give it to a Dot that can already reach this local app over a supported path. Dot still decides and launches only with owner authorization. Enabling orchestration requires one free slot. Cancel an unaccepted Leader request or end the Leader session before disabling orchestration. The switch itself never moves, hides or stops a session. The endpoint is loopback `/mcp`, normally `http://127.0.0.1:8765/mcp`. Do not expose it as an unauthenticated relay.
 - Dot consumes `managed_pair_controller` and keeps the returned scoped token private. Dot asks the human whether they want **GPT-6.3 Astra**, **GPT-6.2 Sol**, or **no Leader**. It calls `managed_choose_leader` only after that explicit choice. An existing Leader must be explicitly stopped/cancelled before replacing it. Pairing can be revoked from the active Leader's action menu; its token is not a shell, project, or platform credential.
 - For a requested Leader, Dot handles the resulting typed launch request, gives the one-time launch invitation only to the intended runtime, and passes the separate [Leader prompt](skill_sections/leader.md), also available as `read_chat_skill(section=leader)`.
 - The Leader reads `managed_control_events` with its authenticated role, `after_seq`, and an optional wait up to 60 seconds. Resume from `next_after_seq`, relay only current pending button events to Dot, and use the exact request ID/revision to record actual outcomes. Polling is cooperative and bounded; this does not keep a platform agent alive indefinitely. A paused or unavailable Leader can be bypassed via the authorized manual handoff and a paired Dot reading the same queue.
@@ -37,3 +37,5 @@ cargo test --locked --offline -j2 --bin agent-chat
 
 The debug demo ignores the normal database and uses an in-memory scripted transcript, fixture runtimes and the actual native UI. It has no provider traffic. Local evidence for this iteration goes in `evidence/agent-pool-leader/`. Do not use real controller or runtime credentials in smoke fixtures.
 
+
+A project’s square-and-pencil button (revealed on row hover or keyboard focus) creates and opens a new chat bound to that exact project directory. It does not launch a Worker or copy any project grants. A pending launch occupies one row; click it to reopen the separate copy popover. Copying neither sends the request nor acknowledges it.

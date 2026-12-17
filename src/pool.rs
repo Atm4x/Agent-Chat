@@ -2,7 +2,11 @@
 use serde::{Deserialize, Serialize};
 
 pub const SLOT_COUNT: i64 = 6;
-pub const WORKER_LIMIT: usize = SLOT_COUNT as usize - 1;
+pub const WORKERS_WITH_ORCHESTRATOR: usize = SLOT_COUNT as usize - 1;
+pub const ORCHESTRATOR_NEEDS_OPEN_SLOT: &str =
+    "Free one worker slot before enabling the orchestrator.";
+pub const ORCHESTRATOR_LEADER_OCCUPIED: &str =
+    "Cancel or end the Leader session before disabling the orchestrator.";
 pub const INVITATION_SECONDS: i64 = 15 * 60;
 pub const SESSION_SECONDS: i64 = 24 * 60 * 60;
 pub const HEARTBEAT_SECONDS: i64 = 90;

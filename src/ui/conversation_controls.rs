@@ -132,27 +132,76 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
         for (root, chats) in projects {
             let opened = filtering || !s.pool_ui.collapsed_projects.contains(root);
             let name = project_name(root);
-            let key = root.to_owned();
+            let toggle_root = root.to_owned();
+            let compose_root = root.to_owned();
+            let compose = tr("New chat in project");
             list = list
                 .child(
-                    quiet_button(format!(
-                        "{} project {name}",
-                        if opened { "Collapse" } else { "Expand" }
-                    ))
-                    .key(format!("chat-project-{root}"))
-                    .w_full()
-                    .min_h(30.)
-                    .px(7.)
-                    .gap(8.)
-                    .help(root)
-                    .child(Icon::Folder.draw(16., MUTED))
-                    .child(l(name, 12.5, 570., INK).truncate().grow(1.).min_w(0.))
-                    .child(if opened { Icon::Down } else { Icon::Right }.draw(14., DIM))
-                    .on_press(move |s: &mut State| {
-                        if !s.pool_ui.collapsed_projects.remove(&key) {
-                            s.pool_ui.collapsed_projects.insert(key.clone());
-                        }
-                    }),
+                    row()
+                        .key(format!("chat-project-row-{root}"))
+                        .w_full()
+                        .min_w(0.)
+                        .h(30.)
+                        .items_center()
+                        .gap(1.)
+                        .pr(3.)
+                        .radius(7.)
+                        .hover(c(HOVER))
+                        .hover_group()
+                        .child(
+                            row()
+                                .key(format!("chat-project-{root}"))
+                                .grow(1.)
+                                .min_w(0.)
+                                .h_full()
+                                .items_center()
+                                .gap(8.)
+                                .px(7.)
+                                .radius(7.)
+                                .press(c(EDGE))
+                                .role("button")
+                                .focusable(true)
+                                .press_on_return()
+                                .expanded(opened)
+                                .label(format!(
+                                    "{}: {name}",
+                                    tr(if opened {
+                                        "Collapse project"
+                                    } else {
+                                        "Expand project"
+                                    })
+                                ))
+                                .help(root)
+                                .child(
+                                    (if opened {
+                                        Icon::FolderOpen
+                                    } else {
+                                        Icon::Folder
+                                    })
+                                    .draw(16., MUTED)
+                                    .a11y_hidden(),
+                                )
+                                .child(l(name, 12.5, 570., INK).truncate().grow(1.).min_w(0.))
+                                .on_press(move |s: &mut State| {
+                                    if !s.pool_ui.collapsed_projects.remove(&toggle_root) {
+                                        s.pool_ui.collapsed_projects.insert(toggle_root.clone());
+                                    }
+                                }),
+                        )
+                        .child(
+                            // The single focusable action stays mounted and inside the row's
+                            // hover group; only paint changes, never the label's available width.
+                            Icon::NewChat
+                                .button_sized(compose, 23., 14.)
+                                .key(format!("chat-project-compose-{root}"))
+                                .label(format!("{compose}: {name}"))
+                                .group_opacity(0., 1.)
+                                .focus_ring(1., -1., c(MUTED))
+                                .press_on_return()
+                                .on_press(move |s: &mut State| {
+                                    s.new_chat_in_project(&compose_root)
+                                }),
+                        ),
                 )
                 .children(opened.then(|| {
                     col().w_full().gap(1.).pb(5.).children(

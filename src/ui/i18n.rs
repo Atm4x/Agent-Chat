@@ -407,6 +407,21 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "Done" => "Готово",
         "Enable orchestrator" => "Включить оркестратора",
+        crate::pool::ORCHESTRATOR_NEEDS_OPEN_SLOT => {
+            "Освободите один рабочий слот, чтобы включить оркестратора."
+        }
+        crate::pool::ORCHESTRATOR_LEADER_OCCUPIED => {
+            "Отмените запрос или завершите сессию руководителя, чтобы выключить оркестратора."
+        }
+        "Open launch request" => "Открыть запрос запуска",
+        "Launch request" => "Запрос запуска",
+        "Request copied. Not sent." => "Запрос скопирован. Не отправлен.",
+        "Could not copy the request." => "Не удалось скопировать запрос.",
+        "New chat in project" => "Новый чат в проекте",
+        "Expand project" => "Развернуть проект",
+        "Collapse project" => "Свернуть проект",
+        "This project directory is unavailable." => "Папка проекта недоступна.",
+        "This project is no longer in the chat list." => "Этого проекта больше нет в списке чатов.",
         "Workers" => "Рабочие",
         "Add worker" => "Добавить рабочего",
         "Not assigned" => "Не назначен",

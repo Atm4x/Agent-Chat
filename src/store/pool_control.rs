@@ -1,6 +1,6 @@
 //! The local controller publishes typed requests and receipts only. This module
 //! owns no external network client and never interprets conversation text.
-use super::pool_store::{self, check_runtime, free_slots, pool_assignment};
+use super::pool_store::{self, check_runtime, free_slots, has_active_leader, pool_assignment};
 use super::*;
 use crate::pool::{self, ControlEvent};
 use serde_json::{Value, json};
@@ -409,15 +409,24 @@ pub(super) fn recent(db: &Connection) -> Result<Vec<ControlEvent>> {
 impl Store {
     pub(crate) fn set_pool_orchestrator(&self, enabled: bool) -> Result<()> {
         self.require_pool_owner()?;
-        self.0
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO pool_orchestrator(singleton,enabled) VALUES(1,?1)
-             ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled",
-                [enabled],
-            )
+        let mut db = self.0.lock().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
+        let leader = has_active_leader(&tx)?;
+        if !enabled && leader {
+            return Err(pool::ORCHESTRATOR_LEADER_OCCUPIED.into());
+        }
+        if enabled && !leader && !free_slots(&tx)?.contains(&true) {
+            return Err(pool::ORCHESTRATOR_NEEDS_OPEN_SLOT.into());
+        }
+        tx.execute(
+            "INSERT INTO pool_orchestrator(singleton,enabled) VALUES(1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled",
+            [enabled],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
     }
@@ -1000,16 +1009,11 @@ mod tests {
     }
 
     #[test]
-    fn owner_opt_in_reserves_one_leader_slot_and_never_stops_a_live_leader() {
+    fn owner_switch_changes_capacity_without_moving_or_stopping_a_run() {
         let s = s();
         let token = paired_fixture(&s);
-        s.set_pool_orchestrator(false).unwrap();
         let id = Uuid::new_v4().to_string();
-        assert!(
-            s.choose_pool_leader(&token, &id, Some("gpt-6.2-sol"))
-                .is_err()
-        );
-        for _ in 0..pool::WORKER_LIMIT {
+        let queue_worker = || {
             s.queue_pool_launch(
                 &Uuid::new_v4().to_string(),
                 None,
@@ -1018,35 +1022,150 @@ mod tests {
                 pool::WORKER,
                 20,
             )
-            .unwrap();
-        }
-        assert_eq!(s.pool_snapshot().unwrap().slots.len(), pool::WORKER_LIMIT);
+        };
+        s.set_pool_orchestrator(false).unwrap();
+        assert!(
+            s.choose_pool_leader(&token, &id, Some("gpt-6.2-sol"))
+                .is_err()
+        );
+        let workers: Vec<_> = (0..pool::SLOT_COUNT)
+            .map(|_| queue_worker().unwrap())
+            .collect();
+        let full = s.pool_snapshot().unwrap();
+        assert_eq!(full.slots.len(), pool::SLOT_COUNT as usize);
+        assert!(queue_worker().is_err());
+        assert_eq!(
+            s.set_pool_orchestrator(true).unwrap_err(),
+            pool::ORCHESTRATOR_NEEDS_OPEN_SLOT
+        );
+        assert_eq!(s.pool_snapshot().unwrap(), full);
+        s.forget_pool_runtime(workers.last().unwrap()).unwrap();
+
         s.set_pool_orchestrator(true).unwrap();
+        assert_eq!(
+            s.pool_snapshot().unwrap().slots.len(),
+            pool::WORKERS_WITH_ORCHESTRATOR
+        );
+        assert!(queue_worker().is_err());
         let chosen = s
             .choose_pool_leader(&token, &id, Some("gpt-6.2-sol"))
             .unwrap();
+        let assert_preserved = |phase: &str| {
+            let before = s.pool_snapshot().unwrap();
+            assert_eq!(row(&s, &id).phase, phase);
+            assert_eq!(
+                s.set_pool_orchestrator(false).unwrap_err(),
+                pool::ORCHESTRATOR_LEADER_OCCUPIED
+            );
+            assert_eq!(s.pool_snapshot().unwrap(), before);
+        };
+        assert_preserved("pending");
         let req = chosen["request_id"].as_str().unwrap();
         let h = s.pool_control_handoff(&token, req).unwrap();
         let invite = h["invitation"].as_str().unwrap();
         s.ack_pool_launch(&id, invite, true).unwrap();
-        let snapshot = s.pool_snapshot().unwrap();
-        assert_eq!(snapshot.slots.len(), pool::SLOT_COUNT as usize);
-        assert!(
-            snapshot
-                .slots
-                .iter()
-                .any(|r| r.run_id == id && r.phase == "accepted" && r.connected_at.is_none())
-        );
+        assert_preserved("accepted");
+        assert!(row(&s, &id).connected_at.is_none());
         s.connect_pool_runtime(&id, invite).unwrap();
+        assert_preserved("connected");
+        assert!(row(&s, &id).stop_phase.is_none());
+
+        // Cancel or end explicitly before mode can change. No implicit host stop.
+        s.queue_pool_stop(&id).unwrap();
+        assert_preserved("connected");
+        let payload = s.pool_stop_handoff(&id).unwrap();
+        let stop_invitation = payload["invitation"].as_str().unwrap();
+        s.update_pool_stop(&id, stop_invitation, "accepted")
+            .unwrap();
+        s.update_pool_stop(&id, stop_invitation, "reported_stopped")
+            .unwrap();
         s.set_pool_orchestrator(false).unwrap();
-        assert!(
-            s.pool_snapshot()
+        queue_worker().unwrap();
+        let snapshot = s.pool_snapshot().unwrap();
+        assert_eq!(snapshot.orchestrator_preference, Some(false));
+        assert_eq!(snapshot.slots.len(), pool::SLOT_COUNT as usize);
+        assert!(snapshot.slots.iter().all(|r| r.role == pool::WORKER));
+    }
+
+    #[test]
+    fn owner_toggle_racing_with_last_worker_cannot_leave_enabled_full_of_workers() {
+        let s = s();
+        s.set_pool_orchestrator(false).unwrap();
+        let run = || {
+            s.queue_pool_launch(
+                &Uuid::new_v4().to_string(),
+                None,
+                None,
+                "gpt-6.2-sol",
+                pool::WORKER,
+                20,
+            )
+        };
+        for _ in 0..pool::WORKERS_WITH_ORCHESTRATOR {
+            run().unwrap();
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let (toggle, last_worker) = std::thread::scope(|scope| {
+            let toggle = scope.spawn(|| {
+                barrier.wait();
+                s.set_pool_orchestrator(true)
+            });
+            let last_worker = scope.spawn(|| {
+                barrier.wait();
+                run()
+            });
+            (toggle.join().unwrap(), last_worker.join().unwrap())
+        });
+        assert_ne!(toggle.is_ok(), last_worker.is_ok());
+        let snap = s.pool_snapshot().unwrap();
+        assert_eq!(snap.orchestrator_preference, Some(toggle.is_ok()));
+        assert_eq!(snap.slots.len(), 5 + usize::from(last_worker.is_ok()));
+    }
+
+    #[test]
+    fn restart_preserves_pending_leader_even_if_previous_build_unchecked_mode() {
+        let p = std::env::temp_dir().join(format!(
+            "agent-chat-orchestration-{}.sqlite3",
+            Uuid::new_v4()
+        ));
+        let id = Uuid::new_v4().to_string();
+        {
+            let s = Store::open_with_desktop(&p, true).unwrap();
+            let token = paired_fixture(&s);
+            s.choose_pool_leader(&token, &id, Some("gpt-6.2-sol"))
+                .unwrap();
+            s.0.lock()
                 .unwrap()
-                .slots
-                .iter()
-                .any(|r| r.run_id == id && r.phase == "connected" && r.stop_phase.is_none())
-        );
-        assert!(s.queue_pool_replacement(&id, "reset").is_err());
+                .execute("UPDATE pool_orchestrator SET enabled=0", [])
+                .unwrap();
+        }
+        {
+            let remote = Store::open(&p).unwrap();
+            assert!(remote.set_pool_orchestrator(false).is_err());
+            let snapshot = remote.pool_snapshot().unwrap();
+            assert_eq!(snapshot.orchestrator_preference, Some(true));
+            assert_eq!(snapshot.slots.len(), 1);
+            assert_eq!(snapshot.slots[0].run_id, id);
+            assert_eq!(snapshot.slots[0].phase, "pending");
+        }
+        {
+            let s = Store::open_with_desktop(&p, true).unwrap();
+            assert_eq!(
+                s.set_pool_orchestrator(false).unwrap_err(),
+                pool::ORCHESTRATOR_LEADER_OCCUPIED
+            );
+            s.forget_pool_runtime(&id).unwrap();
+            s.set_pool_orchestrator(false).unwrap();
+        }
+        {
+            let s = Store::open_with_desktop(&p, true).unwrap();
+            assert_eq!(
+                s.pool_snapshot().unwrap().orchestrator_preference,
+                Some(false)
+            );
+            assert!(s.pool_snapshot().unwrap().slots.is_empty());
+        }
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
