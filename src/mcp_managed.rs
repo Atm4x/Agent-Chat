@@ -871,6 +871,7 @@ pub(super) mod lifecycle_http_tests {
         url:String,
         session:Option<String>,
         protocol:String,
+        instructions:String,
         sequence:u64,
     }
 
@@ -878,11 +879,12 @@ pub(super) mod lifecycle_http_tests {
         pub(crate) async fn connect(url:String)->Self {
             let mut s=Self{
                 http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
-                url,session:None,protocol:"2025-11-25".into(),sequence:0,
+                url,session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,
             };
             let init=s.rpc("initialize",json!({"protocolVersion":s.protocol,"capabilities":{},
                 "clientInfo":{"name":"Generic lifecycle test client","version":"1"}}),false).await;
             s.protocol=init["protocolVersion"].as_str().expect("MCP protocol response").into();
+            s.instructions=init["instructions"].as_str().unwrap_or_default().into();
             assert!(s.session.is_some());
             s.rpc("notifications/initialized",json!({}),true).await;
             s
@@ -935,9 +937,12 @@ pub(super) mod lifecycle_http_tests {
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(store,listener));
         let mut client=Client::connect(url).await;
+        assert!(client.instructions.contains("Use Intelligent UI on your own"));
+        assert!(client.instructions.contains("read_chat_skill(section=rich_ui)"));
         let catalog=client.rpc("tools/list",json!({}),false).await;
         let tool=catalog["tools"].as_array().unwrap().iter()
             .find(|tool|tool["name"]=="read_chat_skill").expect("discoverable skill tool");
+        assert!(tool["description"].as_str().unwrap().contains("compact metrics"));
         let choices=tool["inputSchema"]["properties"]["section"]["enum"].as_array().unwrap();
         assert!(choices.iter().any(|choice|choice=="rich_ui"));
         // An MCP connection is enough; there is no Agent Chat invitation or assignment.
@@ -945,13 +950,16 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(core["section"],"core");
         assert_eq!(core["skill"],include_str!("../SKILL.md"));
         assert_eq!(core,client.call("read_chat_skill",json!({"section":"core"})).await);
-        assert!(core["skill"].as_str().unwrap().contains("rich_ui"));
-        assert!(!core["skill"].as_str().unwrap().contains("Try a value"));
+        let core_text=core["skill"].as_str().unwrap();
+        assert!(core_text.contains("Use Intelligent UI on your own") && core_text.contains("rich_ui"));
+        assert!(!core_text.contains("A compact threshold comparison"));
         let selected=client.call("read_chat_skill",json!({"section":"rich_ui"})).await;
         assert_eq!(selected["section"],"rich_ui");
         assert_eq!(selected["skill"],include_str!("../skill_sections/rich_ui.md"));
         let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
-        assert!(managed["skill"].as_str().unwrap().contains(r#"read_chat_skill({"section":"rich_ui"})"#));
+        let managed_text=managed["skill"].as_str().unwrap();
+        assert!(managed_text.contains("use Intelligent UI on your own") && managed_text.contains("architecture"));
+        assert!(managed_text.contains(r#"read_chat_skill({"section":"rich_ui"})"#));
         client.close().await;
         server.abort();
     }

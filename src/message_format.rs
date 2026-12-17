@@ -107,7 +107,7 @@ fn rich_ui_guide_examples_pass_message_admission() {
     // Test the user-copyable examples in the actual embedded Markdown, not separate replicas.
     let guide = include_str!("../skill_sections/rich_ui.md");
     let report = validate(guide);
-    assert_eq!(report.visual_blocks, 6, "Expected every guide example to be an interactive top-level fence");
+    assert_eq!(report.visual_blocks, 8, "Expected every guide example to be an interactive top-level fence");
     assert!(report.valid, "Guide example rejected: {:?}", report.diagnostics);
 }
 

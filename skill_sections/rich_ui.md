@@ -2,38 +2,54 @@
 
 ## Quick start
 
-**Use Markdown by default.** A clear answer, code sample, status update, Markdown
-table, or LaTeX formula does not need a visual block. Use `agent-ui` when it helps
-the reader **compare, explore, choose, or edit** something: a chart from measured
-data, a filterable table, or a small form with an exact submission preview.
+**Use Intelligent UI when seeing the answer makes it easier to understand.**
+It is a normal part of a reply: choose it yourself when it helps, even when
+the user did not ask for a chart. An ordinary explanation, code snippet or
+status update should stay Markdown when text already does the job.
 
-1. Write the conclusion in Markdown so it remains useful without the widget.
+| What the reader needs to see | Smallest useful visual |
+| --- | --- |
+| Key figures, percentages, before/after, bounds or a pass threshold | A few labeled `Value`/`Metrics` or a compact comparison. Show units, denominator and the reference point when they matter. |
+| A trend, distribution or pattern across runs | A chart or a small table; keep the compared scales honest. |
+| Architecture, data flow, a dependency tree or spatial relationships | A native vector diagram with named blocks and arrows, or a grid for spatial structure. |
+| What changes if an assumption or parameter moves | A local slider or interactive view; use a bounded simulation only when motion or state progression adds insight. |
+| A choice or small set of values to collect | A clear choice or form with an explicit submit action. |
+
+1. Keep a short conclusion in Markdown. Put the visual **next to the point it
+   explains**, not in a second report at the end. Use the smallest block that
+   makes the point; do not restate every number or add decoration to every reply.
+   Use actual evidence, and label any illustrative values or assumptions.
 2. Add a top-level fenced block labeled exactly `agent-ui`. Close it and keep it
-   outside lists, quotes, and other fences. Prefer the JSX-style syntax below.
+   outside lists, quotes, and other fences. Prefer the JSX-style syntax.
 3. Send the **whole Markdown message** through `managed_send_message` on a
    managed route; it checks the visual blocks before storing the reply. A legacy
    chat can dry-run the same Markdown with `validate_message` before
    `send_message`. If a widget is rejected, fix the diagnostic or send useful
    Markdown; do not make a broken widget the only report.
 
-This example adjusts a value in the desktop. It runs no command and sends no
-message:
+### A compact threshold comparison
+
+Example only: the candidate crosses the pass threshold, while the previous
+result falls short. The inline metrics carry the figures without repeating
+them in the prose.
 
 ```agent-ui
-state count = 2;
-derive squared = count * count;
-<Card title="Try a value">
-  <Slider bind={count} label="Count" min={0} max={10}/>
-  <Text>Count: {count} · squared: {squared}</Text>
-  <Button disabled={count >= 10} onClick={() => setCount(count + 1)}>Add one</Button>
-</Card>
+ui;
+<Metrics items={[
+  {label:'Previous', value:1.04},
+  {label:'Candidate', value:1.14},
+  {label:'Pass threshold', value:1.125}
+]}/>
 ```
 
 An `agent-ui` block is **bounded declarative markup**, not React, a browser or
-JavaScript execution. It cannot call tools, read files, fetch network resources,
-launch commands, or create background work. User-facing labels and visual
-badges are not trusted application status or authorization. Keep credentials,
-private keys and tokens out of text, state, forms and attachments.
+JavaScript execution. For vector diagrams use native `Graphics`, not raw
+SVG/XML; inline raster images support PNG, JPEG and WebP. What-if controls and
+simulations run locally with bounded state and rules. They cannot call tools,
+read files, fetch network resources, launch commands, or create background
+work. User-facing labels and badges are not trusted application status or
+authorization. Keep credentials, private keys and tokens out of text, state,
+forms and attachments.
 
 ## Language and local interaction
 
@@ -74,6 +90,21 @@ private keys and tokens out of text, state, forms and attachments.
   changing a control, viewing a plot, or grading a Quiz sends nothing. Never
   present a widget as a way to approve privileged work.
 
+### A local what-if
+
+This example changes the candidate ratio, not the underlying experiment. It
+runs no command and sends no message.
+
+```agent-ui
+state ratio = 1.10;
+derive meets = ratio >= 1.125;
+<Card title="What if the candidate changes?">
+  <Slider bind={ratio} label="Candidate ratio" min={1} max={1.25} step={0.005}/>
+  <Value label="Pass threshold" value={1.125}/>
+  <Text>{meets ? 'Meets the threshold' : 'Below the threshold'}</Text>
+</Card>
+```
+
 JSON is an equal authoring format with the same compiler, renderer and bounds.
 Use `type` for a node, root `document` for `state`/`derived`/`datasets`,
 `{"var":"count"}` for a reference, and `{"op":"mul","args":[...]}` for a pure
@@ -107,6 +138,31 @@ still accepted; prefer the modern examples for new messages.
 | Short help or a small settings overlay | `Tooltip text` wraps ordinary children; `Popover label placement` opens on click and closes on Escape or an outside press. Do not nest popovers. |
 | Input or a decision | `Slider`, `Input`, `Checkbox`, `Switch`, `Radio` for descriptions, `Select` for short labels, `Button` for one clear primary action, `ChoiceCards` for an explicit choice, `Form` for a payload. |
 | Visual detail | `Progress label value max`, `Metrics`, `Table`/`DataTable`, `Bars`, `Donut`, `Waterfall`, `LineChart`. Use `graphics` and `scientific` for plots, vector scenes, icons, and richer visuals. |
+
+### Put structure beside the explanation
+
+For a dependency or architecture relationship, label what is connected rather
+than drawing decorative icons. For example, the input O fans out to four
+independent branches:
+
+```agent-ui
+ui;
+<Graphics layout="dag">
+  <SceneBlock id="origin" tone="info">O</SceneBlock>
+  <SceneBlock id="a1">A1</SceneBlock>
+  <SceneBlock id="a2">A2</SceneBlock>
+  <SceneBlock id="a3">A3</SceneBlock>
+  <SceneBlock id="a4">A4</SceneBlock>
+  <SceneConnect from="origin" to="a1"/>
+  <SceneConnect from="origin" to="a2"/>
+  <SceneConnect from="origin" to="a3"/>
+  <SceneConnect from="origin" to="a4"/>
+</Graphics>
+```
+
+Use `read_chat_skill({"section":"graphics"})` for grids, free-form vector
+scenes, time-varying visuals, and bounded local simulations. Use actual node
+labels and edges, not a guessed architecture.
 
 A modern JSX `Box` accepts direct style props or a `style` object, not both.
 Spacing, size, grid columns, min/max width, flex, border, radius, background,
