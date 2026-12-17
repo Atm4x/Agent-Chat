@@ -765,6 +765,10 @@ impl Store {
         let token = approval::nonce()?;
         let until = now() + pool::SESSION_SECONDS;
         let db = self.0.lock().unwrap();
+        if Self::consume_dot_controller_invite(&db,invite,&token,until)?{
+            self.2.notify_waiters();
+            return Ok(json!({"controller_token":token,"expires_at":until,"authority":"scoped_dot_dispatch_only"}));
+        }
         let n=db.execute(
             "UPDATE pool_control_pair SET invitation_hash=NULL,invitation_expires=NULL,token_hash=?2,token_expires=?3
                 WHERE singleton=1 AND invitation_hash=?1 AND invitation_expires>?4",

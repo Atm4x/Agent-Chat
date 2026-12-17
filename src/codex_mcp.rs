@@ -15,7 +15,7 @@ use std::{
 pub(crate) const NAME: &str = "agent_chat";
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 42] = [
+pub(crate) const TOOLS: [&str; 43] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -60,6 +60,7 @@ pub(crate) const TOOLS: [&str; 42] = [
     "managed_session_change_feedback",
     "managed_complete_session_change",
     "managed_dot_dispatch",
+    "managed_pair_controller",
 ];
 const KEY: &str = "mcp_servers.agent_chat";
 
@@ -133,7 +134,7 @@ impl Snapshot {
         match (local.config.entry(), self.config.entry()) {
             (None, None) => Status::NotConnected,
             (Some(l), Some(e)) if exact_tools(l, false,&TOOLS) && exact_tools(e, true,&TOOLS) => Status::Configured,
-            (Some(l),Some(e)) if [19,25,34,38,41].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
+            (Some(l),Some(e)) if [19,25,34,38,41,42].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
             _ => Status::Conflict,
         }
     }
@@ -209,6 +210,8 @@ impl McpStatus {
             && scoped_change_schema(row,"managed_complete_session_change",
                 &["request_id","change_invitation","revision","old_run_id","previous"],&["old_assignment_id","old_chat_id"])
             && dot_dispatch_schema(row)
+            && scope_schema(row,"managed_pair_controller",&["setup_invitation"],&[]).is_some_and(|schema|
+                schema["properties"]["setup_invitation"]["type"]=="string")
     }
 }
 
@@ -417,7 +420,7 @@ mod tests {
         effective["tool_timeout_sec"]=Value::Null;
         assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
         assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
-        for n in [19,25,34,38,41] {
+        for n in [19,25,34,38,41,42] {
             let mut previous=own.clone();
             previous["enabled_tools"]=json!(&TOOLS[..n]);
             assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
@@ -488,14 +491,14 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_restore_and_delegation_tools_extend_the_worker_catalog(){
+    fn only_scoped_restore_delegation_and_setup_extend_the_worker_catalog(){
         assert_eq!(&TOOLS[38..41],&[
             "managed_session_change_status",
             "managed_session_change_feedback",
             "managed_complete_session_change",
         ]);
-        assert_eq!(&TOOLS[41..],&["managed_dot_dispatch"]);
-        for admin in ["managed_pair_controller","managed_control_events","managed_control_feedback",
+        assert_eq!(&TOOLS[41..],&["managed_dot_dispatch","managed_pair_controller"]);
+        for admin in ["managed_control_events","managed_control_feedback",
             "managed_control_handoff","managed_choose_leader","managed_prepare_replacement","managed_ack_launch"]{
             assert!(!TOOLS.contains(&admin),"{admin} must not be exposed");
         }
@@ -528,7 +531,13 @@ mod tests {
             &["controller_token","chat_id","run_id","action"],&["request_id","text"]);
         wire["data"][0]["tools"]["managed_dot_dispatch"]["inputSchema"]["properties"]["action"]["enum"]=
             json!(["status","send","request_restore"]);
+        assert!(!verify(&wire),"missing exact one-time owner setup schema");
+        wire["data"][0]["tools"]["managed_pair_controller"]=schema_fixture(&["setup_invitation"],&[]);
         assert!(verify(&wire));
+        let mut wrong_setup=wire.clone();
+        wrong_setup["data"][0]["tools"]["managed_pair_controller"]["inputSchema"]["properties"]["controller_token"]=
+            json!({"type":"string"});
+        assert!(!verify(&wrong_setup));
         let mut wrong_dot_scope=wire.clone();
         wrong_dot_scope["data"][0]["tools"]["managed_dot_dispatch"]["inputSchema"]["required"]=json!(["controller_token","chat_id","action"]);
         assert!(!verify(&wrong_dot_scope));
@@ -567,7 +576,7 @@ mod tests {
         assert_eq!(outcome(&mut api, Action::Inspect,true),Report::new(Status::NotConnected,Detail::None));
         assert_eq!(std::fs::read_to_string(&config).unwrap(),retained);
         let mut previous=desired();
-        previous["enabled_tools"]=json!(&TOOLS[..38]);
+        previous["enabled_tools"]=json!(&TOOLS[..42]);
         api.write(initial.user_version().unwrap(),previous).unwrap();
         assert_eq!(outcome(&mut api,Action::Inspect,true),Report::new(Status::UpgradeAvailable,Detail::None));
         assert_eq!(outcome(&mut api,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
@@ -619,17 +628,18 @@ mod tests {
         let unrelated=store.queue_pool_launch(&uuid::Uuid::new_v4().to_string(),None,None,"gpt-6.2-sol","worker",20).unwrap();
         let dot_chat=store.create_pool_chat("Dot integration fixture",false).unwrap();
         let dot_target=uuid::Uuid::new_v4().to_string();
-        let setup=store.pool_controller_invitation().unwrap();
-        let paired=store.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
+        let setup=store.dot_controller_invitation().unwrap();
         store.queue_pool_launch(&dot_target,Some(&dot_chat),None,"gpt-6.2-sol","worker",20).unwrap();
         let offer=store.pool_handoff(&dot_target).unwrap();
         let runtime=store.connect_pool_runtime_with_consent(&dot_target,offer["invitation"].as_str().unwrap(),Some("worker")).unwrap();
-        store.assign_pool_runtime(&dot_target,&dot_chat).unwrap();
-        store.desktop_grant_dot(&dot_chat,&dot_target).unwrap();
+        let assignment=store.assign_pool_runtime(&dot_target,&dot_chat).unwrap();
         let task=rt.spawn(crate::mcp::serve(store.clone(),listener));
         let home=PathBuf::from("target").canonicalize().unwrap().join("codex-mcp-isolated").join(uuid::Uuid::new_v4().to_string());
         let workspace=home.join("test-workspace");
         std::fs::create_dir_all(&workspace).unwrap();
+        let scoped_file=workspace.join("delegated-read-fixture.txt");
+        std::fs::write(&scoped_file,"A fixture for the configured connector.").unwrap();
+        store.set_project_root(&dot_chat,Some(&workspace)).unwrap();
         std::fs::write(home.join("config.toml"),"# isolated test; do not use a normal Codex profile\n").unwrap();
         let mut api=Rpc::open(&cli,Some(&home)).unwrap();
         api.deadline=Instant::now()+Duration::from_secs(50);
@@ -655,7 +665,7 @@ mod tests {
         api.write(latest.user_version().unwrap(),updated).unwrap();
         let _:Value=api.call("config/mcpServer/reload",Value::Null).unwrap();
         let after:McpStatus=api.call("mcpServerStatus/list",discovery).unwrap();
-        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 42-tool catalog and scoped inputs");
+        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 43-tool catalog and scoped inputs");
         let mut call=|name:&str,arguments:Value|->Result<Value>{
             api.call("mcpServer/tool/call",json!({"threadId":thread,"server":NAME,"tool":name,"arguments":arguments}))
         };
@@ -667,8 +677,33 @@ mod tests {
         let rejected=|result:Result<Value>|{
             assert!(result.is_err()||result.is_ok_and(|wire|wire["isError"]==true));
         };
+        rejected(call("managed_pair_controller",json!({})));
+        rejected(call("managed_pair_controller",json!({"setup_invitation":"incorrect-one-time-setup"})));
+        let exact=json!({"setup_invitation":setup["setup_invitation"]});
+        let paired=success(call("managed_pair_controller",exact.clone()));
+        assert!(paired["controller_token"].as_str().is_some_and(|token|!token.is_empty()));
+        rejected(call("managed_pair_controller",exact));
         let dot_args=json!({"controller_token":paired["controller_token"],"chat_id":dot_chat,"run_id":dot_target,"action":"status"});
-        assert!(success(call("managed_dot_dispatch",dot_args.clone())).is_object());
+        rejected(call("managed_dot_dispatch",dot_args.clone()));
+        store.desktop_grant_dot(&dot_chat,&dot_target).unwrap();
+        assert_eq!(success(call("managed_dot_dispatch",dot_args.clone()))["readiness"],"connected");
+        let mut outgoing=dot_args.clone();
+        outgoing["action"]=json!("send");
+        outgoing["request_id"]=json!("codex-fixture-dot-task");
+        outgoing["text"]=json!("Summarize this test fixture.");
+        let sent=success(call("managed_dot_dispatch",outgoing));
+        assert_eq!(sent["state"],"queued");
+        assert_eq!(sent["owner_signed"],false);
+        let messages=success(call("managed_read_inbox",json!({"run_id":dot_target,"runtime_token":runtime.runtime_token,"assignment_id":assignment.id})));
+        assert_eq!(messages["messages"][0]["id"],sent["message_id"]);
+        assert_eq!(messages["messages"][0]["sender"],"dot");
+        assert_eq!(messages["messages"][0]["owner_receipt_available"],false);
+        success(call("managed_ack_message",json!({"run_id":dot_target,"runtime_token":runtime.runtime_token,
+            "assignment_id":assignment.id,"message_id":sent["message_id"]})));
+        let read=success(call("managed_read_file",json!({"run_id":dot_target,"runtime_token":runtime.runtime_token,
+            "assignment_id":assignment.id,"path":"delegated-read-fixture.txt"})));
+        assert_eq!(read["status"],"succeeded");
+        assert!(read.to_string().contains("A fixture for the configured connector."));
         let mut bad_scope=dot_args.clone();
         bad_scope["run_id"]=json!(old);
         rejected(call("managed_dot_dispatch",bad_scope));
@@ -702,7 +737,7 @@ mod tests {
         rejected(call("managed_complete_session_change",complete));
         assert_eq!(store.pool_snapshot().unwrap().slots.len(),3,"one synthetic replacement, the unrelated reserved run, and the delegated Worker");
         task.abort();
-        println!("Same installed Codex app-server thread: 41 -> reload -> 42; exact Restore and Dot grant routes checked; no inference or host launch.");
+        println!("Same installed Codex app-server thread: 41 -> reload -> 43; exact owner pairing, scoped Dot delivery and Restore checked; no inference or host launch.");
     }
 
 }

@@ -1306,6 +1306,7 @@ impl Store {
             recent,
             control: control::recent(&db)?,
             controller_paired: control::is_paired(&db)?,
+            dot_controller_paired: Self::dot_controller_ready(&db)?,
             leader_chat_id: Self::pool_leader_chat_id(&db)?,
             orchestrator_preference: control::orchestrator_preference(&db)?,
             device: pool::DeviceView {
@@ -1389,7 +1390,7 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         let received=Self::managed_owner_message_delivered(&db,&a.chat_id,&a.id)?;
         if r.role!=pool::WORKER || !received {
-            return Err("Project context is available after this Worker receives an owner message".into());
+            return Err("Project context is available after this Worker receives an owner or delegated Dot message".into());
         }
         if let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? {
             check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
@@ -2000,11 +2001,12 @@ fn check_pool_read(db: &Connection, assignment: &str, chat: &str, root: &str) ->
         params![assignment,chat,now()],|r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !active {return Err("Managed file access requires an active worker assignment".into());}
+    Store::require_dot_project_task_live(db,assignment)?;
     let workspace=Store::managed_workspace_db(db,chat,Some(assignment))?.ok_or(NO_MANAGED_WORKSPACE)?;
     if workspace.root!=root {return Err("The authorized working folder changed".into());}
     if workspace.source=="default_workspace" {
         if !Store::managed_owner_message_delivered(db,chat,assignment)? {
-            return Err("Read the first owner message before using the default working folder".into());
+            return Err("Read the first owner or delegated Dot message before using the default working folder".into());
         }
         crate::managed_path::validate_default_workspace(Path::new(root))
     } else {

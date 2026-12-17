@@ -38,6 +38,7 @@ pub struct Snapshot {
     pub device: DeviceView,
     pub control: Vec<ControlEvent>,
     pub controller_paired: bool,
+    pub dot_controller_paired: bool,
     pub leader_chat_id: Option<String>,
     pub orchestrator_preference: Option<bool>,
 }

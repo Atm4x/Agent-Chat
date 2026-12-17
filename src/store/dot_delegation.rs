@@ -6,7 +6,13 @@ use super::{pool_control as control,pool_store::pool_assignment,*};
 const TTL:i64=3_600;
 impl Store {
     pub(super) fn init_dot_delegation(db:&Connection)->Result<()> {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS pool_dot_grants(
+        db.execute_batch("CREATE TABLE IF NOT EXISTS pool_dot_controller(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),invitation_hash TEXT,invitation_expires INTEGER,
+            token_hash TEXT,token_expires INTEGER);
+        CREATE VIEW IF NOT EXISTS pool_dot_controller_credentials AS
+            SELECT token_hash,token_expires,1 AS priority FROM pool_dot_controller WHERE token_expires>unixepoch()
+            UNION ALL SELECT token_hash,token_expires,0 AS priority FROM pool_control_pair WHERE token_expires>unixepoch();
+        CREATE TABLE IF NOT EXISTS pool_dot_grants(
             id TEXT PRIMARY KEY,chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
             run TEXT NOT NULL REFERENCES pool_runs(id),pair_hash TEXT NOT NULL,
             granted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER,
@@ -16,8 +22,9 @@ impl Store {
             seq INTEGER PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES pool_dot_grants(id) ON DELETE CASCADE,
             request_id TEXT NOT NULL,body TEXT NOT NULL,message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
             UNIQUE(grant_id,request_id));
-        CREATE VIEW IF NOT EXISTS pool_dot_grants_live AS SELECT g.* FROM pool_dot_grants g
-          JOIN pool_control_pair p ON p.singleton=1 AND p.token_hash=g.pair_hash
+        DROP VIEW IF EXISTS pool_dot_grants_live;
+        CREATE VIEW pool_dot_grants_live AS SELECT g.* FROM pool_dot_grants g
+          JOIN pool_dot_controller_credentials p ON p.token_hash=g.pair_hash
           JOIN pool_chats c ON c.id=g.chat AND c.archived=0
           WHERE g.revoked_at IS NULL AND g.expires_at>unixepoch() AND p.token_expires>unixepoch();
         CREATE VIEW IF NOT EXISTS pool_dot_suppressed AS SELECT q.message_id FROM pool_dot_queue q
@@ -26,6 +33,38 @@ impl Store {
         CREATE TRIGGER IF NOT EXISTS pool_dot_archive_revoke AFTER UPDATE OF archived ON pool_chats
         WHEN NEW.archived=1 BEGIN UPDATE pool_dot_grants SET revoked_at=unixepoch()
           WHERE chat=NEW.id AND revoked_at IS NULL; END;").map_err(err)
+    }
+    pub(crate) fn dot_controller_invitation(&self)->Result<Value>{
+        self.require_pool_owner()?;self.require_app_running()?;
+        let invite=approval::nonce()?;
+        let db=self.0.lock().unwrap();
+        let expires=(approval::now() as i64)+pool::INVITATION_SECONDS;
+        db.execute("INSERT INTO pool_dot_controller(singleton,invitation_hash,invitation_expires) VALUES(1,?1,?2)
+            ON CONFLICT(singleton) DO UPDATE SET invitation_hash=excluded.invitation_hash,invitation_expires=excluded.invitation_expires",
+            params![control::hash(&invite),expires]).map_err(err)?;
+        Ok(json!({"setup_invitation":invite,"expires_at":expires,"authority":"scoped_dot_dispatch_only"}))
+    }
+    pub(super) fn require_dot_project_task_live(db:&Connection,assignment:&str)->Result<()> {
+        // Only a delivered Dot instruction needs a delegation at the tool
+        // boundary. Revocation does not alter ordinary owner task policy.
+        let live=db.query_row("SELECT CASE WHEN o.source='dot_delegated' THEN EXISTS(
+                SELECT 1 FROM pool_dot_queue q JOIN pool_dot_grants_live g ON g.id=q.grant_id
+                WHERE q.message_id=m.id AND g.chat=m.agent) ELSE 1 END
+            FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+            JOIN agent_receipts r ON r.message_id=m.id
+            WHERE o.assignment_id=?1 AND m.role='user' AND o.source IN ('desktop','dot_delegated')
+            ORDER BY m.id DESC LIMIT 1",[assignment],|r|r.get::<_,bool>(0)).optional().map_err(err)?;
+        if live==Some(false){return Err("The owner's delegation for the active Dot task expired or was revoked".into());}
+        Ok(())
+    }
+    pub(super) fn dot_controller_ready(db:&Connection)->Result<bool>{
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_controller_credentials WHERE token_hash IS NOT NULL)",
+            [],|r|r.get(0)).map_err(err)
+    }
+    pub(super) fn consume_dot_controller_invite(db:&Connection,invite:&str,token:&str,until:i64)->Result<bool>{
+        db.execute("UPDATE pool_dot_controller SET invitation_hash=NULL,invitation_expires=NULL,token_hash=?2,token_expires=?3
+          WHERE singleton=1 AND invitation_hash=?1 AND invitation_expires>unixepoch()",
+          params![control::hash(invite),control::hash(token),until]).map(|n|n==1).map_err(err)
     }
     pub(crate) fn desktop_grant_dot(&self,chat:&str,run:&str)->Result<()> {
         self.require_pool_owner()?;self.require_app_running()?;
@@ -39,8 +78,8 @@ impl Store {
         if !ok||!tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND archived=0)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?||Self::pool_leader_chat_id(&tx)?.as_deref()==Some(chat){
             return Err("Select an exact Worker in a regular managed chat".into());
         }
-        let (hash,expires):(String,i64)=tx.query_row("SELECT token_hash,token_expires FROM pool_control_pair
-          WHERE singleton=1 AND token_hash IS NOT NULL AND token_expires>unixepoch()",[],|r|Ok((r.get(0)?,r.get(1)?)))
+        let (hash,expires):(String,i64)=tx.query_row("SELECT token_hash,token_expires FROM pool_dot_controller_credentials
+          WHERE token_hash IS NOT NULL ORDER BY priority DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?)))
           .optional().map_err(err)?.ok_or("Pair the controlling Dot first")?;
         tx.execute("UPDATE pool_dot_grants SET revoked_at=unixepoch() WHERE chat=?1 AND revoked_at IS NULL",[chat]).map_err(err)?;
         tx.execute("INSERT INTO pool_dot_grants(id,chat,run,pair_hash,granted_at,expires_at)
@@ -66,7 +105,7 @@ impl Store {
         self.require_app_running()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        control::paired(&tx,controller_token)?;
+        if controller_token.len()>128{return Err("Invalid controller credential".into());}
         let (grant,restore):(String,Option<String>)=tx.query_row("SELECT id,restore_id FROM pool_dot_grants_live
             WHERE chat=?1 AND run=?2 AND pair_hash=?3",
             params![chat,run,control::hash(controller_token)],|r|Ok((r.get(0)?,r.get(1)?)))

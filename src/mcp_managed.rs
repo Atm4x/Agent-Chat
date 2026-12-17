@@ -122,7 +122,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_pair_controller",
-        description: "Consume a desktop owner's one-time setup invitation. This authorizes only the local control queue, not platform actions. During onboarding ask the human for Astra, Sol, or no optional Leader.",
+        description: "Consume the desktop owner's exact private one-time setup invitation. A Dot delegation offer yields a dispatch-only credential; existing orchestration offers keep their original authority. Pairing alone does not choose a Leader, enable a chat grant, start or stop a host, or grant platform permissions. Keep the returned credential private.",
         required: &["setup_invitation"],
         optional: &[],
     },
@@ -1411,6 +1411,14 @@ pub(super) mod lifecycle_http_tests {
         let mut worker=Client::connect(url).await;
         let runtime=worker.call("managed_connect",json!({"run_id":run,"invitation":offer["invitation"],"accept_role":"worker"})).await;
         let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let name=format!("dot-project-fixture-{}.txt",uuid::Uuid::new_v4());
+        let file=root.join(&name);
+        std::fs::write(&file,b"Scoped fixture value: 31\n").unwrap();
+        struct FileFixture(std::path::PathBuf);
+        impl Drop for FileFixture{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        let _file_fixture=FileFixture(file.clone());
+        s.set_project_root(&chat,Some(&root)).unwrap();
         let scoped=json!({"controller_token":token,"chat_id":chat,"run_id":run,"action":"status"});
         let rejected=|args|json!({"name":"managed_dot_dispatch","arguments":args});
         assert_eq!(dot.rpc("tools/call",rejected(scoped.clone()),false).await["isError"],true);
@@ -1463,6 +1471,22 @@ pub(super) mod lifecycle_http_tests {
         assert!(s.history(&other).unwrap().is_empty());
         let status=dot.call("managed_dot_dispatch",with(&scoped,json!({"request_id":"fixture-dot-1"}))).await;
         assert_eq!(status["message"]["state"],"read");
+        let context=worker.call("managed_get_project_context",route.clone()).await;
+        assert_eq!(context["project_selected"],true);
+        let read=worker.call("managed_read_file",with(&route,json!({"path":name}))).await;
+        assert!(read.to_string().contains("Scoped fixture value: 31"),"{read}");
+        let outside=worker.rpc("tools/call",json!({"name":"managed_read_file","arguments":with(&route,json!({"path":"../Cargo.toml"}))}),false).await;
+        let denied_tool=|res:&Value|res["isError"]==true || (res["structuredContent"]["status"]=="failed" && !res["structuredContent"]["error"].is_null());
+        assert!(denied_tool(&outside),"{outside}");
+        // Dot provenance is not an owner receipt, and an older valid owner
+        // signature cannot be reused for a different current instruction.
+        let patch=format!("*** Begin Patch\n*** Update File: {name}\n@@\n-Scoped fixture value: 31\n+Scoped fixture value: 32\n*** End Patch");
+        for attempted_proof in [mid,original] {
+            let denied=worker.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":with(&route,
+                json!({"patch":patch,"owner_message_id":attempted_proof}))}),false).await;
+            assert!(denied_tool(&denied),"{denied}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(),b"Scoped fixture value: 31\n");
         let revocable=with(&scoped,json!({"action":"send","request_id":"fixture-dot-2","text":"Never deliver this revoked instruction."}));
         let revocable_id=dot.call("managed_dot_dispatch",revocable).await["message_id"].as_i64().unwrap();
         s.desktop_revoke_dot(&chat).unwrap();
@@ -1472,6 +1496,8 @@ pub(super) mod lifecycle_http_tests {
             "already-delivered history stays visible");
         assert!(!rejected_page["messages"].as_array().unwrap().iter().any(|m|m["id"]==revocable_id),
             "never deliver an undelivered revoked instruction via history");
+        let stopped=worker.rpc("tools/call",json!({"name":"managed_read_file","arguments":with(&route,json!({"path":name,"request_id":"read-after-revoke"}))}),false).await;
+        assert!(denied_tool(&stopped),"{stopped}");
         let revoked_inbox=worker.call("managed_read_inbox",route).await;
         assert!(revoked_inbox["messages"].as_array().unwrap().is_empty());
         assert!(s.history(&chat).unwrap().iter().any(|m|m.id==mid));
@@ -1558,6 +1584,37 @@ pub(super) mod lifecycle_http_tests {
             dot.close().await;
             server.abort();
         }
+    }
+
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn dot_delegation_mcp_narrow_pairing_does_not_authorize_raw_admin() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let narrow_offer=s.dot_controller_invitation().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let invitation=json!({"setup_invitation":narrow_offer["setup_invitation"]});
+        let narrow=client.call("managed_pair_controller",invitation.clone()).await;
+        let rejected=|tool,args|json!({"name":tool,"arguments":args});
+        assert_eq!(client.rpc("tools/call",rejected("managed_pair_controller",invitation),false).await["isError"],true);
+        let token=&narrow["controller_token"];
+        assert!(token.as_str().is_some_and(|s|!s.is_empty()));
+        for (name,args) in [
+            ("managed_control_events",json!({"controller_token":token,"wait_ms":0})),
+            ("managed_choose_leader",json!({"controller_token":token,"request_id":"narrow-never-creates-leader","model":"gpt-6.2-sol"})),
+            ("managed_control_handoff",json!({"controller_token":token,"request_id":"no-handoff"})),
+            ("managed_prepare_replacement",json!({"controller_token":token,"request_id":"no-replacement","previous":"absent"})),
+        ] {
+            assert_eq!(client.rpc("tools/call",rejected(name,args),false).await["isError"],true,"narrow token reached raw {name}");
+        }
+        let previous=s.pool_controller_invitation().unwrap();
+        let old_scope=client.call("managed_pair_controller",json!({"setup_invitation":previous["setup_invitation"]})).await;
+        let events=client.call("managed_control_events",json!({"controller_token":old_scope["controller_token"],"wait_ms":0})).await;
+        assert!(events["events"].as_array().is_some(),"explicit old orchestration route remains compatible");
+        client.close().await;
+        server.abort();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
