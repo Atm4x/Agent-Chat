@@ -101,6 +101,16 @@ pub fn validate(src:&str)->Validation{
 }
 #[cfg(test)]mod tests{
 use super::*;
+
+#[test]
+fn rich_ui_guide_examples_pass_message_admission() {
+    // Test the user-copyable examples in the actual embedded Markdown, not separate replicas.
+    let guide = include_str!("../skill_sections/rich_ui.md");
+    let report = validate(guide);
+    assert_eq!(report.visual_blocks, 6, "Expected every guide example to be an interactive top-level fence");
+    assert!(report.valid, "Guide example rejected: {:?}", report.diagnostics);
+}
+
 #[test]fn groups_and_names(){let p=parse("hello\n\n```rust file=\"src/a b.rs\"\nfn a() {}\n```\n\n```python file=tool.py\nprint(1)\n```\n\nDone");assert_eq!(p.len(),3);let Part::Code(f)=&p[1] else{panic!()};assert_eq!(f.len(),2);assert_eq!(f[0].name.as_deref(),Some("src/a b.rs"));assert_eq!(f[1].source,"print(1)\n");}
 #[test]fn rejects_invalid_ui(){assert!(validate("```agent-ui\n{\"type\":\"text\",\"text\":\"ok\"}\n```").valid);let r=validate("Hi\n\n```agent-ui\n{\"type\":\"invalid\"}\n```");assert!(!r.valid);assert_eq!(r.diagnostics[0].line,3);assert!(!validate("```agent-ui\n{\"type\":\"text\",\"text\":\"ok\"}").valid);assert!(!validate("> ```agent-ui\n> {}\n> ```").valid);assert!(validate("```rust\nlet x = 1;\n```").valid);}
 #[test]fn quoted_code_not_executed(){assert_eq!(validate("````text\n```agent-ui\n{}\n```\n````").visual_blocks,0);}

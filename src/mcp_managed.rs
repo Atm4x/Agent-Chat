@@ -927,6 +927,35 @@ pub(super) mod lifecycle_http_tests {
         v
     }
 
+
+    #[tokio::test]
+    async fn rich_ui_skill_is_discoverable_and_loaded_only_on_request() {
+        let store=Store::open(Path::new(":memory:")).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(store,listener));
+        let mut client=Client::connect(url).await;
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        let tool=catalog["tools"].as_array().unwrap().iter()
+            .find(|tool|tool["name"]=="read_chat_skill").expect("discoverable skill tool");
+        let choices=tool["inputSchema"]["properties"]["section"]["enum"].as_array().unwrap();
+        assert!(choices.iter().any(|choice|choice=="rich_ui"));
+        // An MCP connection is enough; there is no Agent Chat invitation or assignment.
+        let core=client.call("read_chat_skill",json!({})).await;
+        assert_eq!(core["section"],"core");
+        assert_eq!(core["skill"],include_str!("../SKILL.md"));
+        assert_eq!(core,client.call("read_chat_skill",json!({"section":"core"})).await);
+        assert!(core["skill"].as_str().unwrap().contains("rich_ui"));
+        assert!(!core["skill"].as_str().unwrap().contains("Try a value"));
+        let selected=client.call("read_chat_skill",json!({"section":"rich_ui"})).await;
+        assert_eq!(selected["section"],"rich_ui");
+        assert_eq!(selected["skill"],include_str!("../skill_sections/rich_ui.md"));
+        let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
+        assert!(managed["skill"].as_str().unwrap().contains(r#"read_chat_skill({"section":"rich_ui"})"#));
+        client.close().await;
+        server.abort();
+    }
+
     #[tokio::test]
     async fn managed_skill_returns_the_private_owner_pin_launch_reminder(){
         let store=Store::open(Path::new(":memory:")).unwrap();
