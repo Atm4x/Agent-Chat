@@ -291,6 +291,9 @@ pub(super) fn finish_through(
           WHERE run_id=?1",
         params![run,through,remains,now()+pool::NEXT_IDLE_SECONDS],
     ).map_err(err)?;
+    db.execute("UPDATE chat_plan_binding SET finished=1
+        WHERE chat=?1 AND assignment=?2 AND owner_message_id<=?3",
+        params![a.chat_id,a.id,through]).map_err(err)?;
     pool_store::event(db,run,"task.finished","managed_mcp",Some(&a.chat_id),
         "Acknowledged task prefix finished; subsequent messages retained")?;
     let followup=db.query_row(

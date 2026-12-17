@@ -18,7 +18,15 @@ pub(crate) struct Plan {
     pub revision: i64,
     pub explanation: Option<String>,
     pub steps: Vec<Step>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub owner_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub task_state: Option<TaskState>,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum TaskState { Active, NewerInstruction, Finished, AssignmentEnded }
+
 fn text(s: &str, n: usize) -> bool {
     !s.is_empty()
         && s.trim() == s
@@ -57,6 +65,8 @@ impl Plan {
             revision: expected + 1,
             explanation,
             steps,
+            owner_message_id:None,
+            task_state:None,
         })
     }
 }

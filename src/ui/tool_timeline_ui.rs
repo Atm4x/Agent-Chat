@@ -30,26 +30,41 @@ fn status_label(entry:&ToolEntry)->String {
         "interrupted"=>tr("Interrupted").into(),_=>tr("Invalid").into(),
     }
 }
+fn command_source(call:&Call)->Option<&str> {
+    match &call.operation {
+        Operation::Coding{tool:Tool::ExecCommand{cmd,..}}=>Some(cmd),
+        Operation::Terminal{command,..}=>Some(command),
+        _=>None,
+    }
+}
+fn compact_title(entry:&ToolEntry)->String {
+    let title=entry.title();
+    let command=entry.call.as_ref().and_then(command_source);
+    let context=command.and_then(|cmd|cmd.lines().find(|line|!line.trim().is_empty()));
+    if let Some(context)=context {
+        format!("{title}  {}",context.trim().chars().take(240).collect::<String>())
+    }else{title}
+}
 fn compact_line(entry:&ToolEntry,expanded:bool,meta:El)->El {
-    let mut line=row().w_full().min_w(0.).h(28.).px(6.).gap(7.).items_center().radius(5.)
+    let mut line=row().w_full().min_w(0.).h(28.).min_h(28.).max_h(28.).px(6.).gap(7.).items_center().radius(5.)
         .hover(c(PANEL)).role("button").focusable(true);
     if entry.running() {line=line.fill(c("#1c2734"));}
     line.child(glyph(entry.kind(),status_ink(entry.status())))
-        .child(l(entry.title(),12.5,450.,if entry.running(){INK}else{"#b9c3cf"}).truncate().grow(1.).min_w(0.))
+        .child(l(compact_title(entry),12.5,450.,if entry.running(){INK}else{"#b9c3cf"}).truncate().grow(1.).min_w(0.))
         .child(meta)
         .child(chevron(expanded))
 }
 
-fn clock(entry:&ToolEntry,gid:i64,headline:bool,s:&State)->Option<El> {
+fn clock(entry:&ToolEntry,gid:i64,headline:bool,s:&State)->El {
     if !entry.running() {
-        let ms=entry.call.as_ref()?.elapsed_ms?;
-        let label=if ms<1000{format!("{ms} ms")}else{super::tool_viewport::format_elapsed(std::time::Duration::from_millis(ms))};
-        return Some(l(label,10.5,450.,MUTED).shrink());
+        let label=entry.call.as_ref().and_then(|call|call.elapsed_ms).map_or_else(String::new,|ms|
+            if ms<1000{format!("{ms} ms")}else{super::tool_viewport::format_elapsed(std::time::Duration::from_millis(ms))});
+        return l(label,10.5,450.,MUTED).truncate().w(59.).h(17.).shrink();
     }
     let surface=super::tool_viewport::Surface::new(gid,entry.id,headline);
     let live=s.tool_viewport.clock(entry,&s.store);
     let epoch=s.history_view_epoch;
-    Some(rune::text(live.get().to_string()).font(TextStyle::new(10.5,450.).mono())
+    rune::text(live.get().to_string()).font(TextStyle::new(10.5,450.).mono())
         .color(c(MUTED)).w(59.).h(17.).shrink().live_text(&live)
         .key(format!("tool-clock-{gid}-{}-{headline}",entry.id))
         .on_visible(move|s:&mut State,on,tx|{
@@ -60,7 +75,7 @@ fn clock(entry:&ToolEntry,gid:i64,headline:bool,s:&State)->Option<El> {
                 }
             }
             tx.live_only();
-        }))
+        })
 }
 pub(super) const VIRTUAL_TOOL_THRESHOLD:usize=64;
 
@@ -70,6 +85,7 @@ fn group_at(s:&State,gid:i64)->&ToolGroup {
 
 fn group_header(group:&ToolGroup,s:&State)->El {
     let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
+    let singleton=group.calls.len()==1;
     let running=group.running_count();
     let review=group.calls.iter().filter(|e|e.status()=="pending"&&e.origin.as_ref().is_some_and(|o|o.source=="managed_proxy")).count();
     let pending=group.pending_count().saturating_sub(review);let issues=group.issue_count();
@@ -79,35 +95,41 @@ fn group_header(group:&ToolGroup,s:&State)->El {
             else { match count%10{1=>singular,2..=4=>few,_=>plural} };
         format!("{count} {}",tr(noun))
     };
-    let mut meta=row().items_center().gap(8.).shrink().child(l(quantity(group.calls.len(),"call","calls-few","calls"),11.,450.,MUTED));
-    if running>0 {meta=meta.child(l(if running==1{tr("Running").into()}else{format!("{}: {running}",tr("Running"))},11.,500.,ACCENT));}
-    if pending>0 {meta=meta.child(l(format!("{}: {pending}",tr("Queued")),11.,550.,"#c2a678"));}
-    if review>0 {meta=meta.child(l(format!("{}: {review}",tr("Awaiting review")),11.,550.,"#c2a678"));}
-
-    if issues>0 {meta=meta.child(l(quantity(issues,"issue","issues-few","issues"),11.,500.,"#c2a678"));}
     let headline=group.headline();
-    if headline.running(){meta=meta.children(clock(headline,gid,true,s));}
+    let mut aggregate=quantity(group.calls.len(),"call","calls-few","calls");
+    for (count,label) in [(running,"Running"),(pending,"Queued"),(review,"Awaiting review")] {
+        if count>0 {aggregate.push_str(&format!(" · {}: {count}",tr(label)));}
+    }
+    if issues>0 {aggregate.push_str(&format!(" · {}",quantity(issues,"issue","issues-few","issues")));}
+    let caption=if singleton {status_label(headline)} else {aggregate.clone()};
+    let meta=row().items_center().gap(4.).min_w(0.).max_w(188.)
+        .child(l(caption,11.,450.,status_ink(headline.status())).truncate().grow(1.).min_w(0.).w(117.).help(aggregate))
+        .child(clock(headline,gid,true,s));
     let line=compact_line(headline,expanded,meta)
         .key(format!("tool-group-header-{gid}"))
-        .label(tr(if expanded{"Collapse tool calls"}else{"Expand tool calls"}))
+        .label(tr(match (expanded,singleton){(true,true)=>"Collapse output",(false,true)=>"Expand output",
+            (true,false)=>"Collapse tool calls",(false,false)=>"Expand tool calls"}))
         .help(tr("Agent Chat tool calls. Expand to see their results."))
         .on_press(move|s:&mut State|{
             s.history_motion.discard_intent();
             if s.expanded_tool_groups.remove(&gid) {
                 s.tool_viewport.retain(|surface|surface.group!=gid||surface.headline);
-            } else {s.expanded_tool_groups.insert(gid);}
+                if singleton {s.expanded_tools.remove(&gid);s.tool_output_pages.remove(&gid);}
+            } else {
+                s.expanded_tool_groups.insert(gid);
+                if singleton {s.expanded_tools.insert(gid,gid);}
+            }
             s.refresh();
         });
-    if headline.running()&&!expanded {
-        col().w_full().min_w(0.).gap(2.).child(line).child(result_row(headline,s))
-    } else {line}
+    line
 }
 pub(super) fn flat_header(group:&ToolGroup,s:&State)->El {
     row().key(format!("tool-group-{}",group.id())).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).child(group_header(group,s)))
 }
 pub(super) fn flat_call(group:&ToolGroup,index:usize,s:&State)->El {
     let entry=&group.calls[index];
-    row().key(entry.row_key().to_owned()).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE)).child(call_body(entry,group.id(),s).key("call-body")))
+    let body=if group.calls.len()==1 {expanded_details(entry,s)}else{call_body(entry,group.id(),s)};
+    row().key(entry.row_key().to_owned()).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE)).child(body.key("call-body")))
 }
 pub(super) fn group_view(group:&ToolGroup,s:&State)->El {
     let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
@@ -115,7 +137,9 @@ pub(super) fn group_view(group:&ToolGroup,s:&State)->El {
     let mut body=col().grow(1.).min_w(0.).max_w(840.).gap(2.).child(header);
     if expanded {
         let rows=col().key(format!("tool-rows-{gid}")).w_full().gap(1.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE));
-        let rows=if group.calls.len()>=VIRTUAL_TOOL_THRESHOLD {
+        let rows=if let [entry]=group.calls.as_slice() {
+            rows.child(expanded_details(entry,s).key(entry.row_key().to_owned()))
+        } else if group.calls.len()>=VIRTUAL_TOOL_THRESHOLD {
             // Use the existing conversation viewport, not a second scroller.
             // Rune measures expanded rows at their real height and retains keys.
             rows.growth(rune::GrowthSpec::default())
@@ -138,25 +162,23 @@ fn call_view(entry:&ToolEntry,gid:i64,s:&State)->El {
 }
 fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     let mid=entry.id;let expanded=s.expanded_tools.get(&mid)==Some(&gid);
-    let mut meta=row().items_center().gap(5.).shrink();
-    if let Some(code)=entry.call.as_ref().and_then(Call::process_exit_code).filter(|code|*code!=0){
-        meta=meta.child(l(format!("exit {code}"),10.5,550.,status_ink(entry.status())).shrink());
-    }
-    meta=meta.children(clock(entry,gid,false,s));
-    meta=meta.child(l(status_label(entry),11.,450.,status_ink(entry.status())).shrink());
+    let status=status_label(entry);
+    let meta=row().items_center().gap(4.).min_w(0.).max_w(167.)
+        .child(l(status.clone(),11.,450.,status_ink(entry.status())).truncate().grow(1.).min_w(0.).w(102.).help(status))
+        .child(clock(entry,gid,false,s));
     let line=compact_line(entry,expanded,meta)
         .key(format!("tool-line-{mid}"))
         .label(tr(if expanded{"Collapse output"}else{"Expand output"}))
-        .on_press(move|s:&mut State|{s.history_motion.discard_intent();if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}s.refresh();});
-    let body=col().w_full().min_w(0.).gap(2.).child(line).child(result_row(entry,s));
+        .on_press(move|s:&mut State|{s.history_motion.discard_intent();if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}else{s.tool_output_pages.remove(&mid);}s.refresh();});
+    let body=col().w_full().min_w(0.).gap(2.).child(line);
     let body=if entry.parent().is_some(){body.pl(9.).border_sides([0.,0.,0.,1.],c(EDGE))}else{body};
-    if expanded{body.children(details(entry))}else{body}
+    if expanded{body.child(expanded_details(entry,s))}else{body}
 }
 
-fn code_block(value:&str,cap:f32,live:bool)->El {
+fn code_block(value:&str,cap:f32,live:bool,fixed:bool)->El {
     let height=(value.split('\n').count().max((value.chars().count()+79)/80).max(1) as f32*17.+18.).clamp(31.,cap);
-    col().w_full().h(height).radius(5.).fill(c(BG)).scroll(ScrollSpec{stick_bottom:live})
-        .child(col().w_full().padding(6.).child(rune::text(value).font(TextStyle::new(12.,400.).mono().lh(17.)).color(c(INK)).wrap().selectable(true)))
+    col().w_full().min_w(0.).h(if fixed{cap}else{height}).radius(5.).fill(c(BG)).scroll(ScrollSpec{stick_bottom:live})
+        .child(col().w_full().min_w(0.).padding(6.).child(rune::text(value).font(TextStyle::new(12.,400.).mono().lh(17.)).color(c(INK)).wrap_anywhere().selectable(true)))
 }
 fn external(call:&Call)->bool{matches!(call.operation,Operation::Coding{tool:Tool::Mcp{..}})}
 fn terminal(call:&Call)->bool{matches!(call.operation,Operation::Coding{tool:Tool::ExecCommand{terminal_size:Some(_),..}})}
@@ -206,8 +228,8 @@ fn result_text(entry:&ToolEntry)->String{
 }
 fn result_row(entry:&ToolEntry,s:&State)->El{
     let mid=entry.id;
-    let mut result=row().key(format!("tool-result-{mid}")).min_w(0.).w_full().pl(23.).pr(5.).items_center().gap(5.);
-    result=result.child(l(result_text(entry),11.5,450.,status_ink(entry.status()))
+    let mut result=row().key(format!("tool-result-{mid}")).min_w(0.).w_full().items_center().gap(5.);
+    result=result.child(l(tr("Output"),11.5,550.,MUTED).shrink()).child(l(result_text(entry),11.5,450.,status_ink(entry.status()))
         .truncate().grow(1.).min_w(0.).key(format!("tool-outcome-{mid}")));
     if let Some(call)=&entry.call{
         let cancel=(call.status=="queued"&&call.expires_at>crate::approval::now())
@@ -221,8 +243,8 @@ fn result_row(entry:&ToolEntry,s:&State)->El{
         let can_copy=!external(call)&&(entry.has_stdout()||entry.has_stderr()
             ||call.output.as_ref().is_some_and(|o|o.stdout.stored_bytes>0||o.stderr.stored_bytes>0));
         if let Some(chat)=s.active.clone(){
-            let copy=if can_copy{history_button(tr("Copy"))}else{
-                col().px(9.).py(5.).role("button").child(l(tr("Copy"),12.,550.,"#707783"))
+            let copy=if can_copy{history_button(tr("Copy output"))}else{
+                col().px(9.).py(5.).role("button").child(l(tr("Copy output"),12.,550.,"#707783"))
             };
             result=result.child(copy.key(format!("tool-copy-{mid}")).disabled(!can_copy)
                 .help(tr(if can_copy{"Copy captured output; mixed streams and binary data keep their encoding."}else{"No captured output to copy."}))
@@ -233,7 +255,7 @@ fn result_row(entry:&ToolEntry,s:&State)->El{
     }
     result
 }
-fn details(entry:&ToolEntry)->Option<El>{
+fn diagnostics(entry:&ToolEntry)->Option<El>{
     let call=entry.call.as_ref()?;
     if external(call){return None;}
     let mid=entry.id;
@@ -257,16 +279,64 @@ fn details(entry:&ToolEntry)->Option<El>{
         }
         return Some(col().w_full().min_w(0.).pl(23.).max_h(172.).scroll(ScrollSpec{stick_bottom:false}).child(lines));
     }
-    if matches!(call.failure_code(),Some("directory_not_found"|"steering_required")){return None;}
-    if call.stdout.is_empty()&&call.stderr.is_empty(){return None;}
-    let mut inner=col().w_full().min_w(0.).pl(23.).gap(3.);
-    if !call.stdout.is_empty(){
-        let plain=if terminal(call){std::borrow::Cow::Owned(crate::local_tool::vt_preview(&call.stdout))}
-            else{std::borrow::Cow::Borrowed(call.stdout.as_str())};
-        inner=inner.child(code_block(&plain,186.,entry.running()).key(format!("tool-stdout-{mid}")));
+    None
+}
+
+fn expanded_details(entry:&ToolEntry,s:&State)->El {
+    let mid=entry.id;
+    let mut inner=col().w_full().min_w(0.).pl(23.).gap(3.).key(format!("tool-details-{mid}"));
+    let Some(call)=&entry.call else{return inner.child(result_row(entry,s));};
+    if let Some(command)=command_source(call) {
+        let copy=command.to_owned();
+        inner=inner
+            .child(row().w_full().min_w(0.).items_center().gap(5.)
+                .child(l(tr("Input / Command"),11.5,550.,MUTED).truncate().grow(1.).min_w(0.))
+                .child(history_button(tr("Copy command")).key(format!("tool-copy-command-{mid}"))
+                    .on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(copy.clone()))))
+            .child(code_block(command,112.,false,true).key(format!("tool-command-{mid}")));
     }
-    if !call.stderr.is_empty(){
-        inner=inner.child(code_block(&call.stderr,120.,entry.running()).key(format!("tool-stderr-{mid}")));
+    inner=inner.child(result_row(entry,s)).children(diagnostics(entry));
+    if external(call){return inner;}
+    for (index,stream,label,preview) in [(0,"stdout","Standard output",call.stdout.as_str()),
+        (1,"stderr","Standard error",call.stderr.as_str())]{
+        let history=s.tool_output_pages.get(&mid).map(|p|&p[index]);
+        let offset=history.and_then(|p|p.last().copied()).unwrap_or(0);
+        let page=s.active.as_deref().filter(|_|call.operation.captures_process_output())
+            .and_then(|chat|s.store.owner_tool_output_page(chat,mid,stream,offset).ok()).flatten();
+        let show_raw=page.as_ref().filter(|p|!p.text.is_empty());
+        let shown=show_raw.map_or(preview,|p|p.text.as_str());
+        if shown.is_empty()&&!call.operation.captures_process_output(){continue;}
+        let plain=if terminal(call)&&stream=="stdout"&&show_raw.is_none_or(|p|!p.binary){
+            std::borrow::Cow::Owned(crate::local_tool::vt_preview(shown))
+        }else{std::borrow::Cow::Borrowed(shown)};
+        let mut toolbar=row().min_w(0.).w_full().items_center().gap(5.)
+            .child(l(tr(label),11.,450.,MUTED).truncate().grow(1.).min_w(0.));
+        if let Some(p)=show_raw {
+            let suffix=if p.binary{" · base64"}else{""};
+            toolbar=toolbar.child(l(format!("{}–{} / {}{suffix}",p.start+1,p.next,p.observed),
+                10.,450.,MUTED).truncate().min_w(0.));
+            if offset>0 {
+                toolbar=toolbar.child(history_button(tr("Previous page")).key(format!("tool-page-prev-{mid}-{stream}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                    if let Some(p)=s.tool_output_pages.get_mut(&mid){p[index].pop();}
+                    s.refresh();tx.scroll_to_instant(format!("tool-{stream}-{mid}"),0.,0.);
+                }));
+            }
+            if p.more {
+                let next=p.next;
+                toolbar=toolbar.child(history_button(tr("Next page")).key(format!("tool-page-next-{mid}-{stream}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                    s.tool_output_pages.entry(mid).or_default()[index].push(next);
+                    s.refresh();tx.scroll_to_instant(format!("tool-{stream}-{mid}"),0.,0.);
+                }));
+            }
+        }
+        let missing=page.as_ref().is_some_and(|p|p.start>offset);
+        inner=inner.child(toolbar);
+        if missing {inner=inner.child(l(tr("Some output was not retained"),11.,450.,MUTED));}
+        let shell=command_source(call).is_some();
+        let height=if stream=="stdout"{158.}else{108.};
+        if !plain.is_empty()||shell {
+            inner=inner.child(code_block(&plain,height,false,shell).key(format!("tool-{stream}-{mid}")));
+        }
     }
-    Some(inner)
+    inner
 }

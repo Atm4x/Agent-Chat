@@ -211,6 +211,7 @@ impl Store {
         let assigned=match recipient {
             Some(OutboundRecipient::AvailableWorker(run))=>Some(Self::claim_worker_for_owner_send(&db,run,id)?),
             Some(OutboundRecipient::Assignment(id))=>Some(id.to_owned()),
+            Some(OutboundRecipient::ContinueWorker{run,assignment})=>Some(Self::continue_worker_for_owner_send(&db,run,id,assignment)?),
             None=>None,
         };
         let assignment=assigned.as_deref();
@@ -242,6 +243,15 @@ impl Store {
 pub(crate) enum OutboundRecipient<'a> {
     Assignment(&'a str),
     AvailableWorker(&'a str),
+    ContinueWorker{run:&'a str,assignment:&'a str},
+}
+impl<'a> OutboundRecipient<'a> {
+    pub(crate) fn worker_run(self)->Option<&'a str>{
+        match self {
+            Self::AvailableWorker(run)|Self::ContinueWorker{run,..}=>Some(run),
+            Self::Assignment(_)=>None,
+        }
+    }
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(

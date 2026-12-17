@@ -1,5 +1,5 @@
 use super::{ACCENT, BG, EDGE, INK, MUTED, PANEL, SURFACE, State, c, history_button, l, tr};
-use crate::{compiler_diagnostics as diag, task_plan::Status};
+use crate::{compiler_diagnostics as diag, task_plan::{Status,TaskState}};
 use rune::{El, ScrollSpec, TextStyle, col, row, spacer};
 
 pub(super) fn plan(s: &State) -> Option<El> {
@@ -30,7 +30,15 @@ pub(super) fn plan(s: &State) -> Option<El> {
         .child(l(tr("Task plan"), 12., 600., INK).shrink())
         .child(l(format!("{done}/{}", plan.steps.len()), 11., 500., ACCENT).shrink());
     let mut head = head;
-    if !s.plan_open
+    if let Some(label)=match plan.task_state {
+        Some(TaskState::NewerInstruction)=>Some("Newer instruction"),
+        Some(TaskState::Finished)=>Some("Task finished"),
+        Some(TaskState::AssignmentEnded)=>Some("Assignment ended"),
+        _=>None,
+    } {
+        head=head.child(l(tr(label),10.5,500.,MUTED).truncate().min_w(0.).key("task-plan-state"));
+    }
+    if !s.plan_open && !matches!(plan.task_state,Some(TaskState::Finished|TaskState::AssignmentEnded|TaskState::NewerInstruction))
         && let Some(active) = plan
             .steps
             .iter()
@@ -419,31 +427,26 @@ mod tests {
                 .and_then(|e| e.text.clone())
         };
         let list_id = list["operation_id"].as_i64().unwrap();
-        assert_eq!(
-            text(&rt, gid).as_deref(),
-            Some("No visible entries in this folder")
-        );
-        assert_eq!(text(&rt, list_id).as_deref(), Some("visible.txt"));
-        assert_eq!(
-            text(&rt, missing["operation_id"].as_i64().unwrap()).as_deref(),
-            Some("Folder not found in this workspace")
-        );
-        assert_eq!(
-            text(&rt, child.id).as_deref(),
-            Some("Not started: a new instruction arrived")
-        );
-        click(&mut rt, &format!("tool-copy-{list_id}"));
-        assert_eq!(
-            clip.text().as_ref().map(|t| t.as_str()),
-            Some("visible.txt")
-        );
-        click(&mut rt, &format!("tool-line-{list_id}"));
-        assert!(!rt.elements().iter().any(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("tool-command-"))
-        }));
-        click(&mut rt, &format!("tool-line-{list_id}"));
+        let missing_id=missing["operation_id"].as_i64().unwrap();
+        for mid in [gid,list_id,missing_id,child.id] {
+            assert!(text(&rt,mid).is_none(),"collapsed card exposed a second line");
+        }
+        click(&mut rt,&format!("tool-line-{gid}"));
+        assert_eq!(text(&rt,gid).as_deref(),Some("No visible entries in this folder"));
+        click(&mut rt,&format!("tool-line-{gid}"));
+        click(&mut rt,&format!("tool-line-{list_id}"));
+        assert_eq!(text(&rt,list_id).as_deref(),Some("visible.txt"));
+        click(&mut rt,&format!("tool-copy-{list_id}"));
+        assert_eq!(clip.text().as_ref().map(|t|t.as_str()),Some("visible.txt"));
+        assert!(rt.find(&format!("tool-command-{list_id}")).is_none());
+        click(&mut rt,&format!("tool-line-{list_id}"));
+        click(&mut rt,&format!("tool-line-{missing_id}"));
+        assert_eq!(text(&rt,missing_id).as_deref(),Some("Folder not found in this workspace"));
+        click(&mut rt,&format!("tool-line-{missing_id}"));
+        click(&mut rt,&format!("tool-line-{}",child.id));
+        assert_eq!(text(&rt,child.id).as_deref(),Some("Not started: a new instruction arrived"));
+        click(&mut rt,&format!("tool-line-{}",child.id));
+        click(&mut rt,&format!("tool-line-{gid}"));
         rt.set_viewport((650.,840.),1.);
         rt.update(|st,_|st.set_ui_language(super::super::UiLanguage::Russian));
         settle(&mut rt);
@@ -548,6 +551,25 @@ mod tests {
         assert_eq!(copy["source"],"capture");
         assert_eq!(copy["stdout"]["data"].as_str().unwrap().trim_end(),"host-output");
         assert_eq!(copy["stderr"]["data"].as_str().unwrap().trim_end(),"host-error");
+        let operation=out["operation_id"].as_i64().unwrap();
+        let std=s.owner_tool_output_page(&chat,operation,"stdout",0).unwrap().unwrap();
+        let err=s.owner_tool_output_page(&chat,operation,"stderr",0).unwrap().unwrap();
+        assert_eq!(std.text.trim_end(),"host-output");
+        assert_eq!(err.text.trim_end(),"host-error");
+        assert!(!std.more&&!err.more);
+        assert!(s.owner_tool_output_page("different-chat",operation,"stdout",0).is_err());
+        let noisy=if cfg!(windows) { r#"[Console]::Write(('x' * 17000) + 'PAGE_END')"# }
+            else { r#"printf '%017000dPAGE_END' 0"# };
+        let long=client.call("managed_exec_command",extras(&auth,json!({"cmd":noisy,"owner_message_id":mid}))).await;
+        assert_eq!(long["exit_code"],0,"{long}");
+        let long=long["operation_id"].as_i64().unwrap();
+        let first=s.owner_tool_output_page(&chat,long,"stdout",0).unwrap().unwrap();
+        let second=s.owner_tool_output_page(&chat,long,"stdout",first.next).unwrap().unwrap();
+        let last=s.owner_tool_output_page(&chat,long,"stdout",second.next).unwrap().unwrap();
+        assert_eq!((first.text.len(),second.text.len()),(8192,8192));
+        assert!(first.more&&second.more&&!last.more&&last.text.ends_with("PAGE_END"));
+        let exact=s.local_copy_tool_result(&chat,long).unwrap();
+        assert_eq!(exact,[first.text,second.text,last.text].concat());
         fixture_finish(&mut client,&auth,mid).await;
         assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(profile_id.as_str()));
 
@@ -577,7 +599,7 @@ mod tests {
         let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows)}))).await;
         assert_eq!(out["exit_code"],7,"{out}");
         assert_eq!(out["output_mode"],if cfg!(windows){"terminal_combined"}else{"separate_pipes"});
-        assert!(crate::local_tool::vt_preview(out["stdout"].as_str().unwrap_or("")).contains("host-output"));
+        assert!(crate::local_tool::vt_preview(out["output"].as_str().unwrap_or("")).contains("host-output"));
 
         // Revocation also fences new effects in an existing terminal. Poll
         // is observation only, and the owner can still stop the exact Job.
@@ -589,7 +611,7 @@ mod tests {
             let limit=tokio::time::Instant::now()+Duration::from_secs(8);
             loop {
                 let v=client.call("managed_write_stdin",extras(&second,json!({"session_id":sid,"chars":"","yield_time_ms":100}))).await;
-                if v["stdout"].as_str().unwrap_or("").contains("HOLD"){break;}
+                if v["output"].as_str().unwrap_or("").contains("HOLD"){break;}
                 assert!(v["finished"]!=true&&tokio::time::Instant::now()<limit,"{v}");
             }
             sid
@@ -834,6 +856,12 @@ mod tests {
         capture(&mut rt,"rune-plan-diagnostics-fixture.png",1150,940);
         click(&mut rt, "diagnostic-source-close");
         assert!(rt.state.diagnostic_preview.is_none());
+        let steering=s.send_user_composed_to(&chat,Some(aid),"Fixture next instruction.",&[],None).unwrap();
+        assert!(steering>task);
+        rt.update(|s,_|{s.refresh();});
+        settle(&mut rt);
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("task-plan-state")));
+        assert_eq!(rt.state.task_plan.task_state,Some(TaskState::NewerInstruction));
         fs::remove_file(root.join("fixture.rs")).unwrap();
         fs::remove_dir(root).unwrap();
     }

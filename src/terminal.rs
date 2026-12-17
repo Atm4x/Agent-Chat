@@ -62,8 +62,8 @@ impl Backend {
 }
 
 pub fn validate(command: &str, timeout_seconds: u64) -> Result<(), String> {
-    if command.trim().is_empty() || command.len() > 8192 || command.lines().count() > 80 {
-        return Err("Command must contain 1–8192 bytes and at most 80 lines".into());
+    if command.trim().is_empty() {
+        return Err("Command must not be empty".into());
     }
     if command.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')) {
         return Err("Command contains unsupported invisible control characters".into());
@@ -72,6 +72,23 @@ pub fn validate(command: &str, timeout_seconds: u64) -> Result<(), String> {
         return Err("Timeout must be between 1 and 600 seconds".into());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_767; // includes terminating NUL
+
+#[cfg(windows)]
+pub(crate) fn windows_command_line_error() -> String {
+    "Encoded command line exceeds the Windows CreateProcess limit (32,767 UTF-16 code units including arguments and terminator); use a shorter command or invoke an existing script from the authorized workspace".into()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_spawn_error(error: std::io::Error) -> String {
+    if error.raw_os_error() == Some(206) { // ERROR_FILENAME_EXCED_RANGE can also be a long path.
+        format!("Windows rejected the command line or executable path as too long: {error}. Use a shorter command or invoke an existing script from the authorized workspace")
+    } else {
+        error.to_string()
+    }
 }
 
 #[cfg(windows)]
@@ -103,10 +120,20 @@ pub fn command(backend: Backend, root: &Path, script: &str) -> Result<Command, S
         #[cfg(windows)]
         Backend::PowerShell => {
             use base64::Engine;
+            use std::os::windows::ffi::OsStrExt;
+            let program = windows_executable(r"WindowsPowerShell\v1.0\powershell.exe")?;
+            let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"];
+            // Executable quotes, argument spaces, and the final NUL all count.
+            let prefix = program.as_os_str().encode_wide().count() + 2
+                + args.iter().map(|arg| 1 + arg.len()).sum::<usize>() + 2;
+            let encoded_len = script.encode_utf16().count().saturating_mul(2).div_ceil(3).saturating_mul(4);
+            if prefix.saturating_add(encoded_len) > WINDOWS_COMMAND_LINE_LIMIT {
+                return Err(windows_command_line_error());
+            }
             let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-            let mut c = Command::new(windows_executable(r"WindowsPowerShell\v1.0\powershell.exe")?);
-            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+            let mut c = Command::new(program);
+            c.args(args).arg(encoded);
             c
         }
         #[cfg(windows)]
@@ -145,7 +172,7 @@ mod tests {
         for s in ["", "  ", "x\0y", "x\u{202e}y"] { assert!(validate(s, 1).is_err()); }
         assert!(validate("x", 0).is_err());
         assert!(validate("x", 601).is_err());
-        assert!(validate(&"x".repeat(8193), 1).is_err());
+        assert!(validate(&format!("{}\nx", "# x\n".repeat(1800)), 1).is_ok());
     }
     #[cfg(unix)]
     #[test]

@@ -61,6 +61,7 @@ pub(crate) struct State {
     image_previews: HashMap<i64, rune::Image>,
     expanded_image: Option<i64>,
     expanded_tools: HashMap<i64,i64>,
+    tool_output_pages: HashMap<i64,[Vec<u64>;2]>,
     expanded_tool_groups: HashSet<i64>,
     expanded_runtime_notices: HashSet<i64>,
     tool_timeline: Vec<crate::tool_timeline::Entry>,
@@ -196,6 +197,7 @@ impl State {
             image_previews: HashMap::new(),
             expanded_image: None,
             expanded_tools: HashMap::new(),
+            tool_output_pages: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
             expanded_runtime_notices: HashSet::new(),
             tool_timeline: Vec::new(),
@@ -253,12 +255,14 @@ impl State {
         }
         let plan_generation=self.store.plan_generation();
         let new_plan_scope=self.plan_chat!=self.active;
-        let plan_changed=new_plan_scope||self.plan_generation!=plan_generation;
-        if plan_changed{
+        let mut plan_changed=new_plan_scope||self.plan_generation!=plan_generation;
+        if plan_changed||self.task_plan.owner_message_id.is_some(){
             if new_plan_scope{self.plan_open=false;self.diagnostic_preview=None;}
             self.plan_chat=self.active.clone();
             self.plan_generation=plan_generation;
-            self.task_plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
+            let plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
+            plan_changed|=self.task_plan!=plan;
+            self.task_plan=plan;
         }
         #[cfg(feature="rune-wheel-exhaustion-preview")]
         let selected=self.window_selected_message(tx.as_deref());
@@ -270,8 +274,8 @@ impl State {
         let mut history_error=false;
         if let Some(id) = &self.active {
             let expanded=self.expanded_tools.iter().filter_map(|(id,group)|self.expanded_tool_groups.contains(group).then_some(*id)).collect::<Vec<_>>();
-            let live=if self.visible && !self.image_preview_open {self.tool_viewport.live_details()} else {Vec::new()};
-            let details=||crate::store::ToolDetails::new(expanded.clone(),live.clone());
+            self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
+            let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
             let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&!self.image_preview_open&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
             let policy=if !force_follow&&(self.history_visibility.preserve_window()
                 ||(self.continuous_history&&self.live_history()&&self.history.bounds.has_newer)) {LiveWindowPolicy::Preserve}else{LiveWindowPolicy::FollowTail};
@@ -761,15 +765,14 @@ impl State {
     }
     fn send(&mut self) {
         if self.preparing_image() || self.image_pick_open{return;}
+        if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.image_draft().is_none(){return;}
         self.capture_pool_draft_target();
         if let Some(id) = &self.active {
             if !self.agents.iter().find(|a|&a.id==id).is_some_and(|a|self.can_send_chat(a)) {
                 self.error=tr("Choose or confirm an available recipient before sending.").into();return;
             }
-            if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.image_draft().is_none() {
-                return;
-            }
             let expected=self.outbound_recipient(id);
+            let worker=expected.and_then(crate::store::OutboundRecipient::worker_run).map(str::to_owned);
             let image=self.image_draft().map(|d|(d.target.as_str(),&d.attachment));
             let result=self.store.send_user_to_recipient(id,expected,&self.draft.text,&self.draft_attachments,image);
             match result {
@@ -777,6 +780,7 @@ impl State {
                     self.draft.replace_text("");
                     self.draft_attachments.clear();
                     self.image_drafts.remove(id);self.pool_ui.draft_recipient.remove(id);self.image_preview_open=false;
+                    if let Some(run)=worker{self.pool_ui.preferred_worker.insert(id.clone(),run);}
                     self.error.clear();
                     self.set_history_request(HistoryRequest::Latest);
                     self.refresh();
@@ -1628,7 +1632,7 @@ mod tool_render_regression {
     }
 
     #[test]
-    fn visible_tool_clock_repaints_without_recomposing_and_latest_two_load_on_demand() {
+    fn visible_tool_clock_repaints_without_recomposing_and_closed_rows_do_not_load_output() {
         use crate::local_tool::{Call,Operation};
         let store=Store::open(std::path::Path::new(":memory:")).unwrap();
         store.connect("clock-fixture","Clock fixture",None).unwrap();
@@ -1670,8 +1674,13 @@ mod tool_render_regression {
         assert_eq!(rt.state.tool_viewport.live_details(),vec![ids[3],ids[2]]);
         rt.update(|s,tx|{s.refresh_from_poll(tx);});
         settle(&mut rt);
-        assert_eq!(rt.state.history.rows.iter().filter(|m|m.text.contains("Latest live marker")).map(|m|m.id).collect::<Vec<_>>(),ids[2..]);
-        assert!(visible_text(&rt,"Latest live marker"));
+        assert!(rt.state.history.rows.iter().all(|m|!m.text.contains("Latest live marker")));
+        assert!(!visible_text(&rt,"Latest live marker"));
+        let row=format!("tool-line-{mid}");
+        let e=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(row.as_str())).unwrap();
+        rt.pointer_down(e.rect[0]+16.,e.rect[1]+12.);rt.pointer_up(e.rect[0]+16.,e.rect[1]+12.);
+        settle(&mut rt);
+        assert!(rt.state.history.rows.iter().any(|m|m.id==mid&&m.text.contains("Latest live marker")));
     }
 }
 
@@ -1831,6 +1840,66 @@ mod history_ui_tests {
         let tool_timeline::Entry::Tools(g)=&s.tool_timeline[0] else{panic!()};
         col().key("fixture-scroll").w_full().h_full().scroll(ScrollSpec{stick_bottom:false})
             .child(col().w_full().padding(10.).child(l("Earlier message",14.,400.,INK)).child(tool_timeline_ui::group_view(g,s)).child(l("Later message",14.,400.,INK)))
+    }
+    #[test]
+    fn native_tool_cards_hold_one_line_and_copy_exact_command_and_output() {
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        store.connect("a","A",None).unwrap();
+        let command=format!("Write-Output '{}'\nWrite-Output '\u{1f600}'\n", "punctuation:<[]> ".repeat(80));
+        let output="First line\nsecond line \u{1f600}\n";
+        let mut call:Call=serde_json::from_str(&fixture_call(0).text).unwrap();
+        call.operation=Operation::Terminal{backend:crate::terminal::Backend::PowerShell,command:command.clone(),timeout_seconds:120};
+        call.stdout=output.to_owned();
+        let ids=store.fixture_history_tool_run("a",&serde_json::to_string(&call).unwrap(),1);
+        let mut state=State::new(store,"tool-row-fixture".into());
+        state.virtual_history=false;
+        let mut rt=rune::Runtime::new(state,fixture_view,(365.,710.),rune::Env::new(true,1.));
+        let clip=rune::clipboard::memory();rt.use_clipboard(&clip);
+        let settle=|rt:&mut rune::Runtime<State>| {for _ in 0..28 {rt.frame(0.016);}};
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;
+        let click=|rt:&mut rune::Runtime<State>,key:&str| {
+            let [x,y,w,h]=rect(rt,key);
+            rt.pointer_down(x+w/2.,y+h/2.);
+            rt.pointer_up(x+w/2.,y+h/2.);
+            settle(rt);
+        };
+        settle(&mut rt);
+        let mid=ids[0];
+        let group=format!("tool-group-header-{mid}");
+        let line=format!("tool-line-{mid}");
+        let before=rect(&rt,&group);
+        assert_eq!(before[3],28.);
+        assert!(before[0]+before[2]<=365.);
+        assert!(rt.find(&format!("tool-result-{mid}")).is_none());
+        let mut running=call.clone();
+        running.status="running".into();
+        running.elapsed_ms=None;
+        running.stdout.push_str(&"noisy output ".repeat(1100));
+        rt.update(|s,_| {
+            s.history.rows.iter_mut().find(|row|row.id==mid).unwrap().text=serde_json::to_string(&running).unwrap();
+            s.tool_timeline=tool_timeline::group(&s.history.rows);
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt,&group),before);
+        assert!(rt.find(&format!("tool-result-{mid}")).is_none());
+        rt.update(|s,_| {
+            s.history.rows.iter_mut().find(|row|row.id==mid).unwrap().text=serde_json::to_string(&call).unwrap();
+            s.tool_timeline=tool_timeline::group(&s.history.rows);
+        });
+        settle(&mut rt);
+        click(&mut rt,&group);
+        assert_eq!(rect(&rt,&group),before);
+        assert!(rt.find(&line).is_none(),"a single tool opens directly, without a duplicate row");
+        assert_eq!(rect(&rt,&format!("tool-command-{mid}"))[3],112.);
+        click(&mut rt,&format!("tool-copy-command-{mid}"));
+        assert_eq!(clip.text().as_ref().map(|t|t.as_str()),Some(command.as_str()));
+        click(&mut rt,&format!("tool-copy-{mid}"));
+        let copied:serde_json::Value=serde_json::from_str(&clip.text().unwrap()).unwrap();
+        assert_eq!(copied["stdout"],output);
+        click(&mut rt,&group);
+        assert_eq!(rect(&rt,&group),before);
+        assert!(rt.find(&format!("tool-result-{mid}")).is_none());
     }
     #[test]
     fn incoming_receipts_follow_drawn_history_not_loaded_rows() {

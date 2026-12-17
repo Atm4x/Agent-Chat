@@ -1,5 +1,5 @@
 use super::*;
-use crate::task_plan::{Plan, Step};
+use crate::task_plan::{Plan, Step, TaskState};
 
 impl Store {
     pub(super) fn init_plan(db: &Connection) -> Result<()> {
@@ -11,6 +11,10 @@ impl Store {
             assignment TEXT NOT NULL, request_id TEXT NOT NULL,
             revision INTEGER NOT NULL, payload TEXT NOT NULL,
             PRIMARY KEY(chat,assignment,request_id));
+          CREATE TABLE IF NOT EXISTS chat_plan_binding(
+            chat TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+            assignment TEXT NOT NULL, owner_message_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+            finished INTEGER NOT NULL DEFAULT 0);
           CREATE INDEX IF NOT EXISTS chat_plan_receipt_revision ON chat_plan_receipt(chat,revision);")
             .map_err(err)
     }
@@ -21,10 +25,28 @@ impl Store {
             })
             .optional()
             .map_err(err)?;
-        raw.as_deref()
-            .map(from_json)
-            .transpose()
-            .map(Option::unwrap_or_default)
+        let mut plan:Plan=raw.as_deref().map(from_json).transpose()?.unwrap_or_default();
+        Self::decorate_plan(db,chat,&mut plan)?;
+        Ok(plan)
+    }
+    fn decorate_plan(db:&Connection,chat:&str,plan:&mut Plan)->Result<()> {
+        let binding=db.query_row(
+            "SELECT b.owner_message_id,a.ended_at,b.finished,
+               EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+                    WHERE m.agent=b.chat AND m.role='user' AND o.source='desktop'
+                      AND o.assignment_id=b.assignment AND m.id>b.owner_message_id)
+             FROM chat_plan_binding b JOIN pool_assignments a ON a.id=b.assignment
+             WHERE b.chat=?1 AND b.revision=?2",
+             params![chat,plan.revision],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,
+                 r.get::<_,bool>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
+        if let Some((mid,ended,finished,newer))=binding {
+            plan.owner_message_id=Some(mid);
+            plan.task_state=Some(if finished{TaskState::Finished}
+                else if ended.is_some(){TaskState::AssignmentEnded}
+                else if newer{TaskState::NewerInstruction}
+                else{TaskState::Active});
+        }
+        Ok(())
     }
     #[cfg(any(feature = "desktop", test))]
     pub(crate) fn local_plan(&self, chat: &str) -> Result<Plan> {
@@ -43,6 +65,7 @@ impl Store {
         let a = pool_store::check_assignment(&db, &r, assignment)?;
         Self::plan_at(&db, &a.chat_id)
     }
+    #[cfg(test)]
     pub(crate) fn update_managed_plan(
         &self,
         run: &str,
@@ -53,11 +76,19 @@ impl Store {
         explanation: Option<String>,
         steps: Vec<Step>,
     ) -> Result<Plan> {
+        self.update_managed_plan_for_message(run,token,assignment,key,expected,explanation,steps,None)
+    }
+    pub(crate) fn update_managed_plan_for_message(
+        &self,run:&str,token:&str,assignment:&str,key:&str,expected:i64,
+        explanation:Option<String>,steps:Vec<Step>,owner_message_id:Option<i64>,
+    )->Result<Plan>{
         self.require_app_running()?;
         if key.is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
             return Err("Invalid plan request_id".into());
         }
-        let plan = Plan::update(expected, explanation, steps)?;
+        let mut plan = Plan::update(expected, explanation, steps)?;
+        // Keep legacy receipt comparison for callers who omit an explicit binding.
+        plan.owner_message_id=owner_message_id;
         let payload = json(&plan)?;
         let mut conn = self.0.lock().unwrap();
         let db = conn.transaction().map_err(err)?;
@@ -66,11 +97,24 @@ impl Store {
         if let Some(raw)=db.query_row("SELECT payload FROM chat_plan_receipt WHERE chat=?1 AND assignment=?2 AND request_id=?3",
             params![a.chat_id,a.id,key],|r|r.get::<_,String>(0)).optional().map_err(err)?{
             if raw!=payload{return Err("Plan request_id collision".into());}
-            return from_json(&raw);
+            let mut receipt=from_json(&raw)?;
+            Self::decorate_plan(&db,&a.chat_id,&mut receipt)?;
+            return Ok(receipt);
         }
         Self::pool_mutation_revision(&db, &a.chat_id, a.after_id)?;
-        if !Self::managed_owner_message_delivered(&db, &a.chat_id, &a.id)? {
-            return Err("Read the first owner message before publishing a plan".into());
+        let current:Option<i64>=db.query_row(
+            "SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+             JOIN agent_receipts r ON r.message_id=m.id
+             WHERE m.agent=?1 AND o.assignment_id=?2 AND m.role='user' AND o.source='desktop'
+                 AND r.acknowledged=1",params![a.chat_id,a.id],|r|r.get(0)).map_err(err)?;
+        let current=current.ok_or("Read and acknowledge the first owner message before publishing a plan")?;
+        if owner_message_id.is_some_and(|mid|mid!=current) {
+            return Err("PLAN_TASK_MISMATCH: use the latest acknowledged owner message_id".into());
+        }
+        let finished:Option<i64>=db.query_row("SELECT w.finished_through FROM pool_worker_idle w JOIN pool_assignments a ON a.run_id=w.run_id WHERE a.id=?1 AND a.ended_at IS NULL",
+            [&a.id],|r|r.get(0)).optional().map_err(err)?.flatten();
+        if finished.is_some_and(|mid|mid>=current){
+            return Err("This task is finished; wait for its next owner message before updating the plan".into());
         }
         let revision = db
             .query_row(
@@ -92,6 +136,9 @@ impl Store {
             params![a.chat_id, plan.revision, payload],
         )
         .map_err(err)?;
+        db.execute("INSERT INTO chat_plan_binding(chat,assignment,owner_message_id,revision) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(chat) DO UPDATE SET assignment=excluded.assignment,owner_message_id=excluded.owner_message_id,
+            revision=excluded.revision,finished=0",params![a.chat_id,a.id,current,plan.revision]).map_err(err)?;
         db.execute("INSERT INTO chat_plan_receipt(chat,assignment,request_id,revision,payload) VALUES(?1,?2,?3,?4,?5)",
             params![a.chat_id,a.id,key,plan.revision,payload]).map_err(err)?;
         db.execute(
@@ -105,6 +152,8 @@ impl Store {
             .plan_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.2.notify_waiters();
+        plan.owner_message_id=Some(current);
+        plan.task_state=Some(TaskState::Active);
         Ok(plan)
     }
 }
@@ -180,7 +229,9 @@ mod tests {
         );
         drop(store);
         let reopened = Store::open_with_desktop(&path, true).unwrap();
-        assert_eq!(reopened.local_plan(&chat).unwrap(), plan);
+        let mut previous_plan=plan;
+        previous_plan.task_state=Some(TaskState::AssignmentEnded);
+        assert_eq!(reopened.local_plan(&chat).unwrap(), previous_plan);
         assert!(reopened.local_plan(&other).unwrap().steps.is_empty());
         drop(reopened);
         std::fs::remove_file(path).unwrap();

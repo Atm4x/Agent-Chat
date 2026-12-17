@@ -294,6 +294,9 @@ fn spawn_child(
         quote_argument(&mut args, a)?;
     }
     args.push(0);
+    if args.len() > crate::terminal::WINDOWS_COMMAND_LINE_LIMIT {
+        return Err(crate::terminal::windows_command_line_error());
+    }
     let job = Job::new()?;
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {

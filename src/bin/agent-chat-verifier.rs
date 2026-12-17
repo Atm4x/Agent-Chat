@@ -7,7 +7,7 @@ mod store { pub type Result<T> = std::result::Result<T, String>; }
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
-const VERSION: &str = "agent-chat-managed-owner-verifier/1";
+const VERSION: &str = "agent-chat-managed-owner-verifier/2";
 const AUTH_DOMAIN: &[u8] = b"agent-chat/pool/device-message-authorization/v2\0";
 const MESSAGE_DOMAIN: &[u8] = b"agent-chat/managed-owner-message/v1\0";
 
@@ -209,8 +209,7 @@ fn run()->store::Result<()>{
     let parsed:Input=serde_json::from_slice(json).map_err(|e|format!("Invalid verifier input: {e}"))?;
     let scope=verify(pin,&parsed,approval::now() as i64)?;
     println!("{}",serde_json::json!({"origin_verified":true,"verifier":VERSION,
-        "message_id":scope.message_id,"revision":scope.revision,"scope":scope,
-        "permissions_granted":false,"freshness_of_transport_verified":false}));
+        "message_id":scope.message_id,"revision":scope.revision,"scope":scope}));
     Ok(())
 }
 

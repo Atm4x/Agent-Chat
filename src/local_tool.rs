@@ -351,7 +351,10 @@ impl ProcessControl {
         #[cfg(unix)] {use std::os::unix::process::CommandExt;cmd.process_group(0);}
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         before_start()?;
-        let child=cmd.spawn().map_err(|e|e.to_string())?;
+        let child=cmd.spawn().map_err(|e| {
+            #[cfg(windows)] { crate::terminal::windows_spawn_error(e) }
+            #[cfg(not(windows))] { e.to_string() }
+        })?;
         Ok((child,Self::default()))
     }
 

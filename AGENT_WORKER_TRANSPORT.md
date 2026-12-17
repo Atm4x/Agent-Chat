@@ -97,7 +97,11 @@ and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
 is not an OS sandbox; selecting ConPTY does not change permissions. Start with
 `"output_cursor":{"stdout":0,"stderr":0}`. Poll the returned session_id using
-`write_stdin`, empty `chars`, and the last processed `next_output_cursor`.
+`write_stdin`, empty `chars`, and the last processed `next_output_cursor`. In compact mode, each sample's text/bytes
+appear only in `output_delta.stdout.data` and `output_delta.stderr.data`. Without
+a cursor the shell returns a cumulative `output` preview. `output_format="legacy"`
+is available for clients needing the old aliases. Default `max_output_tokens=10000`
+uses a byte estimate capped at 32 KiB of raw output per sample, not a tokenizer.
 Cursor windows are independent lossless UTF-8/base64 streams. Poll retries
 use the last committed cursor; there is no server-side consumption.
 `has_more_output` can remain true after settlement. For a stream exceeding the

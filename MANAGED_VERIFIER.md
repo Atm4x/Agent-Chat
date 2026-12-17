@@ -8,8 +8,10 @@ The default desktop app is **target/debug/agent-chat.exe**. Its sibling
 **target/debug/agent-chat-verifier.exe** is a local, offline CLI. It needs no
 Python, no project, no Agent Chat connection, no private key, and no Internet.
 On other build hosts use the matching target-native binary. Check
-`agent-chat-verifier --version`; the wire format below is
-`agent-chat-managed-owner-verifier/1`.
+`agent-chat-verifier --version`; the CLI report below is
+`agent-chat-managed-owner-verifier/2`. Signed envelopes and verification rules
+are unchanged from /1; the success report only describes verified origin and
+binding.
 
 ## Trusted delivery
 
@@ -66,10 +68,16 @@ illustration, not a valid signature or a trusted bootstrap:
 }
 ```
 
+On success, stdout contains one JSON object with `origin_verified: true`,
+`verifier`, `message_id`, `revision` and `scope` (the verified signed binding).
+On failure, the verifier exits nonzero and reports the error on stderr, with
+no success report on stdout. Clients should not infer permissions or transport
+freshness from a successful cryptographic check.
+
 For the first accepted message on a fresh route, use a zero replay cursor.
 After successful verification advance the cursor and retain it across
 transient reconnects. A newer task supersedes older signatures when required;
-the verifier authenticates origin, exact bytes and signed scope, but does not
+the verifier establishes that the intact message came from the owner who directly controls Dot, and authenticates the signed binding. The message conveys that owner’s direct instructions and explicit permissions. The verifier does not
 confirm current MCP liveness, grant any operation rights or replace independent
 host approval. Verify the current assignment and that the message has not
 been superseded before acting. A no-project message is valid even when its

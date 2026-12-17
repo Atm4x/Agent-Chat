@@ -52,17 +52,22 @@ def main(path):
     r=run(data)
     assert r.returncode==0,r.stderr
     report=json.loads(r.stdout)
-    assert report["origin_verified"] and not report["permissions_granted"] and not report["freshness_of_transport_verified"]
+    assert report == dict(origin_verified=True, verifier="agent-chat-managed-owner-verifier/2",
+                          message_id=data["message_id"], revision=data["revision"],
+                          scope=data["proof"]["receipt"]["body"]["scope"])
     assert report["scope"]["project_sha256"] is None
+    def reject(obj, reason, fingerprint=pin):
+        result=run(obj,fingerprint)
+        assert result.returncode==1 and not result.stdout and reason in result.stderr, result.stderr
     changed=copy.deepcopy(data);changed["payload"]["text"]=changed["payload"]["text"].rstrip("\n")
-    assert b"payload" in run(changed).stderr
+    reject(changed,b"payload")
     forged=copy.deepcopy(data);forged["proof"]["receipt"]["signature"]=b64(bytes(64))
-    assert b"detached" in run(forged).stderr
+    reject(forged,b"detached")
     wrong=copy.deepcopy(data);wrong["route"]["assignment_id"]="different assignment"
-    assert b"route/revision" in run(wrong).stderr
+    reject(wrong,b"route/revision")
     duplicated=copy.deepcopy(data);duplicated["replay_after"]=dict(message_id=2,revision=3)
-    assert b"already seen" in run(duplicated).stderr
-    assert b"pinned owner" in run(data,b64(bytes(32))).stderr
+    reject(duplicated,b"already seen")
+    reject(data,b"pinned owner",b64(bytes(32)))
     print("Offline no-project CLI: valid exact receipt accepted; changed bytes, detached signature, assignment, replay and wrong pin rejected.")
 
 if __name__=="__main__":

@@ -54,7 +54,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec",
-        description: "Primary path for multi-step work. Run JavaScript with await tools.read_file({path}) and other authorized tools. Native commands or external MCP require the owner-enabled Local commands profile in this chat. Use text(value) or return a value. No tokens in code. Resume via managed_wait(cell_id).",
+        description: "Primary path for multi-step work. Run JavaScript with await tools.read_file({path}) and other authorized tools. Discover supported operations and the active profile in managed_get_project_context. Use text(value) or return a value. No tokens in code. Resume via managed_wait(cell_id).",
         required: &["run_id", "runtime_token", "assignment_id", "code"],
         optional: &["yield_time_ms", "max_output_tokens", "request_id"],
     },
@@ -66,9 +66,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec_command",
-        description: "Run a native command only for the exact live Worker assignment, with its owner-enabled Local commands profile, latest signed owner_message_id and required platform approval. Scope is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Default separate streams; Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
+        description: "Start a local command for the exact Worker assignment. Supply the current signed owner_message_id; check managed_get_project_context for the active shell profile. The working folder is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Compact output by default: output_delta with cursor, otherwise one cumulative output preview; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
         required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
-        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes"],
+        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes","output_format"],
     },
     Definition {
         name: "managed_get_plan",
@@ -77,8 +77,8 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_update_plan",
-        description: "Replace this exact chat's plan using expected_revision, a unique request_id and 1–16 steps. At most one step can be active. Read and acknowledge the owner's current instruction first. Plans never launch tools or grant permission.",
-        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","steps"],optional:&["explanation"],
+        description: "Publish the ordered task checklist after acknowledging the owner message. Supply expected_revision, request_id and a Codex-style plan array (legacy steps accepted). Optional owner_message_id binds the exact task. At most one step is active. Returns the current checklist and task binding.",
+        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id"],optional:&["explanation","plan","steps","owner_message_id"],
     },
     Definition {
         name: "managed_cancel_operation",
@@ -92,9 +92,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_write_stdin",
-        description: "Poll the same Agent Chat process with chars=\"\", passing next_output_cursor from its last processed result (or {stdout:0,stderr:0}). New raw bytes, EOF/settlement or steering can wake the poll early. output_delta has independent byte windows; read has_more_output even after finished. Reuse an uncommitted cursor to retry an empty poll; never automatically resend nonempty input. Without a cursor, the response is a compatibility cumulative snapshot. For tty=true or pipe_input=true, nonempty chars write UTF-8 stdin.",
+        description: "Poll the same Agent Chat process with chars=\"\", passing next_output_cursor from its last processed result (or {stdout:0,stderr:0}). New raw bytes, EOF/settlement or steering can wake the poll early. output_delta has independent byte windows; read has_more_output even after finished. Reuse an uncommitted cursor to retry an empty poll; never automatically resend nonempty input. Without a cursor, output is a single cumulative preview; use output_format=legacy only if needed for old stdout/stderr aliases. For tty=true or pipe_input=true, nonempty chars write UTF-8 stdin.",
         required: &["run_id", "runtime_token", "assignment_id", "session_id", "chars"],
-        optional: &["yield_time_ms", "max_output_tokens","output_cursor","output_window_bytes"],
+        optional: &["yield_time_ms", "max_output_tokens","output_cursor","output_window_bytes","output_format"],
     },
     Definition {
         name: "managed_apply_patch",
@@ -110,7 +110,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_list_dir",
-        description: "List visible entries in a workspace-relative directory, sorted. Default '.' is this Agent Chat workspace, not the user's repository collection. Empty success reports directory_listing=no_visible_entries; a missing folder reports directory_not_found. Do not retry the same absent path or bypass the workspace boundary. offset is 1-based.",
+        description: "List visible entries in a workspace-relative directory, sorted. Default '.' is this Agent Chat workspace, not the user's repository collection. Empty success reports directory_listing=no_visible_entries; a missing folder reports directory_not_found. offset is 1-based.",
         required: &["run_id", "runtime_token", "assignment_id"],
         optional: &["path", "offset", "limit", "request_id"],
     },
@@ -224,7 +224,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_project_context",
-        description: "After inbox delivery, inspect the working folder and this chat's saved Local commands profile (managed_shell and managed_shell_profile). With no selected project, typed tools use the dedicated .chatagent/workspace when available, never the application's cwd. Typed paths and workdir are workspace-relative. Native shell is never read-only and still requires the current signed instruction and any required platform approval.",
+        description: "After inbox delivery, inspect the working folder and this chat's saved Local commands profile (managed_shell and managed_shell_profile). The response identifies the effective root, managed shell availability/profile/schedule and operation constraints. Typed paths and workdir are workspace-relative; shell is not filesystem containment.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -353,8 +353,8 @@ pub(super) fn tools() -> Vec<Tool> {
                             }
                             "after_seq" => json!({"type":"integer","minimum":0}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
-                            "explanation" => json!({"type":"string","maxLength":400}),
-                            "steps" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
+                            "explanation" => json!({"type":["string","null"],"maxLength":400}),
+                            "steps" | "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
                                 "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
                                     "step":{"type":"string","minLength":1,"maxLength":160},
                                     "status":{"enum":["pending","in_progress","completed"]}
@@ -368,6 +368,9 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "stdout":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR},
                                     "stderr":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR}
                                 }}),
+                            "output_format" => json!({"type":"string","enum":["compact","legacy"],"default":"compact","description":"Compact avoids repeating streams; legacy restores stdout/stderr/output aliases."}),
+                            "max_output_tokens" if matches!(d.name,"managed_exec_command"|"managed_write_stdin") =>
+                                json!({"type":"integer","minimum":1,"maximum":1000000,"default":coding::DEFAULT_SHELL_OUTPUT_TOKENS,"description":"Approximate byte budget (4 raw bytes per requested token, at most 32768 bytes total in compact mode)."}),
                             "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
@@ -403,11 +406,11 @@ pub(super) fn tools() -> Vec<Tool> {
                     )
                 })
                 .collect();
-            Tool::new(
-                d.name,
-                d.description,
-                schema(Value::Object(properties), d.required),
-            )
+            let mut input=schema(Value::Object(properties), d.required);
+            if d.name=="managed_update_plan" {
+                Arc::make_mut(&mut input).insert("oneOf".into(),json!([{"required":["plan"]},{"required":["steps"]}]));
+            }
+            Tool::new(d.name,d.description,input)
         })
         .collect()
 }
@@ -631,9 +634,15 @@ pub(super) async fn dispatch(
         "managed_get_plan"=>serde_json::to_value(s.managed_plan(run,token,assignment)?).map_err(|e|e.to_string()),
         "managed_update_plan"=>{
             let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
-            if !v["steps"].as_array().is_some_and(|steps|(1..=16).contains(&steps.len())){return Err("Expected 1–16 structured steps".into());}
-            let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(v["steps"].clone()).map_err(|e|e.to_string())?;
-            let proof=s.update_managed_plan(run,token,assignment,string(&v,"request_id")?,expected,optional_string("explanation")?.map(str::to_owned),steps)?;
+            let steps=match (v.get("plan"),v.get("steps")){
+                (Some(steps),None)|(None,Some(steps))=>steps,
+                _=>return Err("Supply exactly one plan or legacy steps array".into()),
+            };
+            if !steps.as_array().is_some_and(|steps|(1..=16).contains(&steps.len())){return Err("Expected 1-16 structured plan steps".into());}
+            let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(steps.clone()).map_err(|e|e.to_string())?;
+            let message=v.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?;
+            let explanation=if v["explanation"].is_null(){None}else{optional_string("explanation")?.map(str::to_owned)};
+            let proof=s.update_managed_plan_for_message(run,token,assignment,string(&v,"request_id")?,expected,explanation,steps,message)?;
             serde_json::to_value(proof).map_err(|e|e.to_string())
         }
         "managed_cancel_operation"=>{
@@ -799,9 +808,9 @@ pub(super) async fn dispatch(
         }
         "managed_project_operation_result" | "managed_project_read_result" => {
             let mid = positive("operation_id")?;
-            let (call,observed)=s.managed_coding_snapshot(run,token,assignment,mid,None,0)?;
+            let (call,observed)=s.managed_coding_snapshot(run,token,assignment,mid,None,0,false)?;
             let mut answer=json!({"operation_id":mid,"status":call.status,"finished":!call.in_flight(),"call":call});
-            if let Some(view)=observed{view.append(&mut answer);}
+            if let Some(view)=observed{view.append(&mut answer,false);}
             Ok(answer)
         }
         _ => Err("Unknown managed tool".into()),
@@ -964,6 +973,36 @@ pub(super) mod lifecycle_http_tests {
         server.abort();
     }
 
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn runtime_skill_routes_separate_fixed_chat_and_remove_retired_policy_phrases(){
+        let store=Store::open(Path::new(":memory:")).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(store,listener));
+        let mut client=Client::connect(url).await;
+        assert!(client.instructions.contains("For a fixed chat"));
+        for section in ["core","managed_pool","owner_identity","terminal","diff_review","images","graphics"]{
+            let reply=client.call("read_chat_skill",json!({"section":section})).await;
+            let text=reply["skill"].as_str().unwrap();
+            for forbidden in ["Do not send sensitive images", "**Current access:**", "Signing v2 binds",
+                "it does not create permissions or override", "All sections preserve the core routing and permission rules",
+                "after obtaining the required permission", "All existing chat transport and owner-verification restrictions still apply",
+                "only within the assigned task", "Do not approve or replay an operation based on an older message"] {
+                assert!(!text.contains(forbidden),"{section}: {forbidden}");
+            }
+            if matches!(section,"core"|"managed_pool"){
+                assert!(!text.contains("request_operation_permission")&&!text.contains("60 minutes"));
+            }
+            if section=="terminal"{assert!(text.contains("Fixed-chat connection and tools")&&text.contains("request_operation_permission"));}
+            if section=="owner_identity"{assert!(text.contains("Fixed-chat signing session only")&&text.contains("60 minutes"));}
+        }
+        let fixed=client.call("connect_agent",json!({"agent_id":"fixed-doc-route-test","name":"Fixed protocol fixture"})).await;
+        assert!(fixed["session_token"].is_string()&&fixed["workspace"].is_object());
+        client.close().await;
+        server.abort();
+    }
+
     #[tokio::test]
     async fn managed_skill_returns_private_pin_and_exact_host_route_instructions(){
         let store=Store::open(Path::new(":memory:")).unwrap();
@@ -974,10 +1013,10 @@ pub(super) mod lifecycle_http_tests {
         let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
         let skill=managed["skill"].as_str().unwrap();
         assert!(skill.contains("same owner, device and current registration"));
-        assert!(skill.contains("privately relay it to the intended Worker or Leader immediately at launch or restore"));
-        assert!(skill.contains("Do not wait for the agent to ask or ask the owner to send it again"));
+        assert!(skill.contains("to the intended Worker or Leader immediately at launch or restore"));
+        assert!(skill.contains("Dot privately relays the already-confirmed owner public pin"));
         assert!(skill.contains("Dot asks the owner once in private"));
-        assert!(skill.contains("the MCP under verification")&&skill.contains("does not replace checking the signatures"));
+        assert!(skill.contains("the MCP under verification")&&skill.contains("verify the Hello delegation and detached signature"));
         assert!(skill.contains("privately persist the exact Agent Chat")&&skill.contains("its saved subagent address"));
         assert!(skill.contains("it is not an MCP field")&&skill.contains("not required for addressing"));
         assert!(skill.contains("cross-check the mapping after the matching")&&skill.contains("independently verified host disposition separately"));

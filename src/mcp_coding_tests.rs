@@ -146,7 +146,7 @@ async fn coding_roundtrip_and_steering() {
     assert_eq!(failed["status"],"failed","{failed}");
     assert_eq!(failed["exit_code"],7,"{failed}");
     assert_eq!(failed["error"]["code"],"process_exit");
-    assert!(failed["stderr"].as_str().unwrap().contains("fixture-error"));
+    assert!(failed["output"].as_str().unwrap().contains("fixture-error"));
     let cmd = if cfg!(windows) {
         "[Console]::ReadLine()"
     } else {
@@ -250,7 +250,7 @@ sys.exit(7)
         assert_eq!(mode.unwrap_err(),"Wait for active local commands before changing parallel scheduling");
     }
     let mid=launching["session_id"].as_i64().unwrap();
-    let poll=with(&base,json!({"session_id":mid,"chars":"","output_cursor":zero,"output_window_bytes":5,"yield_time_ms":75}));
+    let poll=with(&base,json!({"session_id":mid,"chars":"","output_cursor":zero,"output_window_bytes":5,"yield_time_ms":75,"output_format":"legacy"}));
     let held=client.call("managed_write_stdin",poll.clone()).await;
     assert_eq!(held["wait_reason"],"deadline","{held}");
     assert_eq!(held["next_output_cursor"],zero);
@@ -325,7 +325,7 @@ sys.exit(7)
     let copy:Value=serde_json::from_str(&s.local_copy_tool_result(&chat,mid).unwrap()).unwrap();
     assert_eq!(copy["stdout"]["data"],"first|extraSECOND");
     assert_eq!(copy["stderr"]["data"],"/0U=");
-    let again=writer.call("managed_write_stdin",with(&poll,json!({"output_cursor":zero,"output_window_bytes":32768}))).await;
+    let again=writer.call("managed_write_stdin",with(&poll,json!({"output_cursor":zero,"output_window_bytes":32768,"output_format":"legacy"}))).await;
     assert_eq!(again["stdout"],"first|extraSECOND");
     assert_eq!(again["status"],"failed");
     fs::write(root.join("long.py"),"import sys\nsys.stdout.buffer.write(b'x'*(3*1024*1024)+b'FINAL')\nsys.stdout.buffer.flush()\n").unwrap();
@@ -342,7 +342,7 @@ sys.exit(7)
     let final_offset=page["observed_bytes"].as_u64().unwrap()-5;
     let tail=client.call("managed_write_stdin",with(&base,json!({"session_id":long["operation_id"],
         "chars":"","yield_time_ms":0,"output_cursor":{"stdout":final_offset,"stderr":0}}))).await;
-    assert_eq!(tail["stdout"],"FINAL");
+    assert_eq!(tail["output_delta"]["stdout"]["data"],"FINAL");
     assert_eq!(tail["has_more_output"],false);
     let copy:Value=serde_json::from_str(&s.local_copy_tool_result(&chat,long["operation_id"].as_i64().unwrap()).unwrap()).unwrap();
     assert!(copy["stdout"]["omitted_bytes"].as_u64().unwrap()>0);
@@ -394,11 +394,11 @@ async fn twenty_distinct_signed_workers_hold_real_parallel_shells_and_an_exclusi
             let (mut client,base,start)=begin.await;
             let mid=start["session_id"].as_i64().expect("process receipt");
             let poll=with(&base,json!({"session_id":mid,"chars":"","output_cursor":{"stdout":0,"stderr":0},"yield_time_ms":5000}));
-            let ready=if start["stdout"].as_str().is_some_and(|s|s.contains("READY")){start}else{
+            let ready=if start["output_delta"]["stdout"]["data"].as_str().is_some_and(|s|s.contains("READY")){start}else{
                 client.call("managed_write_stdin",poll.clone()).await
             };
             assert_eq!(ready["execution_phase"],"running","{ready}");
-            assert!(ready["stdout"].as_str().unwrap().contains("READY"),"{ready}");
+            assert!(ready["output_delta"]["stdout"]["data"].as_str().unwrap().contains("READY"),"{ready}");
             (client,poll,ready["next_output_cursor"].clone())
         });
     }
@@ -414,7 +414,7 @@ async fn twenty_distinct_signed_workers_hold_real_parallel_shells_and_an_exclusi
     for (mut client,poll,cursor) in living{
         jobs.spawn(async move{
             let done=client.call("managed_write_stdin",with(&poll,json!({"chars":"release\n","output_cursor":cursor}))).await;
-            assert!(done["stdout"].as_str().unwrap().contains("DONE"),"{done}");
+            assert!(done["output_delta"]["stdout"]["data"].as_str().unwrap().contains("DONE"),"{done}");
             if done["finished"]!=true{
                 let final_state=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":done["next_output_cursor"]}))).await;
                 assert_eq!(final_state["exit_code"],0,"{final_state}");
@@ -631,7 +631,7 @@ while(!build.finished&&!build.steering){{
   build=await tools.write_stdin({{session_id:build.session_id,chars:"",yield_time_ms:1000}});
 }}
 return {{before:before.status,patch:patch.status,exit:build.exit_code,kind:build.error?.code,
- diagnostics:build.diagnostics,stderr:build.stderr,build_receipt:build.operation_id}};"#,json!(patch),mid,mid);
+ diagnostics:build.diagnostics,stderr:build.output,build_receipt:build.operation_id}};"#,json!(patch),mid,mid);
     let mut result=client.call("managed_exec",with(&base,json!({"code":code,"yield_time_ms":5000}))).await;
     let cell=result["cell_id"].clone();
     let started=tokio::time::Instant::now();
@@ -696,8 +696,30 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     let (a,b)=tokio::join!(client.rpc("tools/call",attempt(next("A")),false),
         other.rpc("tools/call",attempt(next("B")),false));
     assert_ne!(a.get("isError").and_then(Value::as_bool).unwrap_or(false),b.get("isError").and_then(Value::as_bool).unwrap_or(false));
-    assert_eq!(client.call("managed_get_plan",base).await["revision"],2);
+    assert_eq!(client.call("managed_get_plan",base.clone()).await["revision"],2);
     assert_eq!(s.local_plan(&chat).unwrap().revision,2);
+    assert_eq!(initial["owner_message_id"],msg);
+    assert_eq!(initial["task_state"],"active");
+    let follow=s.send_user_composed_to(&chat,Some(aid),"Change the fixture plan.",&[],None).unwrap();
+    assert_eq!(client.call("managed_get_plan",base.clone()).await["task_state"],"newer_instruction");
+    let alias_plan=with(&base,json!({"expected_revision":2,"request_id":"codex-shape","plan":steps,"owner_message_id":follow,
+        "explanation":null}));
+    let steering=client.rpc("tools/call",attempt(alias_plan.clone()),false).await;
+    assert_eq!(steering["isError"],true,"{steering}");
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":follow}))).await;
+    let stale=client.rpc("tools/call",attempt(with(&alias_plan,json!({"owner_message_id":msg}))),false).await;
+    assert_eq!(stale["isError"],true,"{stale}");
+    let alias=client.call("managed_update_plan",alias_plan).await;
+    assert_eq!(alias["revision"],3);
+    assert_eq!(alias["owner_message_id"],follow);
+    assert_eq!(alias["task_state"],"active");
+    let finish=client.call("managed_finish_task",with(&base,json!({"message_id":follow}))).await;
+    assert_eq!(finish["finished"],true,"{finish}");
+    let final_plan=s.local_plan(&chat).unwrap();
+    assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Finished));
+    assert_eq!(final_plan.steps[0].status,crate::task_plan::Status::InProgress,
+        "finishing conversation does not invent step completion");
     server.abort();
 }
 
@@ -759,19 +781,19 @@ sys.exit(7)
     let ready_at=tokio::time::Instant::now();
     loop {
         let v=client.call("managed_write_stdin",snapshot.clone()).await;
-        if crate::local_tool::vt_preview(v["stdout"].as_str().unwrap_or("")).contains("INITIAL True True True 92"){break;}
+        if crate::local_tool::vt_preview(v["output"].as_str().unwrap_or("")).contains("INITIAL True True True 92"){break;}
         assert!(v["finished"]!=true&&ready_at.elapsed()<Duration::from_secs(8),"{v}");
     }
     let resize=client.call("managed_resize_terminal",with(&base,json!({"session_id":sid,"cols":106,"rows":36}))).await;
     assert_eq!(resize["resized"],true,"{resize}");
     let done=client.call("managed_write_stdin",with(&base,json!({"session_id":sid,"chars":"fixture-line\r","yield_time_ms":3000}))).await;
     assert_eq!(done["exit_code"],7,"{done}");
-    let raw=done["stdout"].as_str().unwrap();
+    let raw=done["output"].as_str().unwrap();
     assert!(raw.contains('\u{1b}'),"actual VT capture was lost");
     let stdout=crate::local_tool::vt_preview(raw);
     assert!(stdout.contains("RECEIVED=fixture-line WIDTH=106"),"{done}");
     assert!(stdout.contains("SEPARATE-STREAM-MARKER"));
-    assert_eq!(done["stderr"],"");
+    assert!(done.get("stderr").is_none());
     let subtree=r#"import subprocess,sys,time
 p=subprocess.Popen([sys.executable,"-c","import pathlib,time;time.sleep(2.6);pathlib.Path('unexpected.txt').write_text('escaped')"])
 print("SUBTREE_READY",p.pid,flush=True)
@@ -786,7 +808,7 @@ time.sleep(20)
     let ready_at=tokio::time::Instant::now();
     loop {
         let v=client.call("managed_write_stdin",poll.clone()).await;
-        if v["stdout"].as_str().unwrap_or("").contains("SUBTREE_READY"){break;}
+        if v["output"].as_str().unwrap_or("").contains("SUBTREE_READY"){break;}
         assert!(v["finished"]!=true&&ready_at.elapsed()<Duration::from_secs(8),"{v}");
     }
     let refused=client.rpc("tools/call",json!({"name":"managed_cancel_operation","arguments":
@@ -893,4 +915,101 @@ for line in sys.stdin:
         tokio::time::sleep(Duration::from_millis(100)).await
     }
     panic!("Temporary directory not released")
+}
+
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[cfg(windows)]
+async fn long_multiline_shell_runs_via_managed_mcp_and_reports_real_windows_limit(){
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-long-command-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();
+    s.fixture_grant_managed_host(&chat,"host").unwrap();
+    s.authorize_synthetic_owner_for_acceptance();
+    let aid=base["assignment_id"].as_str().unwrap();
+    let signed=s.send_user_composed_to(&chat,Some(aid),"signed multiline tool fixture",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":signed}))).await;
+    let cmd=format!("{}[Console]::Write('LONG_SCRIPT_END')\n",format!("# {}\n","\u{0416}".repeat(64)).repeat(100));
+    assert!(cmd.len()>8192&&cmd.lines().count()>80);
+    for tty in [false,true] {
+        let r=client.call("managed_exec_command",with(&base,json!({"cmd":cmd,"owner_message_id":signed,"tty":tty,"yield_time_ms":5000}))).await;
+        assert_eq!(r["exit_code"],0,"{r}");
+        let out=r["output"].as_str().unwrap();
+        assert_eq!(crate::local_tool::vt_preview(out).trim(),"LONG_SCRIPT_END","{r}");
+    }
+    let too_large=format!("# {}\n[Console]::Write('MUST_NOT_RUN')","x".repeat(33_000));
+    let r=client.call("managed_exec_command",with(&base,json!({"cmd":too_large,"owner_message_id":signed,"yield_time_ms":5000}))).await;
+    assert_eq!(r["status"],"failed","{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("32,767 UTF-16"),"{r}");
+    assert!(r["exit_code"].is_null()&&r["output"]=="","{r}");
+    fs::remove_dir(&root).unwrap();
+    server.abort();
+}
+
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn compact_shell_bounds_one_body_without_losing_noisy_unicode_streams() {
+    use base64::Engine;
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-compact-output-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("many.py"),"import sys\nsys.stdout.buffer.write(bytes.fromhex('e29883')*24001)\nsys.stderr.buffer.write(bytes.fromhex('f09f9a80')*18001)\n").unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();
+    s.fixture_grant_managed_host(&chat,"host").unwrap();
+    s.authorize_synthetic_owner_for_acceptance();
+    let aid=base["assignment_id"].as_str().unwrap();
+    let signed=s.send_user_composed_to(&chat,Some(aid),"signed compact output fixture",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":signed}))).await;
+    let live=with(&base,json!({"cmd":"python many.py","owner_message_id":signed,"yield_time_ms":5000}));
+    let wire=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":live}),false).await;
+    assert_eq!(wire["content"],json!([]));
+    let preview=&wire["structuredContent"];
+    assert_eq!(preview["status"],"succeeded","{:?}",preview["error"]);
+    assert_eq!(preview["output_budget"]["max_output_tokens"],10000);
+    assert_eq!(preview["output_budget"]["max_raw_bytes"],32768);
+    assert!(preview["output"].as_str().unwrap().len()<=32768);
+    assert_eq!(preview["truncated"],true);
+    assert!(preview.get("stdout").is_none() && preview.get("stderr").is_none());
+    let prefix=with(&base,json!({"session_id":preview["operation_id"],"chars":"","yield_time_ms":0}));
+    let request=|cursor:&Value,max:u64|with(&prefix,json!({"output_cursor":cursor,"max_output_tokens":max,"output_window_bytes":32768}));
+    let zero=json!({"stdout":0,"stderr":0});
+    let small=client.call("managed_write_stdin",request(&zero,11)).await;
+    let again=client.call("managed_write_stdin",request(&zero,11)).await;
+    assert_eq!(small["output_delta"],again["output_delta"]);
+    assert_eq!(small["output_budget"]["max_raw_bytes"],44);
+    assert!(small["next_output_cursor"]["stdout"].as_u64().unwrap()>0);
+    assert!(small["next_output_cursor"]["stderr"].as_u64().unwrap()>0);
+    assert!(small.get("stdout").is_none()&&small.get("stderr").is_none()&&small.get("output").is_none());
+    let mut cursor=zero;
+    let mut captured=[vec![],vec![]];
+    let mut done=false;
+    for _ in 0..64 {
+        let v=client.call("managed_write_stdin",request(&cursor,1024)).await;
+        let mut bytes=0;
+        for (i,key) in ["stdout","stderr"].into_iter().enumerate(){
+            let stream=&v["output_delta"][key];
+            let data=stream["data"].as_str().unwrap();
+            let raw=if stream["encoding"]=="utf8"{data.as_bytes().to_vec()}
+                else{base64::engine::general_purpose::STANDARD.decode(data).unwrap()};
+            bytes+=raw.len();
+            captured[i].extend(raw);
+        }
+        assert!(bytes<=4096);
+        if v["has_more_output"]==false{done=true;break;}
+        assert_ne!(cursor,v["next_output_cursor"]);
+        cursor=v["next_output_cursor"].clone();
+    }
+    assert!(done);
+    assert_eq!(captured[0],"\u{2603}".repeat(24001).into_bytes());
+    assert_eq!(captured[1],"\u{1f680}".repeat(18001).into_bytes());
+    let legacy=client.call("managed_write_stdin",with(&request(&json!({"stdout":0,"stderr":0}),11),json!({"output_format":"legacy"}))).await;
+    assert!(legacy.get("stdout").is_some()&&legacy.get("output").is_some());
+    fs::remove_file(root.join("many.py")).unwrap();
+    fs::remove_dir(&root).unwrap();
+    server.abort();
 }

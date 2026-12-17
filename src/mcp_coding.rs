@@ -5,6 +5,8 @@ use crate::{
     local_tool::{Call, Operation},
 };
 use tokio::time::{Instant, sleep_until};
+pub(super) const DEFAULT_SHELL_OUTPUT_TOKENS: u64 = 10_000;
+pub(super) const MAX_SHELL_OUTPUT_BYTES: u64 = 32_768;
 pub(super) const MAX_OUTPUT_CURSOR:u64=9_007_199_254_740_991;
 
 struct Route<'a> {
@@ -33,7 +35,7 @@ impl Route<'_> {
         }
         Ok(call)
     }
-    async fn wait(&self, mid: i64, ms: u64, cursor:Option<[u64;2]>, limit:usize,
+    async fn wait(&self, mid: i64, ms: u64, cursor:Option<[u64;2]>, limit:usize, legacy:bool,
         ctx: &RequestContext<RoleServer>) -> StoreResult<Snapshot> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let notifier = self.store.notifier();
@@ -48,7 +50,7 @@ impl Route<'_> {
             let mut process_wake=process_signal.as_ref().map(|notify|Box::pin(notify.notified()));
             if let Some(wake)=&mut process_wake {wake.as_mut().enable();}
             let (call,shell)=self.store.managed_coding_snapshot(
-                self.run,self.token,self.assignment,mid,cursor,limit)?;
+                self.run,self.token,self.assignment,mid,cursor,limit,legacy)?;
             let notice=self.steering()?;
             let reason=if notice.is_some(){Some("steering")}
                 else if !call.in_flight(){Some("finished")}
@@ -169,7 +171,14 @@ async fn execute(
         0,
         60000,
     )?;
-    let budget = number(v, "max_output_tokens", 65536, 1, 1_000_000)? as usize;
+    let shell_request = matches!(name,"managed_exec_command"|"managed_write_stdin");
+    let legacy = match v.get("output_format") {
+        None => false,
+        Some(value) if value == "compact" => false,
+        Some(value) if value == "legacy" => true,
+        Some(_) => return Err("Invalid output_format; use compact or legacy".into()),
+    };
+    let budget = number(v, "max_output_tokens", if shell_request { DEFAULT_SHELL_OUTPUT_TOKENS } else { 65536 }, 1, 1_000_000)? as usize;
     let cursor = if let Some(value) = v.get("output_cursor") {
         let fields=value.as_object().ok_or("Invalid output_cursor")?;
         if fields.len()!=2||!fields.contains_key("stdout")||!fields.contains_key("stderr"){
@@ -181,7 +190,8 @@ async fn execute(
     if !polling && cursor.is_some_and(|offsets|offsets!=[0,0]) {
         return Err("An initial output_cursor must start at zero. Poll the exact session_id to continue.".into());
     }
-    let limit=number(v,"output_window_bytes",(budget*4).min(32768) as u64,1,32768)? as usize;
+    let max_bytes=(budget*4).min(MAX_SHELL_OUTPUT_BYTES as usize);
+    let limit=(number(v,"output_window_bytes",max_bytes as u64,1,MAX_SHELL_OUTPUT_BYTES)? as usize).min(max_bytes);
     let mid = if polling {
         let id = number(v, "session_id", 0, 1, i64::MAX as u64)? as i64;
         if !matches!(route.get(id)?.operation,Operation::Coding{tool:Coding::ExecCommand{..}}) {
@@ -195,7 +205,7 @@ async fn execute(
             if cursor.is_some(){
                 // Refuse an invalid cursor before a non-idempotent input write.
                 // The exact route and effect policy are checked again by coding_input.
-                route.store.managed_coding_snapshot(route.run,route.token,route.assignment,id,cursor,0)?;
+                route.store.managed_coding_snapshot(route.run,route.token,route.assignment,id,cursor,0,legacy)?;
             }
             let (s, r, t, a, input) = (
                 route.store.clone(),
@@ -238,20 +248,29 @@ async fn execute(
             .0
     };
     crate::code_mode::record_operation(mid);
-    let Snapshot{call,shell,notice,reason}=route.wait(mid,if pending{0}else{ms},cursor,limit,ctx).await?;
+    let Snapshot{call,shell,notice,reason}=route.wait(mid,if pending{0}else{ms},cursor,limit,legacy,ctx).await?;
     let in_flight=call.in_flight();
     let process=call.operation.captures_process_output();
     let pty=matches!(call.operation,Operation::Coding{tool:Coding::ExecCommand{terminal_size:Some(_),..}});
+    let raw_output=call.output.as_ref().is_some_and(|o|o.stdout.observed_bytes>0||o.stderr.observed_bytes>0);
     let error=call.failure_code().map(|code|json!({
         "code":code,
-        "message":if call.stderr.is_empty() { "See the operation result." } else { bounded(&call.stderr,4096).0 }
+        "message":if (shell_request&&!legacy&&raw_output) || call.stderr.is_empty() {
+            "See the operation result."
+        } else { bounded(&call.stderr, if shell_request&&!legacy { limit.min(4096) } else { 4096 }).0 }
     }));
     let mut result=json!({"operation_id":mid,"status":call.status,"exit_code":call.process_exit_code(),
         "finished":!in_flight,"error":error,"steering":notice,
         "wait_reason":reason,
         "wall_time_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
             "output_mode":if pty{"terminal_combined"}else if process{"separate_pipes"}else{"result"},
-        "diagnostics":call.diagnostics});
+        "diagnostics":if shell_request&&!legacy { compact_diagnostics(&call) } else { json!(call.diagnostics) }});
+    if shell_request {
+        result["diagnostics_total"]=json!(call.diagnostics.len());
+        result["output_budget"]=json!({"max_output_tokens":budget,"max_raw_bytes":limit,
+            "token_estimate":"up to four raw bytes per requested token, not a tokenizer",
+            "scope":if legacy&&cursor.is_some(){"per_stream"}else{"total"}});
+    }
     if matches!(call.operation,Operation::Coding{tool:Coding::ListDir{..}})&&call.status=="succeeded" {
         result["directory_listing"]=json!(if call.stdout.is_empty(){"no_visible_entries"}else{"entries"});
     }
@@ -297,6 +316,16 @@ async fn execute(
         .map_err(|e| e.to_string())??;
         result["preview"] = preview;
         result["_image_data"] = Value::String(data);
+    } else if cursor.is_none() && shell_request && !legacy {
+        // One combined compatibility preview without duplicating its streams.
+        // Leave exact split output and binary data to the explicit byte cursor.
+        let empty_error_stream=call.output.is_none() && call.stderr.len()<=limit.min(4096)
+            && result["error"]["message"].as_str()==Some(call.stderr.as_str());
+        let err=if empty_error_stream { "" } else { call.stderr.as_str() };
+        let (text,cut)=shell_preview(&call.stdout,err,limit);
+        result["output"]=json!(text);
+        result["truncated"]=json!(cut||call.stdout.contains("[output truncated;")||call.stderr.contains("[output truncated;"));
+        result["output_replay"]=json!("Use output_cursor={stdout:0,stderr:0} on managed_write_stdin with this operation_id to page captured bytes.");
     } else if cursor.is_none() {
         let (stdout,cut_out)=bounded(&call.stdout,budget*4);
         let (stderr,cut_err)=bounded(&call.stderr,budget*4);
@@ -312,9 +341,29 @@ async fn execute(
     if let Some(shell)=shell {
         result["poll_wall_time_seconds"]=json!(started.elapsed().as_secs_f64());
         result["wall_time_seconds"]=result["poll_wall_time_seconds"].clone();
-        shell.append(&mut result);
+        shell.append(&mut result,legacy);
     }
     Ok(result)
+}
+
+fn compact_diagnostics(call:&Call)->Value {
+    json!(call.diagnostics.iter().take(6).map(|d|json!({"level":d.level,"code":d.code,
+        "file":d.file.as_deref().map(|s|bounded(s,240).0),"line":d.line,"column":d.column,
+        "message":bounded(&d.message,240).0})).collect::<Vec<_>>())
+}
+
+fn shell_preview(stdout:&str,stderr:&str,limit:usize)->(String,bool){
+    if stdout.is_empty()||stderr.is_empty(){
+        let (text,cut)=bounded(if stdout.is_empty(){stderr}else{stdout},limit);
+        return (text.into(),cut);
+    }
+    let limit=limit.saturating_sub(1); // separator
+    let tail=bounded(stderr,limit/2).0;
+    let out=bounded(stdout,limit-tail.len()).0;
+    let err=bounded(stderr,limit-out.len()).0;
+    let cut=out.len()<stdout.len()||err.len()<stderr.len();
+    let result=if out.is_empty(){err.into()}else if err.is_empty(){out.into()}else{format!("{out}\n{err}")};
+    (result,cut)
 }
 
 fn bounded(text:&str,limit:usize)->(&str,bool){

@@ -7,6 +7,16 @@ use base64::Engine;
 pub(super) const CHAT_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_PAGE: usize = 32768;
 
+#[cfg(any(feature="desktop",test))]
+pub(crate) struct OwnerToolOutputPage {
+    pub(crate) text:String,
+    pub(crate) binary:bool,
+    pub(crate) start:u64,
+    pub(crate) next:u64,
+    pub(crate) observed:u64,
+    pub(crate) more:bool,
+}
+
 impl Store {
     pub(super) fn init_output(db:&Connection)->Result<()> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_output(message_id INTEGER NOT NULL REFERENCES proxy_calls(message_id) ON DELETE CASCADE, stream TEXT NOT NULL CHECK(stream IN ('stdout','stderr')), bytes BLOB NOT NULL CHECK(length(bytes)<=2097152), PRIMARY KEY(message_id,stream));").map_err(err)?;
@@ -64,6 +74,26 @@ impl Store {
             (bytes,summary.stored_bytes,serde_json::to_value(summary).map_err(|e|e.to_string())?)
         };
         Ok(output_page(mid,stream,offset,bytes,available,capture,&call.status,live))
+    }
+
+    /// A bounded page for an expanded desktop card only. The chat is part of
+    /// the lookup, and external MCP payloads never enter the presentation.
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn owner_tool_output_page(&self,chat:&str,mid:i64,stream:&str,offset:u64)->Result<Option<OwnerToolOutputPage>>{
+        self.require_pool_owner()?;
+        if !matches!(stream,"stdout"|"stderr"){return Err("Invalid output stream".into());}
+        let db=self.0.lock().unwrap();
+        let data:String=db.query_row("SELECT text FROM messages WHERE agent=?1 AND id=?2 AND role='tool'",
+            params![chat,mid],|r|r.get(0)).optional().map_err(err)?.ok_or("Unknown tool result in this chat")?;
+        let call:Call=from_json(&data)?;
+        if !call.operation.captures_process_output(){return Ok(None);}
+        let live=if call.in_flight(){self.3.active_processes.lock().unwrap().get(&mid).cloned()}else{None};
+        let page=super::process_observation::process_delta(&db,&call,live.as_deref(),mid,stream,offset,8192)?;
+        let get=|key:&str|page[key].as_u64().unwrap_or_default();
+        let text=page["data"].as_str().unwrap_or_default();
+        if text.is_empty(){return Ok(None);}
+        Ok(Some(OwnerToolOutputPage{text:text.to_owned(),binary:page["encoding"]=="base64",
+            start:get("start_offset"),next:get("next_offset"),observed:get("observed_bytes"),more:page["has_more"]==true}))
     }
     /// One UI copy action; prefer the durable original bytes. Mixed streams
     /// and binary data use a lossless, labelled envelope instead of merging

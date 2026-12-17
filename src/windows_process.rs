@@ -82,7 +82,7 @@ impl Job {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = gate.spawn().map_err(|e| e.to_string())?;
+        let mut child = gate.spawn().map_err(crate::terminal::windows_spawn_error)?;
         let setup = (|| {
             job.assign(HANDLE(child.as_raw_handle().cast()))?;
             before_start()?;

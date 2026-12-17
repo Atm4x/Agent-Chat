@@ -84,6 +84,7 @@ pub struct Slot {
     pub replacement_reserved:bool,
     pub replacement_code_expiry:Option<i64>,
     pub replacement_code_expired:bool,
+    pub last_completed_assignment:Option<String>,
 }
 
 #[derive(Debug)]

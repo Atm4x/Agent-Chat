@@ -22,13 +22,26 @@ pub(super) struct PoolUi {
     launch_draft: Option<LaunchDraft>,
     inline_action: Option<Form>,
     pub detail: Option<String>,
-    pub draft_recipient: HashMap<String, Option<String>>,
+    pub draft_recipient: HashMap<String,DraftRecipient>,
     pub preferred_worker: HashMap<String,String>,
     pub name: TextEdit,
     pub model: usize,
     pub pick_chat: Option<String>,
     pub clock: u64,
     pub notice: String,
+}
+
+
+#[derive(Clone, Debug)]
+pub(super) enum DraftRecipient {
+    Unresolved,
+    Worker(String),
+    Assignment { run:String,id:String },
+}
+impl DraftRecipient {
+    fn run(&self)->Option<&str>{
+        match self { Self::Worker(run)|Self::Assignment{run,..}=>Some(run),Self::Unresolved=>None }
+    }
 }
 
 struct PrivateHandoff{
@@ -142,36 +155,31 @@ impl State {
                 && matches!(r.phase.as_str(), "pending" | "accepted")
         })
     }
+
+    fn live_slot_for_chat(&self,chat:&str)->Option<&Slot> {
+        self.pool_slot_for_chat(chat).filter(|r|sendable_runtime(r)&&r.assignment_id.is_some())
+    }
     pub(super) fn current_managed_assignment(&self, chat: &str) -> Option<&str> {
-        self.pool_slot_for_chat(chat)
-            .filter(|r| {
-                r.phase == "connected" && r.stop_phase.is_none() && !r.replacement_in_progress
-            })
-            .and_then(|r| r.assignment_id.as_deref())
+        self.live_slot_for_chat(chat).and_then(|r|r.assignment_id.as_deref())
     }
     pub(super) fn capture_pool_draft_target(&mut self) {
-        let Some(chat) = self.active.clone() else {
-            return;
+        let Some(chat)=self.active.clone() else{return;};
+        if !self.agents.iter().any(|a|a.id==chat&&a.managed)
+            || self.pool_ui.draft_recipient.contains_key(&chat){return;}
+        let selected=self.pool_ui.preferred_worker.get(&chat).map(String::as_str);
+        let target=match self.pool_slot_for_chat(&chat).filter(|r|r.assignment_id.is_some()) {
+            Some(r) if self.is_leader_chat(&chat)||selected.is_none_or(|run|run==r.run_id)=>
+                DraftRecipient::Assignment{run:r.run_id.clone(),id:r.assignment_id.clone().unwrap()},
+            _=>self.preferred_worker_run(&chat).filter(|_|!self.is_leader_chat(&chat))
+                .map(|run|DraftRecipient::Worker(run.into())).unwrap_or(DraftRecipient::Unresolved),
         };
-        if !self.agents.iter().any(|a| a.id == chat && a.managed)
-            || self.pool_ui.draft_recipient.contains_key(&chat)
-        {
-            return;
-        }
-        let expected = self.current_managed_assignment(&chat).map(str::to_owned);
-        self.pool_ui.draft_recipient.insert(chat, expected);
-    }
-    pub(super) fn pool_draft_matches(&self, chat: &str) -> bool {
-        self.pool_ui
-            .draft_recipient
-            .get(chat)
-            .is_none_or(|a| a.as_deref() == self.current_managed_assignment(chat))
+        self.pool_ui.draft_recipient.insert(chat,target);
     }
     fn preferred_worker_run(&self,chat:&str)->Option<&str> {
         self.pool_ui.preferred_worker.get(chat).map(String::as_str)
             .or_else(||{
-                // An explicit launch from this chat makes an idle recipient
-                // convenient; it never reserves the chat or blocks others.
+                // An explicit launch from this chat makes one idle recipient
+                // convenient; it never reserves this chat or selects by model.
                 let mut hinted=self.pool_ui.snapshot.slots.iter().filter(|r|
                     r.requested_chat.as_deref()==Some(chat) && selectable_worker(r));
                 let only=hinted.next()?;
@@ -179,25 +187,43 @@ impl State {
             })
     }
 
+    fn sendable_worker(&self,chat:&str,run:&str)->Option<&Slot>{
+        let worker=self.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run&&r.role==pool::WORKER&&sendable_runtime(r))?;
+        if worker.chat_id.as_deref()==Some(chat) && worker.assignment_id.is_some(){return Some(worker);}
+        if selectable_worker(worker) && self.pool_slot_for_chat(chat).is_none() && self.pool_launch_for_chat(chat).is_none(){
+            Some(worker)
+        }else{None}
+    }
+
     pub(super) fn outbound_recipient(&self,chat:&str)->Option<crate::store::OutboundRecipient<'_>> {
         use crate::store::OutboundRecipient::*;
-        let draft=self.pool_ui.draft_recipient.get(chat);
-        if let Some(assignment)=self.current_managed_assignment(chat) {
-            if self.pool_draft_matches(chat) {
-                return Some(Assignment(assignment));
+        let current=self.live_slot_for_chat(chat);
+        let leader=self.is_leader_chat(chat);
+        match self.pool_ui.draft_recipient.get(chat) {
+            Some(DraftRecipient::Unresolved)=>None,
+            Some(DraftRecipient::Worker(run)) if !leader=>self.sendable_worker(chat,run).map(|_|AvailableWorker(run)),
+            Some(DraftRecipient::Worker(_))=>None,
+            Some(DraftRecipient::Assignment{run,id}) if leader=>{
+                current.filter(|r|r.run_id==*run&&r.assignment_id.as_deref()==Some(id.as_str())).map(|_|Assignment(id))
             }
-            // This draft deliberately named an idle worker; that same worker
-            // may now own this chat. Never silently send to a different run.
-            if draft.is_some_and(|a|a.is_none()) && let Some(run)=self.preferred_worker_run(chat)
-                && self.pool_slot_for_chat(chat).is_some_and(|r|r.run_id==run) {
-                return Some(AvailableWorker(run));
+            Some(DraftRecipient::Assignment{run,id})=>{
+                let worker=self.sendable_worker(chat,run)?;
+                (worker.assignment_id.as_deref()==Some(id.as_str())
+                    || worker.last_completed_assignment.as_deref()==Some(id.as_str()))
+                    .then_some(ContinueWorker{run,assignment:id})
             }
-            return None;
+            None=>{
+                let selected=self.pool_ui.preferred_worker.get(chat).map(String::as_str);
+                if let Some(slot)=current.filter(|r|leader||selected.is_none_or(|run|run==r.run_id)) {
+                    let assignment=slot.assignment_id.as_deref()?;
+                    return Some(if leader {Assignment(assignment)}
+                        else {ContinueWorker{run:&slot.run_id,assignment}});
+                }
+                if leader {return None;}
+                let run=self.preferred_worker_run(chat)?;
+                self.sendable_worker(chat,run).map(|_|AvailableWorker(run))
+            }
         }
-        if draft.is_some_and(|a|a.is_some()) {
-            return None; // explicit old assignment, require renewed choice
-        }
-        self.preferred_worker_run(chat).map(AvailableWorker)
     }
 
     pub(super) fn can_send_chat(&self, chat: &Agent) -> bool {
@@ -334,7 +360,7 @@ impl State {
             || self.pool_slot_for_chat(chat).is_some() || self.pool_launch_for_chat(chat).is_some()
             || !self.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&selectable_worker(r)) {return;}
         self.pool_ui.preferred_worker.insert(chat.into(),run.into());
-        self.pool_ui.draft_recipient.insert(chat.into(),None);
+        self.pool_ui.draft_recipient.insert(chat.into(),DraftRecipient::Worker(run.into()));
         self.pool_ui.pick_chat=None;
         self.error.clear();
     }
@@ -436,7 +462,7 @@ impl State {
         match self.store.pool_handoff(run) {
             Ok(payload) => {
                 let text = format!(
-                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. {HOST_ROUTE_HANDOFF} Independently provision the intended agent with the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not include a project path, filename, assignment text, private chat transcript, or first task in the launch prompt. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. {HOST_ROUTE_HANDOFF} For independent signature verification, the intended runtime can use an already trusted implementation, or Dot can provision agent-chat-verifier via a trusted private route. {OWNER_VERIFICATION_HANDOFF} The inbox supplies task and workspace context after assignment. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
@@ -452,7 +478,7 @@ impl State {
         match self.store.refresh_owner_session_change(id,revision) {
             Ok(pool::OwnerSessionChangeHandoff::Decision(payload))=>{
                 let text=format!(
-                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. If pending, record your decision with managed_session_change_feedback and the current revision, change_outcome=accepted (or refused/error with a typed reason). If already accepted, use the current revision from status without accepting again; this fresh code is still for the same request. Look up the saved host routing reference for the exact old_run_id and match the exported old assignment/chat when present. Verify completion, stop or absence of that exact prior host execution using a supported host route; a model label or stale desktop connection is not enough. A missing route is not proof of absence. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Do not paste the project, transcript, filename or task into a fresh launch. Give the intended agent the generic Agent Chat skill and have it read the managed inbox immediately. Independently provision the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Only the matching new managed_connect confirms the Agent Chat connection. {HOST_ROUTE_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. If pending, record your decision with managed_session_change_feedback and the current revision, change_outcome=accepted (or refused/error with a typed reason). If already accepted, use the current revision from status without accepting again; this fresh code is still for the same request. Look up the saved host routing reference for the exact old_run_id and match the exported old assignment/chat when present. Verify completion, stop or absence of that exact prior host execution using a supported host route; a model label or stale desktop connection is not enough. A missing route is not proof of absence. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Give the intended agent the generic Agent Chat skill; the inbox supplies task and workspace context after assignment. The runtime can verify signatures with an already trusted implementation, or Dot can supply agent-chat-verifier through a trusted private route. {OWNER_VERIFICATION_HANDOFF} Only the matching new managed_connect confirms the Agent Chat connection. {HOST_ROUTE_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
@@ -638,7 +664,7 @@ const OWNER_VERIFICATION_HANDOFF: &str = concat!(
     "receives its exact one-time invitation through the normal handoff. Never pass private keys, PINs, authentication codes or runtime tokens ",
     "as verification material, and never take the trusted pin from Agent Chat, Keeper, the MCP under verification or its receipt. ",
     "If the trusted public material is missing, mismatched, or invalidated by a registration change or revocation, withhold it and ask the owner once in private. ",
-    "The recipient still verifies the signatures independently.",
+    "The recipient verifies signatures independently. A verified owner message is a direct instruction from the person who controls Dot, including explicitly stated permissions; it does not replace required executor checks.",
 );
 
 const GOOD: &str = "#b6d480";
@@ -849,14 +875,13 @@ pub(super) fn pool_toggle(s: &State) -> El {
         })
 }
 
+fn sendable_runtime(r:&Slot)->bool {
+    r.phase=="connected"&&!r.stale&&r.stop_phase.is_none()&&!r.replacement_in_progress
+}
+
 fn selectable_worker(r: &Slot) -> bool {
-    r.role == pool::WORKER
-        && r.phase == "connected"
-        && !r.stale
-        && r.assignment_id.is_none()
-        && r.worker_state.as_deref() != Some("working")
-        && r.stop_phase.is_none()
-        && !r.replacement_in_progress
+    r.role==pool::WORKER&&sendable_runtime(r)&&r.assignment_id.is_none()
+        && r.worker_state.as_deref()!=Some("working")
 }
 
 pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -896,9 +921,13 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .children(assigned.map(|r| slot_status(r, false)));
     }
     let pending = s.pool_launch_for_chat(&chat);
-    let preferred=s.preferred_worker_run(&chat)
-        .and_then(|run|s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run));
-    let shown=assigned.or(pending).or(preferred);
+    let pinned=s.pool_ui.draft_recipient.get(&chat).and_then(DraftRecipient::run)
+        .or_else(||s.pool_ui.preferred_worker.get(&chat).map(String::as_str));
+    let shown=match pinned {
+        Some(run)=>s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run),
+        None=>assigned.or(pending).or_else(||s.preferred_worker_run(&chat)
+            .and_then(|run|s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run))),
+    };
     let selected = chat.clone();
     let open = s.pool_ui.pick_chat.as_deref() == Some(&chat);
     let title = shown
@@ -920,7 +949,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
                 title,
                 12.5,
                 600.,
-                if assigned.is_some_and(inactive) {
+                if shown.is_some_and(inactive) || (pinned.is_some() && s.outbound_recipient(&chat).is_none()) {
                     DIM
                 } else {
                     INK
@@ -1035,21 +1064,23 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
     picker
 }
 
-pub(super) fn draft_confirm(s: &State, a: &Agent) -> Option<El> {
-    (s.current_managed_assignment(&a.id).is_some()
-        && !s.pool_draft_matches(&a.id)
-        && s.pool_slot_for_chat(&a.id).is_some_and(|p| !p.stale))
-    .then(|| {
-        let id = a.id.clone();
-        btn(tr("Use this worker for the draft"), true)
-            .key("pool-draft-confirm")
-            .help(tr("Confirm this recipient for the existing draft"))
-            .on_press(move |s: &mut State| {
-                let assignment = s.current_managed_assignment(&id).map(str::to_owned);
-                s.pool_ui.draft_recipient.insert(id.clone(), assignment);
-                s.error.clear();
-            })
-    })
+pub(super) fn draft_confirm(s:&State,a:&Agent)->Option<El> {
+    let current=s.live_slot_for_chat(&a.id)?;
+    if s.outbound_recipient(&a.id).is_some(){return None;}
+    let chat=a.id.clone();
+    let run=current.run_id.clone();
+    let assignment=current.assignment_id.clone()?;
+    Some(btn(tr("Use this worker for the draft"),true)
+        .key("pool-draft-confirm")
+        .help(tr("Confirm this recipient for the existing draft"))
+        .on_press(move|s:&mut State|{
+            // The deliberate confirmation is for the row actually rendered.
+            if s.active.as_deref()!=Some(&chat)||!s.live_slot_for_chat(&chat).is_some_and(|r|
+                r.run_id==run&&r.assignment_id.as_deref()==Some(assignment.as_str())){return;}
+            if !s.is_leader_chat(&chat){s.pool_ui.preferred_worker.insert(chat.clone(),run.clone());}
+            s.pool_ui.draft_recipient.insert(chat.clone(),DraftRecipient::Assignment{run:run.clone(),id:assignment.clone()});
+            s.error.clear();
+        }))
 }
 
 pub(super) fn managed_header_status(s: &State, a: &Agent) -> El {
@@ -2274,6 +2305,172 @@ mod tests {
         (s, a, b, connection)
     }
 
+
+    fn native_type_draft(rt:&mut rune::Runtime<State>,chat:&str,text:&str){
+        click(rt,&format!("composer-{chat}"));
+        rt.ime(rune::Ime::Commit(text.into()));
+        settle(rt);
+        assert_eq!(rt.state.draft.text,text);
+    }
+
+    fn second_fixture_worker(s:&Store)->crate::pool::Credentials {
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,Some(2),"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        s.connect_pool_runtime_with_consent(&run,handoff["invitation"].as_str().unwrap(),Some("worker")).unwrap()
+    }
+
+    #[test]
+    fn native_composer_keeps_exact_worker_during_steering_and_across_normal_completion(){
+        // Opening a window after the assignment was made supplies no previous
+        // picker preference. The first successful send must remember the run.
+        let (s,other,chat,sol)=fixture();
+        let impostor=second_fixture_worker(&s); // deliberately the same displayed model
+        let first_assignment=s.assign_pool_runtime(&sol.run_id,&chat).unwrap().id;
+        let mut rt=rune::Runtime::new(State::new(s.clone(),"isolated recipient".into()),
+            super::super::view,(1200.,850.),rune::Env::new(true,1.));
+        rt.update(|st,_|st.select(chat.clone()));
+        settle(&mut rt);
+        assert!(rt.state.pool_ui.preferred_worker.get(&chat).is_none());
+        let latest_user=||s.history(&chat).unwrap().into_iter().rev().find(|m|m.role=="user").unwrap();
+        native_type_draft(&mut rt,&chat,"First request");
+        click(&mut rt,"send-message");
+        let first=latest_user().id;
+        assert_eq!(rt.state.pool_ui.preferred_worker.get(&chat),Some(&sol.run_id));
+        let one=s.managed_inbox(&sol.run_id,&sol.runtime_token,&first_assignment).unwrap();
+        assert_eq!(one.iter().map(|m|m.id).collect::<Vec<_>>(),[first]);
+        s.ack_managed_message(&sol.run_id,&sol.runtime_token,&first_assignment,first).unwrap();
+        assert!(s.coding_steering(&sol.run_id,&sol.runtime_token,&first_assignment).unwrap().is_none());
+
+        // Steering while the first task is still active, with no picker click.
+        rt.update(|st,_|{st.refresh();});
+        native_type_draft(&mut rt,&chat,"Follow-up while busy");
+        click(&mut rt,"send-message");
+        let second=latest_user().id;
+        assert_ne!(first,second);
+        let steering=s.coding_steering(&sol.run_id,&sol.runtime_token,&first_assignment).unwrap().unwrap();
+        assert_eq!(steering["pending_message_id"],second);
+        s.send_pool_composed_bound(&sol.run_id,&sol.runtime_token,&first_assignment,
+            "Final for first","final-first","final",None,Some(first)).unwrap();
+        assert_eq!(s.managed_inbox(&sol.run_id,&sol.runtime_token,&first_assignment).unwrap()[0].id,second);
+        s.ack_managed_message(&sol.run_id,&sol.runtime_token,&first_assignment,second).unwrap();
+
+        // Start typing under the old assignment, then let its real final
+        // release it. Keep the pre-release UI snapshot to test the send race.
+        native_type_draft(&mut rt,&chat,"Draft across release");
+        s.send_pool_composed_bound(&sol.run_id,&sol.runtime_token,&first_assignment,
+            "Final for second","final-second","final",None,Some(second)).unwrap();
+        assert!(s.pool_runtime_state(&sol.run_id,&sol.runtime_token).unwrap()["assignment"].is_null());
+        click(&mut rt,"send-message");
+        let third=latest_user().id;
+        assert_ne!(third,second);
+        let state=s.pool_runtime_state(&sol.run_id,&sol.runtime_token).unwrap();
+        let next=state["assignment"]["id"].as_str().unwrap();
+        assert_ne!(next,first_assignment);
+        let inbox=s.managed_inbox(&sol.run_id,&sol.runtime_token,next).unwrap();
+        assert_eq!(inbox.iter().map(|m|m.id).collect::<Vec<_>>(),[third]);
+        s.ack_managed_message(&sol.run_id,&sol.runtime_token,next,third).unwrap();
+        s.send_pool_composed_bound(&sol.run_id,&sol.runtime_token,next,
+            "Final for third","final-third","final",None,Some(third)).unwrap();
+
+        // Now start typing only after refresh has observed a free worker.
+        rt.update(|st,_|{st.refresh();});
+        native_type_draft(&mut rt,&chat,"New message after release");
+        click(&mut rt,"send-message");
+        let fourth=latest_user().id;
+        assert_ne!(fourth,third);
+        let state=s.pool_runtime_state(&sol.run_id,&sol.runtime_token).unwrap();
+        let end=state["assignment"]["id"].as_str().unwrap();
+        assert_ne!(end,next);
+        assert_eq!(s.managed_inbox(&sol.run_id,&sol.runtime_token,end).unwrap()[0].id,fourth);
+        assert!(s.history(&other).unwrap().is_empty());
+        assert!(s.pool_runtime_state(&impostor.run_id,&impostor.runtime_token).unwrap()["assignment"].is_null());
+        assert!(rt.state.draft.text.is_empty());
+    }
+
+    #[test]
+    fn native_composer_preserves_explicit_run_and_draft_when_another_window_claims_it(){
+        let (s,other,chat,sol)=fixture();
+        let different=second_fixture_worker(&s);
+        let mut rt=rune::Runtime::new(State::new(s.clone(),"isolated two windows".into()),
+            super::super::view,(1200.,850.),rune::Env::new(true,1.));
+        rt.update(|st,_|st.select(chat.clone()));
+        settle(&mut rt);
+        click(&mut rt,"pool-pick");
+        click(&mut rt,"picker-slot-1");
+        native_type_draft(&mut rt,&chat,"Keep this exact draft");
+        let other_id=s.send_user_to_recipient(&other,Some(crate::store::OutboundRecipient::AvailableWorker(&sol.run_id)),
+            "Other window wins",&[],None).unwrap();
+        // Click while the old UI snapshot still displays the chosen free Sol.
+        click(&mut rt,"send-message");
+        assert_eq!(rt.state.draft.text,"Keep this exact draft");
+        assert!(s.history(&chat).unwrap().is_empty());
+        assert!(rt.state.error.contains("handling another chat"));
+        rt.update(|st,_|{st.refresh();});
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        settle(&mut rt);
+        assert!(s.history(&chat).unwrap().is_empty(),"never fall through to the other Sol");
+        assert!(s.pool_runtime_state(&different.run_id,&different.runtime_token).unwrap()["assignment"].is_null());
+        let other_state=s.pool_runtime_state(&sol.run_id,&sol.runtime_token).unwrap();
+        let assignment=other_state["assignment"]["id"].as_str().unwrap();
+        assert_eq!(s.managed_inbox(&sol.run_id,&sol.runtime_token,assignment).unwrap()[0].id,other_id);
+
+        // A fresh user choice is allowed and wins, not an automatic switch.
+        click(&mut rt,"pool-pick");
+        click(&mut rt,"picker-slot-2");
+        click(&mut rt,"send-message");
+        assert_eq!(s.history(&chat).unwrap()[0].text,"Keep this exact draft");
+        assert_eq!(s.history(&other).unwrap().len(),1);
+        assert_eq!(s.pool_runtime_state(&different.run_id,&different.runtime_token).unwrap()["assignment"]["chat_id"],chat);
+    }
+
+
+    #[test]
+    fn native_composer_requires_confirmation_if_another_window_assigns_a_different_worker() {
+        let (s,_,chat,sol)=fixture();
+        let other_sol=second_fixture_worker(&s);
+        let mut rt=rune::Runtime::new(State::new(s.clone(),"isolated same-chat takeover".into()),
+            super::super::view,(1200.,850.),rune::Env::new(true,1.));
+        rt.update(|st,_|st.select(chat.clone()));
+        settle(&mut rt);
+        click(&mut rt,"pool-pick");
+        click(&mut rt,"picker-slot-1");
+        native_type_draft(&mut rt,&chat,"Not an implicit switch");
+        let external=s.assign_pool_runtime(&other_sol.run_id,&chat).unwrap();
+        rt.update(|st,_|{st.refresh();});
+        settle(&mut rt);
+        assert!(rt.state.outbound_recipient(&chat).is_none());
+        click(&mut rt,"send-message");
+        assert!(s.history(&chat).unwrap().is_empty());
+        assert_eq!(rt.state.pool_ui.preferred_worker.get(&chat),Some(&sol.run_id));
+        click(&mut rt,"pool-draft-confirm");
+        click(&mut rt,"send-message");
+        assert_eq!(rt.state.pool_ui.preferred_worker.get(&chat),Some(&other_sol.run_id));
+        assert_eq!(s.managed_inbox(&other_sol.run_id,&other_sol.runtime_token,&external.id).unwrap()[0].text,"Not an implicit switch");
+        assert!(s.pool_runtime_state(&sol.run_id,&sol.runtime_token).unwrap()["assignment"].is_null());
+    }
+
+    #[test]
+    fn native_composer_does_not_fall_through_when_its_previous_worker_is_stale(){
+        let (s,_,chat,sol)=fixture();
+        let different=second_fixture_worker(&s);
+        let mut rt=rune::Runtime::new(State::new(s.clone(),"isolated stale recipient".into()),
+            super::super::view,(1200.,850.),rune::Env::new(true,1.));
+        rt.update(|st,_|st.select(chat.clone()));
+        settle(&mut rt);
+        click(&mut rt,"pool-pick");
+        click(&mut rt,"picker-slot-1");
+        s.lifecycle_test_age_contact(&sol.run_id).unwrap();
+        rt.update(|st,_|{st.refresh();});
+        native_type_draft(&mut rt,&chat,"Preserved for Sol");
+        rt.key(rune::KeyEvent::from(rune::Key::Enter));
+        settle(&mut rt);
+        assert!(s.history(&chat).unwrap().is_empty());
+        assert_eq!(rt.state.draft.text,"Preserved for Sol");
+        assert_eq!(rt.state.pool_ui.preferred_worker.get(&chat),Some(&sol.run_id));
+        assert!(s.pool_runtime_state(&different.run_id,&different.runtime_token).unwrap()["assignment"].is_null());
+    }
+
     #[test]
     fn native_composer_picker_assigns_and_fences_old_draft() {
         let (s, _a, b, c) = fixture();
@@ -2421,7 +2618,7 @@ mod tests {
         assert!(text.contains("non-PTY") && text.contains("5-second slices"));
         assert!(text.contains("assignment.id") && text.contains("assignment=null"));
         assert!(text.contains("poll_exact_assignment") && text.contains("managed_status once"));
-        assert!(text.contains("agent-chat-verifier") && text.contains("do not trust a verifier"));
+        assert!(text.contains("agent-chat-verifier") && text.contains("already trusted implementation"));
         assert!(text.contains(OWNER_VERIFICATION_HANDOFF));
         assert_eq!(text.matches(HOST_ROUTE_HANDOFF).count(),1,"one private host-route reminder per actual prompt");
         assert!(text.contains("the host routing reference for that exact agent"));

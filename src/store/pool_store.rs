@@ -191,6 +191,7 @@ impl Store {
             );
             CREATE UNIQUE INDEX IF NOT EXISTS pool_one_assignment_per_run ON pool_assignments(run_id) WHERE ended_at IS NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS pool_one_assignment_per_chat ON pool_assignments(chat_id) WHERE ended_at IS NULL;
+            CREATE INDEX IF NOT EXISTS pool_latest_ended_by_run ON pool_assignments(run_id,ended_at) WHERE ended_at IS NOT NULL;
             CREATE TABLE IF NOT EXISTS pool_task_leases(
                 assignment_id TEXT PRIMARY KEY REFERENCES pool_assignments(id),
                 finished_through INTEGER
@@ -761,6 +762,30 @@ impl Store {
         })
     }
 
+
+    pub(super) fn continue_worker_for_owner_send(db:&Connection,run:&str,chat:&str,assignment:&str)->Result<String>{
+        let active=pool_assignment(db,run)?;
+        let same=active.as_ref().is_some_and(|a|a.id==assignment&&a.chat_id==chat);
+        if !same {
+            // Only a settled latest assignment for this exact run and chat
+            // may turn a pinned draft into a new claim. Manual reassignment,
+            // a new run, or an intervening released assignment is not that.
+            let prior=db.query_row(
+                "SELECT p.id,p.chat_id,t.finished_through FROM pool_assignments p
+                   LEFT JOIN pool_task_leases t ON t.assignment_id=p.id
+                  WHERE p.run_id=?1 AND p.ended_at IS NOT NULL
+                  ORDER BY p.ended_at DESC,p.rowid DESC LIMIT 1",
+                [run],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?)),
+            ).optional().map_err(err)?;
+            if !prior.is_some_and(|(id,origin,finished)|id==assignment&&origin==chat&&finished.is_some()){
+                return Err("Recipient changed. Your message was not sent; choose the recipient again.".into());
+            }
+        }
+        // This is the same transaction as the owner append and signature.
+        // An intervening claim by another window/chat wins without any send.
+        Self::claim_worker_for_owner_send(db,run,chat)
+    }
+
     pub(super) fn claim_worker_for_owner_send(db:&Connection,run:&str,chat:&str)->Result<String> {
         if !Self::is_pool_chat(db,chat)? || Self::pool_leader_chat_id(db)?.as_deref()==Some(chat) {
             return Err("Choose a regular managed chat for this Worker.".into());
@@ -1092,7 +1117,10 @@ impl Store {
                END,
                ch.revision,ch.replacement IS NOT NULL,
                CASE WHEN ch.replacement=r.id AND r.invitation_hash IS NOT NULL THEN r.invitation_expires_at
-                    WHEN ch.replacement IS NULL AND ticket.revision=ch.revision THEN ticket.expires_at END
+                    WHEN ch.replacement IS NULL AND ticket.revision=ch.revision THEN ticket.expires_at END,
+               (SELECT CASE WHEN t.finished_through IS NOT NULL THEN p.id END FROM pool_assignments p
+                LEFT JOIN pool_task_leases t ON t.assignment_id=p.id
+                WHERE p.run_id=r.id AND p.ended_at IS NOT NULL ORDER BY p.ended_at DESC,p.rowid DESC LIMIT 1)
              FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
             LEFT JOIN pool_controls ch ON ch.id=(SELECT ct.id FROM pool_controls ct
                WHERE (ct.run_id=r.id OR ct.replacement=r.id) AND ct.kind IN ('restore','reset')
@@ -1200,6 +1228,7 @@ impl Store {
                     replacement_reserved:r.get(26)?,
                     replacement_code_expiry:r.get(27)?,
                     replacement_code_expired:r.get::<_,Option<i64>>(27)?.is_some_and(|expiry|expiry<=t),
+                    last_completed_assignment:r.get(28)?,
                 })
             })
             .map_err(err)?
@@ -1250,6 +1279,7 @@ impl Store {
                     replacement_reserved:false,
                     replacement_code_expiry:None,
                     replacement_code_expired:false,
+                    last_completed_assignment:None,
                 })
             })
             .map_err(err)?

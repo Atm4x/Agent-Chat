@@ -36,7 +36,7 @@ impl ManagedProcessView {
             page["next_offset"].as_u64()>page["offset"].as_u64()))
     }
 
-    pub(crate) fn append(self,result:&mut Value) {
+    pub(crate) fn append(self,result:&mut Value,legacy:bool) {
         result["execution_phase"]=json!(self.phase);
         if matches!(self.phase,"launching"|"draining") {result["status"]=json!(self.phase);}
         result["queue_reason"]=json!(self.reason);
@@ -50,10 +50,12 @@ impl ManagedProcessView {
             (Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)
         });
         if let Some([stdout,stderr])=self.delta {
+            if legacy {
             let shown=|page:&Value|if page["encoding"]=="utf8" {page["data"].as_str().unwrap_or("").to_owned()}else{String::new()};
             let out=shown(&stdout);let err=shown(&stderr);
             let output=if err.is_empty(){out.clone()}else if out.is_empty(){err.clone()}else{format!("{out}\n{err}")};
             result["stdout"]=json!(out);result["stderr"]=json!(err);result["output"]=json!(output);
+            }
             result["next_output_cursor"]=json!({"stdout":stdout["next_offset"],"stderr":stderr["next_offset"]});
             result["has_more_output"]=json!(stdout["has_more"]==true||stderr["has_more"]==true);
             result["truncated"]=json!(stdout["capture_limited"]==true||stderr["capture_limited"]==true);
@@ -138,7 +140,7 @@ impl Store {
     }
 
     pub(crate) fn managed_coding_snapshot(&self,run:&str,token:&str,assignment:&str,mid:i64,
-        output_cursor:Option<[u64;2]>,limit:usize)->Result<(Call,Option<ManagedProcessView>)> {
+        output_cursor:Option<[u64;2]>,limit:usize,legacy:bool)->Result<(Call,Option<ManagedProcessView>)> {
         let db=self.0.lock().unwrap();
         let call=Self::pool_read_result_db(&db,run,token,assignment,mid)?;
         if !matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}){
@@ -152,8 +154,22 @@ impl Store {
         let live=call.in_flight();
         let runtime=if live {self.3.active_processes.lock().unwrap().get(&mid).cloned()} else {None};
         let delta=if let Some([stdout,stderr])=output_cursor {
-            Some([process_delta(&db,&call,runtime.as_deref(),mid,"stdout",stdout,limit)?,
-                process_delta(&db,&call,runtime.as_deref(),mid,"stderr",stderr,limit)?])
+            let page=|stream,offset,limit|process_delta(&db,&call,runtime.as_deref(),mid,stream,offset,limit);
+            if legacy {
+                Some([page("stdout",stdout,limit)?,page("stderr",stderr,limit)?])
+            } else {
+                // Both streams get a share when noisy. Borrow unused capacity from
+                // the other stream without committing either cursor on the server.
+                let used=|v:&Value|v["next_offset"].as_u64().unwrap_or(0)
+                    .saturating_sub(v["start_offset"].as_u64().unwrap_or(0)) as usize;
+                let stderr_share=if limit==1 { ((stdout^stderr)&1) as usize } else { limit/2 };
+                let mut err=page("stderr",stderr,stderr_share)?;
+                let out=page("stdout",stdout,limit-used(&err))?;
+                if err["has_more"]==true && limit.saturating_sub(used(&out))>stderr_share {
+                    err=page("stderr",stderr,limit-used(&out))?;
+                }
+                Some([out,err])
+            }
         }else{None};
         let observed=runtime.as_ref().map(|p|p.observe()).unwrap_or_default();
         let now=crate::local_tool::unix_ms();
@@ -183,7 +199,7 @@ impl Store {
     }
 }
 
-fn process_delta(db:&Connection,call:&Call,runtime:Option<&ProcessRuntime>,mid:i64,
+pub(super) fn process_delta(db:&Connection,call:&Call,runtime:Option<&ProcessRuntime>,mid:i64,
     stream:&str,offset:u64,limit:usize)->Result<Value> {
     let page=if let Some(runtime)=runtime{
         runtime.managed_page(stream,offset,limit)?
