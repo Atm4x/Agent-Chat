@@ -3,7 +3,7 @@ use std::{io::Read, path::{Path, PathBuf, Component}, process::{Command, Stdio},
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
-pub enum Operation { GitStatus, GitFetchOrigin, DeleteFile { path: String }, ReadFile { path: String }, ReadFiles { files: Vec<crate::file_read::ReadSpec> }, ApplyPatch { patch: String }, RestoreCheckpoint { checkpoint_id: i64 }, Terminal { backend: crate::terminal::Backend, command: String, timeout_seconds: u64 } }
+pub enum Operation { CodeMode { cell_id: String, code_bytes: usize }, Coding { tool: crate::coding::Tool }, GitStatus, GitFetchOrigin, DeleteFile { path: String }, ReadFile { path: String }, ReadFiles { files: Vec<crate::file_read::ReadSpec> }, ApplyPatch { patch: String }, RestoreCheckpoint { checkpoint_id: i64 }, Terminal { backend: crate::terminal::Backend, command: String, timeout_seconds: u64 } }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     pub operation: Operation, pub root: String, pub status: String, pub expires_at: u64,
@@ -12,18 +12,62 @@ pub struct Call {
     pub output: Option<OutputSummary>,
     #[serde(default, skip_serializing_if="std::ops::Not::not")]
     pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub trace: Option<ToolTrace>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub diagnostics:Vec<crate::compiler_diagnostics::Diagnostic>,
+}
+
+/// Added only by the actual router; no tool input can supply this provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTrace {
+    pub parent_message_id: i64,
+    pub invocation: u64,
+}
+impl Call {
+    pub fn in_flight(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "queued" | "running")
+    }
+    /// OS exit is evidence only for a real process, not for a file or MCP operation.
+    pub fn process_exit_code(&self) -> Option<i32> {
+        self.operation.captures_process_output().then_some(self.exit_code).flatten()
+    }
+    pub fn failure_code(&self) -> Option<&'static str> { self.failure_code_with(&self.stderr) }
+    pub(crate) fn failure_code_with(&self, detail:&str) -> Option<&'static str> {
+        match self.status.as_str() {
+            "expired" if detail.starts_with("STEERING_REQUIRED") => Some("steering_required"),
+            "expired" => Some("not_run"),
+            "interrupted" => Some("interrupted"),
+            "denied" => Some("access_denied"),
+            "cancelled" => Some("cancelled"),
+            "unknown" => Some("unknown_outcome"),
+            "failed" if self.process_exit_code().is_some() => Some("process_exit"),
+            "failed" if matches!(self.operation,Operation::Coding{tool:crate::coding::Tool::ListDir{..}})
+                && detail.starts_with(crate::managed_path::DIRECTORY_NOT_FOUND) => Some("directory_not_found"),
+            "failed" if matches!(self.operation, Operation::Coding { tool: crate::coding::Tool::Mcp { .. } }) => Some("mcp_error"),
+            "failed" => Some("tool_failed"),
+            _ => None,
+        }
+    }
 }
 impl Operation {
-    pub(crate) fn captures_process_output(&self)->bool{matches!(self,Self::Terminal{..}|Self::GitStatus|Self::GitFetchOrigin)}
+    pub(crate) fn captures_process_output(&self)->bool{matches!(self,Self::Coding{tool:crate::coding::Tool::ExecCommand{..}}|Self::Terminal{..}|Self::GitStatus|Self::GitFetchOrigin)}
     pub fn supports_running_cancel(&self)->bool{
+        if matches!(self,Self::CodeMode{..}){return true;}
         if !self.captures_process_output(){return false;}
         #[cfg(unix)] { true }
-        #[cfg(windows)] { crate::windows_process::enabled() && !matches!(self, Self::Terminal{backend:crate::terminal::Backend::Wsl,..}) }
+        #[cfg(windows)] {
+            if matches!(self,Self::Coding{tool:crate::coding::Tool::ExecCommand{terminal_size:Some(_),..}}){
+                return crate::windows_pty::available();
+            }
+            if matches!(self,Self::Coding{tool:crate::coding::Tool::ExecCommand{..}}){return true;}
+            crate::windows_process::enabled()&&!matches!(self,Self::Terminal{backend:crate::terminal::Backend::Wsl,..})
+        }
         #[cfg(not(any(unix,windows)))] { false }
     }
-    pub fn read_only(&self)->bool{matches!(self,Self::ReadFile{..}|Self::ReadFiles{..})}
-    pub fn display(&self) -> String { match self { Self::GitStatus=>"git status --short".into(),Self::GitFetchOrigin=>"git fetch --no-recurse-submodules origin".into(),Self::DeleteFile{path}=>format!("Remove file: {path}"),Self::ReadFile{path}=>format!("Read file: {path}"),Self::ReadFiles{files}=>if let [file]=files.as_slice(){format!("Read {}",file.label())}else{format!("Read {} files",files.len())},Self::ApplyPatch{patch}=>format!("Apply patch · {} bytes",patch.len()),Self::RestoreCheckpoint{checkpoint_id}=>format!("Restore checkpoint #{checkpoint_id}"),Self::Terminal{backend,command,..}=>{let first=command.lines().next().unwrap_or_default();let short:String=first.chars().take(100).collect();format!("{} · {}{}",backend.label(),short,if first.chars().count()>100||command.contains('\n'){"…"}else{""})} } }
-    pub fn validate(&self)->Result<(),String>{match self{Self::DeleteFile{path}|Self::ReadFile{path}=>{relative(path)?;},Self::ReadFiles{files}=>crate::file_read::validate(files)?,Self::ApplyPatch{patch}=>crate::patch::validate(patch)?,Self::RestoreCheckpoint{checkpoint_id} if *checkpoint_id<=0=>return Err("Invalid checkpoint ID".into()),Self::Terminal{command,timeout_seconds,..}=>crate::terminal::validate(command,*timeout_seconds)?,_=>{}} Ok(())}
+    pub fn read_only(&self)->bool{match self{Self::CodeMode{..}=>true,Self::Coding{tool}=>tool.read_only(),Self::ReadFile{..}|Self::ReadFiles{..}=>true,_=>false}}
+    pub fn display(&self) -> String { match self { Self::CodeMode{..}=>"Code Mode".into(),Self::Coding{tool}=>tool.label(),Self::GitStatus=>"git status --short".into(),Self::GitFetchOrigin=>"git fetch --no-recurse-submodules origin".into(),Self::DeleteFile{path}=>format!("Remove file: {path}"),Self::ReadFile{path}=>format!("Read file: {path}"),Self::ReadFiles{files}=>if let [file]=files.as_slice(){format!("Read {}",file.label())}else{format!("Read {} files",files.len())},Self::ApplyPatch{patch}=>format!("Apply patch · {} bytes",patch.len()),Self::RestoreCheckpoint{checkpoint_id}=>format!("Restore checkpoint #{checkpoint_id}"),Self::Terminal{backend,command,..}=>{let first=command.lines().next().unwrap_or_default();let short:String=first.chars().take(100).collect();format!("{} · {}{}",backend.label(),short,if first.chars().count()>100||command.contains('\n'){"…"}else{""})} } }
+    pub fn validate(&self)->Result<(),String>{match self{Self::CodeMode{..}=>return Err("Code Mode observations cannot be submitted as tools".into()),Self::DeleteFile{path}|Self::ReadFile{path}=>{relative(path)?;},Self::ReadFiles{files}=>crate::file_read::validate(files)?,Self::ApplyPatch{patch}=>crate::patch::validate(patch)?,Self::RestoreCheckpoint{checkpoint_id} if *checkpoint_id<=0=>return Err("Invalid checkpoint ID".into()),Self::Terminal{command,timeout_seconds,..}=>crate::terminal::validate(command,*timeout_seconds)?,_=>{}} Ok(())}
 }
 pub(crate) fn relative(path:&str)->Result<&Path,String>{
     if crate::navigation::relative_path(path).as_deref()!=Some(path)||path.is_empty()||path.len()>1024||path.contains(['\\',':','\0'])||path.chars().any(|c|c.is_control())||path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".git")||p.ends_with(['.',' '])||p.contains(['<','>','|','?','*','"'])) {return Err("Use a regular project-relative path with / separators".into());}
@@ -83,15 +127,67 @@ impl CapturedStream {
         StreamSummary{observed_bytes:self.observed,stored_bytes:if stored{self.bytes.len()}else{0},complete:stored&&self.limitation.is_none(),utf8_text:stored&&std::str::from_utf8(&self.bytes).is_ok()&&!self.bytes.contains(&0),sha256:digest,limitation:if stored{self.limitation.map(str::to_owned)}else{Some("chat_storage_quota".into())}}
     }
 }
+/// Text preview of combined ConPTY output, not a VT screen emulator. The
+/// durable capture still contains the original exact bytes.
+#[cfg(any(feature="desktop",test))]
+pub(crate) fn vt_preview(raw:&str)->String{
+    let mut out=String::new();
+    let mut it=raw.chars();
+    while let Some(c)=it.next(){
+        match c{
+            '\u{1b}'=>match it.next(){
+                Some('[')=>{for x in it.by_ref(){if ('@'..='~').contains(&x){break;}}},
+                Some(']'|'P'|'_'|'^')=>{let mut esc=false;for x in it.by_ref(){if x=='\u{7}'||(esc&&x=='\\'){break;}esc=x=='\u{1b}';}},
+                _=>{}
+            },
+            '\r'=>{},
+            x if !x.is_control()||x=='\n'||x=='\t'=>out.push(x),
+            _=>{}
+        }
+    }
+    out
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PtySize {pub cols:u16,pub rows:u16}
+impl PtySize {
+    pub fn new(cols:u16,rows:u16)->Result<Self,String>{
+        if !(10..=400).contains(&cols)||!(3..=160).contains(&rows){
+            return Err("Terminal size must be 10–400 columns by 3–160 rows".into());
+        }
+        Ok(Self{cols,rows})
+    }
+}
 #[derive(Default)]
 pub(crate) struct ProcessRuntime {
+    pub(crate) started: Option<Instant>,
     pub(crate) cancel: AtomicBool,
+    pub(crate) stdin: Mutex<Option<Box<dyn std::io::Write+Send>>>,
+    interactive: AtomicBool,
+    #[cfg(windows)]
+    require_native_job: AtomicBool,
+    pty_size: Mutex<Option<PtySize>>,
+    #[cfg(windows)]
+    pub(crate) pty: Mutex<Option<crate::windows_pty::Endpoint>>,
     stdout: Arc<Mutex<Captured>>,
     stderr: Arc<Mutex<Captured>>,
 }
 impl ProcessRuntime {
     pub(crate) fn new(cancelled:bool)->Self {
-        Self{cancel:AtomicBool::new(cancelled),..Self::default()}
+        Self{started:Some(Instant::now()),cancel:AtomicBool::new(cancelled),..Self::default()}
+    }
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn copy_snapshot(&self) -> CapturedOutput {
+        // Unlike final settlement, a user copy never freezes a pipe.
+        fn stream(buffer:&Mutex<Captured>) -> CapturedStream {
+            let buffer=buffer.lock().unwrap();
+            let limitation=if buffer.read_error {Some("pipe_read_error")}
+                else if buffer.observed>buffer.bytes.len() as u64 {Some("capture_limit")}
+                else {Some("capture_in_progress")};
+            CapturedStream{bytes:buffer.bytes.clone(),observed:buffer.observed,limitation}
+        }
+        CapturedOutput{stdout:stream(&self.stdout),stderr:stream(&self.stderr)}
     }
     pub(crate) fn page(&self,stream:&str,offset:usize,limit:usize)->Result<(Vec<u8>,usize,u64,Option<&'static str>),String> {
         let buffer=match stream {"stdout"=>&self.stdout,"stderr"=>&self.stderr,_=>return Err("Invalid output stream".into())};
@@ -150,7 +246,7 @@ impl ProcessControl {
             return Ok((child,Self{job:Some(job)}));
         }
         #[cfg(unix)] {use std::os::unix::process::CommandExt;cmd.process_group(0);}
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         before_start()?;
         let child=cmd.spawn().map_err(|e|e.to_string())?;
         Ok((child,Self::default()))
@@ -183,6 +279,34 @@ impl ProcessControl {
         #[cfg(not(windows))] {let _=signalled;false}
     }
 }
+enum Running {
+    Pipes(std::process::Child,ProcessControl),
+    #[cfg(windows)]
+    WindowsManaged(crate::windows_pty::Child),
+}
+impl Running {
+    fn status(&mut self)->Result<Option<Option<i32>>,String>{
+        match self{
+            Self::Pipes(child,_)=>child.try_wait().map(|s|s.map(|s|s.code())).map_err(|e|e.to_string()),
+            #[cfg(windows)]
+            Self::WindowsManaged(child)=>child.try_wait().map(|s|s.map(Some)),
+        }
+    }
+    fn terminate(&mut self)->(Option<i32>,bool,bool){
+        match self{
+            Self::Pipes(child,ctrl)=>{
+                let (signalled,status)=ctrl.terminate(child);
+                let code=status.and_then(|s|s.code());
+                (code,ctrl.confirmed_cancel(signalled,status),ctrl.cancellation_unverified(signalled))
+            }
+            #[cfg(windows)]
+            Self::WindowsManaged(child)=>{
+                let (signalled,code)=child.stop();
+                (code,signalled&&crate::windows_pty::Child::is_cancel_status(code),!signalled)
+            }
+        }
+    }
+}
 #[cfg(test)]
 fn run_command_cancellable(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress),cancel:&AtomicBool)->Result<RunOutput,String>{
     run_command_capture(cmd,timeout_seconds,limit,progress,cancel,&ProcessRuntime::default(),true,&mut ||Ok(()))
@@ -192,20 +316,57 @@ fn run_command_with_runtime(cmd:Command,timeout_seconds:u64,limit:usize,progress
 }
 fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut impl FnMut(Progress),cancel:&AtomicBool,runtime:&ProcessRuntime,native_windows:bool,admit:&mut impl FnMut()->Result<(),String>)->Result<RunOutput,String>{
     if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
-    let (mut child, control)=ProcessControl::spawn(cmd,native_windows,cancel,admit)?;
     let out=&runtime.stdout;let err=&runtime.stderr;
-    capture_into(child.stdout.take().unwrap(),MAX_STREAM_BYTES,out.clone());capture_into(child.stderr.take().unwrap(),MAX_STREAM_BYTES,err.clone());
+    let size=*runtime.pty_size.lock().unwrap();
+    #[cfg(windows)]
+    let managed=(||->Result<Option<Running>,String>{
+        if size.is_none()&&!runtime.require_native_job.load(Ordering::Acquire){return Ok(None);}
+        let start=||{
+            if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
+            admit()?;
+            if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
+            Ok(())
+        };
+        let child=if let Some(size)=size{
+            let (child,endpoint,input,output)=crate::windows_pty::spawn(&cmd,size,start)?;
+            *runtime.stdin.lock().unwrap()=Some(Box::new(input));
+            *runtime.pty.lock().unwrap()=Some(endpoint);
+            capture_into(output,MAX_STREAM_BYTES,out.clone());
+            err.lock().unwrap().done=true;
+            child
+        }else{
+            let (child,input,stdout,stderr)=crate::windows_pty::spawn_pipes(&cmd,start)?;
+            if runtime.interactive.load(Ordering::Acquire){
+                *runtime.stdin.lock().unwrap()=Some(Box::new(input));
+            }else{drop(input);}
+            capture_into(stdout,MAX_STREAM_BYTES,out.clone());
+            capture_into(stderr,MAX_STREAM_BYTES,err.clone());
+            child
+        };
+        Ok(Some(Running::WindowsManaged(child)))
+    })()?;
+    #[cfg(not(windows))]
+    let managed=if size.is_some(){
+        return Err("PTY is not supported on this OS; use the default separate pipes".into());
+    }else{None};
+    let mut child=if let Some(managed)=managed{managed}else{
+        let (mut child,control)=ProcessControl::spawn(cmd,native_windows,cancel,admit)?;
+        if runtime.interactive.load(Ordering::Acquire) {
+            *runtime.stdin.lock().unwrap()=child.stdin.take().map(|w|Box::new(w) as Box<dyn std::io::Write+Send>);
+        }else{drop(child.stdin.take());}
+        capture_into(child.stdout.take().ok_or("Missing stdout pipe")?,MAX_STREAM_BYTES,out.clone());
+        capture_into(child.stderr.take().ok_or("Missing stderr pipe")?,MAX_STREAM_BYTES,err.clone());
+        Running::Pipes(child,control)
+    };
     let started=Instant::now();let deadline=started+Duration::from_secs(timeout_seconds);
     let mut last_publish=started;let mut previous=(String::new(),String::new());
     let (code,detail,mut cancelled,mut unknown)=loop{
         if cancel.load(Ordering::Acquire){
             // Check before reaping: an owned, unreaped leader's PID cannot
             // have been reused for an unrelated process group.
-            let (signalled,status)=control.terminate(&mut child);
-            let code=status.and_then(|s|s.code());
-            let stopped=control.confirmed_cancel(signalled,status);
+            let (code,stopped,unverified)=child.terminate();
             if stopped {break(None,Some("Cancellation confirmed for the managed process scope; effects remain; external or detached processes may survive".to_owned()),true,false);}
-            if control.cancellation_unverified(signalled){break(None,Some("Cancellation attempted; job termination could not be verified; effects may be unknown".to_owned()),false,true);}
+            if unverified{break(None,Some("Cancellation attempted; job termination could not be verified; effects may be unknown".to_owned()),false,true);}
             if let Some(code)=code{break(Some(code),Some("Cancellation raced with process exit; recorded actual exit code; effects may remain".to_owned()),false,false);}
             break(None,Some("Cancellation attempted; termination or effects may be unknown".to_owned()),false,true);
         }
@@ -217,15 +378,22 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
                 progress(Progress{stdout,stderr,elapsed_ms:now.duration_since(started).as_millis() as u64});
             }
         }
-        match child.try_wait(){
-        Ok(Some(s))=>break(s.code(),None,false,false),
+        match child.status(){
+        Ok(Some(code))=>break(code,None,false,false),
         Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
-        Ok(None)=>{let _=control.terminate(&mut child);break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
+        Ok(None)=>{let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
         Err(e)=>{break(None,Some(format!("Process status unavailable; effects may be unknown: {e}")),false,true);}
     }};
     // A native Windows job owns descendants for the entire call lifetime.
     // Closing it kills remaining members before pipe drainage.
-    drop(control);
+    // Do not wait on a possibly blocked stdin writer while shutting down.
+    if let Ok(mut input)=runtime.stdin.try_lock(){input.take();}
+    #[cfg(windows)]
+    {
+        runtime.pty.lock().unwrap().take();
+        if let Running::WindowsManaged(pty)=&child{pty.close_console();}
+    }
+    drop(child);
     let drain_deadline=Instant::now()+Duration::from_secs(1);
     while Instant::now()<drain_deadline && !(out.lock().unwrap().done&&err.lock().unwrap().done) {std::thread::sleep(Duration::from_millis(10));}
     let (stdout,stdout_raw)={let mut g=out.lock().unwrap();(g.text(true,limit),g.snapshot())};
@@ -235,7 +403,32 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
     Ok(RunOutput{code,stdout,stderr,unknown,cancelled,captured:Some(CapturedOutput{stdout:stdout_raw,stderr:stderr_raw})})
 }
 pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:impl FnMut()->Result<(),String>,mut managed:impl FnMut(&Path,&Operation)->Result<String,String>,runtime:&ProcessRuntime, scoped_managed_fs:bool)->(Call,Option<CapturedOutput>){
-    let started=Instant::now();let result=(||{let root=crate::project_context::canonical_directory(Path::new(&call.root))?;if root!=Path::new(&call.root){return Err("Local project scope changed".into());}match &call.operation{Operation::DeleteFile{..}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}=>{let stdout=managed(&root,&call.operation)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFile{path}=>{let path=if scoped_managed_fs{crate::managed_path::target_file(&root,path)?}else{file_target(&root,path)?};admit()?;let f=if scoped_managed_fs{crate::managed_path::checked_open(&path)?}else{std::fs::File::open(path).map_err(|e|e.to_string())?};let m=f.metadata().map_err(|e|e.to_string())?;if !m.is_file()||m.len()>65536{return Err("Read requires a regular UTF-8 file of at most 64 KiB".into());}let mut b=Vec::new();f.take(65537).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>65536{return Err("Read exceeds 64 KiB".into());}let stdout=String::from_utf8(b).map_err(|_|"Read requires UTF-8")?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFiles{files}=>{let stdout=crate::file_read::execute(&root,files,&mut admit)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::Terminal{backend,command,timeout_seconds}=>{call.operation.validate()?;let cmd=crate::terminal::command(*backend,&root,command)?;run_command_with_runtime(cmd,*timeout_seconds,65536,&mut progress,runtime,*backend!=crate::terminal::Backend::Wsl,&mut admit)},op=>{git(&root,op,&mut progress,runtime,&mut admit)}}})();
+    let started=Instant::now();let result=(||{let root=crate::project_context::canonical_directory(Path::new(&call.root))?;if root!=Path::new(&call.root){return Err("Local project scope changed".into());}match &call.operation{
+        Operation::CodeMode{..}=>return Err("Code Mode is not a proxy job".into()),
+        Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd,workdir,shell,login,interactive,terminal_size,timeout_seconds}}=>{
+            if !scoped_managed_fs{return Err("Managed worker required".into())}
+            crate::terminal::validate(cmd,*timeout_seconds)?;
+            let cwd=crate::managed_path::target_dir(&root,workdir.as_deref().unwrap_or("."))?;
+            let command=crate::coding::command(&cwd,cmd,shell.as_deref(),*login)?;
+            runtime.interactive.store(*interactive,Ordering::Release);
+            #[cfg(windows)]
+            runtime.require_native_job.store(true,Ordering::Release);
+            *runtime.pty_size.lock().unwrap()=terminal_size.map(|size|PtySize::new(size.cols,size.rows)).transpose()?;
+            run_command_with_runtime(command,*timeout_seconds,65536,&mut progress,runtime,true,&mut admit)
+        }
+        Operation::Coding{tool:crate::coding::Tool::Mcp{..}}=>{
+            if !scoped_managed_fs{return Err("Managed worker required".into())}
+            admit()?;
+            let stdout=managed(&root,&call.operation)?;
+            let failed=serde_json::from_str::<serde_json::Value>(&stdout).is_ok_and(|v|v["isError"]==true);
+            Ok(RunOutput{code:if failed{None}else{Some(0)},stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})
+        }
+        Operation::Coding{tool}=>{
+            if !scoped_managed_fs{return Err("Managed worker required".into())}
+            let stdout=tool.run(&root,&mut admit)?;
+            Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})
+        }
+        Operation::DeleteFile{..}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}=>{let stdout=managed(&root,&call.operation)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFile{path}=>{let path=if scoped_managed_fs{crate::managed_path::target_file(&root,path)?}else{file_target(&root,path)?};admit()?;let f=if scoped_managed_fs{crate::managed_path::checked_open(&path)?}else{std::fs::File::open(path).map_err(|e|e.to_string())?};let m=f.metadata().map_err(|e|e.to_string())?;if !m.is_file()||m.len()>65536{return Err("Read requires a regular UTF-8 file of at most 64 KiB".into());}let mut b=Vec::new();f.take(65537).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>65536{return Err("Read exceeds 64 KiB".into());}let stdout=String::from_utf8(b).map_err(|_|"Read requires UTF-8")?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFiles{files}=>{let stdout=crate::file_read::execute(&root,files,&mut admit)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::Terminal{backend,command,timeout_seconds}=>{call.operation.validate()?;let cmd=crate::terminal::command(*backend,&root,command)?;run_command_with_runtime(cmd,*timeout_seconds,65536,&mut progress,runtime,*backend!=crate::terminal::Backend::Wsl,&mut admit)},op=>{git(&root,op,&mut progress,runtime,&mut admit)}}})();
     call.elapsed_ms=Some(started.elapsed().as_millis() as u64);let mut captured=None;match result{Ok(out)=>{call.status=if out.unknown{"unknown"}else if out.cancelled{"cancelled"}else if out.code==Some(0){"succeeded"}else{"failed"}.into();call.exit_code=out.code;call.stdout=out.stdout;call.stderr=out.stderr;captured=out.captured;},Err(e)=>{call.status=if e=="CANCELLED_BEFORE_START"{"cancelled"}else if e.contains("effects may be unknown"){"unknown"}else if e.starts_with("STEERING_REQUIRED"){"expired"}else{"failed"}.into();call.stderr=if e=="CANCELLED_BEFORE_START"{"Cancelled before process start".into()}else{e};}}(call,captured)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn rejects_paths(){for p in ["../x","a/../x","/x","C:/x",".git/config","a//b","a/.","a\\b","a:stream"]{assert!(relative(p).is_err(),"{p}");}assert!(relative("src/main.rs").is_ok());}#[test]fn bounds_output(){let c=capture(std::io::Cursor::new(vec![b'a';12000]),8192);for _ in 0..100 {if c.lock().unwrap().done{break;}std::thread::sleep(Duration::from_millis(5));}let s=c.lock().unwrap().text(true,8192);assert!(s.contains("[output truncated;"));assert!(s.len()<8300);}#[test]fn file_scope(){let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());std::fs::create_dir(&root).unwrap();let root=crate::project_context::canonical_directory(&root).unwrap();std::fs::write(root.join("x"),b"x").unwrap();assert_eq!(file_target(&root,"x").unwrap(),root.join("x"));assert!(file_target(&root,"missing").is_err());#[cfg(unix)]{std::os::unix::fs::symlink(root.join("x"),root.join("link")).unwrap();assert!(file_target(&root,"link").is_err());}std::fs::remove_dir_all(root).unwrap();}}

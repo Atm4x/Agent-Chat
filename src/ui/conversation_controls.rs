@@ -758,6 +758,7 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit) -> El {
                 .role("button")
                 .focusable(true)
                 .label(t.label())
+                .key(match t{Tab::Project=>"controls-project",Tab::Access=>"controls-access",Tab::Activity=>"controls-activity",Tab::Settings=>"controls-settings"})
                 .child(l(
                     t.label(),
                     12.,
@@ -781,7 +782,7 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit) -> El {
         .gap(12.)
         .padding(12.)
         .child(tabs)
-        .child(popover::fit_scroll(col().w_full().gap(12.).child(content)))
+        .child(popover::fit_scroll(col().w_full().gap(12.).child(content.key(match current {Tab::Project=>"controls-project-page",Tab::Access=>"controls-access-page",Tab::Activity=>"controls-activity-page",Tab::Settings=>"controls-settings-page"}))))
         .children((!s.error.is_empty()).then(|| {
             row()
                 .w_full()
@@ -803,7 +804,7 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
         .unwrap_or("disabled");
     col().w_full().gap(9.).child(heading(tr("Project directory (optional)")))
         .child(row().w_full().items_center().gap(6.).child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path").label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(9.).color(c(INK)).fill(c(BG)).radius(7.).placeholder(tr("Absolute project directory…"),c(MUTED)).on_edit(|s:&mut State|&mut s.project_draft)).child(action(tr("Browse…")).disabled(s.project_pick_open).on_press(|s:&mut State,tx: &mut rune::Tx|s.browse_project(tx))))
-        .child(note(tr("A project sets the task scope and starting directory. Local execution works without a project. Changing this binding clears execution trust.")))
+        .child(note(tr(if a.managed {"A project is optional. Its folder scopes typed file tools and starts commands. Changing the folder turns off this chat’s local commands profile."} else {"A project sets the task scope and starting directory. Local execution works without a project. Changing this binding clears execution trust."})))
         .child(row().items_center().gap(6.).child(action(tr(if a.managed {"No project"} else {"Use default"})).disabled(s.project_pick_open).on_press(|s:&mut State|s.save_project(true))).child(spacer()).child(col().px(12.).py(7.).radius(7.).fill(c(ACCENT)).hover(c(INK)).child(l(tr("Save"),12.,600.,BG)).disabled(s.project_pick_open||s.project_draft.text.trim().is_empty()).on_press(|s:&mut State|s.save_project(false))))
         .child(separator()).child(row().items_center().gap(6.).child(note(if a.managed{tr("Managed access")}else{tr("Local execution")})).child(spacer()).child(action(if a.managed{tr("Manage")}else{access_name(mode)}).on_press(|s:&mut State|s.open_controls(Tab::Access))))
 }

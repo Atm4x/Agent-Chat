@@ -1,5 +1,7 @@
 //! Opt-in managed MCP lane. These credentials cannot invoke the legacy tools.
 use super::*;
+#[path="mcp_coding.rs"]
+mod coding;
 
 struct Definition {
     name: &'static str,
@@ -8,6 +10,116 @@ struct Definition {
     optional: &'static [&'static str],
 }
 const DEFS: &[Definition] = &[
+    Definition {
+        name: "managed_list_mcp_servers",
+        description: "List external MCP servers configured in Codex. Never returns raw configuration or credentials.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["request_id", "environment_id", "yield_time_ms", "offset", "limit"],
+    },
+    Definition {
+        name: "managed_list_mcp_tools",
+        description: "List tools and JSON schemas on a configured MCP server.",
+        required: &["run_id", "runtime_token", "assignment_id", "server"],
+        optional: &["request_id", "environment_id", "yield_time_ms", "offset", "limit"],
+    },
+    Definition {
+        name: "managed_list_mcp_resources",
+        description: "List resources on a configured MCP server.",
+        required: &["run_id", "runtime_token", "assignment_id", "server"],
+        optional: &["request_id", "environment_id", "yield_time_ms", "offset", "limit"],
+    },
+    Definition {
+        name: "managed_list_mcp_resource_templates",
+        description: "List URI templates from a configured MCP server.",
+        required: &["run_id", "runtime_token", "assignment_id", "server"],
+        optional: &["request_id", "environment_id", "yield_time_ms", "offset", "limit"],
+    },
+    Definition {
+        name: "managed_read_mcp_resource",
+        description: "Read the selected MCP resource through the installed Codex App Server.",
+        required: &["run_id", "runtime_token", "assignment_id", "server", "uri"],
+        optional: &["request_id", "environment_id", "yield_time_ms"],
+    },
+    Definition {
+        name: "managed_call_mcp_tool",
+        description: "Call exactly one catalogued external MCP tool. Supply arguments as an object. Treat all calls as potential mutations. Never target AgentChat.",
+        required: &["run_id", "runtime_token", "assignment_id", "server", "tool", "owner_message_id"],
+        optional: &["arguments", "request_id", "environment_id", "yield_time_ms"],
+    },
+    Definition {
+        name: "managed_tool_search",
+        description: "Search configured external tools by name, server or description. Returns matching schemas.",
+        required: &["run_id", "runtime_token", "assignment_id", "query"],
+        optional: &["server", "request_id", "environment_id", "yield_time_ms", "offset", "limit"],
+    },
+    Definition {
+        name: "managed_exec",
+        description: "Primary path for multi-step work. Run JavaScript with await tools.read_file({path}) and other authorized tools. Native commands or external MCP require the owner-enabled Local commands profile in this chat. Use text(value) or return a value. No tokens in code. Resume via managed_wait(cell_id).",
+        required: &["run_id", "runtime_token", "assignment_id", "code"],
+        optional: &["yield_time_ms", "max_output_tokens", "request_id"],
+    },
+    Definition {
+        name: "managed_wait",
+        description: "Read a running AgentChat JavaScript cell. Returns incremental output. Use terminate=true to stop the script, not effects already dispatched.",
+        required: &["run_id", "runtime_token", "assignment_id", "cell_id"],
+        optional: &["yield_time_ms", "max_tokens", "terminate", "cursor"],
+    },
+    Definition {
+        name: "managed_exec_command",
+        description: "Run a native command for the exact live Worker assignment only when its chat's saved Local commands profile is enabled (managed_shell=true), with the latest signed owner_message_id and required platform approval. If off, ask once: chat folder menu > Access > Enable local commands. The profile persists across tasks; no task-by-task approval toggle. The working folder is not a sandbox, and no read-only shell is provided. Default separate stdout/stderr. Windows tty=true elects ConPTY (combined VT); pipe_input=true enables stdin without a PTY. Neither can change permissions. Poll the exact session_id via managed_write_stdin. Check steering on every response.",
+        required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
+        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id"],
+    },
+    Definition {
+        name: "managed_get_plan",
+        description: "Read this exact conversation's latest structured plan and revision. A plan is presentation only, not a workflow or a permission grant.",
+        required: &["run_id","runtime_token","assignment_id"],optional:&[],
+    },
+    Definition {
+        name: "managed_update_plan",
+        description: "Replace this exact chat's plan using expected_revision, a unique request_id and 1–16 steps. At most one step can be active. Read and acknowledge the owner's current instruction first. Plans never launch tools or grant permission.",
+        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","steps"],optional:&["explanation"],
+    },
+    Definition {
+        name: "managed_cancel_operation",
+        description: "Request stop on one exact operation in this live Worker assignment. Queued work can be removed, Code Mode stops its script, and owned process trees stop only when the backend confirms. This is not a steering ACK or a rollback.",
+        required: &["run_id","runtime_token","assignment_id","operation_id"],optional:&[],
+    },
+    Definition {
+        name: "managed_resize_terminal",
+        description: "Resize one running ConPTY started by this Worker assignment. Has no effect on a normal pipe process.",
+        required: &["run_id","runtime_token","assignment_id","session_id","cols","rows"],optional:&[],
+    },
+    Definition {
+        name: "managed_write_stdin",
+        description: "Poll an AgentChat session with empty chars or send UTF-8 input to a tty=true or pipe_input=true command. Results are cumulative snapshots. Never repeat nonempty input automatically.",
+        required: &["run_id", "runtime_token", "assignment_id", "session_id", "chars"],
+        optional: &["yield_time_ms", "max_output_tokens"],
+    },
+    Definition {
+        name: "managed_apply_patch",
+        description: "Apply a bounded project-relative patch through the existing signed owner-message route. The current authenticated owner_message_id is required.",
+        required: &["run_id", "runtime_token", "assignment_id", "patch", "owner_message_id"],
+        optional: &["yield_time_ms", "request_id"],
+    },
+    Definition {
+        name: "managed_read_file",
+        description: "Read an authorized workspace-relative text file. offset is the first line (1-based), limit counts lines.",
+        required: &["run_id", "runtime_token", "assignment_id", "path"],
+        optional: &["offset", "limit", "request_id"],
+    },
+    Definition {
+        name: "managed_list_dir",
+        description: "List visible entries in a workspace-relative directory, sorted. Default '.' is this Agent Chat workspace, not the user's repository collection. Empty success reports directory_listing=no_visible_entries; a missing folder reports directory_not_found. Do not retry the same absent path or bypass the workspace boundary. offset is 1-based.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["path", "offset", "limit", "request_id"],
+    },
+    Definition {
+        name: "managed_view_image",
+        description: "Return an authorized workspace-relative PNG, JPEG or WebP preview.",
+        required: &["run_id", "runtime_token", "assignment_id", "path"],
+        optional: &["request_id"],
+    },
     Definition {
         name: "managed_pair_controller",
         description: "Consume a desktop owner's one-time setup invitation. This authorizes only the local control queue, not platform actions. During onboarding ask the human for Astra, Sol, or no optional Leader.",
@@ -88,9 +200,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect",
-        description: "Consume the accepted one-time invitation. Call inside the specifically requested local host agent. Keep runtime_token private; it is not a legacy session token. A Worker starts available (assignment=null) even when launched from a chat. The Leader has a dedicated assignment. Pass any returned assignment.id as the assignment_id input.",
+        description: "The intended runtime accepts its role and connects atomically using the exact private one-time invitation; pass accept_role=worker or leader from the handoff. Omitting it supports legacy invitations already accepted by a controller. Return the reserved role and slot, not attestation of the host model. A Worker starts free (assignment=null); the Leader has a dedicated assignment. Keep runtime_token private and do not replay uncertain connects.",
         required: &["run_id", "invitation"],
-        optional: &[],
+        optional: &["accept_role"],
     },
     Definition {
         name: "managed_status",
@@ -112,7 +224,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_project_context",
-        description: "Inspect only the active Worker's actual managed relative-file boundary after inbox delivery. The optional project picker sets the base directory; a default or absent managed root is not a request to choose a project or sign again. This is not the native host's filesystem scope and grants nothing.",
+        description: "After inbox delivery, inspect the working folder and this chat's saved Local commands profile (managed_shell and managed_shell_profile). With no selected project, typed tools use the dedicated .chatagent/workspace when available, never the application's cwd. Typed paths and workdir are workspace-relative. Native shell is never read-only and still requires the current signed instruction and any required platform approval.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -240,7 +352,21 @@ pub(super) fn tools() -> Vec<Tool> {
                                 json!({"type":"integer","minimum":1})
                             }
                             "after_seq" => json!({"type":"integer","minimum":0}),
+                            "expected_revision" => json!({"type":"integer","minimum":0}),
+                            "explanation" => json!({"type":"string","maxLength":400}),
+                            "steps" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
+                                "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
+                                    "step":{"type":"string","minLength":1,"maxLength":160},
+                                    "status":{"enum":["pending","in_progress","completed"]}
+                                }
+                            }}),
                             "before_id" => json!({"type":"integer","minimum":1}),
+                            "arguments" => json!({"type":"object","additionalProperties":true}),
+                            "cursor" => json!({"type":"integer","minimum":0}),
+                            "terminate" => json!({"type":"boolean"}),
+                            "max_tokens" => json!({"type":"integer","minimum":1}),
+                            "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
+                            "limit" if matches!(d.name,"managed_read_file"|"managed_list_dir") => json!({"type":"integer","minimum":1,"maximum":10000}),
                             "limit" => json!({"type":"integer","minimum":1,"maximum":16}),
                             "proposal_kind" => json!({"enum":["budget","task_distribution"]}),
                             "document" => json!({"type":"object","additionalProperties":false,
@@ -254,7 +380,13 @@ pub(super) fn tools() -> Vec<Tool> {
                             "change_outcome" => json!({"enum":["accepted","refused","error"]}),
                             "change_reason" => json!({"enum":["not_authorized","old_host_unknown","host_route_unavailable","fresh_launch_failed"]}),
                             "wait_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
+                            "session_id" | "offset" | "timeout_ms" | "max_output_tokens" => json!({"type":"integer","minimum":1}),
+                            "yield_time_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
+                            "cols" => json!({"type":"integer","minimum":10,"maximum":400}),
+                            "rows" => json!({"type":"integer","minimum":3,"maximum":160}),
+                            "tty" | "login" | "pipe_input" => json!({"type":"boolean"}),
                             "accept" => json!({"type":"boolean"}),
+                            "accept_role" => json!({"type":"string","enum":["worker","leader"]}),
                             "disconnect_reason" => json!({"enum":["idle_timeout","host_ending"]}),
                             "kind" => json!({"enum":["final","intermediate"]}),
                             "disposition" => {
@@ -274,12 +406,7 @@ pub(super) fn tools() -> Vec<Tool> {
         .collect()
 }
 
-pub(super) async fn dispatch(
-    s: &Store,
-    name: &str,
-    v: Value,
-    ctx: &RequestContext<RoleServer>,
-) -> crate::store::Result<Value> {
+fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
     let d = DEFS
         .iter()
         .find(|d| d.name == name)
@@ -292,6 +419,23 @@ pub(super) async fn dispatch(
     {
         return Err("Unexpected or missing managed arguments".into());
     }
+    Ok(())
+}
+
+pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<RoleServer>)->crate::store::Result<Value>{
+    if !crate::code_mode::NESTED.contains(&name){return Err("Tool unavailable in Code Mode".into())}
+    validate_fields(name,v)?;
+    coding::dispatch(s,name,v,ctx).await
+}
+
+pub(super) async fn dispatch(
+    s: &Store,
+    name: &str,
+    v: Value,
+    ctx: &RequestContext<RoleServer>,
+) -> crate::store::Result<Value> {
+    validate_fields(name,&v)?;
+    let fields = v.as_object().ok_or("Expected arguments object")?;
     let optional_string = |k: &str| {
         if fields.contains_key(k) {
             string(&v, k).map(Some)
@@ -440,7 +584,7 @@ pub(super) async fn dispatch(
         );
     }
     if name == "managed_connect" {
-        return serde_json::to_value(s.connect_pool_runtime(run, string(&v, "invitation")?)?)
+        return serde_json::to_value(s.connect_pool_runtime_with_consent(run,string(&v,"invitation")?,optional_string("accept_role")?)?)
             .map_err(|e| e.to_string());
     }
     let token = string(&v, "runtime_token")?;
@@ -466,12 +610,40 @@ pub(super) async fn dispatch(
         return Ok(json!({"recorded":true}));
     }
     let assignment = string(&v, "assignment_id")?;
+    if matches!(name,"managed_exec"|"managed_wait"){
+        return crate::code_mode::dispatch(s,name,&v,ctx).await;
+    }
+    if crate::code_mode::NESTED.contains(&name){
+        return coding::dispatch(s,name,&v,ctx).await;
+    }
     let positive = |k: &str| {
         v[k].as_i64()
             .filter(|n| *n > 0)
             .ok_or_else(|| format!("Invalid {k}"))
     };
     match name {
+        "managed_get_plan"=>serde_json::to_value(s.managed_plan(run,token,assignment)?).map_err(|e|e.to_string()),
+        "managed_update_plan"=>{
+            let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
+            if !v["steps"].as_array().is_some_and(|steps|(1..=16).contains(&steps.len())){return Err("Expected 1–16 structured steps".into());}
+            let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(v["steps"].clone()).map_err(|e|e.to_string())?;
+            let proof=s.update_managed_plan(run,token,assignment,string(&v,"request_id")?,expected,optional_string("explanation")?.map(str::to_owned),steps)?;
+            serde_json::to_value(proof).map_err(|e|e.to_string())
+        }
+        "managed_cancel_operation"=>{
+            let mid=positive("operation_id")?;
+            let call=s.cancel_managed_operation(run,token,assignment,mid)?;
+            Ok(json!({"operation_id":mid,"status":call.status,"cancel_requested":call.cancel_requested,
+                "settled":!call.in_flight(),"effects_rolled_back":false,"exit_code":call.process_exit_code()}))
+        }
+        "managed_resize_terminal"=>{
+            let mid=positive("session_id")?;
+            let dimension=|k:&str|positive(k).and_then(|n|u16::try_from(n).map_err(|_|format!("Invalid {k}")));
+            let size=crate::local_tool::PtySize::new(dimension("cols")?,dimension("rows")?)?;
+            let (store,r,t,a)=(s.clone(),run.to_owned(),token.to_owned(),assignment.to_owned());
+            tokio::task::spawn_blocking(move||store.coding_resize(&r,&t,&a,mid,size)).await.map_err(|e|e.to_string())??;
+            Ok(json!({"session_id":mid,"cols":size.cols,"rows":size.rows,"resized":true}))
+        }
         "managed_request_owner_authorization" => {
             s.request_managed_owner_authorization(run,token,assignment,string(&v,"request_id")?,positive("message_id")?)
         }
@@ -680,11 +852,12 @@ async fn managed_inbox_poll(
 
 
 #[cfg(test)]
-mod lifecycle_http_tests {
+pub(super) mod lifecycle_http_tests {
+    mod coding_tests { include!("mcp_coding_tests.rs"); }
     use super::*;
     use std::{path::Path, time::Duration};
 
-    struct Client {
+    pub(crate) struct Client {
         http:reqwest::Client,
         url:String,
         session:Option<String>,
@@ -693,7 +866,7 @@ mod lifecycle_http_tests {
     }
 
     impl Client {
-        async fn connect(url:String)->Self {
+        pub(crate) async fn connect(url:String)->Self {
             let mut s=Self{
                 http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
                 url,session:None,protocol:"2025-11-25".into(),sequence:0,
@@ -705,7 +878,13 @@ mod lifecycle_http_tests {
             s.rpc("notifications/initialized",json!({}),true).await;
             s
         }
-        async fn rpc(&mut self,method:&str,params:Value,notice:bool)->Value{
+        pub(crate) async fn close(mut self) {
+            let session=self.session.take().expect("MCP session");
+            let reply=self.http.delete(&self.url).header("Mcp-Session-Id",session)
+                .header("MCP-Protocol-Version",&self.protocol).send().await.unwrap();
+            assert!(reply.status().is_success(),"MCP session DELETE failed: {}",reply.status());
+        }
+        pub(crate) async fn rpc(&mut self,method:&str,params:Value,notice:bool)->Value{
             self.sequence+=1;
             let mut wire=json!({"jsonrpc":"2.0","method":method,"params":params});
             if !notice {wire["id"]=json!(self.sequence);}
@@ -726,7 +905,7 @@ mod lifecycle_http_tests {
             assert!(parsed.get("error").is_none(),"MCP JSON-RPC returned an error");
             parsed["result"].clone()
         }
-        async fn call(&mut self,name:&str,args:Value)->Value{
+        pub(crate) async fn call(&mut self,name:&str,args:Value)->Value{
             let result=self.rpc("tools/call",json!({"name":name,"arguments":args}),false).await;
             assert_ne!(result["isError"],true,"Managed tool {name} refused");
             result["structuredContent"].clone()
@@ -845,7 +1024,7 @@ mod lifecycle_http_tests {
         s.queue_pool_launch(&run,Some(&first),None,"gpt-6.2-sol","worker",20).unwrap();
         let info=s.pool_handoff(&run).unwrap();
         let invite=info["invitation"].as_str().unwrap();
-        s.ack_pool_launch(&run,invite,true).unwrap();
+        assert_eq!(s.pool_snapshot().unwrap().slots[0].phase,"pending");
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
@@ -1044,6 +1223,101 @@ mod lifecycle_http_tests {
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn pending_mcp_consent_checks_role_expiry_run_replay_and_refusal(){
+        use crate::pool;
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let launch=|slot| {
+            let id=uuid::Uuid::new_v4().to_string();
+            s.queue_pool_launch(&id,None,Some(slot),"gpt-6.2-sol","worker",20).unwrap();
+            let handoff=s.pool_handoff(&id).unwrap();
+            (id,handoff["invitation"].as_str().unwrap().to_owned())
+        };
+        let (run,invitation)=launch(3);
+        let (other,other_invitation)=launch(4);
+        let (expired,expired_invitation)=launch(5);
+        let (legacy,legacy_invitation)=launch(6);
+        s.lifecycle_test_expire_invitation(&expired).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut a=Client::connect(url.clone()).await;
+        let attempt=|run:&str,invite:&str,role|json!({"name":"managed_connect","arguments":
+            {"run_id":run,"invitation":invite,"accept_role":role}});
+        for bad in [
+            attempt(&run,&invitation,json!("leader")),
+            attempt(&run,&invitation,json!("administrator")),
+            attempt(&run,&invitation,json!(false)),
+            attempt(&other,&invitation,json!("worker")),
+            attempt(&expired,&expired_invitation,json!("worker")),
+            json!({"name":"managed_connect","arguments":{"run_id":run,"invitation":invitation}}),
+        ]{
+            assert_eq!(a.rpc("tools/call",bad,false).await["isError"],true,"bad handshake must be refused");
+        }
+        let slots=s.pool_snapshot().unwrap().slots;
+        assert!(slots.iter().filter(|x|x.run_id==run||x.run_id==other).all(|x|x.phase=="pending"));
+        assert_eq!(a.call("managed_ack_launch",json!({"run_id":other,"invitation":other_invitation,"accept":false})).await["phase"],"declined");
+        assert_eq!(a.rpc("tools/call",attempt(&other,&other_invitation,json!("worker")),false).await["isError"],true);
+        let mut b=Client::connect(url.clone()).await;
+        let req=attempt(&run,&invitation,json!("worker"));
+        let (left,right)=tokio::join!(a.rpc("tools/call",req.clone(),false),b.rpc("tools/call",req.clone(),false));
+        assert_ne!(left["isError"]==true,right["isError"]==true,"atomic claim has exactly one winner");
+        let winner=if left["isError"]==true {right}else{left};
+        let identity=&winner["structuredContent"];
+        assert_eq!(identity["run_id"],run);
+        assert_eq!(identity["role"],pool::WORKER);
+        assert_eq!(identity["slot"],3);
+        assert!(identity["assignment"].is_null());
+        let slot=s.pool_snapshot().unwrap().slots.into_iter().find(|x|x.run_id==run).unwrap();
+        assert_eq!(slot.status(),"Available");
+        assert!(!slot.listening,"a successful connection is not a poll");
+        let auth=json!({"run_id":run,"runtime_token":identity["runtime_token"]});
+        assert_eq!(a.rpc("tools/call",req,false).await["isError"],true);
+        assert_eq!(a.rpc("tools/call",attempt(&legacy,identity["runtime_token"].as_str().unwrap(),json!("worker")),false).await["isError"],true);
+        for (name,args) in [
+            ("managed_control_events",auth.clone()),
+            ("managed_control_handoff",json!({"controller_token":identity["runtime_token"],"request_id":format!("launch:{legacy}")})),
+        ] {
+            assert_eq!(a.rpc("tools/call",json!({"name":name,"arguments":args}),false).await["isError"],true);
+        }
+        assert_eq!(a.call("managed_ack_launch",json!({"run_id":legacy,"invitation":legacy_invitation,"accept":true})).await["phase"],"accepted");
+        let legacy_identity=a.call("managed_connect",json!({"run_id":legacy,"invitation":legacy_invitation})).await;
+        assert_eq!(legacy_identity["slot"],6);
+        assert!(legacy_identity["assignment"].is_null());
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn pending_leader_consent_keeps_dedicated_chat_and_existing_control_feed(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.set_pool_orchestrator(true).unwrap();
+        let setup=s.pool_controller_invitation().unwrap();
+        let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
+        let token=controller["controller_token"].as_str().unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        let chosen=s.choose_pool_leader(token,&run,Some("gpt-6.2-sol")).unwrap();
+        let invite=s.pool_control_handoff(token,chosen["request_id"].as_str().unwrap()).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        // No accepted feedback/legacy launch ACK is used for this runtime.
+        let mut a=Client::connect(url).await;
+        let connection=a.call("managed_connect",json!({"run_id":run,"invitation":invite["invitation"],"accept_role":"leader"})).await;
+        assert_eq!(connection["role"],"leader");
+        let assignment=connection["assignment"]["id"].as_str().unwrap();
+        let snap=s.pool_snapshot().unwrap();
+        let seat=snap.slots.iter().find(|x|x.run_id==run).unwrap();
+        assert!(seat.idle_deadline.is_none());
+        assert_eq!(snap.leader_chat_id.as_deref(),connection["assignment"]["chat_id"].as_str());
+        let worker=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&worker,None,None,"gpt-6.2-sol","worker",20).unwrap();
+        let combined=a.call("managed_wait_leader",json!({"run_id":run,"runtime_token":connection["runtime_token"],
+            "assignment_id":assignment,"after_seq":0,"wait_ms":0})).await;
+        assert!(combined["control_events"].as_array().unwrap().iter().any(|e|e["run_id"]==worker&&e["kind"]=="launch"));
+        assert!(!combined.to_string().contains("invitation"));
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects() {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let hidden_title="private project sentinel";
@@ -1106,15 +1380,16 @@ mod lifecycle_http_tests {
             assert_eq!(page["messages"][0]["text"],request);
             let received=s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap();
             assert!(received.delivered&&!received.read);
-            assert_ne!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Waiting to be read");
             assert_eq!(client.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await["acknowledged"],true);
             assert!(s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().read);
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
             assert_eq!(client.call("managed_report_activity",with(&route,json!({"detail":"Checking this task"}))).await["recorded"],true);
             assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
             let result=client.call("managed_send_message",with(&route,json!({"text":response,
                 "kind":"final","request_id":key,"reply_to_message_id":mid}))).await;
             assert_eq!(result["finished_through_message_id"],mid);
-            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Waiting for inbox poll");
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Idle");
             assert!(s.pool_snapshot().unwrap().slots[0].idle_deadline.is_some());
         }
 

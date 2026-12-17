@@ -12,13 +12,12 @@ In Agent Chat on Windows, open **App settings → Codex MCP** and click
 **Configure** once. This is off by default. Agent Chat identifies the installed
 OpenAI Codex desktop package and writes only **mcp_servers.agent_chat** via
 the official local Codex App Server. The fixed address is
-**http://127.0.0.1:8765/mcp** with exactly 19 Worker tools in **enabled_tools**.
-There are no stored credentials, controller tools, arbitrary shell, model
-starts, or changes to other servers. A Worker runtime still needs its exact
-private invitation.
+**http://127.0.0.1:8765/mcp** with exactly 38 Worker tools in **enabled_tools**.
+Configure stores no credentials and starts no model. It does not expose controller tools. A Worker still needs its exact private invitation. Configuring the server does not grant native shell or external MCP access; those also require the explicit Local commands profile for the receiving chat and (for shell/mutations) a current signed owner task.
 
 **Verify** rereads that named setting and, when it is ours and this instance
-is on port 8765, asks Codex for just that server's tools. It does not change
+is on port 8765, asks Codex for just that server's tools and verifies the
+new accept_role schema, not just the unchanged tool count. It does not change
 the configuration or send a model prompt. **Disconnect** removes only that
 exact entry. If the name is used by a different configuration or managed
 layer, Agent Chat leaves it alone. If the supported CLI is unavailable, use
@@ -33,6 +32,17 @@ list nor connects cloud or Dot subagents. Do not tunnel or publish this
 loopback endpoint.
 
 ## Start one client per exact invitation
+
+The owner queues a slot and uses the private launch handoff. Agent Chat's
+Windows secret clipboard copy opts out of clipboard history and sync and
+clears after two minutes if unchanged. Paste it only to your private Dot.
+Dot only starts
+the exact named host; the intended runtime itself sends
+**managed_connect(run_id, invitation, accept_role="worker")**. The server
+atomically verifies and consumes the invitation and returns that role and
+reserved slot, with no chat context. No controller ACK is required. Old
+clients can still omit accept_role after explicit legacy acceptance. Do not
+retry the same invite after uncertain connect; do not try a different role.
 
 - The trusted host launches this script with **--private-stdin** and a
   redirected anonymous **pipe**, not a file or an interactive terminal. Through
@@ -49,8 +59,7 @@ loopback endpoint.
   masked input. Use at most one active inbox poll and collect PTY output at
   most every 5 seconds. Prefer piped one-shot/direct MCP where supported.
 - The script accepts only the supplied loopback HTTP endpoint. No proxies
-  or redirects. It never launches a host, makes a controller decision, or
-  runs arbitrary shell. A lost connection acknowledgment after **managed_connect**
+  or redirects. It forwards coding requests to Agent Chat for execution. A lost connection acknowledgment after **managed_connect**
   is **unknown**; tell Dot and reconcile the exact run. Never replay an
   uncertain invitation to recover its token.
 - After **ready**, issue a bounded **inbox** call. A Worker starts without an
@@ -58,6 +67,50 @@ loopback endpoint.
   only when sending a message, atomically. The client follows the exact
   **assignment.id** with one status check. Devices/queries with an old
   assignment never inherit old chats or permissions.
+
+## Working folder and Host access
+
+After the first real inbox message, use get_project_context once. Typed tools see
+only the selected project or the dedicated .chatagent/workspace, never the
+app's current folder or a user's entire account. Missing from this folder is not
+missing from the PC. Use a separately approved native workspace only if the task
+permits that route; otherwise ask once for the exact repo path or its binding.
+
+For managed_shell=false, check managed_shell_profile. The owner can turn on
+Local commands in this chat's folder menu > Access. The profile persists
+across tasks, Worker reassignments and app restarts in this chat only. It
+does not transfer to a changed working folder or override project writes
+being forbidden. It does not require the project picker or a fresh Hello.
+Shell still needs the latest signed instruction and actual platform approval.
+There is no read-only shell: use typed file tools by default. Revocation
+fences future effects and inputs but does not roll back a running process.
+
+## Coding and steering
+
+For compound tasks use **exec** with an async JavaScript body and **wait** with the returned cell_id. Node.js 22.15 was tested. Use **list_mcp_servers**, **list_mcp_tools**, **tool_search**, **list_mcp_resources**, **list_mcp_resource_templates**, **read_mcp_resource** and **call_mcp_tool** for configured Codex MCP servers. See CODEX_TOOLS_SPEC.md for the full contracts.
+
+File commands use the authorized workspace and take workspace-relative paths.
+`apply_patch` requires the current verified `owner_message_id`; it uses the
+same signed and bounded route as `patch`. An invitation is not a shell grant.
+Optional `exec_command` needs the explicit **Local commands** chat profile
+and the exact current independently verified signed owner_message_id. External
+MCP keeps its existing scope and authorization checks. The starting folder
+is not an OS sandbox; selecting ConPTY does not change permissions. Poll a process
+by its exact session_id with write_stdin and empty chars. Do not retry
+nonempty input. Shell operations default to separate pipes; set pipe_input
+for stdin without changing that. Explicit tty:true starts a Windows ConPTY
+only when supported and separately authorized; output becomes a combined VT
+stream. Windows managed commands use private Job containment for default pipes
+and ConPTY. Use resize or cancel only on the exact tracked operation. Separately,
+get_plan and update_plan are conversation metadata, not automation.
+Cargo JSON mode can return structured diagnostics while retaining raw streams.
+
+Check **steering** after every response. A wait can return early without
+canceling admitted work. Where possible, keep a separate authenticated inbox
+poll while awaiting a long operation (one inbox poll per Worker); ACK only
+after actual delivery and processing. If the owner changes course, replan and
+never replay stale operations. The timeline only shows Agent Chat's own
+receipts and output, not host-native Dot or Codex activity.
 
 ## JSON command frames
 

@@ -58,12 +58,57 @@ impl Store {
         };
         Ok(output_page(mid,stream,offset,bytes,available,capture,&call.status,live))
     }
-    #[cfg(feature="desktop")]
-    pub(crate) fn local_copy_output(&self,agent:&str,mid:i64,stream:&str)->Result<String>{
-        if !matches!(stream,"stdout"|"stderr"){return Err("Invalid output stream".into())}
+    /// One UI copy action; prefer the durable original bytes. Mixed streams
+    /// and binary data use a lossless, labelled envelope instead of merging
+    /// bytes or presenting a truncated display string as an exact capture.
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn local_copy_tool_result(&self,agent:&str,mid:i64)->Result<String>{
+        self.require_pool_owner()?;
+        use crate::local_tool::Operation;
         let db=self.0.lock().unwrap();
-        let bytes:Vec<u8>=db.query_row("SELECT o.bytes FROM proxy_output o JOIN messages m ON m.id=o.message_id WHERE o.message_id=?1 AND m.agent=?2 AND o.stream=?3",params![mid,agent,stream],|r|r.get(0)).optional().map_err(err)?.ok_or("Recorded output is unavailable")?;
-        Ok(match std::str::from_utf8(&bytes){Ok(s) if !bytes.contains(&0)=>s.to_owned(),_=>base64::engine::general_purpose::STANDARD.encode(bytes)})
+        let data:String=db.query_row("SELECT text FROM messages WHERE agent=?1 AND id=?2 AND role='tool'",
+            params![agent,mid],|r|r.get(0)).optional().map_err(err)?.ok_or("Unknown tool result in this chat")?;
+        let call:Call=from_json(&data)?;
+        if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::Mcp{..}}){
+            return Err("External MCP payload is not available in the interface".into());
+        }
+        if call.status=="running"&&call.operation.captures_process_output() {
+            let runtime=self.3.active_processes.lock().unwrap().get(&mid).cloned();
+            if let Some(runtime)=runtime{
+                let live=runtime.copy_snapshot();
+                let stdout=encode_copy_bytes(live.stdout.bytes,false,live.stdout.observed);
+                let stderr=encode_copy_bytes(live.stderr.bytes,false,live.stderr.observed);
+                return serde_json::to_string_pretty(&json!({"stdout":stdout,"stderr":stderr,
+                    "exit_code":null,"source":"live_capture"})).map_err(|e|e.to_string());
+            }
+        }
+        let raw=|name:&str|db.query_row("SELECT bytes FROM proxy_output WHERE message_id=?1 AND stream=?2",
+            params![mid,name],|r|r.get::<_,Vec<u8>>(0)).optional().map_err(err);
+        let a=raw("stdout")?;
+        let b=raw("stderr")?;
+        if let (Some(a),Some(b),Some(summary))=(a,b,&call.output){
+            let stdout=encode_copy_bytes(a,summary.stdout.complete,summary.stdout.observed_bytes);
+            let stderr=encode_copy_bytes(b,summary.stderr.complete,summary.stderr.observed_bytes);
+            if summary.stdout.complete&&summary.stderr.complete{
+                if stdout["encoding"]=="utf-8"&&stderr["data"]==""{
+                    let data=stdout["data"].as_str().unwrap_or("").to_owned();
+                    if !data.is_empty(){return Ok(data);}
+                }
+                if stderr["encoding"]=="utf-8"&&stdout["data"]==""{
+                    let data=stderr["data"].as_str().unwrap_or("").to_owned();
+                    if !data.is_empty(){return Ok(data);}
+                }
+            }
+            return serde_json::to_string_pretty(&json!({"stdout":stdout,"stderr":stderr,
+                "exit_code":call.process_exit_code(),"source":"capture"})).map_err(|e|e.to_string());
+        }
+        if call.operation.captures_process_output(){
+            return serde_json::to_string_pretty(&json!({"stdout":call.stdout,"stderr":call.stderr,
+                "exit_code":call.process_exit_code(),"source":"preview"})).map_err(|e|e.to_string());
+        }
+        if call.stderr.is_empty(){return Ok(call.stdout);}
+        if call.stdout.is_empty(){return Ok(call.stderr);}
+        serde_json::to_string_pretty(&json!({"stdout":call.stdout,"stderr":call.stderr})).map_err(|e|e.to_string())
     }
     // Same-session successful command provenance, as before. Import exact raw
     // stdout rather than a lossy/truncated preview, without a model round trip.
@@ -84,6 +129,16 @@ impl Store {
         };
         Ok((stdout,call.root))
     }
+}
+
+#[cfg(any(feature="desktop",test))]
+fn encode_copy_bytes(bytes:Vec<u8>,complete:bool,observed:u64)->Value {
+    let (encoding,data)=match String::from_utf8(bytes){
+        Ok(s) if !s.contains('\0')=>("utf-8",s),
+        Ok(s)=>("base64",base64::engine::general_purpose::STANDARD.encode(s.as_bytes())),
+        Err(e)=>("base64",base64::engine::general_purpose::STANDARD.encode(e.as_bytes())),
+    };
+    json!({"encoding":encoding,"data":data,"complete":complete,"observed_bytes":observed})
 }
 
 fn output_page(mid:i64,stream:&str,offset:usize,mut bytes:Vec<u8>,available:usize,capture:Value,status:&str,live:bool)->Value {

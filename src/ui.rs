@@ -1,4 +1,6 @@
 mod tool_timeline_ui;
+mod tool_viewport;
+mod developer_tools;
 mod conversation_controls;
 mod composer;
 mod history_motion;
@@ -62,6 +64,11 @@ pub(crate) struct State {
     expanded_tool_groups: HashSet<i64>,
     expanded_runtime_notices: HashSet<i64>,
     tool_timeline: Vec<crate::tool_timeline::Entry>,
+    task_plan:crate::task_plan::Plan,
+    plan_generation:u64,
+    plan_chat:Option<String>,
+    plan_open:bool,
+    diagnostic_preview:Option<crate::compiler_diagnostics::Preview>,
     timeline_epoch:u64,
     virtual_history:bool,
     continuous_history:bool,
@@ -79,7 +86,7 @@ pub(crate) struct State {
     search_lane: Option<SearchLane>,
     search_pending: Option<PendingSearch>,
     search_scope: Option<SearchScope>,
-    tool_animation_epoch: std::time::Instant,
+    tool_viewport: tool_viewport::ToolViewport,
     image_pick_open: bool,
     attachment_menu: bool,
     image_job: Option<(String,std::sync::mpsc::Receiver<crate::store::Result<(String,String,crate::attachments::ImageAttachment)>>)>,
@@ -192,6 +199,8 @@ impl State {
             expanded_tool_groups: HashSet::new(),
             expanded_runtime_notices: HashSet::new(),
             tool_timeline: Vec::new(),
+            task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,
+            diagnostic_preview:None,
             timeline_epoch:0,
             continuous_history,history_view_epoch:0,history_motion:Default::default(),
             #[cfg(feature="rune-wheel-exhaustion-preview")]
@@ -205,7 +214,7 @@ impl State {
             search_cursors: Vec::new(),
             search_more: false,
             search_lane:None, search_pending:None, search_scope:None,
-            tool_animation_epoch: std::time::Instant::now(),
+            tool_viewport: Default::default(),
             image_pick_open: false,attachment_menu:false,
             image_job: None,
             image_drafts:HashMap::new(),
@@ -242,6 +251,15 @@ impl State {
         if self.active.is_none() {
             self.active = self.agents.iter().find(|a|!a.archived).map(|a| a.id.clone());
         }
+        let plan_generation=self.store.plan_generation();
+        let new_plan_scope=self.plan_chat!=self.active;
+        let plan_changed=new_plan_scope||self.plan_generation!=plan_generation;
+        if plan_changed{
+            if new_plan_scope{self.plan_open=false;self.diagnostic_preview=None;}
+            self.plan_chat=self.active.clone();
+            self.plan_generation=plan_generation;
+            self.task_plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
+        }
         #[cfg(feature="rune-wheel-exhaustion-preview")]
         let selected=self.window_selected_message(tx.as_deref());
         #[cfg(feature="rune-wheel-exhaustion-preview")]
@@ -251,7 +269,9 @@ impl State {
         let mut history_change=HistoryChange::Unchanged;
         let mut history_error=false;
         if let Some(id) = &self.active {
-            let detail_ids=self.expanded_tools.iter().filter_map(|(id,group)|self.expanded_tool_groups.contains(group).then_some(*id)).collect::<Vec<_>>();
+            let expanded=self.expanded_tools.iter().filter_map(|(id,group)|self.expanded_tool_groups.contains(group).then_some(*id)).collect::<Vec<_>>();
+            let live=if self.visible && !self.image_preview_open {self.tool_viewport.live_details()} else {Vec::new()};
+            let details=||crate::store::ToolDetails::new(expanded.clone(),live.clone());
             let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&!self.image_preview_open&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
             let policy=if !force_follow&&(self.history_visibility.preserve_window()
                 ||(self.continuous_history&&self.live_history()&&self.history.bounds.has_newer)) {LiveWindowPolicy::Preserve}else{LiveWindowPolicy::FollowTail};
@@ -266,12 +286,12 @@ impl State {
             let mut adopted=false;
             let projection_profile=crate::history_profile::phase("projection");
             let result=if let Some(slide)=slide {
-                match self.history.slide_window(&self.store,id,slide,&detail_ids) {
+                match self.history.slide_view(&self.store,id,slide,details()) {
                     Ok(change) if change.changed()=>{adopted=true;Ok(change)},
-                    Ok(_)=>self.history.refresh_with_policy(&self.store,id,self.history_request,&detail_ids,observed,policy),
+                    Ok(_)=>self.history.refresh_view(&self.store,id,self.history_request,details(),observed,policy),
                     Err(e)=>Err(e),
                 }
-            }else{self.history.refresh_with_policy(&self.store,id,self.history_request,&detail_ids,observed,policy)};
+            }else{self.history.refresh_view(&self.store,id,self.history_request,details(),observed,policy)};
             drop(projection_profile);
             if adopted {
                 #[cfg(feature="rune-wheel-exhaustion-preview")]
@@ -346,6 +366,12 @@ impl State {
                 self.active_message_ids.extend(self.history.rows.iter().skip(*previous_len).map(|m|m.id));
             }
         }
+        if history_change.changed() {
+            let mut viewport=std::mem::take(&mut self.tool_viewport);
+            viewport.retain(|surface| tool_viewport::surface_is_running(self,surface));
+            viewport.prune_clocks(|mid| crate::tool_timeline::find_tool(&self.tool_timeline,&self.history.rows,mid).is_some_and(|entry|entry.running()));
+            self.tool_viewport=viewport;
+        }
         drop(timeline_profile);
         self.history_motion.sync(self.history_visibility.view_token(self.timeline_epoch),self.history.bounds);
         let content_changed=match &history_change {
@@ -375,7 +401,7 @@ impl State {
             }
         }
         let search_invalidated=self.reconcile_search_scope();
-        metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated
+        metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated||plan_changed
     }
     fn reset_history(&mut self) {
         self.visual.active_popup=None;
@@ -385,6 +411,7 @@ impl State {
         self.reset_history_motion();
         self.active_message_ids.clear();
         self.tool_timeline.clear();
+        self.tool_viewport=Default::default();
         self.timeline_epoch=self.timeline_epoch.wrapping_add(1);
         self.expanded_image=None;
         self.image_previews.clear();
@@ -422,6 +449,7 @@ impl State {
         #[cfg(feature="rune-wheel-exhaustion-preview")]
         {self.history_selection=None;}
         self.history_motion.reset();
+        self.tool_viewport.retain(|_|false);
         self.history_view_epoch=self.history_view_epoch.wrapping_add(1);
     }
     fn set_history_request(&mut self,request:HistoryRequest) {
@@ -1243,6 +1271,7 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
     let entries=s.tool_timeline.get(range).unwrap_or_default();
     let contains=|mid|crate::tool_timeline::contains_message(entries,rows,mid);
     if !s.history_visibility.retain_in_view(token,s.timeline_epoch,contains){return false;}
+    s.tool_viewport.retain(|surface|crate::tool_timeline::find_group(entries,rows,surface.group).is_some());
     if s.continuous_history {s.history_motion.observe_range(token,entries,rows);}
     if s.visual.active_popup.as_ref().is_some_and(|(scope,_)|!contains(scope.message)) {
         s.visual.active_popup=None;
@@ -1270,6 +1299,15 @@ impl FlatHistoryRows {
     fn logical_range(&self,range:std::ops::Range<usize>)->std::ops::Range<usize> {
         if range.is_empty()||range.end>self.len(){return 0..0;}
         self.at(range.start).0..self.at(range.end-1).0+1
+    }
+    fn tool_index(&self, entries:&[crate::tool_timeline::Entry], messages:&[Message], surface:&tool_viewport::Surface) -> Option<usize> {
+        let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
+        let base=i.checked_sub(1).map_or(0,|i|self.ends[i]);
+        if surface.headline { return Some(base) }
+        let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
+        let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
+        let row=base+1+call;
+        (row<self.ends[i]).then_some(row)
     }
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
@@ -1306,6 +1344,9 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
     let body=if expanded{body.virtual_row_estimates(move|s:&State,i|estimate_rows.estimate(s,i)).virtual_row_estimates_version((s.timeline_epoch,&*rows))}else{body};
     body.on_visible_rows(move|s:&mut State,range|{
             if epoch!=s.history_view_epoch||token!=s.history_visibility.view_token(s.timeline_epoch)||*observe_rows!=FlatHistoryRows::new(s){return false;}
+            let entries=&s.tool_timeline;let messages=&s.history.rows;
+            s.tool_viewport.retain(|surface|observe_rows.tool_index(entries,messages,surface)
+                .is_some_and(|row|range.contains(&row)));
             retain_visible_history(s,token,observe_rows.logical_range(range))
         })
 }
@@ -1420,6 +1461,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let base=row().key("chat-shell").w_full().h_full().fill(c(BG)).children(sidebar).child(
         col().key("chat-center").grow(1.).min_w(0.).h_full()
             .child(header)
+            .children(developer_tools::plan(s))
+            .children(developer_tools::source(s))
             .children(s.history_search.then(||history_search_panel(s)))
             .children(((s.continuous_history&&s.active.is_some()) || s.history.bounds.has_older || !s.live_history()).then(||history_toolbar(s)))
             .child(history).children(conversation_controls::latest_button(s,selected)).child(composer)
@@ -1440,19 +1483,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     let zoom_animate=s.image_preview_open&&s.image_zoom.poll(frame_time,tx);
     let visual_animate=s.visual.graphics.active(s.visible,&s.active_message_ids);
-    let tool_animate=s.visible && s.tool_timeline.iter().any(|entry|match entry {crate::tool_timeline::Entry::Tools(group)=>group.running_count()>0,_=>false});
-    let animate=visual_animate||tool_animate||zoom_animate;
+    let animate=visual_animate||zoom_animate;
     let search_changed=s.poll_history_search(tx);
-    tx.wake_after(Duration::from_millis(if s.search_pending.is_some(){16}else if animate{33}else{150}));
     let now=std::time::Instant::now();
-    if s.last_tick.is_some_and(|t|now.duration_since(t)<Duration::from_millis(if visual_animate{75}else{150})){return animate||search_changed;}
+    const TOOL_CLOCK_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f54494d45);
+    if let Some(after)=s.tool_viewport.tick(now,s.visible&&!s.image_preview_open) {
+        tx.wake_after_key(TOOL_CLOCK_WAKE,after);
+    }else{tx.cancel_wake(TOOL_CLOCK_WAKE);}
+    // Tool wakes can interleave with data refreshes, but cannot pull a data
+    // refresh forward or request a view rebuild. Keep the existing data cadence.
+    let cadence=Duration::from_millis(if visual_animate{75}else{150});
+    let data_in=s.last_tick.map_or(Duration::ZERO,|last|cadence.saturating_sub(now.saturating_duration_since(last)));
+    let paint_in=if s.search_pending.is_some(){Duration::from_millis(16)}
+        else if animate{Duration::from_millis(33)}else{cadence};
+    tx.wake_after(if data_in.is_zero(){paint_in}else{paint_in.min(data_in)});
+    if !data_in.is_zero(){return animate||search_changed;}
     s.last_tick=Some(now);
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.image_job.is_some()||!s.image_drafts.is_empty();
     match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0));
     s.last_incoming=incoming.0;
-    let changed=s.poll_hello() | s.codex_mcp.poll() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let changed=s.poll_hello() | s.codex_mcp.poll() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if s.sound {crate::notifications::sound();}
         if !s.focused || !s.visible || s.unread_total>0 {crate::notifications::attention(true);}
@@ -1493,6 +1545,134 @@ pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
         state
     }).run();
     stop.store(true,std::sync::atomic::Ordering::Release);let _=thread.join();
+}
+
+#[cfg(test)]
+mod tool_render_regression {
+    use super::*;
+    use serde_json::json;
+    use std::{cell::Cell,time::Instant};
+
+    thread_local! { static VIEW_CALLS: Cell<u32> = const { Cell::new(0) }; }
+
+    fn counted_view(s:&State,cx:&mut Cx<State>)->El {
+        VIEW_CALLS.with(|count|count.set(count.get()+1));
+        view(s,cx)
+    }
+    fn settle(rt:&mut rune::Runtime<State>) {for _ in 0..28{rt.frame(0.016);}}
+    fn visible_text(rt:&rune::Runtime<State>,text:&str)->bool{
+        rt.elements().iter().any(|e|!e.exiting&&e.text.as_ref().is_some_and(|t|t.contains(text)))
+    }
+    fn compose_fixture()->(State,i64){
+        let s=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let agent=s.connect("small-render-fixture","Render fixture",None).unwrap();
+        let snippet=json!({"type":"tabs","var":"tab","tabs":[
+            {"value":"notes","label":"Notes","children":[
+                {"type":"markdown","text":"Render fixture prose.\n\n- Fast preview\n- Original retained"},
+                {"type":"metrics","items":[{"label":"Fixture checks","value":12,"unit":"OK"}]}
+            ]},
+            {"value":"details","label":"Details","children":[
+                {"type":"markdown","text":"Alternate tab content.\n\n~~~text\nfirst line\nsecond line\n~~~"}
+            ]}
+        ]});
+        let mut inner=snippet;
+        for i in 0..5{
+            inner=if i%2==0 {json!({"type":"card","title":format!("Fixture layer {i}"),"children":[inner]})}
+                else {json!({"type":"column","gap":5,"children":[inner]})};
+        }
+        let doc=json!({"type":"document","state":{"tab":"notes"},"children":[inner]});
+        let message=s.send_agent("small-render-fixture",&agent.session_token,
+            &format!("\x60\x60\x60agent-ui\n{doc}\n\x60\x60\x60"),"render-regression").unwrap();
+        (State::new(s,"render fixture".into()),message)
+    }
+    fn exercise_composition()->rune::Runtime<State>{
+        let (state,mid)=compose_fixture();
+        let mut rt=rune::Runtime::new(state,counted_view,(1120.,900.),rune::Env::new(true,1.));
+        settle(&mut rt);
+        assert!(visible_text(&rt,"Render fixture prose."));
+        assert!(visible_text(&rt,"Fixture checks"));
+        assert!(!visible_text(&rt,"Alternate tab content."));
+        let tab=rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_ref().is_some_and(|key|key.starts_with(&format!("v-{mid}-0-"))&&key.ends_with("-tab-1")))
+            .expect("second native tab").rect;
+        rt.pointer_down(tab[0]+tab[2]/2.,tab[1]+tab[3]/2.);
+        rt.pointer_up(tab[0]+tab[2]/2.,tab[1]+tab[3]/2.);
+        settle(&mut rt);
+        assert!(visible_text(&rt,"Alternate tab content."));
+        assert!(visible_text(&rt,"first line"));
+        assert!(rt.portal_warnings().is_empty());
+        rt
+    }
+    #[test]
+    fn native_small_composition_fits_default_windows_stack_and_tabs_still_work() {
+        // Model the standard Win32 stack reserve; never run the old build or
+        // read the incident transcript. The fixture is a generic safe document.
+        std::thread::Builder::new().name("ordinary-rune-document".into()).stack_size(1<<20)
+            .spawn(||drop(exercise_composition())).unwrap().join().unwrap();
+        if std::env::var_os("AGENT_CHAT_RENDER_REGRESSION_PNG").is_some(){
+            use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
+            let mut rt=exercise_composition();
+            if let Some(gpu)=Gpu::test_headless(){
+                let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+                let target=Offscreen::new(&gpu.device,1120,900);
+                rt.update(|_,tx|tx.capture_frame(|_:&mut State,result,_|{
+                    let frame=result.unwrap();
+                    image::save_buffer("target/agent-chat-native-render-regression.png",
+                        &frame.rgba,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+                }));
+                rt.frame(0.016);
+                renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,&mut rt);
+                rt.frame(0.016);
+            }
+        }
+    }
+
+    #[test]
+    fn visible_tool_clock_repaints_without_recomposing_and_latest_two_load_on_demand() {
+        use crate::local_tool::{Call,Operation};
+        let store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.connect("clock-fixture","Clock fixture",None).unwrap();
+        let call=Call{operation:Operation::CodeMode{cell_id:"fixture".into(),code_bytes:26},
+            root:"/fixture".into(),status:"running".into(),expires_at:u64::MAX,
+            stdout:format!("{}\nLatest live marker", "earlier previews\n".repeat(1850)),
+            stderr:String::new(),exit_code:None,elapsed_ms:Some(0),output:None,
+            cancel_requested:false,trace:None,diagnostics:vec![]};
+        let ids=store.fixture_history_tool_run("clock-fixture",&serde_json::to_string(&call).unwrap(),4);
+        let gid=ids[0];let mid=ids[3];
+        let mut s=State::new(store,"clock fixture".into());s.focused=false;
+        s.virtual_history=true;s.continuous_history=true;
+        let mut rt=rune::Runtime::new(s,counted_view,(1060.,810.),rune::Env::new(true,1.));
+        settle(&mut rt);
+        assert_eq!(rt.state.tool_viewport.live_details(),vec![mid]);
+        assert!(rt.state.history.rows.iter().all(|m|!m.text.contains("Latest live marker")));
+        let key=format!("tool-clock-{gid}-{mid}-true");
+        let text=|rt:&rune::Runtime<State>|rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str())).unwrap().text;
+        let initial=text(&rt);
+        let generation=VIEW_CALLS.get();
+        let now=Instant::now()+Duration::from_secs(2);
+        // A timer-only wake cannot run any Store method. Rune's retained
+        // LiveText channel must change the glyphs without entering view().
+        assert!(!rt.update_if(move|s,tx|{
+            assert!(s.tool_viewport.tick(now,true).is_some());
+            tx.live_only();
+            false
+        }));
+        settle(&mut rt);
+        assert_ne!(text(&rt),initial);
+        assert_eq!(VIEW_CALLS.get(),generation);
+        assert!(rt.state.history.rows.iter().all(|m|!m.text.contains("Latest live marker")));
+        let header=format!("tool-group-header-{gid}");
+        let e=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(header.as_str())).unwrap();
+        rt.pointer_down(e.rect[0]+16.,e.rect[1]+12.);rt.pointer_up(e.rect[0]+16.,e.rect[1]+12.);
+        settle(&mut rt);
+        assert!(rt.state.expanded_tool_groups.contains(&gid));
+        assert_eq!(rt.state.tool_viewport.live_details(),vec![ids[3],ids[2]]);
+        rt.update(|s,tx|{s.refresh_from_poll(tx);});
+        settle(&mut rt);
+        assert_eq!(rt.state.history.rows.iter().filter(|m|m.text.contains("Latest live marker")).map(|m|m.id).collect::<Vec<_>>(),ids[2..]);
+        assert!(visible_text(&rt,"Latest live marker"));
+    }
 }
 
 #[cfg(test)]
@@ -1644,7 +1824,7 @@ mod history_ui_tests {
         assert!(rt.state.error.is_empty(),"{}",rt.state.error);
     }
     fn fixture_call(mid:i64)->Message {
-        let call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("fixture-output-{mid}"),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false};
+        let call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("fixture-output-{mid}"),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false, trace:None,diagnostics:vec![]};
         Message{id:mid,role:"tool".into(),text:serde_json::to_string(&call).unwrap(),read:true,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}
     }
     fn fixture_view(s:&State,_:&mut rune::Cx<State>)->El {

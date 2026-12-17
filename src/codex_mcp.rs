@@ -1,4 +1,6 @@
 //! Opt-in, single-key, local Codex registration. No agent session is launched here.
+#[path="mcp_bridge.rs"]
+pub(crate) mod bridge;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json, value::RawValue};
@@ -13,7 +15,7 @@ use std::{
 pub(crate) const NAME: &str = "agent_chat";
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 19] = [
+pub(crate) const TOOLS: [&str; 38] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -33,6 +35,25 @@ pub(crate) const TOOLS: [&str; 19] = [
     "managed_project_operation_result",
     "managed_read_markdown_attachment",
     "managed_read_image",
+    "managed_exec_command",
+    "managed_write_stdin",
+    "managed_apply_patch",
+    "managed_read_file",
+    "managed_list_dir",
+    "managed_view_image",
+    "managed_list_mcp_servers",
+    "managed_list_mcp_tools",
+    "managed_list_mcp_resources",
+    "managed_list_mcp_resource_templates",
+    "managed_read_mcp_resource",
+    "managed_call_mcp_tool",
+    "managed_tool_search",
+    "managed_exec",
+    "managed_wait",
+    "managed_cancel_operation",
+    "managed_resize_terminal",
+    "managed_get_plan",
+    "managed_update_plan",
 ];
 const KEY: &str = "mcp_servers.agent_chat";
 
@@ -44,7 +65,7 @@ pub(crate) fn manual_toml() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status { Unknown, NotConnected, Configured, Conflict, CliUnavailable, CheckFailed }
+pub(crate) enum Status { Unknown, NotConnected, UpgradeAvailable, Configured, Conflict, CliUnavailable, CheckFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail { None, Connected, Disconnected, ToolsVerified, ToolsUnverified, WrongEndpoint, WriteRejected }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,8 +94,8 @@ struct Layer { name: LayerName, version: String, config: Config }
 struct Snapshot { config: Config, layers: Vec<Layer> }
 struct UserVersion<'a> { path: &'a Path, version: &'a str }
 
-fn desired() -> Value { json!({"url": ENDPOINT, "enabled": true, "enabled_tools": TOOLS}) }
-fn exactly(value: &Value, effective: bool) -> bool {
+fn desired() -> Value { json!({"url": ENDPOINT, "enabled": true, "enabled_tools": &TOOLS[..]}) }
+fn exact_tools(value: &Value, effective: bool, names:&[&str]) -> bool {
     let Some(obj) = value.as_object() else { return false };
     let is_default_extra = |k: &str, v: &Value|
         effective && ((k == "environment_id" && v.as_str() == Some("local"))
@@ -82,7 +103,7 @@ fn exactly(value: &Value, effective: bool) -> bool {
     obj.get("url").and_then(Value::as_str) == Some(ENDPOINT)
         && obj.get("enabled").and_then(Value::as_bool) == Some(true)
         && obj.get("enabled_tools").and_then(Value::as_array).is_some_and(|tools|
-            tools.len() == TOOLS.len() && TOOLS.iter().all(|name| tools.iter().any(|t| t.as_str() == Some(name))))
+            tools.len() == names.len() && names.iter().all(|name| tools.iter().any(|t| t.as_str() == Some(name))))
         && obj.iter().all(|(k,v)| matches!(k.as_str(), "url" | "enabled" | "enabled_tools") || is_default_extra(k,v))
 }
 
@@ -105,7 +126,8 @@ impl Snapshot {
         }
         match (local.config.entry(), self.config.entry()) {
             (None, None) => Status::NotConnected,
-            (Some(l), Some(e)) if exactly(l, false) && exactly(e, true) => Status::Configured,
+            (Some(l), Some(e)) if exact_tools(l, false,&TOOLS) && exact_tools(e, true,&TOOLS) => Status::Configured,
+            (Some(l),Some(e)) if [19,25,34].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
             _ => Status::Conflict,
         }
     }
@@ -128,9 +150,9 @@ fn outcome(api: &mut impl Settings, action: Action, endpoint_is_ours: bool) -> R
     match (action, status) {
         (Action::Verify, S::Configured) if endpoint_is_ours =>
             Report::new(status, if api.verify_tools().unwrap_or(false) {D::ToolsVerified} else {D::ToolsUnverified}),
-        (Action::Verify, S::Configured) | (Action::Connect, S::NotConnected) if !endpoint_is_ours =>
+        (Action::Verify, S::Configured) | (Action::Connect, S::NotConnected | S::UpgradeAvailable) if !endpoint_is_ours =>
             Report::new(status, D::WrongEndpoint),
-        (Action::Connect,S::NotConnected) | (Action::Disconnect,S::Configured) => {
+        (Action::Connect,S::NotConnected | S::UpgradeAvailable) | (Action::Disconnect,S::Configured) => {
             let Some(version) = snapshot.user_version() else { return Report::new(status,D::WriteRejected) };
             let (value, expected, detail)= match action {
                 Action::Connect => (desired(), S::Configured, D::Connected),
@@ -157,7 +179,26 @@ struct ConfigWrite { status: String }
 #[derive(Deserialize)]
 struct McpStatus { data: Vec<McpRow> }
 #[derive(Deserialize)]
-struct McpRow { name: String, tools: std::collections::BTreeMap<String, serde::de::IgnoredAny> }
+struct McpRow { name: String, tools: std::collections::BTreeMap<String, Box<RawValue>> }
+
+impl McpStatus {
+    fn verifies_worker_catalog(&self)->bool {
+        let [row]=self.data.as_slice()else{return false;};
+        if row.name!=NAME||row.tools.len()!=TOOLS.len()||!TOOLS.iter().all(|t|row.tools.contains_key(*t)){
+            return false;
+        }
+        // The lineup did not change for self-accept. A stale server/catalog
+        // can expose all names but still have the old managed_connect schema.
+        let Ok(connection)=serde_json::from_str::<Value>(row.tools["managed_connect"].get())else{return false;};
+        let schema=&connection["inputSchema"];
+        let consent=&schema["properties"]["accept_role"];
+        let exact_fields=schema["required"].as_array().is_some_and(|required|
+            required.len()==2&&["run_id","invitation"].iter().all(|key|required.iter().any(|v|v.as_str()==Some(*key))));
+        let exact_roles=consent["enum"].as_array().is_some_and(|roles|
+            roles.len()==2&&["worker","leader"].iter().all(|role|roles.iter().any(|v|v.as_str()==Some(*role))));
+        exact_fields&&exact_roles&&consent["type"]=="string"
+    }
+}
 
 struct Rpc {
     child: Child,
@@ -192,7 +233,7 @@ impl Rpc {
         };
         let (send, output)=mpsc::sync_channel(2);
         if std::thread::Builder::new().name("codex-local-stdio".into()).spawn(move || {
-            const MAX: u64 = 4 * 1024 * 1024;
+            const MAX: u64 = 16 * 1024 * 1024;
             let mut out = BufReader::new(out);
             loop {
                 let mut bytes = Vec::new();
@@ -228,6 +269,13 @@ impl Rpc {
                 mpsc::RecvTimeoutError::Timeout=>Failure::Timeout,
                 mpsc::RecvTimeoutError::Disconnected=>Failure::Protocol,
             })?;
+            if let Ok(request)=serde_json::from_slice::<Value>(&bytes)
+                && request.get("method").is_some(){
+                if let Some(id)=request.get("id"){
+                    self.send(json!({"id":id,"error":{"code":-32601,"message":"Interactive requests are unavailable on this connection"}}))?;
+                }
+                continue;
+            }
             let reply: Envelope = serde_json::from_slice(&bytes).map_err(|_|Failure::Protocol)?;
             if reply.id != Some(id) { continue; }
             if let Some(raw_error) = reply.error {
@@ -255,9 +303,7 @@ impl Settings for Rpc {
         let result: McpStatus = self.call("mcpServerStatus/list",json!({
             "serverName":NAME, "detail":"toolsAndAuthOnly", "limit":1
         }))?;
-        Ok(result.data.len() == 1 && result.data[0].name == NAME
-            && result.data[0].tools.len() == TOOLS.len()
-            && TOOLS.iter().all(|t| result.data[0].tools.contains_key(*t)))
+        Ok(result.verifies_worker_catalog())
     }
 }
 
@@ -328,12 +374,17 @@ mod tests {
         effective["tool_timeout_sec"]=Value::Null;
         assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
         assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
+        let mut previous=own.clone();
+        previous["enabled_tools"]=json!(&TOOLS[..19]);
+        assert_eq!(snapshot(Some(previous.clone()),Some(previous.clone()),false).classify(),Status::UpgradeAvailable);
+        previous["enabled_tools"]=json!(&TOOLS[..25]);
+        assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
         assert_eq!(snapshot(Some(own.clone()),Some(own.clone()),true).classify(),Status::Conflict);
         assert_eq!(snapshot(None,Some(own.clone()),false).classify(),Status::Conflict);
         for (key,value) in [
             ("command",json!("dummy")),("bearer_token_env_var",json!("TOKEN")),
             ("enabled",json!(false)),("disabled_tools",json!(["managed_request_patch"])),
-            ("url",json!("https://example.test/mcp")),("enabled_tools",json!([TOOLS[0]; 19].to_vec())),
+            ("url",json!("https://example.test/mcp")),("enabled_tools",json!([TOOLS[0]; TOOLS.len()].to_vec())),
             ("http_headers_helper",json!("dummy")),("tool_timeout_sec",json!(90)),
         ] {
             let mut changed=own.clone();changed[key]=value;
@@ -383,6 +434,21 @@ mod tests {
         let mut f=Fake{status:Status::NotConnected,writes:vec![],lists:0,rejected:true};
         assert_eq!(outcome(&mut f,Action::Connect,true), Report::new(Status::Configured,Detail::WriteRejected));
         assert_eq!(f.writes,vec![desired()]);
+    }
+
+    #[test]
+    fn verify_requires_current_connect_schema_even_with_same_worker_names(){
+        let catalog=TOOLS.into_iter().map(|name|(name.to_owned(),json!({}))).collect::<serde_json::Map<String,Value>>();
+        let mut wire=json!({"data":[{"name":NAME,"tools":catalog}]});
+        let verify=|wire:&Value| serde_json::from_str::<McpStatus>(&wire.to_string()).unwrap().verifies_worker_catalog();
+        assert!(!verify(&wire),"old catalog can have the same Worker names");
+        wire["data"][0]["tools"]["managed_connect"]=json!({"inputSchema":{
+            "required":["run_id","invitation"],
+            "properties":{"accept_role":{"type":"string","enum":["worker","leader"]}}
+        }});
+        assert!(verify(&wire));
+        wire["data"][0]["tools"]["managed_connect"]["inputSchema"]["required"]=json!(["run_id","invitation","accept_role"]);
+        assert!(!verify(&wire),"legacy preaccepted clients must remain supported");
     }
 
     #[cfg(windows)]
@@ -436,6 +502,6 @@ mod tests {
         }
         assert_eq!(other.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock,"conflicting endpoint must not be contacted");
         task.abort();
-        println!("isolated signed-package Codex: verified exact 19 tools, CAS rejected stale writer, other server unchanged and never contacted");
+        println!("isolated signed-package Codex: verified exact {} tools and role consent schema; CAS rejected stale writer; other server unchanged and never contacted",TOOLS.len());
     }
 }

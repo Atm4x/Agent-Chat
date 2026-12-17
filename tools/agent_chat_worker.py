@@ -36,17 +36,30 @@ def assignment_id(packet):
     return aid
 
 
-def connect_runtime(call, run_id, invitation):
+def connect_runtime(call, run_id, invitation, *, accept_role="worker"):
+    if accept_role not in {None, "worker", "leader"}:
+        raise RouteContractError("Use the role from the private handoff")
+    consent = {} if accept_role is None else {"accept_role": accept_role}
     try:
         # Even a transport failure can arrive after the server commits connect.
-        result = call("managed_connect", run_id=run_id, invitation=invitation)
+        result = call("managed_connect", run_id=run_id, invitation=invitation, **consent)
     except Exception:
         raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with Dot") from None
     packet = result_content(result, "managed_connect")
     token = packet.get("runtime_token")
     if packet.get("run_id") != run_id or not isinstance(token, str) or not token:
         raise RouteContractError("Connection did not return its exact runtime binding")
-    return packet, {"run_id": run_id, "runtime_token": token}, assignment_id(packet)
+    if accept_role is not None and (
+        packet.get("role") != accept_role
+        or type(packet.get("slot")) is not int or not 1 <= packet["slot"] <= 6
+    ):
+        raise RouteContractError("Connection did not confirm the requested role and reserved slot")
+    aid = assignment_id(packet)
+    if accept_role == "worker" and aid is not None:
+        raise RouteContractError("A fresh Worker must start free; reconcile with Dot")
+    if accept_role == "leader" and aid is None:
+        raise RouteContractError("A Leader must have its dedicated assignment")
+    return packet, {"run_id": run_id, "runtime_token": token}, aid
 
 
 def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
@@ -104,7 +117,29 @@ MAX_FRAME = 512 * 1024
 MAX_REPLY = 8 * 1024 * 1024
 PROTOCOL = "2025-11-25"
 
+CODING_SPECS = {
+    "list_mcp_servers": ("managed_list_mcp_servers", set(), {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
+    "list_mcp_tools": ("managed_list_mcp_tools", {"server"}, {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
+    "list_mcp_resources": ("managed_list_mcp_resources", {"server"}, {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
+    "list_mcp_resource_templates": ("managed_list_mcp_resource_templates", {"server"}, {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
+    "read_mcp_resource": ("managed_read_mcp_resource", {"server", "uri"}, {"request_id", "environment_id", "yield_time_ms"}),
+    "call_mcp_tool": ("managed_call_mcp_tool", {"server", "tool", "owner_message_id"}, {"arguments", "request_id", "environment_id", "yield_time_ms"}),
+    "tool_search": ("managed_tool_search", {"query"}, {"server", "request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
+    "exec": ("managed_exec", {"code"}, {"yield_time_ms", "max_output_tokens", "request_id"}),
+    "cancel": ("managed_cancel_operation", {"operation_id"}, set()),
+    "resize": ("managed_resize_terminal", {"session_id", "cols", "rows"}, set()),
+    "get_plan": ("managed_get_plan", set(), set()),
+    "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "steps"}, {"explanation"}),
+    "wait": ("managed_wait", {"cell_id"}, {"yield_time_ms", "max_tokens", "terminate", "cursor"}),
+    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "max_output_tokens"}),
+    "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens"}),
+    "apply_patch": ("managed_apply_patch", {"patch", "owner_message_id"}, {"request_id", "yield_time_ms"}),
+    "read_file": ("managed_read_file", {"path"}, {"request_id", "offset", "limit"}),
+    "list_dir": ("managed_list_dir", set(), {"request_id", "path", "offset", "limit"}),
+    "view_image": ("managed_view_image", {"path"}, {"request_id"}),
+}
 SPECS = {
+    **CODING_SPECS,
     "ack": ("managed_ack_message", {"message_id"}, set()),
     "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
     "proof": ("managed_verify_owner_message", {"message_id"}, set()),
@@ -119,7 +154,7 @@ SPECS = {
     "attachment": ("managed_read_markdown_attachment", {"message_id"}, set()),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
-NEW_REQUEST = {"request_owner", "read", "patch", "send"}
+NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional}
 SECRET_FIELDS = {"runtime_token", "invitation", "change_invitation", "controller_token",
                  "setup_invitation", "session_token", "resume_token", "mcp_session_id"}
 
@@ -320,7 +355,17 @@ def serve_commands(link, auth, aid):
                 scope={"assignment_id":aid} if aid is not None else {}
                 if aid is None and op!="disconnect":
                     raise RouteContractError("Not assigned. Poll the application inbox first.")
-                page = result_content(link.call(method,**auth,**scope,**command),method)
+                response = link.call(method, **auth, **scope, **command)
+                if op in CODING_SPECS and response.get("isError"):
+                    text = next((part["text"] for part in response.get("content", []) if part.get("type") == "text"), "")
+                    if "STEERING_REQUIRED" in text or '"steering"' in text:
+                        emit({"error": {"code": "STEERING_REQUIRED", "message": "Read the current inbox before further operations."}})
+                        continue
+                page = result_content(response, method)
+                if op in {"view_image", "write_stdin"}:
+                    for part in response.get("content", []):
+                        if part.get("type") == "image":
+                            page["image"] = part
                 if page.get("assignment_released") is True:
                     aid = None
             else:

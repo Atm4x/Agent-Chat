@@ -155,7 +155,46 @@ fn page_bounds(db: &Connection, agent: &str, request: HistoryRequest) -> Result<
     Ok(HistoryBounds{first,last,has_older,has_newer})
 }
 
-const ROW_QUERY: &str = "SELECT m.id,m.role,CASE WHEN m.role='tool' AND json_valid(m.text) AND m.id NOT IN (SELECT value FROM json_each(?4)) THEN json_set(m.text,'$.stdout','','$.stderr','') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document FROM messages m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id WHERE m.agent=?1 AND m.id BETWEEN ?2 AND ?3";
+// Closed tool rows project presence and bounded display snippets instead of materializing their full output.
+const ROW_QUERY: &str = "SELECT m.id,m.role,CASE WHEN m.role='tool' AND (
+          (m.id NOT IN (SELECT value FROM json_each(?4,'$.expanded')) AND
+           (coalesce(json_extract(v.preview,'$.status'),'')<>'running' OR
+            m.id NOT IN (SELECT value FROM json_each(?4,'$.live'))))
+          OR coalesce(json_extract(v.preview,'$.operation.tool.name'),'')='mcp')
+          THEN coalesce(v.preview,'{}') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document FROM messages m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN history_tool_previews v ON v.message_id=m.id WHERE m.agent=?1 AND m.id BETWEEN ?2 AND ?3";
+
+pub(crate) const MAX_LIVE_TOOL_DETAILS: usize = 2;
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ToolDetails {
+    expanded: Vec<i64>,
+    live: Vec<i64>,
+}
+
+impl ToolDetails {
+    pub(crate) fn new(mut expanded:Vec<i64>,mut live:Vec<i64>)->Self {
+        expanded.sort_unstable();
+        expanded.dedup();
+        live.sort_unstable();
+        live.dedup();
+        if live.len()>MAX_LIVE_TOOL_DETAILS {
+            live.drain(..live.len()-MAX_LIVE_TOOL_DETAILS);
+        }
+        live.retain(|mid|expanded.binary_search(mid).is_err());
+        Self{expanded,live}
+    }
+
+    fn changed(&self, before:&Self)->Vec<i64> {
+        fn xor<'a>(a:&'a [i64],b:&'a [i64])->impl Iterator<Item=i64>+'a{
+            a.iter().filter(|id|b.binary_search(id).is_err())
+                .chain(b.iter().filter(|id|a.binary_search(id).is_err())).copied()
+        }
+        let mut ids=xor(&self.expanded,&before.expanded).chain(xor(&self.live,&before.live)).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
 
 struct DeltaRead<'a> {
     revision: i64,
@@ -163,7 +202,7 @@ struct DeltaRead<'a> {
     changed_details: &'a [i64],
 }
 
-fn read_page(db: &Connection, agent: &str, b: HistoryBounds, details: &[i64], delta: Option<DeltaRead<'_>>) -> Result<Vec<Message>> {
+fn read_page(db: &Connection, agent: &str, b: HistoryBounds, details: &ToolDetails, delta: Option<DeltaRead<'_>>) -> Result<Vec<Message>> {
     #[cfg(feature="desktop")]
     let _phase=crate::history_profile::phase("read_page");
     if b.first==0 {return Ok(Vec::new());}
@@ -186,7 +225,7 @@ fn read_page(db: &Connection, agent: &str, b: HistoryBounds, details: &[i64], de
 struct HistoryVersion { epoch: Vec<u8>, revision:i64, reset_revision:i64, seen:i64 }
 
 #[derive(Debug)]
-struct HistoryCursor { agent:String, request:HistoryRequest, details:Vec<i64>, version:HistoryVersion }
+struct HistoryCursor { agent:String, request:HistoryRequest, details:ToolDetails, version:HistoryVersion }
 
 #[derive(Debug,Default)]
 pub(crate) struct HistoryProjection {
@@ -241,22 +280,31 @@ impl HistoryProjection {
         self.refresh_with_policy(store,agent,request,details,observed_through,LiveWindowPolicy::FollowTail)
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_with_policy(&mut self,store:&Store,agent:&str,request:HistoryRequest,details:&[i64],observed_through:Option<i64>,policy:LiveWindowPolicy)->Result<HistoryChange> {
+        self.refresh_view(store,agent,request,ToolDetails::new(details.to_vec(),Vec::new()),observed_through,policy)
+    }
+
+    pub(crate) fn refresh_view(&mut self,store:&Store,agent:&str,request:HistoryRequest,details:ToolDetails,observed_through:Option<i64>,policy:LiveWindowPolicy)->Result<HistoryChange> {
         self.refresh_inner(store,agent,request,details,observed_through,policy,None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slide_window(&mut self,store:&Store,agent:&str,slide:HistorySlide,details:&[i64])->Result<HistoryChange> {
+        self.slide_view(store,agent,slide,ToolDetails::new(details.to_vec(),Vec::new()))
     }
 
     /// Candidate selection and overlap admission share the existing projection
     /// transaction. Rejection is Unchanged, never a disjoint/full replacement;
     /// the caller must keep its old request and viewport in that case.
-    pub(crate) fn slide_window(&mut self,store:&Store,agent:&str,slide:HistorySlide,details:&[i64])->Result<HistoryChange> {
+    pub(crate) fn slide_view(&mut self,store:&Store,agent:&str,slide:HistorySlide,details:ToolDetails)->Result<HistoryChange> {
         if !slide.valid_source(self) || !self.cursor.as_ref().is_some_and(|c|c.agent==agent) {
             return Ok(HistoryChange::Unchanged);
         }
         self.refresh_inner(store,agent,slide.request(),details,None,LiveWindowPolicy::FollowTail,Some(slide))
     }
 
-    fn refresh_inner(&mut self,store:&Store,agent:&str,request:HistoryRequest,details:&[i64],observed_through:Option<i64>,policy:LiveWindowPolicy,slide:Option<HistorySlide>)->Result<HistoryChange> {
-        let mut details=details.to_vec();details.sort_unstable();details.dedup();
+    fn refresh_inner(&mut self,store:&Store,agent:&str,request:HistoryRequest,details:ToolDetails,observed_through:Option<i64>,policy:LiveWindowPolicy,slide:Option<HistorySlide>)->Result<HistoryChange> {
         let db=store.0.lock().unwrap();
         // Expiration is time-dependent and may itself modify the projection.
         Store::expire_proxy(&db)?;
@@ -284,7 +332,7 @@ impl HistoryProjection {
         let stable_prefix=prior.is_some_and(|c|c.version.reset_revision==version.reset_revision)&&b.first==self.bounds.first&&b.last>=self.bounds.last;
         let overlap=b.first>0&&self.bounds.first>0&&b.first<=self.bounds.last&&self.bounds.first<=b.last;
         let delta=if let Some(c)=reusable.filter(|_|stable_prefix||overlap) {
-            let changed_details:Vec<_>=c.details.iter().filter(|id|details.binary_search(id).is_err()).chain(details.iter().filter(|id|c.details.binary_search(id).is_err())).copied().collect();
+            let changed_details=details.changed(&c.details);
             let contains=|mid|self.bounds.first<=mid&&mid<=self.bounds.last;
             let incoming=if c.version.revision==version.revision&&b.first>=self.bounds.first&&b.last<=self.bounds.last&&changed_details.is_empty(){Vec::new()}else{read_page(&db,agent,b,&details,Some(DeltaRead{revision:c.version.revision,previous:self.bounds,changed_details:&changed_details}))?};
             // Unexpected middle insertions or role changes require an authoritative rebuild.
@@ -389,7 +437,7 @@ impl Store {
         let db=self.0.lock().unwrap();
         Self::expire_proxy(&db)?;
         let b=page_bounds(&db,agent,request)?;
-        Ok((read_page(&db,agent,b,detail_ids,None)?,b))
+        Ok((read_page(&db,agent,b,&ToolDetails::new(detail_ids.to_vec(),Vec::new()),None)?,b))
     }
 
     /// Local-only literal search over messages and recorded tool input/output.
@@ -465,7 +513,7 @@ mod tests {
         db.execute("INSERT INTO messages(agent,role,text,request_id) VALUES(?1,?2,?3,?4)",params![agent,role,text,key.to_string()]).unwrap();
         db.last_insert_rowid()
     }
-    fn tool_text(n:usize)->String {serde_json::to_string(&Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("output search-match-{n:04}"),stderr:"test diagnostic".into(),exit_code:Some(0),elapsed_ms:Some(2),output:None,cancel_requested:false}).unwrap()}
+    fn tool_text(n:usize)->String {serde_json::to_string(&Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("output search-match-{n:04}"),stderr:"test diagnostic".into(),exit_code:Some(0),elapsed_ms:Some(2),output:None,cancel_requested:false, trace:None,diagnostics:vec![]}).unwrap()}
     #[test]
     fn pages_cover_history_without_splitting_tools_or_crossing_chats() {
         let s=Store::open(Path::new(":memory:")).unwrap();s.connect("a","A",None).unwrap();s.connect("b","B",None).unwrap();
@@ -857,7 +905,7 @@ mod tests {
         s.send_agent("b",&b.session_token,"Other chat","other").unwrap();
         assert!(matches!(p.refresh(&s,"a",req,&[],None).unwrap(),HistoryChange::Unchanged));
         let mid=ids[500];
-        {let db=s.0.lock().unwrap();let mut c:Call=from_json(&tool_text(500)).unwrap();c.status="running".into();db.execute("UPDATE messages SET text=?2 WHERE id=?1",params![mid,json(&c).unwrap()]).unwrap();c.stdout.push_str("new live output");db.execute("UPDATE messages SET text=?2 WHERE id=?1",params![mid,json(&c).unwrap()]).unwrap();add(&db,"a","tool",&tool_text(1000),1000);}
+        {let db=s.0.lock().unwrap();let mut c:Call=from_json(&tool_text(500)).unwrap();c.status="running".into();db.execute("UPDATE messages SET text=?2 WHERE id=?1",params![mid,json(&c).unwrap()]).unwrap();c.stdout.push_str(&" ".repeat(300));c.stdout.push_str("new live output");db.execute("UPDATE messages SET text=?2 WHERE id=?1",params![mid,json(&c).unwrap()]).unwrap();add(&db,"a","tool",&tool_text(1000),1000);}
         let change=p.refresh(&s,"a",req,&[],None).unwrap();
         match change {HistoryChange::Delta{previous_len,modified,loaded}=>{assert_eq!(loaded,2);assert_eq!(modified,vec![501]);crate::tool_timeline::update_group(&mut groups,&p.rows,previous_len,&modified);},x=>panic!("{x:?}")}
         assert_full(&s,&p,"a",req,&[]);
@@ -866,9 +914,75 @@ mod tests {
         let change=p.refresh(&s,"a",req,&[mid],None).unwrap();
         match change {HistoryChange::Delta{previous_len,modified,loaded}=>{assert_eq!(loaded,1);crate::tool_timeline::update_group(&mut groups,&p.rows,previous_len,&modified);},x=>panic!("{x:?}")}
         assert!(p.rows[501].text.contains("new live output"));assert_full(&s,&p,"a",req,&[mid]);
-        let change=p.refresh(&s,"a",req,&[],None).unwrap();assert_loaded(change,1);assert!(!p.rows[501].text.contains("new live output"));
+        let change=p.refresh(&s,"a",req,&[],None).unwrap();assert_loaded(change,1);
+        let row=serde_json::from_str::<serde_json::Value>(&p.rows[501].text).unwrap();
+        assert_eq!(row["stdout"],"");
+        assert_eq!(row["_tool_projection"]["has_stdout"],1);
+        let head=row["_tool_projection"]["stdout_head"].as_str().unwrap();
+        assert!(head.starts_with("output search-match-0500"));
+        assert_eq!(head.chars().count(),240);
+        assert!(!p.rows[501].text.contains("new live output"));
         assert_full(&s,&p,"a",req,&[]);
     }
+    #[test]
+    fn stored_tool_previews_are_narrow_and_details_and_copy_preserve_source() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.connect("a","A",None).unwrap();
+        let body=format!("{}\ntested original tail\n","ordinary Cyrillic / русский текст\n".repeat(2300));
+        let sample=Call{
+            operation:Operation::CodeMode{cell_id:"synthetic".into(),code_bytes:81},
+            root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:body.clone(),
+            stderr:String::new(),exit_code:None,elapsed_ms:Some(702),output:None,
+            cancel_requested:false,trace:None,diagnostics:vec![],
+        };
+        let raw=json(&sample).unwrap();
+        let mut ids=Vec::new();
+        {
+            let db=s.0.lock().unwrap();
+            let tx=db.unchecked_transaction().unwrap();
+            ids.extend((0..64).map(|i|add(&tx,"a","tool",&raw,i)));
+            add(&tx,"a","tool","formerly malformed tool row",400);
+            tx.commit().unwrap();
+        }
+        let mid=ids[63];
+        let (closed,_)=s.history_page("a",HistoryRequest::Latest,&[]).unwrap();
+        let (open,_)=s.history_page("a",HistoryRequest::Latest,&[mid]).unwrap();
+        let light=closed.iter().map(|m|m.text.len()).sum::<usize>();
+        let baseline=64*raw.len();
+        assert_eq!(closed.len(),65);
+        assert!(light<64*1600 && light*45<baseline,"summary transfer {light}; raw {baseline}");
+        assert_eq!(closed.last().unwrap().text,"{}");
+        assert_eq!(open.iter().filter(|m|m.text.contains("tested original tail")).count(),1);
+        assert_eq!(open.iter().find(|m|m.id==mid).unwrap().text,raw);
+        assert_eq!(s.local_copy_tool_result("a",mid).unwrap(),body);
+        assert!(s.local_copy_tool_result("foreign",mid).is_err());
+        let db=s.0.lock().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM history_tool_previews",[],|r|r.get::<_,i64>(0)).unwrap(),65);
+        println!("64 large tool calls: raw records {baseline} bytes, closed projection {light} bytes, one open adds {} bytes",open.iter().map(|m|m.text.len()).sum::<usize>()-light);
+    }
+
+    #[test]
+    fn visible_only_detail_is_dropped_on_settle_even_with_older_view_state() {
+        let s=Store::open(Path::new(":memory:")).unwrap();
+        s.connect("a","A",None).unwrap();
+        let db=s.0.lock().unwrap();
+        let mut c:Call=from_json(&tool_text(0)).unwrap();
+        c.stdout="recorded line\n".repeat(900);
+        c.status="running".into();
+        let mid=add(&db,"a","tool",&json(&c).unwrap(),1);
+        drop(db);
+        let mut p=HistoryProjection::default();
+        let select=|expanded|ToolDetails::new(expanded,vec![mid]);
+        p.refresh_view(&s,"a",HistoryRequest::Latest,select(Vec::new()),None,LiveWindowPolicy::FollowTail).unwrap();
+        assert_eq!(from_json::<Call>(&p.rows[0].text).unwrap().stdout,c.stdout);
+        c.status="succeeded".into();
+        s.0.lock().unwrap().execute("UPDATE messages SET text=?2 WHERE id=?1",params![mid,json(&c).unwrap()]).unwrap();
+        p.refresh_view(&s,"a",HistoryRequest::Latest,select(Vec::new()),None,LiveWindowPolicy::FollowTail).unwrap();
+        assert!(from_json::<Call>(&p.rows[0].text).unwrap().stdout.is_empty());
+        p.refresh_view(&s,"a",HistoryRequest::Latest,select(vec![mid]),None,LiveWindowPolicy::FollowTail).unwrap();
+        assert_eq!(from_json::<Call>(&p.rows[0].text).unwrap().stdout,c.stdout);
+    }
+
     #[test]
     fn projection_receipts_attachments_questions_seen_and_reconnect() {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("a","A",None).unwrap();let t=&a.session_token;let req=HistoryRequest::Latest;
@@ -1106,7 +1220,7 @@ fn profile_history_projection() {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("profile","Profile",None).unwrap();
         s.send_agent("profile",&a.session_token,"Build started","start").unwrap();
         let mut conn=s.0.lock().unwrap();let db=conn.transaction().unwrap();
-        let sample=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"diagnostic line\n".repeat(512),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false};
+        let sample=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"diagnostic line\n".repeat(512),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false, trace:None,diagnostics:vec![]};
         let raw=json(&sample).unwrap();
         for n in 0..count{db.execute("INSERT INTO messages(agent,role,text,request_id) VALUES('profile','tool',?1,?2)",params![raw,format!("profile-{n}")]).unwrap();}
         db.commit().unwrap();drop(conn);
@@ -1131,7 +1245,7 @@ fn profile_incremental_history() {
     for count in [100,1000,5000] {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("profile","Profile",None).unwrap();
         s.send_agent("profile",&a.session_token,"Build started","start").unwrap();
-        let mut sample=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"diagnostic line\n".repeat(512),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false};
+        let mut sample=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"diagnostic line\n".repeat(512),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false, trace:None,diagnostics:vec![]};
         let raw=json(&sample).unwrap();let mut ids=Vec::new();
         {let mut conn=s.0.lock().unwrap();let db=conn.transaction().unwrap();for n in 0..count {
             db.execute("INSERT INTO messages(agent,role,text,request_id) VALUES('profile','tool',?1,?2)",params![raw,format!("profile-{n}")]).unwrap();
@@ -1182,7 +1296,7 @@ fn profile_history_search_cost() {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("profile","Profile",None).unwrap();
         s.send_agent("profile",&a.session_token,"Build started","start").unwrap();
         let output:String=(0..128).map(|n|format!("fixture output line {n:04}: {}\n","x".repeat(43))).collect();
-        let mut call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:String::new(),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false};
+        let mut call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:String::new(),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false, trace:None,diagnostics:vec![]};
         let mut ids=Vec::with_capacity(count);
         {let mut conn=s.0.lock().unwrap();let db=conn.transaction().unwrap();
          {let mut q=db.prepare("INSERT INTO messages(agent,role,text,request_id) VALUES('profile','tool',?1,?2)").unwrap();

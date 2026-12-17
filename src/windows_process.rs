@@ -32,7 +32,7 @@ impl Drop for Job {
 }
 
 impl Job {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let job =
             Self(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| e.to_string())?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -49,6 +49,10 @@ impl Job {
         Ok(job)
     }
 
+    pub(crate) fn assign(&self,process:HANDLE)->Result<(),String>{
+        unsafe{AssignProcessToJobObject(self.0,process)}.map_err(|e|format!("Windows Job Object assignment failed: {e}"))
+    }
+    pub(crate) fn signal(&self)->bool{unsafe{TerminateJobObject(self.0,CANCEL_EXIT_CODE)}.is_ok()}
     pub(crate) fn spawn(
         command: &Command,
         executable: &Path,
@@ -80,10 +84,9 @@ impl Job {
             .stderr(Stdio::piped());
         let mut child = gate.spawn().map_err(|e| e.to_string())?;
         let setup = (|| {
-            unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle().cast())) }
-                .map_err(|e| format!("Windows Job Object assignment failed: {e}"))?;
+            job.assign(HANDLE(child.as_raw_handle().cast()))?;
             before_start()?;
-            let mut input = child.stdin.take().ok_or("Missing process start gate")?;
+            let input = child.stdin.as_mut().ok_or("Missing process start gate")?;
             input
                 .write_all(&[crate::process_gate::RELEASE])
                 .map_err(|e| e.to_string())?;
@@ -116,7 +119,7 @@ impl Job {
     }
 
     pub(crate) fn terminate(&self, child: &mut Child) -> (bool, Option<ExitStatus>) {
-        let signalled = unsafe { TerminateJobObject(self.0, CANCEL_EXIT_CODE) }.is_ok();
+        let signalled = self.signal();
         if !signalled {
             let _ = child.kill();
         }
@@ -147,7 +150,7 @@ pub(crate) fn run_child(mut args: impl Iterator<Item = OsString>) -> i32 {
     match Command::new(program)
         .args(args)
         .creation_flags(0x08000000)
-        .stdin(Stdio::null())
+        .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()

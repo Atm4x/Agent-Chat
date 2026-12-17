@@ -32,6 +32,7 @@ impl Store {
                 UPDATE history_versions SET revision=revision+1,reset_revision=revision+1 WHERE agent IN (OLD.agent,NEW.agent);
             END;
         ").map_err(err)?;
+        init_tool_previews(&tx)?;
         // All dependent rows use the message primary key. Repeated writes to a
         // row coalesce into its latest revision; this is not an event journal.
         fn touch(id: &str) -> String {
@@ -61,4 +62,81 @@ impl Store {
         }
         tx.commit().map_err(err)
     }
+}
+
+/// Display metadata lives in a narrow row; the canonical call and raw capture
+/// remain in their existing ledgers. A closed history row never reads the
+/// large messages.text cell, even inside SQLite's JSON evaluator.
+fn init_tool_previews(db: &Connection) -> Result<()> {
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='history_tool_previews' AND type='table')",
+        [], |r| r.get(0),
+    ).map_err(err)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS history_tool_previews(
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        preview TEXT NOT NULL
+    );").map_err(err)?;
+    let preview = |source: &str| format!(r#"
+        CASE WHEN json_type(CASE WHEN json_valid({source}) THEN {source} ELSE NULL END)='object' THEN
+            json_set({source}, '$.stdout','','$.stderr','',
+                '$.diagnostics',json(COALESCE((
+                    SELECT json_array(json_object(
+                        'level', diag.value ->> '$.level',
+                        'message', substr(diag.value ->> '$.message', 1, 240),
+                        'code', substr(diag.value ->> '$.code', 1, 48)
+                    ))
+                    FROM json_each({source}, '$.diagnostics') AS diag
+                    WHERE diag.type='object' AND diag.value ->> '$.message' IS NOT NULL AND diag.value ->> '$.level' IS NOT NULL
+                    ORDER BY CASE WHEN diag.value ->> '$.level' IN ('error','fatal') THEN 0 ELSE 1 END, diag.key
+                    LIMIT 1
+                ), '[]')),
+                '$.operation',json(CASE
+                    WHEN {source} ->> '$.operation.kind'='apply_patch' THEN
+                        json_set({source} -> '$.operation','$.patch','')
+                    WHEN {source} ->> '$.operation.tool.name'='apply_patch' THEN
+                        json_set({source} -> '$.operation','$.tool.patch','')
+                    WHEN {source} ->> '$.operation.tool.name'='mcp' THEN
+                        json_remove({source} -> '$.operation','$.tool.request.arguments')
+                    WHEN {source} ->> '$.operation.tool.name'='exec_command' THEN
+                        json_set({source} -> '$.operation','$.tool.cmd',substr({source} ->> '$.operation.tool.cmd',1,240))
+                    WHEN {source} ->> '$.operation.kind'='terminal' THEN
+                        json_set({source} -> '$.operation','$.command',substr({source} ->> '$.operation.command',1,240))
+                    ELSE {source} -> '$.operation'
+                END),
+                '$._tool_projection',json_object(
+                    'has_stdout',coalesce({source} ->> '$.stdout'<>'',0),
+                    'has_stderr',coalesce({source} ->> '$.stderr'<>'',0),
+                    'stdout_head',CASE WHEN {source} ->> '$.operation.tool.name'='mcp' THEN ''
+                        ELSE substr(coalesce({source} ->> '$.stdout',''),1,240) END,
+                    'stderr_head',CASE WHEN {source} ->> '$.operation.tool.name'='mcp' THEN ''
+                        ELSE substr(coalesce({source} ->> '$.stderr',''),1,240) END))
+            ELSE '{{}}'
+        END
+    "#);
+    let insert = format!(
+        "INSERT INTO history_tool_previews(message_id,preview)
+         SELECT NEW.id,{} WHERE NEW.role='tool'
+         ON CONFLICT(message_id) DO UPDATE SET preview=excluded.preview;",
+        preview("NEW.text"),
+    );
+    db.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS history_tool_preview_insert AFTER INSERT ON messages
+         WHEN NEW.role='tool' BEGIN {insert} END;
+         CREATE TRIGGER IF NOT EXISTS history_tool_preview_update AFTER UPDATE OF id,role,text ON messages
+         WHEN (OLD.role='tool' OR NEW.role='tool') AND
+             (OLD.id IS NOT NEW.id OR OLD.role IS NOT NEW.role OR OLD.text IS NOT NEW.text)
+         BEGIN
+            DELETE FROM history_tool_previews WHERE message_id=OLD.id
+                AND (NEW.role<>'tool' OR OLD.id IS NOT NEW.id);
+            {insert}
+         END;"
+    )).map_err(err)?;
+    if !present {
+        // One-time migration in the same transaction. No canonical record changes.
+        db.execute_batch(&format!(
+            "INSERT INTO history_tool_previews(message_id,preview)
+             SELECT id,{} FROM messages WHERE role='tool';", preview("text")
+        )).map_err(err)?;
+    }
+    Ok(())
 }

@@ -72,6 +72,7 @@ fn status_text(status: Status) -> (&'static str,&'static str) {
     match status {
         Status::Unknown => ("Not checked", MUTED),
         Status::NotConnected => ("Not connected", MUTED),
+        Status::UpgradeAvailable => ("Coding tools available", "#edb876"),
         Status::Configured => ("Configured in Codex", "#b6d480"),
         Status::Conflict => ("Conflicting Codex entry", "#edb876"),
         Status::CliUnavailable => ("Supported Codex CLI unavailable", "#edb876"),
@@ -83,13 +84,25 @@ fn detail_text(detail: Detail) -> Option<&'static str> {
         Detail::None => None,
         Detail::Connected => Some("Saved. Restart MCP in Codex to apply it to an open client."),
         Detail::Disconnected => Some("Removed from Codex settings. Restart MCP in Codex to unload it from an open client."),
-        Detail::ToolsVerified => Some("Codex sees all 19 Worker tools. No model was started."),
-        Detail::ToolsUnverified => Some("The entry is saved, but Codex did not confirm the 19 tools. Make sure Agent Chat is running on port 8765."),
+        Detail::ToolsVerified|Detail::ToolsUnverified => None,
         Detail::WrongEndpoint => Some("This Agent Chat instance does not use port 8765."),
         Detail::WriteRejected => Some("Codex did not confirm the change. Check again before retrying; another configuration edit may have intervened."),
     }
 }
 
+fn tool_count()->El{
+    l(format!("{} {}",tr("Worker tools on local loopback:"),codex_mcp::TOOLS.len()),11.5,450.,MUTED)
+        .wrap().min_w(0.).key("codex-mcp-tool-count")
+}
+fn verification_note(detail:Detail)->El{
+    let line=match detail{
+        Detail::ToolsVerified=>format!("{} {}. {}",tr("Worker tools confirmed by Codex:"),
+            codex_mcp::TOOLS.len(),tr("No model was started.")),
+        Detail::ToolsUnverified=>tr("The entry is saved, but Codex did not verify the current Worker connection schema. Start the updated Agent Chat on port 8765 and reload MCP in Codex.").into(),
+        other=>detail_text(other).map(tr).unwrap_or_default().into(),
+    };
+    l(line,11.5,450.,MUTED).wrap().min_w(0.).key("codex-mcp-result")
+}
 pub(super) fn body(s: &State) -> El {
     let p=&s.codex_mcp;
     let (status,tint)=if !p.enabled {("Unavailable in demo mode",MUTED)}
@@ -99,10 +112,11 @@ pub(super) fn body(s: &State) -> El {
             .child(col().size(7.,7.).radius(3.5).fill(c(tint)))
             .child(l(tr(status),13.,650.,tint).key("codex-mcp-status").min_w(0.).wrap()))
         .child(l(codex_mcp::ENDPOINT,11.5,550.,INK).key("codex-mcp-endpoint").min_w(0.).wrap_anywhere().selectable(true))
-        .child(note("19 Worker tools over local loopback. No credentials are stored and no model is started."));
+        .child(tool_count())
+        .child(note("Configure saves no credentials and starts no model."));
     if !p.enabled {return body;}
     if p.job.is_none() {
-        if let Some(detail)=detail_text(p.report.detail) {body=body.child(note(detail).key("codex-mcp-result"));}
+        if p.report.detail!=Detail::None {body=body.child(verification_note(p.report.detail));}
         match p.report.status {
             Status::Conflict=>body=body.child(note("Another agent_chat entry already exists. Agent Chat will not replace or remove it.")),
             Status::CliUnavailable|Status::CheckFailed=>body=body.child(note(
@@ -117,7 +131,7 @@ pub(super) fn body(s: &State) -> El {
     let busy=p.job.is_some();
     let mut actions=row().gap(7.).min_w(0.);
     match p.report.status {
-        Status::NotConnected if s.endpoint==codex_mcp::ENDPOINT => {
+        Status::NotConnected | Status::UpgradeAvailable if s.endpoint==codex_mcp::ENDPOINT => {
             actions=actions.child(btn("Configure",true).key("codex-mcp-connect").disabled(busy)
                 .on_press(|s:&mut State|s.run_codex_mcp(Action::Connect)));
         }

@@ -1,0 +1,243 @@
+//! Persistent, explicit owner profile for local commands in one managed chat.
+//! Runtime assignment and signed-instruction checks are independent of this
+//! profile. A starting directory is not a Windows sandbox.
+use super::pool_store::ManagedWorkspace;
+use super::*;
+
+struct HostProfile {
+    id:String,
+    root:String,
+    source:String,
+    mode:String,
+    project_write_epoch:i64,
+}
+
+#[cfg(any(feature="desktop",test))]
+pub(crate) struct ManagedHostView {
+    pub root:Option<String>,
+    pub source:&'static str,
+    pub profile_id:Option<String>,
+    pub state:&'static str,
+}
+
+impl Store {
+    pub(super) fn init_managed_host_profiles(db:&Connection)->Result<()> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pool_host_profiles(
+                chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                profile_id TEXT UNIQUE NOT NULL,
+                root TEXT NOT NULL,
+                source TEXT NOT NULL CHECK(source IN ('default_workspace','selected_project')),
+                mode TEXT NOT NULL CHECK(mode IN ('host','host_parallel')),
+                project_write_epoch INTEGER NOT NULL
+            );
+            -- Older releases wrote a durable baseline for a TEMP assignment
+            -- grant. That old intent is not consent for a persistent profile.
+            UPDATE execution_access SET root='',mode='disabled',native_shell=0,epoch=epoch+1
+             WHERE (mode<>'disabled' OR native_shell<>0) AND agent IN (SELECT id FROM pool_chats);",
+        ).map_err(err)
+    }
+
+    fn managed_host_profile(db:&Connection,chat:&str)->Result<Option<HostProfile>> {
+        db.query_row("SELECT profile_id,root,source,mode,project_write_epoch FROM pool_host_profiles WHERE chat=?1",
+            [chat],|r|Ok(HostProfile{id:r.get(0)?,root:r.get(1)?,source:r.get(2)?,mode:r.get(3)?,project_write_epoch:r.get(4)?}))
+            .optional().map_err(err)
+    }
+
+    fn managed_host_state(db:&Connection,profile:Option<&HostProfile>,workspace:Option<&ManagedWorkspace>)->Result<&'static str> {
+        let Some(workspace)=workspace else {return Ok("workspace_unavailable")};
+        let (blocked,policy_epoch)=Self::managed_workspace_write_policy(db,workspace)?;
+        if blocked {return Ok("project_write_blocked")}
+        match profile {
+            None=>Ok("off"),
+            Some(p) if p.root==workspace.root && p.source==workspace.source && p.project_write_epoch==policy_epoch=>Ok("enabled"),
+            Some(_)=>Ok("scope_reapproval_required"),
+        }
+    }
+
+    pub(super) fn managed_host_profile_status(db:&Connection,chat:&str,workspace:Option<&ManagedWorkspace>)->Result<&'static str> {
+        let profile=Self::managed_host_profile(db,chat)?;
+        Self::managed_host_state(db,profile.as_ref(),workspace)
+    }
+
+    // Scheduler may inspect the existing profile, but only the authenticated
+    // exact assignment and current signed instruction may admit a host effect.
+    pub(super) fn managed_host_schedule_mode(db:&Connection,chat:&str,workspace:&ManagedWorkspace)->Result<Option<&'static str>> {
+        let profile=Self::managed_host_profile(db,chat)?;
+        if Self::managed_host_state(db,profile.as_ref(),Some(workspace))?!="enabled" {return Ok(None)}
+        Ok(profile.as_ref().map(|p|if p.mode=="host_parallel"{"host_parallel"}else{"host"}))
+    }
+
+    pub(super) fn has_managed_host_access(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace)->Result<bool> {
+        if Self::managed_host_profile_status(db,chat,Some(workspace))?!="enabled" {return Ok(false)}
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
+           WHERE a.chat_id=?1 AND a.id=?2 AND a.ended_at IS NULL
+             AND r.role='worker' AND r.phase='connected' AND r.lease_expires_at>unixepoch())",
+           params![chat,assignment],|r|r.get(0)).map_err(err)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn require_managed_host_chat(db:&Connection,chat:&str)->Result<()> {
+        let worker_chat=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",
+           [chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !worker_chat {return Err("Local commands are only available for a managed Worker chat".into())}
+        Ok(())
+    }
+
+    // This is an owner-UI preview, not a way for a free Worker to obtain a
+    // workspace. Managed operations still use managed_workspace_db + route.
+    #[cfg(any(feature="desktop",test))]
+    fn owner_host_workspace(db:&Connection,chat:&str)->Result<Option<ManagedWorkspace>> {
+        if let Some(root)=Self::project_binding(db,chat)? {
+            return Ok(Some(ManagedWorkspace{root,source:"selected_project"}))
+        }
+        let root=db.query_row("SELECT root FROM temp.pool_default_workspace WHERE singleton=1",[],|r|r.get(0))
+            .optional().map_err(err)?;
+        Ok(root.map(|root|ManagedWorkspace{root,source:"default_workspace"}))
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn validate_host_workspace(workspace:&ManagedWorkspace)->Result<()> {
+        let path=Path::new(&workspace.root);
+        if workspace.source=="default_workspace" {crate::managed_path::validate_default_workspace(path)}
+        else {crate::managed_path::check_root(path)}
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn local_managed_host_access(&self,chat:&str)->Result<ManagedHostView> {
+        self.require_pool_owner()?;
+        let db=self.0.lock().unwrap();
+        Self::require_managed_host_chat(&db,chat)?;
+        let workspace=Self::owner_host_workspace(&db,chat)?;
+        let profile=Self::managed_host_profile(&db,chat)?;
+        let available=workspace.as_ref().is_some_and(|w|Self::validate_host_workspace(w).is_ok());
+        let state=Self::managed_host_state(&db,profile.as_ref(),workspace.as_ref().filter(|_|available))?;
+        let (root,source)=workspace.map_or((None,"none"),|w|(Some(w.root),w.source));
+        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state})
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn enable_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>)->Result<()> {
+        self.set_managed_host_profile(chat,root,source,expected,"host")
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn set_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>,mode:&str)->Result<()> {
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        let mut connection=self.0.lock().unwrap();
+        let db=connection.transaction().map_err(err)?;
+        Self::require_managed_host_chat(&db,chat)?;
+        let workspace=Self::owner_host_workspace(&db,chat)?
+            .filter(|w|w.root==root && w.source==source)
+            .ok_or("Working folder changed; reopen Access")?;
+        let prior=Self::managed_host_profile(&db,chat)?;
+        if prior.as_ref().map(|p|p.id.as_str())!=expected {return Err("Chat profile changed; reopen Access".into())}
+        let (blocked,project_epoch)=Self::managed_workspace_write_policy(&db,&workspace)?;
+        if blocked {return Err("Project writes are forbidden by the owner".into())}
+        Self::validate_host_workspace(&workspace)?;
+        if prior.as_ref().is_some_and(|p|p.mode==mode) &&
+            Self::managed_host_state(&db,prior.as_ref(),Some(&workspace))?=="enabled" {return Ok(())}
+        // No authority changes on assignment, and no new Hello prompt. A
+        // first opt-in can enable the already-current, correctly signed task.
+        // Explicit revocation and directory changes still fence older receipts.
+        db.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch) VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id,root=excluded.root,source=excluded.source,
+            mode=excluded.mode,project_write_epoch=excluded.project_write_epoch",
+            params![chat,Uuid::new_v4().to_string(),root,source,mode,project_epoch]).map_err(err)?;
+        Self::audit(&db,chat,"managed_host.profile_enabled",None,None,source)?;
+        db.commit().map_err(err)?;
+        drop(connection);
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn revoke_managed_host_profile(&self,chat:&str,profile_id:&str)->Result<()> {
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        let mut connection=self.0.lock().unwrap();
+        let db=connection.transaction().map_err(err)?;
+        Self::require_managed_host_chat(&db,chat)?;
+        if db.execute("DELETE FROM pool_host_profiles WHERE chat=?1 AND profile_id=?2",params![chat,profile_id]).map_err(err)?!=1 {
+            return Err("Chat profile changed; reopen Access".into());
+        }
+        // Fence queued host operations and pre-effect admissions. No claim
+        // that this terminated or undid an already launched host process.
+        Self::advance_managed_execution_epoch(&db,chat)?;
+        Self::expire_queued_managed_host_operations(&db,chat,"Local commands were turned off in this chat")?;
+        Self::audit(&db,chat,"managed_host.profile_revoked",None,None,"current_chat")?;
+        db.commit().map_err(err)?;
+        drop(connection);
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_grant_managed_host(&self,chat:&str,mode:&str)->Result<()> {
+        let v=self.local_managed_host_access(chat)?;
+        self.set_managed_host_profile(chat,&v.root.ok_or("No fixture working folder")?,v.source,v.profile_id.as_deref(),mode)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn managed_host_chat_profile_migration_scope_and_stale_owner_actions_are_fail_closed() {
+        let base=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let sandbox=base.join(format!("agent-chat-profile-scope-{}",Uuid::new_v4()));
+        fs::create_dir(&sandbox).unwrap();
+        let one=sandbox.join("project-one");let two=sandbox.join("project-two");
+        fs::create_dir(&one).unwrap();fs::create_dir(&two).unwrap();
+        let db_path=sandbox.join("migration.sqlite3");
+        let s=Store::open_with_desktop(&db_path,true).unwrap();
+        let chat=s.create_pool_chat("Synthetic managed chat",true).unwrap();
+        let legacy=s.connect("legacy","Legacy",None).unwrap();
+        s.set_project_root(&chat,Some(&one)).unwrap();
+        s.set_project_root(&legacy.agent_id,Some(&one)).unwrap();
+        let bound=crate::project_context::canonical_directory(&one).unwrap();
+        let first=bound.to_str().unwrap();
+        s.set_execution_access(&legacy.agent_id,"host").unwrap();
+        // Previous application wrote this durable mirror of its TEMP grant.
+        s.0.lock().unwrap().execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell)
+            VALUES(?1,?2,'host',23,1) ON CONFLICT(agent) DO UPDATE SET root=excluded.root,mode='host',epoch=23,native_shell=1",
+            params![chat,first]).unwrap();
+        drop(s);
+        let s=Store::open_with_desktop(&db_path,true).unwrap();
+        let initial=s.local_managed_host_access(&chat).unwrap();
+        assert_eq!(initial.state,"off");
+        assert!(initial.profile_id.is_none());
+        let snapshot=Store::execution_access_db(&s.0.lock().unwrap(),&chat).unwrap();
+        assert_eq!(snapshot.epoch,24);assert!(!snapshot.native_shell);
+        assert!(Store::execution_access_db(&s.0.lock().unwrap(),&legacy.agent_id).unwrap().native_shell);
+        assert!(s.enable_managed_host_profile(&chat,first,"default_workspace",None).is_err());
+        s.enable_managed_host_profile(&chat,first,"selected_project",None).unwrap();
+        let stable=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
+        s.set_project_root(&chat,Some(&one)).unwrap();
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(stable.as_str()));
+
+        s.set_pool_project_write_forbidden(&chat,first,true).unwrap();
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"project_write_blocked");
+        assert!(s.enable_managed_host_profile(&chat,first,"selected_project",Some(&stable)).is_err());
+        s.set_pool_project_write_forbidden(&chat,first,false).unwrap();
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"scope_reapproval_required");
+        s.enable_managed_host_profile(&chat,first,"selected_project",Some(&stable)).unwrap();
+        assert!(s.revoke_managed_host_profile(&chat,&stable).is_err(),"an old UI action cannot revoke the replacement profile");
+
+        s.set_project_root(&chat,Some(&two)).unwrap();
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off");
+        assert!(s.enable_managed_host_profile(&chat,first,"selected_project",None).is_err());
+        s.set_project_root(&chat,Some(&one)).unwrap();
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off","returning to an old folder cannot silently revive a profile");
+        drop(s);
+        for name in ["migration.sqlite3","migration.sqlite3-wal","migration.sqlite3-shm"]{
+            let path=sandbox.join(name);if path.is_file(){fs::remove_file(path).unwrap();}
+        }
+        fs::remove_dir(one).unwrap();fs::remove_dir(two).unwrap();fs::remove_dir(sandbox).unwrap();
+    }
+}

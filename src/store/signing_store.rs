@@ -92,6 +92,21 @@ impl Store {
         &self, db: &Connection, chat: &str, run: &str, assignment: &str, mid: i64, root:&str,
         patch:&str,
     ) -> Result<()> {
+        let text=self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root)?;
+        for path in crate::patch::managed_delete_paths(patch)? {
+            if !text.lines().any(|line|line.strip_prefix("Delete project file: ")==Some(path)
+                || line.strip_prefix("Удалить файл проекта: ")==Some(path)) {
+                return Err("Deletion needs the exact project-relative file path explicitly declared in the signed owner task".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_signed_host_task(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str)->Result<()> {
+        self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root).map(|_|())
+    }
+
+    fn verify_signed_managed_instruction(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str)->Result<String> {
         let workspace=Self::managed_workspace_db(db,chat,Some(assignment))?
             .filter(|w|w.root==root).ok_or("No matching authorized working folder for this signed task")?;
         if Self::managed_workspace_write_policy(db,&workspace)?.0 {
@@ -129,13 +144,7 @@ impl Store {
             text:&text,attachments:&paths,question_answer:answer.as_ref(),image:image.as_ref(),
         };
         receipt.verify_payload(&proof.authorization.message_public_key,&payload)?;
-        for path in crate::patch::managed_delete_paths(patch)? {
-            if !text.lines().any(|line|line.strip_prefix("Delete project file: ")==Some(path)
-                || line.strip_prefix("Удалить файл проекта: ")==Some(path)) {
-                return Err("Deletion needs the exact project-relative file path explicitly declared in the signed owner task".into());
-            }
-        }
-        Ok(())
+        Ok(text)
     }
 
     pub(super) fn latest_managed_owner_message(db: &Connection, assignment: &str) -> Result<Option<i64>> {

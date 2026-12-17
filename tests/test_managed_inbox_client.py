@@ -53,6 +53,31 @@ class BootstrapContract(unittest.TestCase):
         self.assertEqual(page["next_action"], "stop_local_wait")
         broker.assert_called_once()
 
+    def test_worker_self_accept_is_one_exact_call(self):
+        broker = Mock(return_value=result(run_id="r", runtime_token="fixture-token", role="worker",
+                                           slot=4, assignment=None))
+        proof, auth, aid = connect_runtime(broker, "r", "fixture-invitation")
+        broker.assert_called_once_with("managed_connect", run_id="r", invitation="fixture-invitation",
+                                       accept_role="worker")
+        self.assertEqual(proof["slot"], 4)
+        self.assertIsNone(aid)
+        self.assertEqual(auth["run_id"], "r")
+
+    def test_worker_checks_returned_role_slot_and_initial_privacy(self):
+        for other in ({"role":"leader"}, {"slot":0}, {"slot":True}, {"assignment":{"id":"foreign"}}):
+            packet = dict(run_id="r", runtime_token="fixture-token", role="worker", slot=2, assignment=None)
+            packet.update(other)
+            broker = Mock(return_value=result(**packet))
+            with self.assertRaises(RouteContractError):
+                connect_runtime(broker, "r", "fixture-invitation")
+            broker.assert_called_once()
+
+    def test_legacy_client_can_omit_role_for_an_already_accepted_invite(self):
+        broker = Mock(return_value=result(run_id="r",runtime_token="fixture-token",assignment={"id":"a"}))
+        _, _, aid = connect_runtime(broker, "r", "fixture-invitation", accept_role=None)
+        self.assertEqual(aid, "a")
+        broker.assert_called_once_with("managed_connect", run_id="r", invitation="fixture-invitation")
+
     def test_connect_transport_failure_is_unknown_and_never_replayed(self):
         broker = Mock(side_effect=ConnectionResetError("should not appear in client report"))
         with self.assertRaisesRegex(ConnectOutcomeUnknown, "do not replay") as fault:

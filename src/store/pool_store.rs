@@ -179,6 +179,7 @@ impl Store {
         ).map_err(err)?;
         control::init(&tx)?;
         Self::init_harness(&tx)?;
+        Self::init_managed_host_profiles(&tx)?;
         tx.commit().map_err(err)?;
         Ok(())
     }
@@ -480,7 +481,7 @@ impl Store {
     ) -> Result<String> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
-        let (phase, chat) = checked_invitation(&tx, id, invitation)?;
+        let LaunchInvitation{phase,chat,..}=checked_invitation(&tx,id,invitation)?;
         let next = if accept { "accepted" } else { "declined" };
         if phase == next {
             return Ok(next.into());
@@ -536,34 +537,66 @@ impl Store {
         Ok(next.into())
     }
 
+    /// Legacy accepted invitations keep their two-argument contract.
+    #[cfg(test)]
     pub(crate) fn connect_pool_runtime(&self,id:&str,invitation:&str)->Result<RuntimeCredentials> {
-        self.connect_pool_runtime_inner(id,invitation,false)
+        self.connect_pool_runtime_inner(id,invitation,None,false)
+    }
+
+    pub(crate) fn connect_pool_runtime_with_consent(
+        &self,id:&str,invitation:&str,accept_role:Option<&str>,
+    )->Result<RuntimeCredentials>{
+        self.connect_pool_runtime_inner(id,invitation,accept_role,false)
     }
 
     // Seed a bound chat only in synthetic fixtures.
     #[cfg(any(test,all(debug_assertions,feature="desktop")))]
     pub(crate) fn connect_pool_runtime_fixture(&self,id:&str,invitation:&str)->Result<RuntimeCredentials> {
-        self.connect_pool_runtime_inner(id,invitation,true)
+        self.connect_pool_runtime_inner(id,invitation,None,true)
     }
 
     fn connect_pool_runtime_inner(
         &self,
         id: &str,
         invitation: &str,
+        accept_role: Option<&str>,
         seed_bound_fixture: bool,
     ) -> Result<RuntimeCredentials> {
+        if accept_role.is_some_and(|role| !matches!(role,pool::WORKER|pool::LEADER)) {
+            return Err("Invalid accept_role; use worker or leader as named in the exact handoff".into());
+        }
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
-        let (phase, chat) = checked_invitation(&tx, id, invitation)?;
-        if phase != "accepted" {
-            return Err("Controller has not accepted this invitation".into());
+        let LaunchInvitation{phase,chat,role,slot}=checked_invitation(&tx,id,invitation)?;
+        if accept_role.is_some_and(|expected| expected!=role) {
+            return Err("Invitation is for a different agent role".into());
+        }
+        let self_accept=phase=="pending"&&accept_role.is_some();
+        if phase!="accepted"&&!self_accept {
+            return Err(if phase=="pending" {
+                "This invitation is pending; the intended runtime must explicitly accept its role or use the legacy controller approval"
+            }else{
+                "Launch request is no longer open"
+            }.into());
         }
         let token = approval::nonce()?;
-        let expires = now() + pool::SESSION_SECONDS;
-        tx.execute(
-            "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3 WHERE id=?1",
-            params![id,hashed(&token),now(),expires],
+        let now=now();
+        let expires = now + pool::SESSION_SECONDS;
+        // Exact run/slot/role and current, unexpired single-use secret are
+        // checked again at the atomic state change. No intermediate accepted
+        // state, and no new capability is issued for any other run or slot.
+        let changed=tx.execute(
+            "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,invitation_expires_at=NULL,
+                runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3
+             WHERE id=?1 AND invitation_hash=?5 AND invitation_expires_at>?3
+                AND phase=?6 AND role=?7 AND slot=?8",
+            params![id,hashed(&token),now,expires,hashed(invitation),phase,role,slot],
         ).map_err(err)?;
+        if changed!=1 {return Err("Invalid, expired or consumed launch invitation".into());}
+        if self_accept {
+            event(&tx,id,"launch.accepted_by_runtime","managed_mcp",chat.as_deref(),
+                "Intended runtime explicitly accepted the role in the owner-issued handoff")?;
+        }
         event(
             &tx,
             id,
@@ -572,9 +605,6 @@ impl Store {
             chat.as_deref(),
             "Invitation consumed; managed MCP connected",
         )?;
-        let role: String = tx
-            .query_row("SELECT role FROM pool_runs WHERE id=?1", [id], |r| r.get(0))
-            .map_err(err)?;
         control::connected(&tx, id, &role)?;
         let assignment = if role == pool::LEADER {
             let dedicated = Self::ensure_pool_leader_chat(&tx)?;
@@ -589,6 +619,8 @@ impl Store {
         self.2.notify_waiters();
         Ok(RuntimeCredentials {
             run_id: id.into(),
+            role,
+            slot,
             runtime_token: token,
             lease_expires_at: expires,
             assignment,
@@ -723,7 +755,7 @@ impl Store {
         Self::revoke_proxy(db, &chat)?;
         Self::expire_questions(db, &chat)?;
         Self::revoke_agent(db, &chat, "Managed assignment ended")?;
-        Self::revoke_execution_for_project(db, &chat)?;
+        Self::revoke_managed_assignment_execution(db, &chat)?;
         db.execute(
             "DELETE FROM pool_project_access WHERE assignment_id=?1",
             [assignment],
@@ -867,17 +899,23 @@ impl Store {
     }
 }
 
-fn checked_invitation(
-    db: &Connection,
-    id: &str,
-    invitation: &str,
-) -> Result<(String, Option<String>)> {
-    if invitation.len() > 128 {
+struct LaunchInvitation{
+    phase:String,
+    chat:Option<String>,
+    role:String,
+    slot:i64,
+}
+
+fn checked_invitation(db:&Connection,id:&str,invitation:&str)->Result<LaunchInvitation>{
+    if invitation.is_empty()||invitation.len()>128 {
         return Err("Invalid launch invitation".into());
     }
     db.query_row(
-        "SELECT phase,requested_chat FROM pool_runs WHERE id=?1 AND invitation_hash=?2 AND invitation_expires_at>?3",
-        params![id,hashed(invitation),now()], |r| Ok((r.get(0)?,r.get(1)?)),
+        "SELECT phase,requested_chat,role,slot FROM pool_runs
+         WHERE id=?1 AND invitation_hash=?2 AND invitation_expires_at>?3",
+        params![id,hashed(invitation),now()], |r| Ok(LaunchInvitation{
+            phase:r.get(0)?,chat:r.get(1)?,role:r.get(2)?,slot:r.get(3)?
+        }),
     ).optional().map_err(err)?.ok_or_else(||"Invalid, expired or consumed launch invitation".into())
 }
 
@@ -958,7 +996,20 @@ impl Store {
                (SELECT ct.id FROM pool_controls ct WHERE (ct.run_id=r.id OR ct.replacement=r.id)
                    AND ct.kind IN ('restore','reset') ORDER BY ct.rowid DESC LIMIT 1),
                (SELECT ct.state FROM pool_controls ct WHERE (ct.run_id=r.id OR ct.replacement=r.id)
-                   AND ct.kind IN ('restore','reset') ORDER BY ct.rowid DESC LIMIT 1)
+                   AND ct.kind IN ('restore','reset') ORDER BY ct.rowid DESC LIMIT 1),
+               (SELECT coalesce(v.preview ->> '$.operation.tool.name',v.preview ->> '$.operation.kind','tool')
+                 FROM pool_message_origin o JOIN proxy_calls p ON p.message_id=o.message_id
+                 LEFT JOIN history_tool_previews v ON v.message_id=o.message_id
+                 WHERE o.run_id=r.id AND o.assignment_id=a.id AND p.status='running'
+                 ORDER BY p.message_id DESC LIMIT 1),
+               CASE WHEN r.role='worker' AND a.id IS NOT NULL AND coalesce(w.latest_message,0)>coalesce(w.finished_through,0)
+               THEN (SELECT CASE WHEN max(ar.message_id IS NOT NULL)=1 THEN 'unread'
+                                 WHEN count(*)>0 THEN 'queued' END
+                 FROM messages m LEFT JOIN agent_receipts ar ON ar.message_id=m.id
+                 WHERE m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
+                    AND m.id>coalesce(w.finished_through,0) AND m.id<=w.latest_message
+                    AND coalesce(ar.acknowledged,0)=0)
+               END
              FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
             LEFT JOIN agents c ON c.id=coalesce(a.chat_id,CASE WHEN r.phase IN ('pending','accepted') THEN r.requested_chat END)
              LEFT JOIN chat_projects x ON x.agent=a.chat_id
@@ -1049,6 +1100,8 @@ impl Store {
                         None
                     },
                     active_reads: r.get(15)?,
+                    active_tool: r.get(23)?,
+                    inbox_receipt: r.get(24)?,
                     stop_phase: r.get(16)?,
                     worker_state: r.get(17)?,
                     idle_deadline: r.get(18)?,
@@ -1088,6 +1141,8 @@ impl Store {
                     listening,
                     stale: last_seen.is_none_or(|seen| t - seen > pool::HEARTBEAT_SECONDS),
                     active_reads: 0,
+                    active_tool: None,
+                    inbox_receipt: None,
                     activity: activities
                         .get(&token)
                         .filter(|a| a.current())
@@ -1140,6 +1195,12 @@ impl Store {
     pub(crate) fn lifecycle_test_age_contact(&self,run:&str)->Result<()> {
         self.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=unixepoch()-?2 WHERE id=?1",
             params![run,pool::HEARTBEAT_SECONDS+1]).map_err(err)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lifecycle_test_expire_invitation(&self,run:&str)->Result<()> {
+        self.0.lock().unwrap().execute("UPDATE pool_runs SET invitation_expires_at=unixepoch()-1 WHERE id=?1",[run]).map_err(err)?;
         Ok(())
     }
 
@@ -1198,12 +1259,19 @@ impl Store {
             let name=Path::new(&workspace.root).file_name().and_then(|p|p.to_str());
             let project=workspace.source=="selected_project";
             return Ok(serde_json::json!({"project_selected":project,"project_name":if project{name}else{None},
-                "workspace_available":true,"workspace_name":name,"workspace_source":workspace.source,"paths":"relative",
+                "workspace_available":true,"workspace_name":name,"workspace_source":workspace.source,"paths":"workspace_relative",
                 "write_forbidden":Self::managed_workspace_write_policy(&db,&workspace)?.0,
-                "requires_signed_task_for_writes":true,"managed_shell":false}));
+                "initial_managed_cwd":".","workspace_display":if project{name}else{Some("~/.chatagent/workspace")},
+                "requires_signed_task_for_writes":true,"managed_shell":Self::has_managed_host_access(&db,&a.chat_id,&a.id,&workspace)?,
+                "managed_shell_profile":Self::managed_host_profile_status(&db,&a.chat_id,Some(&workspace))?,
+                "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
+                "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false,
+                "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
         Ok(serde_json::json!({"project_selected":false,"workspace_available":false,"workspace_source":"none",
-            "reason":NO_MANAGED_WORKSPACE,"paths":"relative","managed_shell":false}))
+            "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
+            "managed_shell_profile":"workspace_unavailable","managed_shell_grant_scope":"current_chat",
+            "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false}))
     }
 
     pub(crate) fn pool_report_activity(
@@ -1621,6 +1689,160 @@ pub(super) struct ManagedWorkspace {
     pub source: &'static str,
 }
 
+fn coding_workspace(db:&Connection,assignment:&str,chat:&str,mutation:bool)->Result<ManagedWorkspace>{
+    Store::check_pool_outbound(db,chat,Some(assignment))?;
+    let live:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
+        WHERE a.id=?1 AND a.chat_id=?2 AND a.ended_at IS NULL AND r.phase='connected' AND r.role='worker' AND r.lease_expires_at>?3)",
+        params![assignment,chat,now()],|row|row.get(0)).map_err(err)?;
+    if !live{return Err("Coding tools require an active worker assignment".into())}
+    let workspace=Store::managed_workspace_db(db,chat,Some(assignment))?.ok_or(NO_MANAGED_WORKSPACE)?;
+    check_pool_read(db,assignment,chat,&workspace.root)?;
+    if mutation && Store::managed_workspace_write_policy(db,&workspace)?.0 {
+        return Err("The owner has disabled writes for this project, including shell commands".into())
+    }
+    Ok(workspace)
+}
+
+impl Store {
+    pub(super) fn coding_cwd(db:&Connection,chat:&str)->Result<ManagedWorkspace>{
+        Self::managed_workspace_db(db,chat,None)?.ok_or(NO_MANAGED_WORKSPACE.into())
+    }
+    fn check_coding_tool_admission(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace,tool:&crate::coding::Tool)->Result<()> {
+        use crate::coding::Tool;
+        match tool {
+            Tool::ExecCommand{..}|Tool::Mcp{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
+                Err("ACCESS_DENIED: Local commands are not enabled for this chat and working folder. Ask the owner once to open this chat’s folder menu > Access > Enable local commands. The profile persists across tasks; do not ask again when enabled. Setting it does not require the project picker or a fresh Windows Hello prompt. Do not retry until enabled.".into()),
+            Tool::ApplyPatch{..}=>Err("ACCESS_DENIED: use the signed managed patch route".into()),
+            _=>Ok(()),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_bridge_home(&self,home:std::path::PathBuf){
+        assert_eq!(self.0.lock().unwrap().path(),Some(""));
+        *self.3.bridge.home.lock().unwrap()=Some(home);
+    }
+    pub(crate) fn begin_code_observation(
+        &self, run:&str, token:&str, assignment:&str, cell_id:&str, code_bytes:usize,
+        scope:&(i64,i64,String),
+    )->Result<i64>{
+        use crate::local_tool::{Call,Operation};
+        let mut conn=self.0.lock().unwrap();
+        let db=conn.transaction().map_err(err)?;
+        self.require_app_running()?;
+        let r=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&r,assignment)?;
+        if &self.code_scope_db(&db,&a)?!=scope {
+            return Err("STEERING_REQUIRED: Code Mode scope changed before start".into());
+        }
+        let call=Call{operation:Operation::CodeMode{cell_id:cell_id.to_owned(),code_bytes},
+            root:scope.2.clone(),status:"running".into(),expires_at:(now()+300) as u64,
+            stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:Some(0),
+            output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
+        let mid=Self::append(&db,&a.chat_id,"tool",&json(&call)?,&format!("code-cell:{cell_id}"))?;
+        let route:String=db.query_row("SELECT session FROM agents WHERE id=?1",[&a.chat_id],|row|row.get(0)).map_err(err)?;
+        db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,'running',?3)",
+            params![mid,approval::session_id(&route),call.expires_at as i64]).map_err(err)?;
+        Self::pool_message_origin(&db,mid,&r,&a,"managed_proxy")?;
+        audit(&db,run,PoolActivity{event:"coding.cell_started",source:"managed_proxy",
+            assignment:Some(assignment),chat:Some(&a.chat_id),detail:cell_id})?;
+        db.commit().map_err(err)?;
+        drop(conn);
+        self.2.notify_waiters();
+        Ok(mid)
+    }
+    /// The actual local supervisor is the only publisher. All updates address
+    /// the pre-existing scoped receipt; late output never resurrects a settled row.
+    pub(crate) fn publish_code_observation(
+        &self, mid:i64, cell_id:&str, stdout:String, elapsed_ms:u64, outcome:Option<(&str,Option<String>)>,
+    )->Result<()>{
+        use crate::local_tool::{Call,Operation};
+        let mut conn=self.0.lock().unwrap();
+        let db=conn.transaction().map_err(err)?;
+        let row:Option<(String,String,String,String)>=db.query_row(
+            "SELECT m.text,m.agent,o.run_id,o.assignment_id FROM messages m
+              JOIN proxy_calls p ON p.message_id=m.id AND p.status='running'
+              JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_proxy'
+              WHERE m.id=?1",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+            .optional().map_err(err)?;
+        let Some((raw,chat,run,assignment))=row else{return Ok(())};
+        let mut call:Call=from_json(&raw)?;
+        if !matches!(&call.operation,Operation::CodeMode{cell_id:id,..} if id==cell_id) {
+            return Err("Code Mode receipt identity changed".into());
+        }
+        call.stdout=stdout;
+        call.elapsed_ms=Some(elapsed_ms);
+        if let Some((status,error))=outcome {
+            call.status=match status {
+                "completed"=>"succeeded","interrupted"=>"interrupted",
+                "terminated"=>"cancelled",_=>"failed",
+            }.into();
+            call.stderr=error.unwrap_or_default();
+            audit(&db,&run,PoolActivity{event:"coding.cell_settled",source:"managed_proxy",
+                assignment:Some(&assignment),chat:Some(&chat),detail:&call.status})?;
+        }
+        Self::set_proxy(&db,mid,&call)?;
+        db.commit().map_err(err)?;
+        drop(conn);
+        self.2.notify_waiters();
+        Ok(())
+    }
+    pub(crate) fn code_cells(&self)->&crate::code_mode::Cells{&self.3.cells}
+    fn code_scope_db(&self,db:&Connection,a:&Assignment)->Result<(i64,i64,String)>{
+        if !self.3.desktop{return Err("Code Mode requires AgentChat Desktop".into())}
+        let workspace=coding_workspace(db,&a.id,&a.chat_id,false)?;
+        #[cfg(all(debug_assertions,feature="desktop"))]
+        if self.3.harness.get().is_some_and(|(root,_,_)| Path::new(&workspace.root)!=root) {
+            return Err("Code Mode is limited to this fixture workspace".into());
+        }
+        Ok((Self::pool_mutation_revision(db,&a.chat_id,a.after_id)?,Self::execution_access_db(db,&a.chat_id)?.epoch,workspace.root))
+    }
+    pub(crate) fn code_scope(&self,run:&str,token:&str,assignment:&str)->Result<(i64,i64,String)>{
+        self.require_app_running()?;
+        let db=self.0.lock().unwrap();
+        let r=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&r,assignment)?;
+        self.code_scope_db(&db,&a)
+    }
+    pub(crate) fn coding_steering(&self,run:&str,token:&str,assignment:&str)->Result<Option<serde_json::Value>>{
+        let db=self.0.lock().unwrap();
+        let r=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&r,assignment)?;
+        let state=Self::inbox_state(&db,&a.chat_id)?;
+        let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
+            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0",
+            params![a.chat_id,a.after_id],|row|row.get(0)).map_err(err)?;
+        Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
+            "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
+    }
+    pub(crate) fn coding_input(&self,run:&str,token:&str,assignment:&str,mid:i64,chars:&str)->Result<()> {
+        use std::io::Write;
+        let call=self.pool_read_result(run,token,assignment,mid)?;
+        if !matches!(call.operation,crate::local_tool::Operation::Coding{tool:crate::coding::Tool::ExecCommand{interactive:true,..}}){
+            return Err("Session does not accept input. Start with tty=true for ConPTY or pipe_input=true for non-PTY stdin.".into())
+        }
+        let process=self.3.active_processes.lock().unwrap().get(&mid).cloned().ok_or("Session is not running")?;
+        if chars.len()>4096{return Err("Terminal input is limited to 4096 UTF-8 bytes per call".into());}
+        let mut guard=process.stdin.try_lock().map_err(|_|"Terminal input is already busy")?;
+        if process.cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Operation is stopping".into());}
+        let pipe=guard.as_mut().ok_or("Input pipe not ready or closed")?;
+        self.admit_proxy_worker(mid)?;
+        pipe.write_all(chars.as_bytes()).map_err(|e|e.to_string())?;
+        pipe.flush().map_err(|e|e.to_string())
+    }
+    pub(crate) fn coding_resize(&self,run:&str,token:&str,assignment:&str,mid:i64,size:crate::local_tool::PtySize)->Result<()> {
+        let call=self.pool_read_result(run,token,assignment,mid)?;
+        if !matches!(call.operation,crate::local_tool::Operation::Coding{tool:crate::coding::Tool::ExecCommand{terminal_size:Some(_),..}})
+            ||call.status!="running"||call.cancel_requested{return Err("No active ConPTY in this assignment".into());}
+        #[cfg(windows)] {
+            let process=self.3.active_processes.lock().unwrap().get(&mid).cloned().ok_or("Terminal has already closed")?;
+            let endpoint=process.pty.lock().unwrap().clone().ok_or("Terminal is not ready or has closed")?;
+            self.admit_proxy_worker(mid)?;
+            endpoint.resize(size)
+        }
+        #[cfg(not(windows))] {let _=size;Err("ConPTY is unavailable on this OS".into())}
+    }
+}
+
 fn check_pool_read(db: &Connection, assignment: &str, chat: &str, root: &str) -> Result<()> {
     // Scope and exact live Worker route are the read boundary, never Hello.
     Store::check_pool_outbound(db, chat, Some(assignment))?;
@@ -1644,7 +1866,7 @@ fn check_pool_read(db: &Connection, assignment: &str, chat: &str, root: &str) ->
 }
 
 impl Store {
-    fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
+    pub(super) fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
                         JOIN pool_message_origin o ON o.message_id=m.id
                        WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop')",
@@ -1679,13 +1901,6 @@ impl Store {
             [root.to_str().ok_or("Working folder is not UTF-8")?],
         ).map_err(err)?;
         Ok(())
-    }
-
-    #[cfg(feature="desktop")]
-    pub(crate) fn local_default_pool_workspace(&self)->Result<Option<String>> {
-        self.require_pool_owner()?;
-        self.0.lock().unwrap().query_row("SELECT root FROM temp.pool_default_workspace WHERE singleton=1",[],|r|r.get(0))
-            .optional().map_err(err)
     }
 
     pub(crate) fn begin_pool_device_challenge(&self) -> Result<(Pin, DeviceChallenge)> {
@@ -1785,6 +2000,7 @@ impl Store {
         op: &crate::local_tool::Operation,
     ) -> Result<(Runtime, Assignment, ManagedWorkspace)> {
         match op {
+            crate::local_tool::Operation::Coding{..}=>{},
             crate::local_tool::Operation::ReadFile{path} => crate::managed_path::relative_source(path)?,
             crate::local_tool::Operation::ApplyPatch{patch} => crate::patch::validate_managed_update(patch)?,
             _ => return Err("Managed bridge supports only project files and bounded patch review".into()),
@@ -1794,9 +2010,20 @@ impl Store {
         if a.chat_id != chat {
             return Err("Managed proxy route changed".into());
         }
-        let workspace=Self::managed_workspace_db(db,chat,Some(&a.id))?.ok_or(NO_MANAGED_WORKSPACE)?;
-        check_pool_read(db, &a.id, chat, &workspace.root)?;
-        Ok((r, a, workspace))
+        let workspace=if let crate::local_tool::Operation::Coding{tool}=op {
+            let workspace=coding_workspace(db,&a.id,chat,!op.read_only())?;
+            Self::check_coding_tool_admission(db,chat,&a.id,&workspace,tool)?;
+            workspace
+        }else{
+            // The original file/patch route retains its original signed-task
+            // validation and exact write-forbidden diagnostics downstream.
+            let workspace=Self::managed_workspace_db(db,chat,Some(&a.id))?.ok_or(NO_MANAGED_WORKSPACE)?;
+            check_pool_read(db,&a.id,chat,&workspace.root)?;
+            workspace
+        };
+        crate::code_mode::check_parent(|| Ok((Self::pool_mutation_revision(db,chat,a.after_id)?,
+            Self::execution_access_db(db,chat)?.epoch,workspace.root.clone())))?;
+        Ok((r,a,workspace))
     }
 
     pub(super) fn check_managed_proxy_worker(
@@ -1816,6 +2043,16 @@ impl Store {
              WHERE o.message_id=?1 AND o.source='managed_proxy'",
             [mid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional().map_err(err)?.ok_or("Managed proxy operation lacks provenance")?;
+        if let crate::local_tool::Operation::Coding{tool}=op {
+            let workspace=coding_workspace(db,&a,chat,!tool.read_only())?;
+            if workspace.root!=root{return Err("Working directory changed".into())}
+            Self::check_coding_tool_admission(db,chat,&a,&workspace,tool)?;
+            if tool.requires_signed_owner_task(){
+                let mid=task.ok_or("A current signed owner task is required for this host operation")?;
+                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root)?;
+            }
+            return Ok(())
+        }
         check_pool_read(db, &a, chat, root)?;
         match op {
             crate::local_tool::Operation::ReadFile{path} => crate::managed_path::relative_source(path)?,
@@ -1843,7 +2080,7 @@ impl Store {
             db,
             &r.run_id,
             PoolActivity {
-                event: if op.read_only() {
+                event: if matches!(op,crate::local_tool::Operation::Coding{..}) {"coding.queued"} else if op.read_only() {
                     "project_read.queued"
                 } else {
                     "patch.queued"
@@ -1866,7 +2103,7 @@ impl Store {
                 db,
                 &run,
                 PoolActivity {
-                    event: if Self::pool_signed_patch_hash(db, mid)?.is_some() {
+                    event: if db.query_row("SELECT json_extract(text,'$.operation.kind')='coding' FROM messages WHERE id=?1",[mid],|r|r.get::<_,bool>(0)).map_err(err)? {"coding.settled"} else if Self::pool_signed_patch_hash(db, mid)?.is_some() {
                         "patch.settled"
                     } else {
                         "project_read.settled"
@@ -1901,7 +2138,7 @@ impl Store {
         if request_id.is_empty()
             || request_id.len() > 128
             || (!operation.read_only()
-                && !matches!(&operation, crate::local_tool::Operation::ApplyPatch { .. }))
+                && !matches!(&operation, crate::local_tool::Operation::ApplyPatch { .. }|crate::local_tool::Operation::Coding{..}))
         {
             return Err("Invalid managed project operation".into());
         }
@@ -1920,7 +2157,7 @@ impl Store {
         };
         let request_key = format!(
             "{}{}",
-            if operation.read_only() {
+            if matches!(&operation,crate::local_tool::Operation::Coding{..}) {"coding:"}else if operation.read_only() {
                 "pool-read:"
             } else {
                 "pool-patch:"
@@ -1954,7 +2191,9 @@ impl Store {
             params![mid,a.chat_id,a.id,r.run_id],|r|r.get(0),
         ).optional().map_err(err)?.ok_or("No such operation within this assignment")?;
         let call: crate::local_tool::Call = from_json(&text)?;
-        check_pool_read(&db, &a.id, &a.chat_id, &call.root)?;
+        if matches!(call.operation,crate::local_tool::Operation::Coding{..}){
+            if coding_workspace(&db,&a.id,&a.chat_id,false)?.root!=call.root{return Err("Working directory changed".into())}
+        }else{check_pool_read(&db, &a.id, &a.chat_id, &call.root)?;}
         Ok(call)
     }
 }

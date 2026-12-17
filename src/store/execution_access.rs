@@ -117,6 +117,7 @@ impl Store {
         if !self.3.desktop{return Err("Local owner interface required".into());}
         if !matches!(mode,"disabled"|"read"|"project"|"host"|"host_parallel"){return Err("Invalid access scope".into());}
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
+        if Self::is_pool_chat(&db,id)? {return Err("Use Host execution in the current Worker assignment".into());}
         let root=if mode=="disabled"{String::new()}else{Self::effective_execution_root(&db,id)?.to_str().ok_or("Invalid project path")?.to_owned()};
         let previous=Self::execution_access_db(&db,id)?;
         // Changing a scheduling preference on an existing legacy host grant is
@@ -127,13 +128,23 @@ impl Store {
         db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,?2,?3,1,?4) ON CONFLICT(agent) DO UPDATE SET root=excluded.root,mode=excluded.mode,epoch=execution_access.epoch+1,native_shell=excluded.native_shell",params![id,root,mode,native_shell]).map_err(err)?;
         Self::audit(&db,id,"access.changed",None,None,mode)?;db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();Ok(())
     }
+    pub(super) fn advance_managed_execution_epoch(db:&Connection,id:&str)->Result<()> {
+        // This baseline is only a revision fence for managed chats. Actual
+        // native command authority is the separate explicit chat profile.
+        db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,'','disabled',1,0)
+           ON CONFLICT(agent) DO UPDATE SET mode='disabled',root='',native_shell=0,epoch=execution_access.epoch+1",
+           [id]).map_err(err)?;
+        Ok(())
+    }
+    pub(super) fn revoke_managed_assignment_execution(db:&Connection,id:&str)->Result<()> {
+        Self::advance_managed_execution_epoch(db,id)?;
+        db.execute("UPDATE operation_permissions SET status='revoked' WHERE agent=?1 AND status IN ('pending','active')",[id]).map_err(err)?;
+        Ok(())
+    }
     pub(super) fn revoke_execution_for_project(db:&Connection,id:&str)->Result<()> {
         if Self::is_pool_chat(db,id)? {
-            // Managed reads no longer create an access row. Persist an epoch
-            // anyway, otherwise changing away and back could revive a signature.
-            db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,'','disabled',1,0)
-               ON CONFLICT(agent) DO UPDATE SET mode='disabled',root='',native_shell=0,epoch=execution_access.epoch+1",
-               [id]).map_err(err)?;
+            db.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[id]).map_err(err)?;
+            Self::advance_managed_execution_epoch(db,id)?;
         } else {
             db.execute("UPDATE execution_access SET mode='disabled',root='',native_shell=0,epoch=epoch+1 WHERE agent=?1",[id]).map_err(err)?;
         }

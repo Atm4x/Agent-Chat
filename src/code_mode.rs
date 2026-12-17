@@ -1,0 +1,594 @@
+use crate::store::{Result, Store};
+use rmcp::{RoleServer, service::RequestContext};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::Notify,
+    task::JoinSet,
+};
+
+pub(crate) const NESTED: &[&str] = &[
+    "managed_exec_command",
+    "managed_write_stdin",
+    "managed_read_file",
+    "managed_list_dir",
+    "managed_view_image",
+    "managed_apply_patch",
+    "managed_list_mcp_servers",
+    "managed_list_mcp_tools",
+    "managed_list_mcp_resources",
+    "managed_list_mcp_resource_templates",
+    "managed_read_mcp_resource",
+    "managed_call_mcp_tool",
+    "managed_tool_search",
+];
+const MAX_FRAME: usize = 6 * 1024 * 1024;
+type Scope = (i64, i64, String);
+type Context = RequestContext<RoleServer>;
+struct Link {
+    cell: Arc<Cell>,
+    scope: Scope,
+    invocation: u64,
+}
+pub(crate) fn invocation_trace() -> Option<crate::local_tool::ToolTrace> {
+    PARENT.try_with(|link|crate::local_tool::ToolTrace {
+        parent_message_id:link.cell.message_id,invocation:link.invocation
+    }).ok()
+}
+tokio::task_local! {static PARENT:Link;}
+pub(crate) fn check_parent(scope: impl FnOnce() -> Result<Scope>) -> Result<()> {
+    PARENT
+        .try_with(|link| {
+            if link.cell.stop.load(Ordering::Acquire) || link.scope != scope()? {
+                return Err("STEERING_REQUIRED: stale Code Mode invocation".into());
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+pub(crate) fn record_operation(mid: i64) {
+    let _ = PARENT.try_with(|link| {
+        let mut state = link.cell.state.lock().unwrap();
+        if !state.operations.contains(&mid) {
+            state.operations.push(mid);
+        }
+    });
+}
+#[derive(Default)]
+pub(crate) struct Cells {
+    entries: Mutex<HashMap<String, Arc<Cell>>>,
+    memory: Mutex<HashMap<String, (Instant, HashMap<String, Value>)>>,
+}
+impl Cells {
+    #[cfg(feature="desktop")]
+    pub(crate) fn started(&self, id: &str, message: i64) -> Option<Instant> {
+        self.entries.lock().unwrap().get(id)
+            .filter(|cell|cell.message_id==message).map(|cell|cell.started)
+    }
+    /// Called only after the durable operation receipt was authorized.
+    pub(crate) fn cancel(&self,cell_id:&str,message_id:i64) {
+        let cell=self.entries.lock().unwrap().get(cell_id).filter(|c|c.message_id==message_id).cloned();
+        if let Some(cell)=cell{cell.stop.store(true,Ordering::Release);cell.cancel.notify_one();}
+    }
+}
+struct Cell {
+    assignment: String,
+    message_id: i64,
+    started: Instant,
+    key: Option<String>,
+    hash: [u8; 32],
+    state: Mutex<State>,
+    stop: AtomicBool,
+    changed: Notify,
+    cancel: Notify,
+}
+#[derive(Default)]
+struct State {
+    lines: Vec<String>,
+    bytes: usize,
+    cursor: usize,
+    yielded: bool,
+    end: Option<(Instant, &'static str, Option<String>)>,
+    operations: Vec<i64>,
+    preview: String,
+    last_progress: Option<Instant>,
+    published_bytes: usize,
+}
+impl Cell {
+    fn emit(&self, v: &Value) -> Result<()> {
+        let text = v
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+        let mut state = self.state.lock().unwrap();
+        if state.bytes + text.len() + 1 > 1024 * 1024 || state.lines.len() >= 4096 {
+            return Err("Cell output exceeded 1 MiB or 4096 records".into());
+        }
+        const PREVIEW:usize=16*1024;
+        if state.preview.len()<PREVIEW {
+            let room=PREVIEW-1-state.preview.len();
+            let mut end=room.min(text.len());
+            while !text.is_char_boundary(end) {end-=1;}
+            state.preview.push_str(&text[..end]);
+            state.preview.push('\n');
+        }
+        state.bytes += text.len() + 1;
+        state.lines.push(text);
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+    fn preview(&self,force:bool)->Option<String>{
+        let mut state=self.state.lock().unwrap();
+        if !force && (state.bytes==state.published_bytes || state.last_progress.is_some_and(|t|t.elapsed()<Duration::from_millis(100))) {
+            return None;
+        }
+        state.last_progress=Some(Instant::now());
+        state.published_bytes=state.bytes;
+        let mut text=state.preview.clone();
+        if text.len()<state.bytes {text.push_str("\n[preview truncated]");}
+        Some(text)
+    }
+    fn finish(&self, status: &'static str, reason: Option<String>) {
+        self.state.lock().unwrap().end = Some((Instant::now(), status, reason));
+        self.changed.notify_waiters();
+    }
+    fn page(
+        &self,
+        id: &str,
+        cursor: Option<usize>,
+        budget: usize,
+        force: bool,
+        stream: bool,
+    ) -> Result<Option<Value>> {
+        let mut s = self.state.lock().unwrap();
+        let start = cursor.unwrap_or(s.cursor);
+        if start > s.lines.len() {
+            return Err("Invalid output cursor".into());
+        }
+        if s.end.is_none() && !force && !s.yielded && !(stream && start<s.lines.len()) {
+            return Ok(None);
+        }
+        s.yielded = false;
+        let mut size = 0;
+        let mut end = start;
+        for line in &s.lines[start..] {
+            if end > start && size + line.len() > budget {
+                break;
+            }
+            size += line.len();
+            end += 1;
+        }
+        let mut result = json!({"cell_id":id,"status":s.end.as_ref().map_or("running",|e|e.1),"operation_id":self.message_id,"cursor":start,"next_cursor":end,
+            "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations});
+        if let Some((_, _, Some(e))) = &s.end {
+            result["error"] = json!(e)
+        }
+        s.cursor = s.cursor.max(end);
+        Ok(Some(result))
+    }
+}
+#[derive(Clone)]
+struct Worker {
+    store: Store,
+    run: String,
+    token: String,
+    assignment: String,
+    scope: Scope,
+}
+impl Worker {
+    fn check(&self) -> Result<()> {
+        if self
+            .store
+            .code_scope(&self.run, &self.token, &self.assignment)?
+            != self.scope
+        {
+            return Err("STEERING_REQUIRED: assignment revision or cwd changed".into());
+        }
+        Ok(())
+    }
+    async fn nested(
+        &self,
+        ctx: &Context,
+        cell: &Arc<Cell>,
+        name: &str,
+        mut args: Value,
+        seq: u64,
+        id: &str,
+    ) -> Result<Value> {
+        self.check()?;
+        if cell.stop.load(Ordering::Acquire) {
+            return Err("Cell stopped".into());
+        }
+        if !NESTED.contains(&name) {
+            return Err("Unknown nested tool".into());
+        }
+        let obj = args
+            .as_object_mut()
+            .ok_or("Tool arguments must be an object")?;
+        for (k, v) in [
+            ("run_id", &self.run),
+            ("runtime_token", &self.token),
+            ("assignment_id", &self.assignment),
+        ] {
+            if obj.contains_key(k) {
+                return Err("Never supply credentials in JavaScript".into());
+            }
+            obj.insert(k.to_owned(), json!(v));
+        }
+        if name != "managed_write_stdin" {
+            obj.entry("request_id")
+                .or_insert_with(|| json!(format!("cell-{id}-{seq}")));
+        }
+        let link = Link {
+            cell: cell.clone(),
+            scope: self.scope.clone(),
+            invocation: seq,
+        };
+        let mut result = PARENT
+            .scope(link, crate::mcp::nested_call(&self.store, name, &args, ctx))
+            .await?;
+        self.check()?;
+        if let Some(data) = result.as_object_mut().and_then(|o| o.remove("_image_data")) {
+            result["image_base64"] = data;
+        }
+        Ok(result)
+    }
+}
+fn number(v: &Value, key: &str, default: usize, max: usize) -> Result<usize> {
+    v.get(key).map_or(Ok(default), |x| {
+        x.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n <= max)
+            .ok_or_else(|| format!("Invalid {key}"))
+    })
+}
+pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) -> Result<Value> {
+    let field = |key: &str| {
+        v[key]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| format!("Missing {key}"))
+    };
+    let (run, token, a) = (
+        field("run_id")?,
+        field("runtime_token")?,
+        field("assignment_id")?,
+    );
+    let steering = || s.coding_steering(run, token, a);
+    let pending = steering()?;
+    let wait = name == "managed_wait";
+    let ms = number(v, "yield_time_ms", 10000, 60000)?;
+    let budget = number(
+        v,
+        if wait {
+            "max_tokens"
+        } else {
+            "max_output_tokens"
+        },
+        10000,
+        262144,
+    )?
+    .clamp(1, 262144)
+        * 4;
+    let cursor = if v.get("cursor").is_some() {
+        Some(number(v, "cursor", 0, 4097)?)
+    } else {
+        None
+    };
+    let terminate = v
+        .get("terminate")
+        .map_or(Ok(false), |x| x.as_bool().ok_or("Invalid terminate"))?;
+    let cells = s.code_cells();
+    let (id, cell) = if wait {
+        let id = field("cell_id")?;
+        let cell = cells
+            .entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|c| c.assignment == a)
+            .cloned()
+            .ok_or("Unknown or expired cell for this assignment")?;
+        if terminate {
+            s.cancel_managed_operation(run,token,a,cell.message_id)?;
+        }
+        (id.to_owned(), cell)
+    } else {
+        if let Some(notice) = pending {
+            return Err(json!({"error":"STEERING_REQUIRED","steering":notice}).to_string());
+        }
+        let scope = s.code_scope(run, token, a)?;
+        let code = field("code")?;
+        if code.len() > 256 * 1024 {
+            return Err("JavaScript exceeds 256 KiB".into());
+        }
+        let key = v
+            .get("request_id")
+            .map(|_| field("request_id").map(str::to_owned))
+            .transpose()?;
+        if key.as_ref().is_some_and(|k| k.len() > 128) {
+            return Err("Invalid request_id".into());
+        }
+        let hash = crate::approval::hash(code.as_bytes());
+        let mut entries = cells.entries.lock().unwrap();
+        entries.retain(|_, c| {
+            c.state
+                .lock()
+                .unwrap()
+                .end
+                .as_ref()
+                .is_none_or(|e| e.0.elapsed() < Duration::from_secs(600))
+        });
+        if let Some((id, c)) = entries
+            .iter()
+            .find(|(_, c)| key.is_some() && c.key == key && c.assignment == a)
+        {
+            if c.hash != hash {
+                return Err("Cell request_id collision".into());
+            }
+            (id.clone(), c.clone())
+        } else {
+            if entries.len() >= 256
+                || entries
+                    .values()
+                    .filter(|c| c.assignment == a && c.state.lock().unwrap().end.is_none())
+                    .count()
+                    >= 4
+            {
+                return Err("Code Mode capacity reached".into());
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let message_id=s.begin_code_observation(run,token,a,&id,code.len(),&scope)?;
+            let cell = Arc::new(Cell {
+                assignment: a.into(),
+                message_id,
+                started: Instant::now(),
+                key,
+                hash,
+                state: Mutex::default(),
+                stop: false.into(),
+                changed: Notify::new(),
+                cancel: Notify::new(),
+            });
+            entries.insert(id.clone(), cell.clone());
+            let worker = Worker {
+                store: s.clone(),
+                run: run.into(),
+                token: token.into(),
+                assignment: a.into(),
+                scope,
+            };
+            let mut context = ctx.clone();
+            context.ct = Default::default();
+            tokio::spawn(supervise(
+                worker,
+                cell.clone(),
+                context,
+                code.into(),
+                id.clone(),
+            ));
+            (id, cell)
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms as u64);
+    let notifier=s.notifier();
+    loop {
+        let wake=notifier.notified();
+        tokio::pin!(wake);wake.as_mut().enable();
+        let ready = cell.changed.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+        let notice = steering()?;
+        if let Some(mut page) = cell.page(
+            &id,
+            cursor,
+            budget,
+            notice.is_some() || tokio::time::Instant::now() >= deadline,
+            wait,
+        )? {
+            page["steering"] = notice.unwrap_or(Value::Null);
+            return Ok(page);
+        }
+        tokio::select! {
+            _=ctx.ct.cancelled()=>return Err(format!("Wait cancelled. Check cell {id} before retrying.")),
+            _=tokio::time::sleep_until(deadline)=>{},
+            _=&mut ready=>{},
+            _=&mut wake=>{}
+        }
+    }
+}
+async fn supervise(worker: Worker, cell: Arc<Cell>, ctx: Context, code: String, id: String) {
+    let notifier=worker.store.notifier();
+    let run=drive(&worker,&cell,&ctx,code,&id);
+    tokio::pin!(run);
+    let expiry=tokio::time::sleep(Duration::from_secs(300));
+    tokio::pin!(expiry);
+    let mut progress=tokio::time::interval(Duration::from_millis(100));
+    progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (status,error)=loop {
+        let changed=notifier.notified();
+        tokio::pin!(changed);changed.as_mut().enable();
+        if let Err(e)=worker.check(){break ("interrupted",Some(e));}
+        tokio::select! {
+            biased;
+            _=cell.cancel.notified()=>break ("terminated",None),
+            _=&mut expiry=>break ("failed",Some("Cell exceeded 5 minutes".into())),
+            result=&mut run=>break match (worker.check(),result) {
+                (Err(e),_)=>("interrupted",Some(e)),
+                (_,Err(e))=>("failed",Some(e)),
+                (_,Ok(()))=>("completed",None),
+            },
+            _=&mut changed=>{},
+            _=progress.tick()=>{
+                if let Some(preview)=cell.preview(false){
+                    if worker.store.publish_code_observation(cell.message_id,&id,preview,cell.started.elapsed().as_millis() as u64,None).is_err(){
+                        break ("failed",Some("Could not save Code Mode output".into()));
+                    }
+                }
+            }
+        }
+    };
+    cell.stop.store(true,Ordering::Release);
+    ctx.ct.cancel();
+    let preview=cell.preview(true).unwrap_or_default();
+    let elapsed=cell.started.elapsed().as_millis() as u64;
+    let (status,error)=match worker.store.publish_code_observation(
+        cell.message_id,&id,preview,elapsed,Some((status,error.clone())),
+    ){
+        Ok(())=>(status,error),
+        Err(_)=>("failed",Some("Could not save Code Mode outcome. Already dispatched operations may still settle.".into())),
+    };
+    cell.finish(status,error);
+}
+
+fn node() -> Result<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    for key in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(dir) = std::env::var_os(key) {
+            candidates.push(std::path::PathBuf::from(dir).join("nodejs/node.exe"))
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
+            candidates.push(dir.join(if cfg!(windows) { "node.exe" } else { "node" }));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Code Mode requires Node.js 22.15+ on this machine".into())
+}
+async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &str) -> Result<()> {
+    let exe = node()?;
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.current_dir(exe.parent().ok_or("Invalid Node installation")?)
+        .env_clear();
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000);
+        for var in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(var) {
+                cmd.env(var, value);
+            }
+        }
+    }
+    let mut child = cmd
+        .args([
+            "--experimental-permission",
+            "--no-warnings",
+            "--no-addons",
+            "--max-old-space-size=96",
+            "-e",
+            include_str!("code_mode_host.js"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Node startup: {e}"))?;
+    let mut sink = child.stdin.take().ok_or("Node stdin")?;
+    let mut source = BufReader::new(child.stdout.take().ok_or("Node stdout")?);
+    let memory = {
+        let mut all = w.store.code_cells().memory.lock().unwrap();
+        all.retain(|_, (when, _)| when.elapsed() < Duration::from_secs(3600));
+        all.get_mut(&w.assignment)
+            .map(|(when, data)| {
+                *when = Instant::now();
+                data.clone()
+            })
+            .unwrap_or_default()
+    };
+    let init = json!({"code":code,"tools":NESTED,"memory":memory});
+    send(&mut sink, init).await?;
+    let mut jobs = JoinSet::<(u64, Result<Value>)>::new();
+    let mut seen = HashSet::new();
+    let mut frame = Vec::new();
+    let mut output_size = 0;
+    loop {
+        let mut reader = (&mut source).take((MAX_FRAME - frame.len()) as u64);
+        tokio::select! {
+            joined=jobs.join_next(),if !jobs.is_empty()=>{
+                let (serial,result)=joined.ok_or("Missing nested result")?.map_err(|e|e.to_string())?;
+                w.check()?;
+                let packet=match result{
+                    Ok(value)=>json!({"id":serial,"value":value}),
+                    Err(e)=>json!({"id":serial,"error":e}),
+                };
+                send(&mut sink,packet).await?;
+            }
+            read=reader.read_until(b'\n',&mut frame)=>{
+                if read.map_err(|e|e.to_string())?==0{return Err("Code Mode host stopped without a result. Check Node.js compatibility and memory.".into())}
+                if frame.len()>=MAX_FRAME{return Err("Oversized JavaScript frame".into())}
+                output_size+=frame.len();
+                if output_size>16*1024*1024{return Err("Cell transport limit exceeded".into())}
+                let msg:Value=serde_json::from_slice(&frame).map_err(|_|"Invalid JavaScript frame")?;
+                frame.clear();
+                match msg["type"].as_str(){
+                    Some("output")=>{
+                        cell.emit(&msg["value"])?;
+                        if let Some(preview)=cell.preview(false){
+                            w.store.publish_code_observation(cell.message_id,id,preview,cell.started.elapsed().as_millis() as u64,None)?;
+                        }
+                    }
+                    Some("store")=>{
+                        let key=msg["key"].as_str().filter(|k|k.len()<=128).ok_or("Invalid memory key")?;
+                        let mut all=w.store.code_cells().memory.lock().unwrap();
+                        if all.len()>=128&&!all.contains_key(&w.assignment){return Err("Code Mode memory capacity exceeded".into())}
+                        let (when,data)=all.entry(w.assignment.clone()).or_insert_with(||(Instant::now(),HashMap::new()));
+                        *when=Instant::now();
+                        let mut next=data.clone();
+                        next.insert(key.into(),msg["value"].clone());
+                        if serde_json::to_vec(&next).map_err(|e|e.to_string())?.len()>262144{return Err("Assignment memory exceeds 256 KiB".into())}
+                        *data=next;
+                    }
+                    Some("call")=>{
+                        let serial=msg["id"].as_u64().ok_or("Invalid nested id")?;
+                        if !seen.insert(serial)||seen.len()>256||jobs.len()>=32{return Err("Use at most 32 concurrent and 256 total nested calls".into())}
+                        let name=msg["name"].as_str().ok_or("Invalid tool name")?.to_owned();
+                        let args=msg["args"].clone();
+                        if name=="$yield"{
+                            cell.state.lock().unwrap().yielded=true;
+                            cell.changed.notify_waiters();
+                            send(&mut sink,json!({"id":serial,"value":null})).await?;
+                            continue
+                        }
+                        let (worker,c,context,parent)=(w.clone(),cell.clone(),ctx.clone(),id.to_owned());
+                        jobs.spawn(async move{
+                            let result=if name=="$sleep"{
+                                tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0).min(300000))).await;
+                                Ok(Value::Null)
+                            }else{worker.nested(&context,&c,&name,args,serial,&parent).await};
+                            (serial,result)
+                        });
+                    }
+                    Some("done")=>{
+                        if !jobs.is_empty(){return Err("Await all tool promises. Already dispatched operations may continue.".into())}
+                        return Ok(())
+                    }
+                    Some("error")=>return Err(msg["message"].as_str().unwrap_or("JavaScript error").into()),
+                    _=>return Err("Invalid cell event".into())
+                }
+            }
+        }
+    }
+}
+async fn send(sink: &mut tokio::process::ChildStdin, value: Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_FRAME {
+        return Err("Result too large for JavaScript, narrow the request".into());
+    }
+    bytes.push(b'\n');
+    sink.write_all(&bytes).await.map_err(|e| e.to_string())
+}

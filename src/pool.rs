@@ -66,6 +66,8 @@ pub struct Slot {
     pub listening: bool,
     pub stale: bool,
     pub active_reads: i64,
+    pub active_tool: Option<String>,
+    pub inbox_receipt: Option<String>,
     pub activity: Option<String>,
     pub access_root: Option<String>,
     pub stop_phase: Option<String>,
@@ -96,19 +98,28 @@ impl Slot {
             "legacy" if self.listening => "Listening · legacy",
             "legacy" if self.stale => "No recent signal · legacy",
             "legacy" => "Legacy connection",
-            "pending" => "Awaiting Dot",
+            "pending" => "Launch pending",
             "accepted" => "Accepted · not connected",
             "reconcile" => "Connection expired",
             "connected" if self.stale => "No recent signal",
-            "connected" if self.active_reads > 0 => "Reading project",
+            "connected" if self.active_tool.is_some()
+                || self.active_reads > 0
+                || (self.role == WORKER && self.worker_state.as_deref() == Some("working")) => "Working",
+            "connected" if self.inbox_receipt.as_deref() == Some("unread") => "Waiting to be read",
+            "connected" if self.inbox_receipt.as_deref() == Some("queued") => "Queued",
             "connected" if self.listening && self.chat_id.is_some() => "Listening",
             "connected" if self.role == LEADER => "Connected",
-            "connected" if self.worker_state.as_deref() == Some("working") && self.activity.is_some() => "Working",
             "connected" if self.chat_id.is_none() && self.listening => "Available · listening",
             "connected" if self.chat_id.is_none() => "Available",
-            "connected" => "Waiting for inbox poll",
+            "connected" => "Idle",
             _ => "Unavailable",
         }
+    }
+    pub fn working_detail(&self) -> Option<&str> {
+        (self.status() == "Working").then(|| self.active_tool.as_deref().or(self.activity.as_deref())).flatten()
+    }
+    pub fn polling_while_working(&self) -> bool {
+        self.status() == "Working" && self.listening
     }
 }
 
@@ -136,6 +147,8 @@ pub struct Assignment {
 #[derive(Debug, Serialize)]
 pub struct Credentials {
     pub run_id: String,
+    pub role: String,
+    pub slot: i64,
     pub runtime_token: String,
     pub lease_expires_at: i64,
     pub assignment: Option<Assignment>,

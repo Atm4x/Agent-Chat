@@ -3,47 +3,72 @@
 use crate::{local_tool::{Call, Operation}, store::Message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolKind { Search, Git, File, Build, Terminal }
+pub enum ToolKind { Search, Git, File, Build, Terminal, Code }
+
+/// History supplies this projection only when raw output was deliberately omitted.
+#[derive(Debug,serde::Deserialize)]
+struct ToolProjection { has_stdout:u8,has_stderr:u8,stdout_head:String,stderr_head:String }
+#[derive(serde::Deserialize)]
+struct DisplayCall {
+    #[serde(flatten)] call:Call,
+    #[serde(default,rename="_tool_projection")] projection:Option<ToolProjection>,
+}
 
 #[derive(Debug)]
 pub struct ToolEntry {
     pub id: i64,
     row_key: String,
     pub call: Option<Call>,
+    projection:Option<ToolProjection>,
     pub origin: Option<crate::pool::Origin>,
 }
 impl ToolEntry {
     pub fn from_message(message: &Message) -> Self {
-        Self { id: message.id, row_key:format!("tool-entry-{}",message.id), call: serde_json::from_str(&message.text).ok(),origin:message.origin.clone() }
+        let (call,projection)=serde_json::from_str::<DisplayCall>(&message.text).ok()
+            .map_or((None,None),|v|(Some(v.call),v.projection));
+        Self { id:message.id,row_key:format!("tool-entry-{}",message.id),call,projection,origin:message.origin.clone() }
     }
+    pub(crate) fn summary_only(&self) -> bool { self.projection.is_some() }
+    pub(crate) fn has_stdout(&self)->bool { self.projection.as_ref().map_or_else(||self.call.as_ref().is_some_and(|c|!c.stdout.is_empty()),|p|p.has_stdout!=0) }
+    pub(crate) fn has_stderr(&self)->bool { self.projection.as_ref().map_or_else(||self.call.as_ref().is_some_and(|c|!c.stderr.is_empty()),|p|p.has_stderr!=0) }
+    pub(crate) fn stdout_head(&self)->&str { self.projection.as_ref().map_or_else(||self.call.as_ref().map_or("",|c|c.stdout.as_str()),|p|&p.stdout_head) }
+    pub(crate) fn stderr_head(&self)->&str { self.projection.as_ref().map_or_else(||self.call.as_ref().map_or("",|c|c.stderr.as_str()),|p|&p.stderr_head) }
+    pub(crate) fn failure_code(&self)->Option<&'static str> { self.call.as_ref()?.failure_code_with(self.stderr_head()) }
     pub fn row_key(&self)->&str { &self.row_key }
+    pub fn parent(&self)->Option<i64>{self.call.as_ref()?.trace.as_ref().map(|t|t.parent_message_id)}
+    pub fn is_cell(&self)->bool{self.call.as_ref().is_some_and(|c|matches!(c.operation,Operation::CodeMode{..}))}
     pub fn status(&self) -> &str { self.call.as_ref().map_or("invalid", |c| c.status.as_str()) }
     pub fn running(&self) -> bool { self.status() == "running" }
     pub fn pending(&self) -> bool { matches!(self.status(),"pending"|"queued") }
-    pub fn command(&self) -> String {
-        match self.call.as_ref().map(|c| &c.operation) {
-            Some(Operation::Terminal { command, .. }) => command.clone(),
-            Some(Operation::ApplyPatch { patch }) => patch.clone(),
-            Some(Operation::ReadFiles { files }) => files.iter().map(|file|file.label()).collect::<Vec<_>>().join("\n"),
-            Some(op) => op.display(),
-            None => "Invalid tool record".into(),
-        }
-    }
     pub fn title(&self) -> String {
-        if let Some(Operation::ApplyPatch{patch})=self.call.as_ref().map(|c|&c.operation){return format!("Apply patch · {} bytes",patch.len());}
-        if let Some(op @ Operation::ReadFiles{..})=self.call.as_ref().map(|c|&c.operation){return op.display();}
-        let command = self.command();
-        let first = command.lines().next().unwrap_or_default().trim();
-        let mut title: String = first.chars().take(240).collect();
-        if command.contains('\n') || first.chars().count() > 240 { title.push('…'); }
-        title
+        use crate::coding::Tool;
+        match self.call.as_ref().map(|c|&c.operation) {
+            Some(Operation::CodeMode{..})=>"Code Mode".into(),
+            Some(Operation::Coding{tool})=>match tool {
+                Tool::ExecCommand{..}=>"exec_command".into(),
+                Tool::ReadFile{..}=>"read_file".into(),
+                Tool::ListDir{..}=>"list_dir".into(),
+                Tool::ApplyPatch{..}=>"apply_patch".into(),
+                Tool::ViewImage{..}=>"view_image".into(),
+                Tool::Mcp{request}=>request.label(),
+            },
+            Some(Operation::Terminal{..})=>"Terminal".into(),
+            Some(Operation::GitStatus)=>"git status".into(),
+            Some(Operation::GitFetchOrigin)=>"git fetch".into(),
+            Some(Operation::ApplyPatch{..})=>"apply_patch".into(),
+            Some(Operation::RestoreCheckpoint{..})=>"restore_checkpoint".into(),
+            Some(Operation::ReadFile{..}|Operation::ReadFiles{..})=>"read_file".into(),
+            Some(Operation::DeleteFile{..})=>"delete_file".into(),
+            None=>"Invalid tool record".into(),
+        }
     }
     /// A cosmetic hint only: never used for permission decisions or execution.
     pub fn kind(&self) -> ToolKind {
         match self.call.as_ref().map(|c| &c.operation) {
+            Some(Operation::CodeMode{..})=>ToolKind::Code,
             Some(Operation::GitStatus | Operation::GitFetchOrigin) => ToolKind::Git,
             Some(Operation::DeleteFile { .. } | Operation::ApplyPatch { .. } | Operation::RestoreCheckpoint { .. } | Operation::ReadFile { .. } | Operation::ReadFiles { .. }) => ToolKind::File,
-            Some(Operation::Terminal { command, .. }) => {
+            Some(Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd:command,..}})|Some(Operation::Terminal { command, .. }) => {
                 let word = command.split_whitespace().next().unwrap_or_default();
                 let executable = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
                 match executable.trim_end_matches(".exe") {
@@ -54,6 +79,7 @@ impl ToolEntry {
                     _ => ToolKind::Terminal,
                 }
             }
+            Some(Operation::Coding{..})=>ToolKind::File,
             None => ToolKind::Terminal,
         }
     }
@@ -68,10 +94,31 @@ pub struct ToolGroup {
 }
 impl ToolGroup {
     pub fn id(&self) -> i64 { self.calls[0].id }
+    /// For a small visible group, put the actual children directly under
+    /// their exact parent even when two cells interleave. The fallback for
+    /// virtual or separately paginated runs is the always-visible parent ID.
+    pub fn display_order(&self)->Vec<usize>{
+        let roots=self.calls.iter().enumerate().filter(|(_,call)|call.is_cell())
+            .map(|(i,call)|(call.id,i)).collect::<std::collections::BTreeMap<_,_>>();
+        if roots.is_empty(){return (0..self.calls.len()).collect();}
+        let mut children=std::collections::BTreeMap::<i64,Vec<usize>>::new();
+        for (i,call) in self.calls.iter().enumerate(){
+            if let Some(parent)=call.parent().filter(|id|roots.contains_key(id)){
+                children.entry(parent).or_default().push(i);
+            }
+        }
+        let mut order=Vec::with_capacity(self.calls.len());
+        for (i,call) in self.calls.iter().enumerate(){
+            if call.parent().is_some_and(|id|roots.contains_key(&id)){continue;}
+            order.push(i);
+            if let Some(nested)=children.get(&call.id){order.extend(nested);}
+        }
+        order
+    }
     pub fn pending_count(&self) -> usize { self.pending.len() }
     pub fn running_count(&self) -> usize { self.running.len() }
     pub fn issue_count(&self) -> usize { self.issues }
-    fn issue(call:&ToolEntry)->bool { !matches!(call.status(),"running"|"pending"|"queued"|"succeeded") }
+    fn issue(call:&ToolEntry)->bool { matches!(call.status(),"failed"|"denied"|"invalid"|"unknown") }
     fn add_status(&mut self,index:usize) {
         let call=&self.calls[index];
         if call.running(){self.running.insert(index);}
@@ -138,6 +185,12 @@ pub(crate) fn find_group<'a>(entries:&'a [Entry],messages:&[Message],id:i64)->Op
     match &entries[index]{Entry::Tools(group)=>Some(group),_=>None}
 }
 
+pub(crate) fn find_tool<'a>(entries:&'a [Entry],messages:&[Message],mid:i64)->Option<&'a ToolEntry> {
+    let pos=entries.partition_point(|entry|entry.id(messages)<=mid);
+    let Entry::Tools(group)=entries.get(pos.checked_sub(1)?)? else{return None};
+    group.calls.binary_search_by_key(&mid,|entry|entry.id).ok().map(|idx|&group.calls[idx])
+}
+
 /// An overlapping projection preserves group identity and the order of every
 /// retained call. Only new runs, new suffix calls and changed records need decoding.
 pub(crate) fn rebase_group(entries:&mut Vec<Entry>,messages:&[Message],modified:&[usize]) {
@@ -187,8 +240,26 @@ pub(crate) fn update_group(entries: &mut Vec<Entry>, messages: &[Message], previ
 mod tests {
     use super::*;
     fn msg(id: i64, role: &str, status: &str) -> Message {
-        let call = Call { operation: Operation::GitStatus, root: "/test".into(), status: status.into(), expires_at: 0, stdout: "".into(), stderr: "".into(), exit_code: None, elapsed_ms: None, output: None, cancel_requested:false };
+        let call = Call { operation: Operation::GitStatus, root: "/test".into(), status: status.into(), expires_at: 0, stdout: "".into(), stderr: "".into(), exit_code: None, elapsed_ms: None, output: None, cancel_requested:false, trace:None,diagnostics:vec![] };
         Message { id, role: role.into(), text: if role == "tool" { serde_json::to_string(&call).unwrap() } else { "message".into() }, read: false, delivered:false, kind: "final".into(), sent_at_local:None, image: None, attachments:vec![], question_answer:None,origin:None,document:None }
+    }
+    #[test]
+    fn exact_cell_links_group_interleaved_calls_without_guessing() {
+        let row=|id:i64,cell:bool,parent:Option<i64>|{
+            let mut m=msg(id,"tool","succeeded");
+            let mut c:Call=serde_json::from_str(&m.text).unwrap();
+            if cell {c.operation=Operation::CodeMode{cell_id:format!("cell-{id}"),code_bytes:100};}
+            c.trace=parent.map(|parent_message_id|crate::local_tool::ToolTrace{parent_message_id,invocation:1});
+            m.text=serde_json::to_string(&c).unwrap();
+            m
+        };
+        let messages=vec![row(10,true,None),row(11,true,None),row(12,false,Some(11)),
+            row(13,false,Some(10)),row(14,false,Some(9))];
+        let entries=group(&messages);
+        let Entry::Tools(g)=&entries[0]else{panic!("expected a tool group")};
+        let ids=g.display_order().iter().map(|&i|g.calls[i].id).collect::<Vec<_>>();
+        assert_eq!(ids,vec![10,13,11,12,14]);
+        assert_eq!(g.calls[4].parent(),Some(9),"out-of-page parents retain their real ID");
     }
     #[test]
     fn rebase_retains_group_calls_and_resolves_after_prepend() {
@@ -266,7 +337,7 @@ mod tests {
     fn command_title_is_one_line_and_icon_is_cosmetic() {
         let mut entry=ToolEntry::from_message(&msg(1,"tool","running"));
         entry.call.as_mut().unwrap().operation=Operation::Terminal { backend: crate::terminal::Backend::Sh, command: "rg -n 'main' src\nprintf done".into(), timeout_seconds: 10 };
-        assert_eq!(entry.kind(),ToolKind::Search); assert_eq!(entry.title(),"rg -n 'main' src…");
-        assert!(entry.command().contains('\n'));
+        assert_eq!(entry.kind(),ToolKind::Search); assert_eq!(entry.title(),"Terminal");
+        assert!(matches!(&entry.call.unwrap().operation,Operation::Terminal{command,..} if command.contains('\n')));
     }
 }

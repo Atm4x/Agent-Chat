@@ -105,7 +105,7 @@ fn connect(
 
 /// Local integration smoke, never a production bootstrap or a Dot host launcher.
 #[cfg(windows)]
-pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool) -> Result<()> {
+pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool, private_ipc:bool) -> Result<()> {
     use serde_json::json;
     use std::{fs, io::Write, path::Path};
     let id = uuid::Uuid::parse_str(id)
@@ -142,6 +142,38 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool) -> Result
         f.write_all(value.to_string().as_bytes())
             .map_err(|e| e.to_string())
     };
+    if private_ipc {
+        fs::write(workspace.join("smoke.md"),b"# Fixture\n\nState: original\n").map_err(|e|e.to_string())?;
+        fs::write(workspace.join("notes.md"),b"Secondary fixture.\n").map_err(|e|e.to_string())?;
+        let chat=s.create_pool_chat("Tool observability",true)?;
+        s.set_project_root(&chat,Some(&workspace))?;
+        s.configure_harness_fixture(workspace,chat.clone(),true)?;
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",30)?;
+        let handoff=s.pool_handoff(&run)?;
+        let invite=handoff["invitation"].as_str().ok_or("Missing fixture invitation")?;
+        // The intended test runtime accepts this pending slot via managed_connect.
+        let name=format!(r"\\.\pipe\agent-chat-smoke-{}",uuid::Uuid::new_v4());
+        let pipe=private_pipe(&name)?;
+        // The permission and the invitation never go in the public ready record.
+        let mut payload=serde_json::to_vec(&json!({"url":url,"run_id":run,"invitation":invite})).map_err(|e|e.to_string())?;
+        payload.push(b'\n');
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt,AsyncWriteExt};
+            let mut pipe=pipe;
+            let serve=async {
+                pipe.connect().await?;
+                pipe.write_all(&payload).await?;
+                let mut ack=[0u8;1];
+                let _=pipe.read_exact(&mut ack).await?;
+                std::io::Result::Ok(())
+            };
+            let _=tokio::time::timeout(std::time::Duration::from_secs(240),serve).await;
+        });
+        save("ready.json",json!({"url":url,"database":"memory","fixture_identity":true,"models_started":false,
+          "bootstrap_transport":"windows_local_owner_pipe","bootstrap_protocol":"accept_role_v1","bootstrap_locator":name,"routes":["worker"]}))?;
+        return Ok(());
+    }
     if real_owner {
         fs::write(workspace.join("calculator.py"),
             b"def add(left: int, right: int) -> int:\n    return left - right\n").map_err(|e|e.to_string())?;
@@ -212,4 +244,44 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool) -> Result
           "routes":["leader","worker","audit"],"write_fixture":"smoke.md","expires_in_minutes":15}),
     )?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn private_pipe(name:&str)->Result<tokio::net::windows::named_pipe::NamedPipeServer>{
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::Win32::{
+        Foundation::{CloseHandle,HANDLE,HLOCAL,LocalFree},
+        Security::{Authorization::{ConvertSidToStringSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW},
+            GetTokenInformation,PSECURITY_DESCRIPTOR,SECURITY_ATTRIBUTES,TOKEN_QUERY,TOKEN_USER,TokenUser},
+        System::Threading::{GetCurrentProcess,OpenProcessToken},
+    };
+    use windows::core::{PCWSTR,PWSTR};
+    // The aligned queried buffer owns TOKEN_USER and the SID it references.
+    // The protected DACL contains exactly the current Windows user's SID.
+    let mut buffer=[0u64;64];
+    let mut token=HANDLE::default();
+    let mut size=0u32;
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token).map_err(|e|e.to_string())?;
+        let queried=GetTokenInformation(token,TokenUser,Some(buffer.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buffer) as u32,&mut size);
+        let _=CloseHandle(token);
+        queried.map_err(|e|e.to_string())?;
+        let auth=&*(buffer.as_ptr().cast::<TOKEN_USER>());
+        let mut sid=PWSTR::null();
+        ConvertSidToStringSidW(auth.User.Sid,&mut sid).map_err(|e|e.to_string())?;
+        let sid_string=sid.to_string();
+        let _=LocalFree(Some(HLOCAL(sid.0.cast())));
+        let sid_string=sid_string.map_err(|e|e.to_string())?;
+        let sddl:Vec<u16>=format!("D:P(A;;GRGW;;;{sid_string})").encode_utf16().chain(Some(0)).collect();
+        let mut descriptor=PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),1,&mut descriptor,None).map_err(|e|e.to_string())?;
+        let mut attr=SECURITY_ATTRIBUTES{nLength:std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor:descriptor.0,bInheritHandle:false.into()};
+        let result=ServerOptions::new().first_pipe_instance(true).max_instances(1).reject_remote_clients(true)
+            .in_buffer_size(256).out_buffer_size(8192)
+            .create_with_security_attributes_raw(name,(&mut attr as *mut SECURITY_ATTRIBUTES).cast());
+        let _=LocalFree(Some(HLOCAL(descriptor.0)));
+        result.map_err(|e|format!("Private fixture IPC could not start: {e}"))
+    }
 }

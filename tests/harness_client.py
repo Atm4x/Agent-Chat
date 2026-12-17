@@ -6,6 +6,7 @@ Credentials remain in this process, never in stdout, chat, logs or command argum
 """
 import json
 import pathlib
+import re
 import sys
 import time
 import urllib.parse
@@ -29,6 +30,9 @@ TOOLS = {
     "attachment": "managed_read_markdown_attachment",
     "activity": "managed_report_activity",
     "read": "managed_read_project_file",
+    "read_file": "managed_read_file",
+    "exec": "managed_exec",
+    "wait": "managed_wait",
     "patch": "managed_request_patch",
     "request_owner": "managed_request_owner_authorization",
     "result": "managed_project_operation_result",
@@ -72,10 +76,32 @@ def main():
     parent = (pathlib.Path.cwd() / "target" / "harness-smoke").resolve()
     file = pathlib.Path(sys.argv[1]).resolve(strict=True)
     if file.parent.parent != parent or file.name not in {
-        "leader.handoff.json", "worker.handoff.json", "audit.handoff.json", "controller.private.json"
+        "leader.handoff.json", "worker.handoff.json", "audit.handoff.json", "controller.private.json", "ready.json"
     }:
         raise ValueError("Only this checkout's explicit harness route files are accepted")
     handoff = json.loads(file.read_text(encoding="utf-8"))
+    accept_role = None   # Older explicit demo profiles may have a pre-accepted route.
+    if file.name == "ready.json":
+        public=handoff
+        if public.get("bootstrap_protocol") == "accept_role_v1":
+            accept_role = "worker"
+        locator=public.get("bootstrap_locator","")
+        prefix=r"\\.\pipe\agent-chat-smoke-"
+        if public.get("bootstrap_transport")!="windows_local_owner_pipe" or not re.fullmatch(re.escape(prefix)+r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",locator):
+            raise ValueError("This fixture does not export private IPC")
+        with open(locator,"r+b",buffering=0) as pipe:
+            line=bytearray()
+            while len(line)<8192:
+                byte=pipe.read(1)
+                if not byte or byte==b"\n":
+                    break
+                line.extend(byte)
+            handoff=json.loads(line)
+            if set(handoff)!={"url","run_id","invitation"} or handoff["url"]!=public["url"]:
+                raise ValueError("Private IPC did not identify this fixture")
+            pipe.write(b"+")
+            line[:] = b"\x00"*len(line)
+        handoff["route"]="worker"
     if not valid_endpoint(handoff["url"]):
         raise ValueError("Expected the isolated loopback MCP endpoint")
     mcp.BASE = handoff["url"]
@@ -94,7 +120,8 @@ def main():
                 emit({"error": "Invalid/prohibited local controller command"})
         return
 
-    credential, auth, aid = connect_runtime(client.call, handoff["run_id"], handoff["invitation"])
+    credential, auth, aid = connect_runtime(
+        client.call, handoff["run_id"], handoff["invitation"], accept_role=accept_role)
     managed_verifier = None
     emit({"ready": handoff["route"], **scrub(credential)})
     for line in sys.stdin:
@@ -138,7 +165,7 @@ def main():
                 continue
             if set(cmd) & {"runtime_token", "invitation", "controller_token", "run_id", "assignment_id"}:
                 raise ValueError("Do not supply credentials in commands")
-            if op in {"patch", "read", "send", "propose", "request_owner"}:
+            if op in {"patch", "read", "read_file", "exec", "send", "propose", "request_owner"}:
                 cmd.setdefault("request_id", str(uuid.uuid4()))
             scope = dict(auth, **({"assignment_id":aid} if aid and op!="status" else {}))
             # A status read may get one backed-off transport attempt. Do not

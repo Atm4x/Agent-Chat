@@ -195,6 +195,29 @@ pub(crate) fn target_file(root:&Path,path:&str)->Result<PathBuf>{
     Ok(target)
 }
 
+pub(crate) const DIRECTORY_NOT_FOUND: &str = "WORKSPACE_DIRECTORY_NOT_FOUND:";
+
+pub(crate) fn directory_io_error(error:std::io::Error)->String{
+    if error.kind()==std::io::ErrorKind::NotFound{
+        format!("{DIRECTORY_NOT_FOUND} No such folder inside this working folder. Do not retry the same path or widen the scope. ({error})")
+    }else{error.to_string()}
+}
+
+pub(crate) fn target_dir(root:&Path,path:&str)->Result<PathBuf>{
+    check_root(root)?;
+    if path=="." {return Ok(root.to_path_buf());}
+    relative_source(path)?;
+    let mut target=root.to_path_buf();
+    for piece in path.split('/') {
+        target.push(piece);
+        let m=fs::symlink_metadata(&target).map_err(directory_io_error)?;
+        if is_link(&m) || !m.is_dir() || crate::project_context::canonical_existing(&target)?!=target {
+            return Err("Expected a regular directory inside the authorized workspace".into());
+        }
+    }
+    Ok(target)
+}
+
 pub(crate) fn checked_open(path:&Path)->Result<File>{
     let mut options=OpenOptions::new();
     options.read(true);

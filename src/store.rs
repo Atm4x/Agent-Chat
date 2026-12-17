@@ -12,7 +12,11 @@ pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, Arc<tokio::sync::Notify>, Arc<OwnerRuntime>, Arc<Mutex<HashMap<String, Activity>>>, Arc<Mutex<HashMap<String,usize>>>);
 
-struct OwnerRuntime { instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
+struct OwnerRuntime {
+    bridge: crate::codex_mcp::bridge::Pool,
+    plan_generation:std::sync::atomic::AtomicU64,
+    cells: crate::code_mode::Cells,
+    instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
     #[cfg(feature="desktop")]
     desktop_preferences:std::sync::OnceLock<std::path::PathBuf>,
     #[cfg(all(debug_assertions,feature="desktop"))]
@@ -101,6 +105,14 @@ fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 impl Store {
+    #[cfg(feature="desktop")]
+    pub(crate) fn running_tool_started(&self, mid: i64, operation: &crate::local_tool::Operation) -> Option<Instant> {
+        match operation {
+            crate::local_tool::Operation::CodeMode{cell_id,..} => self.3.cells.started(cell_id, mid),
+            _ => self.3.active_processes.lock().unwrap().get(&mid).and_then(|runtime| runtime.started),
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_desktop(path, false)
     }
@@ -130,8 +142,9 @@ impl Store {
         Self::init_composer(&db)?;
         Self::init_history_projection(&db)?;
         Self::init_pool(&db)?;
+        Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]
@@ -240,7 +253,7 @@ impl Store {
     pub fn check_session(&self,id:&str,t:&str)->Result<()> {Self::auth(&self.0.lock().unwrap(),id,t)}
     /// Local lifecycle signal; never appended to the owner's conversation.
     pub(crate) fn begin_app_shutdown(&self) {
-        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); }
+        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); self.3.bridge.shutdown(); }
     }
     pub(crate) fn require_app_running(&self)->Result<()> {
         if self.3.closing_at.get().is_some(){Err("Agent Chat is closing; no operation was started".into())}else{Ok(())}
@@ -593,16 +606,18 @@ mod diff_store;
 #[cfg(any(feature="desktop",test))]
 pub(crate) use history_store::HistoryRequest;
 #[cfg(feature="desktop")]
-pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide};
+pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide, ToolDetails, MAX_LIVE_TOOL_DETAILS};
 #[cfg(feature="rune-wheel-exhaustion-preview")]
 pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
+mod plan_store;
 mod pool_store;
 mod pool_control;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;
 pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};
 mod execution_access;
+mod managed_host_access;
 #[cfg(feature="desktop")]
 pub(crate) use execution_access::PermissionRequest;
 mod output_store;

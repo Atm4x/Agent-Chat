@@ -1,0 +1,62 @@
+//! Chat-local planning metadata. It grants no permissions and schedules no work.
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    Pending,
+    InProgress,
+    Completed,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Step {
+    pub step: String,
+    pub status: Status,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Plan {
+    pub revision: i64,
+    pub explanation: Option<String>,
+    pub steps: Vec<Step>,
+}
+fn text(s: &str, n: usize) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= n
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+impl Plan {
+    pub(crate) fn update(
+        expected: i64,
+        explanation: Option<String>,
+        steps: Vec<Step>,
+    ) -> Result<Self, String> {
+        if expected < 0 || expected == i64::MAX || steps.is_empty() || steps.len() > 16 {
+            return Err("Supply an exact nonnegative plan revision and 1–16 steps".into());
+        }
+        if explanation.as_ref().is_some_and(|x| !text(x, 400))
+            || steps.iter().any(|s| !text(&s.step, 160))
+        {
+            return Err("Plan labels must be bounded, single-line plain text".into());
+        }
+        if steps
+            .iter()
+            .filter(|s| s.status == Status::InProgress)
+            .count()
+            > 1
+        {
+            return Err("Only one plan step can be in progress".into());
+        }
+        let mut labels = std::collections::BTreeSet::new();
+        if steps.iter().any(|s| !labels.insert(&s.step)) {
+            return Err("Plan step labels must be distinct".into());
+        }
+        Ok(Self {
+            revision: expected + 1,
+            explanation,
+            steps,
+        })
+    }
+}

@@ -4,7 +4,12 @@ mod terminal;
 mod process_gate;
 #[cfg(windows)]
 mod windows_process;
+#[cfg(windows)]
+mod windows_pty;
+mod coding;
 mod local_tool;
+mod compiler_diagnostics;
+mod task_plan;
 mod managed_path;
 mod file_read;
 mod patch;
@@ -68,8 +73,8 @@ mod pool_demo;
 mod database_lock;
 #[cfg(feature="desktop")]
 mod desktop_preferences;
-#[cfg(feature="desktop")]
 mod codex_mcp;
+mod code_mode;
 #[cfg(feature = "desktop")]
 mod spatial_ui;
 #[cfg(feature = "desktop")]
@@ -103,8 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return math_worker::run();
     }
     let path = std::env::var_os("AGENT_CHAT_DB").unwrap_or_else(|| "agent-chat.sqlite3".into());
-    let harness = args.iter().position(|a|a=="--harness-smoke"||a=="--owner-auth-smoke")
-        .map(|i|args.get(i+1).map(|id|(id.clone(),args[i]=="--owner-auth-smoke")).ok_or_else(||std::io::Error::other("Pass a unique harness UUID")))
+    let harness = args.iter().position(|a|matches!(a.as_str(),"--harness-smoke"|"--owner-auth-smoke"|"--tool-observability-smoke"))
+        .map(|i|args.get(i+1).map(|id|(id.clone(),args[i]=="--owner-auth-smoke",args[i]=="--tool-observability-smoke")).ok_or_else(||std::io::Error::other("Pass a unique harness UUID")))
         .transpose()?;
     if harness.is_some() && !cfg!(all(debug_assertions,feature="desktop",windows)) {
         return Err(std::io::Error::other("Harness smoke requires a Windows debug desktop build").into());
@@ -160,7 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(debug_assertions,feature="desktop"))]
     if demo && harness.is_none() {pool_demo::seed(&store).map_err(std::io::Error::other)?;}
     #[cfg(all(debug_assertions,feature="desktop",windows))]
-    if let Some((id,real_owner))=harness.as_ref() {pool_demo::harness(&store,id,&format!("http://{addr}/mcp"),*real_owner).map_err(std::io::Error::other)?;}
+    if let Some((id,real_owner,private_ipc))=harness.as_ref() {
+        let _runtime=rt.enter();
+        pool_demo::harness(&store,id,&format!("http://{addr}/mcp"),*real_owner,*private_ipc).map_err(std::io::Error::other)?;
+    }
     println!("MCP listening at http://{addr}/mcp");
     let idle_store=store.clone();
     rt.spawn(async move {
