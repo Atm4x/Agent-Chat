@@ -59,3 +59,81 @@ class VerifiedMessages:
         self.key.verify(decode(receipt['signature'], 64), domain + compact(body))
         self.sequence = body['sequence']; self.message_id = message_id
         return True
+
+
+# Managed-device format: one actual Hello assertion delegates a process-only
+# Ed25519 key. Verify against an independently confirmed fingerprint, never
+# the untrusted pin included in the response. Caller retains live route, does
+# not reboot replay state after reconnect, and checks server-side work policy.
+DEVICE_AUTH = ('device_id','instance_id','fingerprint','message_public_key',
+               'challenge_nonce','expires_at','lease_expires_at')
+DEVICE_BODY = ('version','owner','device_id','app_instance_id','authorization_id',
+               'scope','message_sha256','signed_at','expires_at')
+DEVICE_SCOPE = ('chat_id','run_id','recipient_role','assignment_id','message_id',
+                'revision','project_sha256','execution_epoch','project_write_epoch')
+DEVICE_DOMAIN = b'agent-chat/pool/device-message-authorization/v2\0'
+MANAGED_DOMAIN = b'agent-chat/managed-owner-message/v1\0'
+
+class VerifiedManagedOwner:
+    """Verify one exact live route; does not launch, grant or execute anything."""
+    def __init__(self, *, pinned_fingerprint, device_id, app_instance_id, run_id,
+                 chat_id, assignment_id, recipient_role):
+        decode(pinned_fingerprint,32)
+        self.fingerprint = pinned_fingerprint
+        self.device = device_id
+        self.instance = app_instance_id
+        self.route = dict(run_id=run_id, chat_id=chat_id, assignment_id=assignment_id,
+                          recipient_role=recipient_role)
+        self.last = (0,0)
+
+    def verify_message(self, message_id, text, response, *,
+                       attachments=(), question_answer=None, image=None, now=None):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from verify_external_identity import PIN, ASSERTION, ORIGIN, RP
+        now = int(time.time()) if now is None else now
+        require(type(message_id) is int and isinstance(text,bytes), 'Exact message ID and UTF-8 bytes required')
+        require(response.get('verification') == 'signed', 'No live owner receipt')
+        evidence = ordered(response['delegation'], ('authorization','pin','assertion'))
+        auth = ordered(evidence['authorization'], DEVICE_AUTH)
+        pin = ordered(evidence['pin'], PIN)
+        fingerprint = b64(sha(compact(pin)))
+        require(fingerprint == self.fingerprint == auth['fingerprint'], 'Owner key changed')
+        require(pin['device_id'] == auth['device_id'] == self.device and auth['instance_id'] == self.instance,
+                'Wrong device or instance')
+        decode(auth['challenge_nonce'],32)
+        issued = auth['expires_at'] - 120
+        require(0 <= issued <= now < auth['lease_expires_at'] <= issued + 24*3600, 'Invalid or expired owner session')
+        claim = b64(sha(DEVICE_DOMAIN + compact(auth)))
+        assertion = ordered(evidence['assertion'], ASSERTION)
+        require(assertion['credential_id'] == pin['credential_id'], 'Wrong owner credential')
+        client = decode(assertion['client_data_json'])
+        require(client == compact(dict(type='webauthn.get',challenge=claim,origin=ORIGIN,crossOrigin=False)),
+                'Wrong Hello challenge')
+        signed = decode(assertion['authenticator_data'],37)
+        require(signed[:32] == sha(RP.encode()) and signed[32] & 5 == 5 and not signed[32] & 0xd8,
+                'Wrong RP/UP/UV/flags')
+        key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(),decode(pin['public_key'],65))
+        key.verify(decode(assertion['signature']), signed + sha(client), ec.ECDSA(hashes.SHA256()))
+
+        receipt = ordered(response['receipt'], ('body','signature'))
+        body = ordered(receipt['body'], DEVICE_BODY)
+        scope = body['scope'] = ordered(body['scope'], DEVICE_SCOPE)
+        require(type(body['version']) is int and body['version']==1 and body['owner']=='owner',
+                'Not a signed owner envelope')
+        require(body['device_id']==self.device and body['app_instance_id']==self.instance
+                and body['authorization_id']==auth['challenge_nonce']
+                and body['expires_at']==auth['lease_expires_at']
+                and issued <= body['signed_at'] <= now, 'Wrong owner or lease binding')
+        require(all(scope[k]==v for k,v in self.route.items()) and scope['message_id']==message_id,
+                'Wrong conversation route')
+        require(type(scope['revision']) is int and scope['revision']>self.last[1] and message_id>self.last[0],
+                'Replayed or reordered message')
+        require(all(type(scope[x]) is int and scope[x]>=0 for x in ('execution_epoch','project_write_epoch')), 'Invalid execution epoch')
+        if scope['project_sha256'] is not None: decode(scope['project_sha256'],32)
+        require(body['message_sha256']==b64(sha(message_payload(text,attachments,question_answer,image))),
+                'Wrong message payload')
+        ephemeral_key = Ed25519PublicKey.from_public_bytes(decode(auth['message_public_key'],32))
+        ephemeral_key.verify(decode(receipt['signature'],64), MANAGED_DOMAIN + compact(body))
+        self.last = (message_id,scope['revision'])
+        return scope

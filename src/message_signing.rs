@@ -1,4 +1,4 @@
-use crate::{approval, identity::{Evidence, Kind, Request}, store::Result};
+use crate::{approval, pool::DeviceChallenge, identity::{Evidence, Kind, Request}, store::Result};
 use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair}};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -55,6 +55,76 @@ pub struct Receipt {
     pub body: SignedBody,
     pub signature: String,
 }
+
+// One genuine owner presence, one process-local signing key. Neither the key
+// nor a particular message can grant an execution capability.
+const DEVICE_DOMAIN: &[u8] = b"agent-chat/managed-owner-message/v1\0";
+const DEVICE_RECEIPTS: usize = 6 * RETAINED_MESSAGES;
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DeviceSigningProof {
+    pub authorization: DeviceChallenge,
+    pub pin: approval::Pin,
+    pub assertion: approval::Assertion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DeviceMessageScope {
+    pub chat_id: String,
+    pub run_id: String,
+    pub recipient_role: String,
+    pub assignment_id: String,
+    pub message_id: i64,
+    pub revision: i64,
+    pub project_sha256: Option<String>,
+    pub execution_epoch: i64,
+    pub project_write_epoch: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DeviceSignedBody {
+    version: u8,
+    owner: &'static str,
+    device_id: String,
+    app_instance_id: String,
+    authorization_id: String,
+    pub scope: DeviceMessageScope,
+    message_sha256: String,
+    signed_at: u64,
+    expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DeviceReceipt {
+    pub body: DeviceSignedBody,
+    pub signature: String,
+}
+
+impl DeviceReceipt {
+    pub(crate) fn verify_payload(&self, public_key: &str, payload: &MessagePayload<'_>) -> Result<()> {
+        let wire=serde_json::to_vec(payload).map_err(|e|e.to_string())?;
+        if self.body.message_sha256!=approval::b64(&approval::hash(&wire)) {
+            return Err("Signed owner message payload changed".into());
+        }
+        let mut signed=DEVICE_DOMAIN.to_vec();
+        signed.extend(serde_json::to_vec(&self.body).map_err(|e|e.to_string())?);
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519,approval::decode(public_key)?)
+            .verify(&signed,&approval::decode(&self.signature)?)
+            .map_err(|_|"Invalid signed owner message receipt".into())
+    }
+}
+
+struct PendingDevice {
+    challenge: DeviceChallenge,
+    key: PendingKey,
+}
+
+struct DeviceGrant {
+    proof: DeviceSigningProof,
+    key: PendingKey,
+    receipts: VecDeque<DeviceReceipt>,
+}
+
 struct Pending {
     request: Request,
     key: PendingKey,
@@ -69,11 +139,75 @@ struct Grant {
 pub struct Signing {
     pending: HashMap<String, Pending>,
     active: HashMap<String, Grant>,
+    pending_device: Option<PendingDevice>,
+    active_device: Option<DeviceGrant>,
 }
 impl Signing {
     pub fn prune(&mut self, now:u64) {
         self.pending.retain(|_,p|p.request.expires_at>now);
         self.active.retain(|_,g|g.evidence.request.issued_at.saturating_add(GRANT_SECONDS)>now);
+        if self.pending_device.as_ref().is_some_and(|p| p.challenge.expires_at <= now as i64) {
+            self.pending_device = None;
+        }
+        if self.active_device.as_ref().is_some_and(|g| g.proof.authorization.lease_expires_at <= now as i64) {
+            self.active_device = None;
+        }
+    }
+
+    pub(crate) fn stage_device(&mut self, challenge: DeviceChallenge, key: PendingKey) {
+        self.pending_device = Some(PendingDevice { challenge, key });
+    }
+
+    pub(crate) fn authorize_device(&mut self, proof: DeviceSigningProof) -> Result<()> {
+        let p = self.pending_device.take().ok_or("Device signing challenge no longer pending")?;
+        if p.challenge != proof.authorization || p.key.public_key() != proof.authorization.message_public_key {
+            self.pending_device = Some(p);
+            return Err("Device signing challenge changed".into());
+        }
+        self.active_device = Some(DeviceGrant { proof, key: p.key, receipts: VecDeque::new() });
+        Ok(())
+    }
+
+    pub(crate) fn revoke_device(&mut self) {
+        self.pending_device = None;
+        self.active_device = None;
+    }
+
+    pub(crate) fn device_proof(&self, epoch: &str, now: u64) -> Option<&DeviceSigningProof> {
+        self.active_device.as_ref()
+            .filter(|g| g.proof.authorization.challenge_nonce == epoch
+                && g.proof.authorization.lease_expires_at > now as i64)
+            .map(|g| &g.proof)
+    }
+
+    pub(crate) fn device_receipt(&self, epoch: &str, assignment: &str, id: i64, now: u64) -> Option<&DeviceReceipt> {
+        self.device_proof(epoch, now)?;
+        self.active_device.as_ref()?.receipts.iter().rev()
+            .find(|r| r.body.scope.assignment_id == assignment && r.body.scope.message_id == id)
+    }
+
+    pub(crate) fn sign_device(
+        &mut self, epoch: &str, scope: DeviceMessageScope, payload: &MessagePayload<'_>, now: u64,
+    ) -> Result<DeviceReceipt> {
+        self.device_proof(epoch, now).ok_or("Device signing key is not active")?;
+        let g = self.active_device.as_mut().expect("proof checked");
+        let p = &g.proof.authorization;
+        let payload = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let body = DeviceSignedBody {
+            version: 1, owner: "owner", device_id: p.device_id.clone(),
+            app_instance_id: p.instance_id.clone(), authorization_id: epoch.into(),
+            scope, message_sha256: approval::b64(&approval::hash(&payload)), signed_at: now,
+            expires_at: p.lease_expires_at,
+        };
+        let mut signed = DEVICE_DOMAIN.to_vec();
+        signed.extend(serde_json::to_vec(&body).map_err(|e| e.to_string())?);
+        Ok(DeviceReceipt { signature: approval::b64(g.key.key.sign(&signed).as_ref()), body })
+    }
+
+    pub(crate) fn record_device_receipt(&mut self, receipt: DeviceReceipt) {
+        let Some(g) = self.active_device.as_mut() else { return; };
+        if g.receipts.len() >= DEVICE_RECEIPTS { g.receipts.pop_front(); }
+        g.receipts.push_back(receipt);
     }
     pub fn stage(&mut self, request:&Request, key:PendingKey, now:u64) -> Result<()> {
         self.prune(now);
@@ -86,7 +220,7 @@ impl Signing {
         self.pending.retain(|_,p|p.request.agent_id!=agent);
         self.active.remove(agent);
     }
-    pub fn clear(&mut self){self.pending.clear();self.active.clear();}
+    pub fn clear(&mut self){self.pending.clear();self.active.clear();self.revoke_device();}
     pub fn authorize(&mut self, evidence:&Evidence, now:u64) -> Result<()> {
         self.prune(now);
         let r=&evidence.request;

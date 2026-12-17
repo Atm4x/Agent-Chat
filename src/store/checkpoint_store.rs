@@ -46,14 +46,43 @@ impl Store {
     }
     fn checkpoint_transition(&self,mid:i64,i:usize,from:&str,to:&str)->Result<()> {
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
-        if to=="attempting"{Self::admit_proxy_worker_db(&db,mid)?;}
+        if to=="attempting"{self.admit_proxy_worker_db(&db,mid)?;}
         let agent:String=db.query_row("SELECT agent FROM messages WHERE id=?1",[mid],|r|r.get(0)).map_err(err)?;
         if db.execute("UPDATE file_checkpoint_steps SET state=?4 WHERE operation_id=?1 AND ordinal=?2 AND state=?3",params![mid,i as i64,from,to]).map_err(err)?!=1{return Err("Invalid checkpoint transition".into())}
         Self::audit(&db,&agent,&format!("checkpoint.{to}"),Some(mid),None,&i.to_string())?;db.commit().map_err(err)
     }
+    fn checkpoint_effect_fenced(&self,mid:i64,i:usize,effect:&mut dyn FnMut()->Result<()>)->Result<()> {
+        // Keep the Store lock until the already staged effect settles its syscall.
+        // Another owner message, revocation or assignment cannot slip between this final
+        // authority check and replacement. Persist the attempt before touching the target.
+        let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
+        self.admit_proxy_worker_db(&db,mid)?;
+        let chat:String=db.query_row("SELECT agent FROM messages WHERE id=?1",[mid],|r|r.get(0)).map_err(err)?;
+        if db.execute("UPDATE file_checkpoint_steps SET state='attempting'
+                       WHERE operation_id=?1 AND ordinal=?2 AND state='planned'",params![mid,i as i64]).map_err(err)?!=1 {
+            return Err("Invalid patch checkpoint transition".into())
+        }
+        Self::audit(&db,&chat,"checkpoint.attempting",Some(mid),None,&i.to_string())?;
+        db.commit().map_err(err)?;
+        let result=effect();
+        drop(conn);
+        result
+    }
     pub(super) fn execute_managed(&self,mid:i64,root:&Path,op:&Operation)->Result<String>{
         let steps=match op{Operation::ApplyPatch{patch:raw}=>patch::patch_plan(root,raw)?,Operation::DeleteFile{path}=>patch::delete_plan(root,path)?,Operation::RestoreCheckpoint{checkpoint_id}=>{let db=self.0.lock().unwrap();let agent:String=db.query_row("SELECT agent FROM messages WHERE id=?1",[mid],|r|r.get(0)).map_err(err)?;Self::validate_restore(&db,&agent,*checkpoint_id,root)?},_=>return Err("Not a managed operation".into())};
-        patch::verify_plan(root,&steps)?;self.admit_proxy_worker(mid)?;self.persist_plan(mid,&steps)?;
+        patch::verify_plan(root,&steps)?;self.admit_proxy_worker(mid)?;
+        let signed_plan=Self::pool_signed_patch_hash(&self.0.lock().unwrap(),mid)?;
+        if let Some(expected)=signed_plan {
+            if patch::managed_plan_hash(&steps)? != expected {
+                return Err("Patch preimage changed after the signed work was queued; re-read and submit a fresh patch".into());
+            }
+            self.persist_plan(mid,&steps)?;
+            return patch::run_plan_fenced(root,&steps,||self.admit_proxy_worker(mid),
+                |i,effect|self.checkpoint_effect_fenced(mid,i,effect),
+                |i|self.checkpoint_transition(mid,i,"attempting","applied"))
+                .map(|s|format!("{s}\nCheckpoint #{mid}"));
+        }
+        self.persist_plan(mid,&steps)?;
         patch::run_plan(root,&steps,||self.admit_proxy_worker(mid),|i|self.checkpoint_transition(mid,i,"planned","attempting"),|i|self.checkpoint_transition(mid,i,"attempting","applied")).map(|s|format!("{s}\nCheckpoint #{mid}"))
     }
     pub(super) fn checkpoint_notice(db:&Connection,mid:i64)->Result<()> {

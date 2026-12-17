@@ -1,0 +1,375 @@
+"""Single-flight, transport-independent Agent Chat Worker inbox bootstrap.
+
+Pass an already initialized, authorized MCP client's call(tool, **arguments).
+Keep invitation/runtime credentials in the trusted host or a private process
+pipe/memory. This module does not open files, log credentials, retry a
+one-time connect, change host permissions, or start/stop a host.
+"""
+
+
+class RouteContractError(ValueError):
+    """Stop and reconcile the route; do not spin or consume another invitation."""
+
+
+class ConnectOutcomeUnknown(RouteContractError):
+    """The one-time invitation may already be consumed. Never replay it."""
+
+
+def result_content(result, name):
+    if not isinstance(result, dict):
+        raise RouteContractError(f"{name} returned a malformed tool result")
+    payload = result.get("structuredContent")
+    if result.get("isError") or not isinstance(payload, dict):
+        raise RouteContractError(f"{name} did not return a usable route response")
+    return payload
+
+
+def assignment_id(packet):
+    if "assignment" not in packet:
+        raise RouteContractError("Missing assignment object or explicit null")
+    assignment = packet["assignment"]
+    if assignment is None:
+        return None
+    aid = assignment.get("id") if isinstance(assignment, dict) else None
+    if not isinstance(aid, str) or not aid:
+        raise RouteContractError("Invalid nested assignment.id")
+    return aid
+
+
+def connect_runtime(call, run_id, invitation):
+    try:
+        # Even a transport failure can arrive after the server commits connect.
+        result = call("managed_connect", run_id=run_id, invitation=invitation)
+    except Exception:
+        raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with Dot") from None
+    packet = result_content(result, "managed_connect")
+    token = packet.get("runtime_token")
+    if packet.get("run_id") != run_id or not isinstance(token, str) or not token:
+        raise RouteContractError("Connection did not return its exact runtime binding")
+    return packet, {"run_id": run_id, "runtime_token": token}, assignment_id(packet)
+
+
+def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
+    """Return (current assignment id or None, page), with no parallel polling."""
+    if type(wait_ms) is not int or not 0 <= wait_ms <= 60_000:
+        raise RouteContractError("Inbox wait_ms must be 0..60000")
+
+    def read(bound_id):
+        scope = {"assignment_id": bound_id} if bound_id is not None else {}
+        page = result_content(call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms),
+                              "managed_read_inbox")
+        action = page.get("next_action")
+        if action == "stop_local_wait":
+            event = page.get("server_event")
+            if (not isinstance(event, dict) or event.get("kind") != "app_closing"
+                    or event.get("retry_same_instance") is not False):
+                raise RouteContractError("Unrecognized shutdown event; reconcile with Dot")
+        elif action != "poll_exact_assignment":
+            if action not in {"managed_disconnect", "continue_inbox_while_host_permits"}:
+                raise RouteContractError("Unrecognized inbox response action")
+            if "assignment_id" not in page or page["assignment_id"] != bound_id:
+                raise RouteContractError("Inbox response does not match the requested assignment")
+        return page
+
+    page = read(aid)
+    if page.get("next_action") != "poll_exact_assignment":
+        return aid, page
+    if aid is not None:
+        raise RouteContractError("An exact inbox poll did not honor its binding")
+    proposed = assignment_id(page)
+    status = result_content(call("managed_status", **auth), "managed_status")
+    current = assignment_id(status)
+    if proposed is None or current != proposed:
+        raise RouteContractError("Assignment changed during handoff; reconcile status, do not loop")
+    exact_page = read(current)
+    if exact_page.get("next_action") == "poll_exact_assignment":
+        raise RouteContractError("Exact assignment needs reconciliation")
+    return current, exact_page
+
+
+# The CLI below is a local, synchronous stdlib transport, not a host launcher.
+# Keep the JSON command channel and optional private one-shot credential pipe
+# separate. In particular, never switch an entire terminal into masked input.
+import argparse
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+MAX_FRAME = 512 * 1024
+MAX_REPLY = 8 * 1024 * 1024
+PROTOCOL = "2025-11-25"
+
+SPECS = {
+    "ack": ("managed_ack_message", {"message_id"}, set()),
+    "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
+    "proof": ("managed_verify_owner_message", {"message_id"}, set()),
+    "history": ("managed_read_conversation", set(), {"before_id", "limit"}),
+    "report": ("managed_report_activity", {"detail"}, set()),
+    "send": ("managed_send_message", {"text"}, {"request_id", "kind", "reply_to_message_id", "document"}),
+    "finish": ("managed_finish_task", {"message_id"}, set()),
+    "context": ("managed_get_project_context", set(), set()),
+    "read": ("managed_read_project_file", {"path"}, {"request_id", "owner_message_id"}),
+    "patch": ("managed_request_patch", {"owner_message_id", "patch"}, {"request_id"}),
+    "result": ("managed_project_operation_result", {"operation_id"}, set()),
+    "attachment": ("managed_read_markdown_attachment", {"message_id"}, set()),
+    "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
+}
+NEW_REQUEST = {"request_owner", "read", "patch", "send"}
+SECRET_FIELDS = {"runtime_token", "invitation", "change_invitation", "controller_token",
+                 "setup_invitation", "session_token", "resume_token", "mcp_session_id"}
+
+
+class LocalTransportError(Exception):
+    def __init__(self, code, status=None):
+        super().__init__(code)
+        self.code = code
+        self.status = status
+
+
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("Duplicate JSON field")
+        value[key] = item
+    return value
+
+
+def invalid_constant(_):
+    raise ValueError("Non-finite JSON number")
+
+
+def decode_json(frame):
+    return json.loads(frame.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_constant=invalid_constant)
+
+
+def receive_frame(stream, maximum=MAX_FRAME):
+    frame = stream.readline(maximum + 1)
+    if not frame:
+        return None
+    if len(frame) > maximum:
+        while frame and not frame.endswith(b"\n"):
+            frame = stream.readline(maximum + 1)
+        raise ValueError("JSON frame too large")
+    if not frame.endswith(b"\n"):
+        raise ValueError("Incomplete JSON line")
+    item = decode_json(frame)
+    if not isinstance(item, dict):
+        raise ValueError("A JSON command must be an object")
+    return item
+
+
+def emit(item):
+    # Use UTF-8 bytes even when the Windows host's active code page is legacy.
+    buf = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(buf+b"\n")
+    sys.stdout.buffer.flush()
+
+
+def public_fields(value):
+    if isinstance(value, dict):
+        return {key: public_fields(item) for key, item in value.items() if key not in SECRET_FIELDS}
+    if isinstance(value, list):
+        return [public_fields(item) for item in value]
+    return value
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class LocalMcp:
+    def __init__(self, endpoint):
+        parts = urllib.parse.urlsplit(endpoint)
+        if (parts.scheme != "http" or parts.hostname != "127.0.0.1"
+                or parts.path != "/mcp" or not parts.port
+                or parts.netloc != f"127.0.0.1:{parts.port}" or parts.query or parts.fragment):
+            raise ValueError("The CLI only supports the authorized local Agent Chat endpoint")
+        self.endpoint = endpoint
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.session = None
+        self.sequence = 0
+        self.protocol = PROTOCOL
+        self.ready = False
+
+    def rpc(self, method, params, notification=False):
+        self.sequence += 1
+        packet = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notification:
+            packet["id"] = self.sequence
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": self.protocol}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.endpoint, data=wire, headers=headers, method="POST")
+        try:
+            with self.opener.open(req, timeout=72) as response:
+                self.session = response.headers.get("Mcp-Session-Id") or self.session
+                if notification:
+                    return None
+                packet = self.read_rpc(response)
+        except urllib.error.HTTPError as err:
+            self.ready = False
+            err.close()
+            raise LocalTransportError("http_error", err.code) from None
+        except (OSError, ValueError):
+            self.ready = False
+            raise LocalTransportError("transport_or_frame_error") from None
+        if packet.get("id") != self.sequence or "result" not in packet:
+            raise LocalTransportError("rpc_error")
+        return packet["result"]
+
+    def read_rpc(self, response):
+        if "text/event-stream" not in response.headers.get("Content-Type", ""):
+            raw=response.read(MAX_REPLY+1)
+            if len(raw)>MAX_REPLY:
+                raise ValueError("MCP response too large")
+            return decode_json(raw)
+        total = 0
+        event = []
+        while line := response.readline(MAX_REPLY+1):
+            total += len(line)
+            if total > MAX_REPLY:
+                raise ValueError("MCP response too large")
+            if line.startswith(b"data:"):
+                event.append(line[5:].lstrip(b" ").rstrip(b"\r\n"))
+            elif line in {b"\n", b"\r\n"} and event:
+                data = b"\n".join(event)
+                event.clear()
+                if not data.strip():
+                    continue  # rmcp emits an empty initial SSE keep-alive
+                packet = decode_json(data)
+                if isinstance(packet,dict) and packet.get("id") == self.sequence:
+                    return packet
+        raise ValueError("Missing matching MCP response")
+
+    def initialize(self):
+        self.session = None
+        self.protocol = PROTOCOL
+        result = self.rpc("initialize", {"protocolVersion":self.protocol,"capabilities":{},
+                          "clientInfo":{"name":"Agent Chat local Worker","version":"1"}})
+        protocol = result.get("protocolVersion")
+        if not isinstance(protocol, str) or not protocol:
+            raise LocalTransportError("mcp_protocol_missing")
+        self.protocol = protocol
+        self.rpc("notifications/initialized", {}, notification=True)
+        self.ready = True
+
+    def call(self, name, **arguments):
+        if not self.ready:
+            # Re-establish only the MCP HTTP session. This is not managed_connect
+            # replay or permission to repeat a lost application RPC.
+            self.initialize()
+        return self.rpc("tools/call", {"name":name,"arguments":arguments})
+
+
+def take_bootstrap(opts):
+    if opts.private_stdin:
+        if sys.stdin.isatty() or not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
+            raise ValueError("Bootstrap requires private pipe, never a terminal or file")
+        return receive_frame(sys.stdin.buffer, 16*1024)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_type = kernel.GetFileType
+        get_type.argtypes = [wintypes.HANDLE]
+        get_type.restype = wintypes.DWORD
+        if get_type(opts.handoff_pipe) != 3:
+            raise ValueError("Expected a private inherited Windows pipe")
+        fd = msvcrt.open_osfhandle(opts.handoff_pipe, os.O_RDONLY | os.O_BINARY)
+    else:
+        fd = opts.handoff_pipe
+        if fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError("Expected an inherited pipe descriptor")
+    with os.fdopen(fd,"rb") as pipe:
+        return receive_frame(pipe,16*1024)
+
+
+def serve_commands(link, auth, aid):
+    while True:
+        try:
+            command = receive_frame(sys.stdin.buffer)
+            if command is None:
+                return
+            op = command.pop("op",None)
+            if op=="quit" and not command:
+                emit({"event":"local_client_exited","host_stopped":False})
+                return
+            if op=="inbox" and set(command)<={"wait_ms"}:
+                aid, page = poll_worker_inbox(link.call,auth,aid,**command)
+            elif op=="status" and not command:
+                page = result_content(link.call("managed_status",**auth),"managed_status")
+                aid = assignment_id(page)
+            elif isinstance(op,str) and op in SPECS:
+                method,required,optional = SPECS[op]
+                if not required<=command.keys() or not command.keys()<=required|optional:
+                    raise ValueError("Unexpected command parameters")
+                if op in NEW_REQUEST:
+                    command.setdefault("request_id",str(uuid.uuid4()))
+                scope={"assignment_id":aid} if aid is not None else {}
+                if aid is None and op!="disconnect":
+                    raise RouteContractError("Not assigned. Poll the application inbox first.")
+                page = result_content(link.call(method,**auth,**scope,**command),method)
+                if page.get("assignment_released") is True:
+                    aid = None
+            else:
+                raise ValueError("Unknown or malformed JSON command")
+            emit({"op":op,"result":public_fields(page)})
+            if (page.get("next_action")=="stop_local_wait"
+                    or page.get("local_session")=="disconnected"):
+                return
+        except (ValueError,TypeError,KeyError,RecursionError) as ex:
+            # User framing/schema must not tear down the agent or echo input.
+            if isinstance(ex,RouteContractError):
+                emit({"error":{"code":"route_refused","message":str(ex)}})
+            else:
+                emit({"error":{"code":"bad_command","message":"Invalid JSON or command; next line is accepted."}})
+        except LocalTransportError as ex:
+            emit({"error":{"code":ex.code,"http_status":ex.status,
+                           "message":"Check status before retrying; effects are not assumed."}})
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="Agent Chat local Worker transport (trusted host only)")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--private-stdin",action="store_true",help="one private bootstrap line from a pipe")
+    source.add_argument("--handoff-pipe",type=int,help="exclusive inherited credential pipe handle/descriptor")
+    opts = parser.parse_args()
+    try:
+        handoff = take_bootstrap(opts)
+        if (handoff is None or set(handoff)!={"url","run_id","invitation"}
+                or any(not isinstance(v,str) or not v for v in handoff.values())):
+            raise ValueError("Invalid private bootstrap")
+        link = LocalMcp(handoff["url"])
+        link.initialize()  # A preflight failure has not sent the one-time invite.
+        credentials, auth, aid = connect_runtime(link.call,handoff["run_id"],handoff.pop("invitation"))
+        ready = {"event":"ready","assignment":credentials["assignment"]}
+        del credentials, handoff
+    except ConnectOutcomeUnknown:
+        emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact invitation with Dot."}})
+        return 3
+    except LocalTransportError as ex:
+        emit({"error":{"code":"mcp_preflight_failed","http_status":ex.status,
+                       "message":"MCP initialization failed before sending the invitation."}})
+        return 2
+    except (ValueError,OSError,TypeError,RecursionError):
+        emit({"error":{"code":"bootstrap_refused","message":"Check the private local handoff or reconcile with Dot."}})
+        return 2
+    emit(ready)
+    serve_commands(link,auth,aid)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

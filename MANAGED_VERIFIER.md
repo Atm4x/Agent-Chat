@@ -1,0 +1,79 @@
+# Agent Chat: independent owner verifier
+
+Build both Windows debug executables from the reviewed checkout:
+
+    cargo build --locked --offline -j2 --bins
+
+The default desktop app is **target/debug/agent-chat.exe**. Its sibling
+**target/debug/agent-chat-verifier.exe** is a local, offline CLI. It needs no
+Python, no project, no Agent Chat connection, no private key, and no Internet.
+On other build hosts use the matching target-native binary. Check
+`agent-chat-verifier --version`; the wire format below is
+`agent-chat-managed-owner-verifier/1`.
+
+## Trusted delivery
+
+The controlling Dot supplies the verifier to the intended agent through a
+trusted file/host channel (or pins the binary's SHA-256 from the reviewed build
+through that channel before use). A verifier, path or hash returned by the
+MCP instance being verified is not a trusted copy. Separately, the owner
+provides the **public Windows Hello fingerprint** to Dot; Dot relays it out of
+band to the intended agent. Neither the binary nor the receipt establishes
+that independent pin. Do not send PINs, keys, or MCP invitations here.
+
+## Verify the exact inbox message
+
+Retain the expected scoped route from the authenticated connection and the
+last accepted message ID/revision independently of the receipt. Hold the
+actual inbox item as received, including its text, attachments, question
+answer and image metadata. Request `managed_verify_owner_message` for exactly
+that message ID and use the structured output as `proof` below. Supply the
+public fingerprint as a separate argument, not from the untrusted proof:
+
+    agent-chat-verifier verify-owner <public-fingerprint-from-Dot>
+
+Pass one UTF-8 JSON object (max 512 KiB) on stdin. The fields below are an
+illustration, not a valid signature or a trusted bootstrap:
+
+```json
+{
+  "route": {
+    "device_id": "...",
+    "app_instance_id": "...",
+    "run_id": "...",
+    "chat_id": "...",
+    "assignment_id": "...",
+    "recipient_role": "worker"
+  },
+  "message_id": 41,
+  "revision": 8,
+  "replay_after": {"message_id": 39, "revision": 7},
+  "payload": {
+    "text": "Exact text from the inbox, including any newline",
+    "attachments": [],
+    "question_answer": null,
+    "image": null
+  },
+  "proof": {
+    "verification": "signed",
+    "current_owner_message": true,
+    "delegation": {"authorization": {}, "pin": {}, "assertion": {}},
+    "receipt": {"body": {}, "signature": "..."}
+  }
+}
+```
+
+For the first accepted message on a fresh route, use a zero replay cursor.
+After successful verification advance the cursor and retain it across
+transient reconnects. A newer task supersedes older signatures when required;
+the verifier authenticates origin, exact bytes and signed scope, but does not
+confirm current MCP liveness, grant any operation rights or replace independent
+host approval. Verify the current assignment and that the message has not
+been superseded before acting. A no-project message is valid even when its
+workspace digest is null; file writes still require an authorized working
+folder and a current message signed for that exact scope.
+
+The verifier rejects an altered original payload, invalid Hello P-256
+assertion, invalid detached Ed25519 signature, mismatched pin/route, expired
+lease and stale replay cursor. Use the same exact check for both Worker and
+Leader; only Worker has managed filesystem operations.

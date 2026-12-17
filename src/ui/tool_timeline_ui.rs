@@ -1,3 +1,4 @@
+use super::tr;
 use super::{State, history_button};
 use crate::{presentation::{c,label as l,ACCENT,BG,EDGE,INK,MUTED,PANEL,SURFACE},tool_timeline::{ToolEntry,ToolGroup,ToolKind}};
 use rune::{El,Shape,LineCap,TextStyle,ScrollSpec,canvas,col,row,spacer};
@@ -22,7 +23,7 @@ fn status_ink(status:&str)->&'static str {
 }
 fn status_label(entry:&ToolEntry)->String {
     match entry.status() {
-        "running"=>if entry.call.as_ref().is_some_and(|c|c.cancel_requested){"Stopping".into()}else{"Running".into()},"pending"|"queued"=>"Queued".into(),"succeeded"=>entry.call.as_ref().and_then(|c|c.elapsed_ms).map(|ms|if ms<1000{format!("{ms} ms")}else{format!("{:.1}s",ms as f64/1000.)}).unwrap_or_else(||"Done".into()),
+        "running"=>if entry.call.as_ref().is_some_and(|c|c.cancel_requested){"Stopping".into()}else{"Running".into()},"pending" if entry.origin.as_ref().is_some_and(|o|o.source=="managed_proxy")=>tr("Awaiting review").into(),"pending"|"queued"=>"Queued".into(),"succeeded"=>entry.call.as_ref().and_then(|c|c.elapsed_ms).map(|ms|if ms<1000{format!("{ms} ms")}else{format!("{:.1}s",ms as f64/1000.)}).unwrap_or_else(||"Done".into()),
         "failed"=>"Failed".into(),"denied"=>"Declined".into(),"expired"=>"Expired".into(),"unknown"=>"Unknown".into(),"cancelled"=>"Cancelled".into(),_=>"Invalid".into(),
     }
 }
@@ -56,11 +57,15 @@ fn group_at(s:&State,gid:i64)->&ToolGroup {
 
 fn group_header(group:&ToolGroup,s:&State)->El {
     let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
-    let running=group.running_count();let pending=group.pending_count();let issues=group.issue_count();
+    let running=group.running_count();
+    let review=group.calls.iter().filter(|e|e.status()=="pending"&&e.origin.as_ref().is_some_and(|o|o.source=="managed_proxy")).count();
+    let pending=group.pending_count().saturating_sub(review);let issues=group.issue_count();
     let mut meta=row().items_center().gap(8.).shrink().child(l(format!("{} {}",group.calls.len(),if group.calls.len()==1{"call"}else{"calls"}),11.,450.,MUTED));
     if let Some(o)=group.headline().origin.as_ref(){meta=meta.child(l(crate::pool::model_label(&o.model),10.5,600.,ACCENT));}
     if running>0 {meta=meta.child(l(if running==1{"Running".into()}else{format!("{running} running")},11.,500.,ACCENT));}
     if pending>0 {meta=meta.child(l(format!("{pending} queued"),11.,550.,"#c2a678"));}
+    if review>0 {meta=meta.child(l(format!("{}: {review}",tr("Awaiting review")),11.,550.,"#c2a678"));}
+
     if issues>0 {meta=meta.child(l(format!("{issues} issues"),11.,500.,"#c2a678"));}
     compact_line(group.headline(),expanded,s,meta)
         .key(format!("tool-group-header-{gid}"))
@@ -117,7 +122,7 @@ fn details(entry:&ToolEntry,s:&State)->El {
     let pending=entry.status()=="queued"&&call.expires_at>crate::approval::now()&&online;
     let mut body=col().w_full().gap(6.).padding(8.).radius(6.).fill(c(SURFACE)).border(1.,c(EDGE))
         .children(entry.origin.as_ref().map(|o|l(format!("{} · {} · managed proxy · session {} · assignment {}",crate::pool::model_label(&o.model),crate::pool::role_label(&o.role),o.run_id.chars().take(8).collect::<String>(),o.assignment_id.chars().take(8).collect::<String>()),11.,550.,ACCENT).wrap()))
-        .child(row().items_center().gap(6.).child(l("Command",11.,550.,MUTED)).child(spacer()).child(col().px(5.).py(2.).radius(4.).hover(c(PANEL)).child(l("Copy",11.,500.,MUTED)).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy_command.clone()))))
+        .child(row().items_center().gap(6.).child(l(if matches!(call.operation,crate::local_tool::Operation::ApplyPatch{..}) {tr("Patch diff")} else {"Command"},11.,550.,MUTED)).child(spacer()).child(col().px(5.).py(2.).radius(4.).hover(c(PANEL)).child(l("Copy",11.,500.,MUTED)).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy_command.clone()))))
         .child(code_block(&command,180.,false).key(format!("tool-command-{mid}")))
         .child(l(format!("Directory: {}",call.root),11.,400.,MUTED).selectable(true));
     if let crate::local_tool::Operation::Terminal{backend,timeout_seconds,..}=&call.operation {

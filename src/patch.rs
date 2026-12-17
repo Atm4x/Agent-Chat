@@ -45,15 +45,65 @@ fn parse(raw:&str)->Result<Vec<Edit<'_>>>{
     }Ok(edits)
 }
 pub fn validate(raw:&str)->Result<()>{parse(raw).map(|_|())}
+/// Managed work uses the bounded native patch parser. Moving a file, touching
+/// hidden/service paths, and deleting undeclared existing files are not allowed.
+pub(crate) fn validate_managed_update(raw:&str)->Result<()> {
+    let edits=parse(raw)?;
+    if edits.len()>12 { return Err("Managed patches support at most 12 files".into()); }
+    const ALLOWED:&[&str]=&["rs","md","txt","toml","json","yaml","yml","py","cs","c","h","cpp","hpp","js","ts","tsx","html","css","sql","go","java","kt","swift","vue","svelte","sh","ps1"];
+    for edit in edits {
+        let path=match edit {
+            Edit::Update{path,dest:None,..}|Edit::Add{path,..}|Edit::Delete{path}=>path,
+            _=>return Err("Managed patches do not move files".into()),
+        };
+        crate::managed_path::relative_source(path)?;
+        if path.split('/').any(|p|p.starts_with('.')) ||
+            !Path::new(path).extension().and_then(|e|e.to_str())
+                .is_some_and(|e|ALLOWED.contains(&e.to_ascii_lowercase().as_str())){
+            return Err("Managed patch requires a supported regular source or document filename".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn managed_delete_paths(raw:&str)->Result<Vec<&str>>{
+    Ok(parse(raw)?.into_iter().filter_map(|e|if let Edit::Delete{path}=e{Some(path)}else{None}).collect())
+}
+
+pub(crate) fn managed_plan_hash(steps:&[Step])->Result<String>{
+    if steps.is_empty() || steps.len()>12 {
+        return Err("Managed patch needs 1–12 bounded path effects".into());
+    }
+    let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"agent-chat-managed-patch-v2\0");
+    digest.update(&(steps.len() as u64).to_le_bytes());
+    for Step{path,before,after} in steps {
+        digest.update(&(path.len() as u64).to_le_bytes());
+        digest.update(path.as_bytes());
+        for image in [before,after] {
+            digest.update(&[u8::from(image.is_some())]);
+            if let Some(image)=image {
+                if image.bytes.len()>512*1024 || std::str::from_utf8(&image.bytes).is_err() || image.bytes.contains(&0) {
+                    return Err("Managed patch only handles bounded UTF-8 files of at most 512 KiB each".into());
+                }
+                digest.update(&image.mode.to_le_bytes());
+                digest.update(&(image.bytes.len() as u64).to_le_bytes());
+                digest.update(&image.bytes);
+            }
+        }
+    }
+    Ok(digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect())
+}
+
 
 /// Refuse symlinks, non-regular leaves, directory creation, and non-canonical parents.
 fn target(root:&Path,rel:&str)->Result<PathBuf>{
     path_ok(rel)?;let mut p=root.to_owned();let parts:Vec<_>=rel.split('/').collect();
-    for (i,c) in parts.iter().enumerate(){p.push(c);match fs::symlink_metadata(&p){Ok(m)=>{if m.file_type().is_symlink()||if i+1==parts.len(){!m.is_file()}else{!m.is_dir()}{return Err(format!("Not a regular patch path: {rel}"));}if crate::project_context::canonical_existing(&p)?!=p{return Err(format!("Noncanonical patch path: {rel}"));}},Err(e) if e.kind()==std::io::ErrorKind::NotFound&&i+1==parts.len()=>{},Err(e)=>return Err(format!("Patch path unavailable: {rel}: {e}"))}}
+    for (i,c) in parts.iter().enumerate(){p.push(c);match fs::symlink_metadata(&p){Ok(m)=>{if crate::managed_path::is_link(&m)||if i+1==parts.len(){!m.is_file()}else{!m.is_dir()}{return Err(format!("Not a regular patch path: {rel}"));}if crate::project_context::canonical_existing(&p)?!=p{return Err(format!("Noncanonical patch path: {rel}"));}},Err(e) if e.kind()==std::io::ErrorKind::NotFound&&i+1==parts.len()=>{},Err(e)=>return Err(format!("Patch path unavailable: {rel}: {e}"))}}
     Ok(p)
 }
 fn read(path:&Path)->Result<Vec<u8>>{
-    let f=fs::File::open(path).map_err(|e|e.to_string())?;let m=f.metadata().map_err(|e|e.to_string())?;
+    let f=crate::managed_path::checked_open(path)?;let m=f.metadata().map_err(|e|e.to_string())?;
     if !m.is_file()||m.len()>MAX_FILE_BYTES as u64{return Err("Patch source is not a bounded regular file".into());}
     let mut b=Vec::new();f.take((MAX_FILE_BYTES+1) as u64).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>MAX_FILE_BYTES{return Err("Patch source exceeds 2 MiB".into());}Ok(b)
 }
@@ -116,21 +166,35 @@ pub(crate) fn verify_plan(root:&Path,steps:&[Step])->Result<()> {for s in steps{
 struct Temp {path:PathBuf,owned:bool}
 impl Drop for Temp{fn drop(&mut self){if self.owned{let _=fs::remove_file(&self.path);}}}
 /// Persist intent immediately before each effect; acknowledge only after the actual syscall and postimage check.
-pub(crate) fn run_plan(root:&Path,steps:&[Step],mut check:impl FnMut()->Result<()>,mut before:impl FnMut(usize)->Result<()>,mut after:impl FnMut(usize)->Result<()>)->Result<String>{
+pub(crate) fn run_plan(root:&Path,steps:&[Step],check:impl FnMut()->Result<()>,mut before:impl FnMut(usize)->Result<()>,after:impl FnMut(usize)->Result<()>)->Result<String>{
+    run_plan_fenced(root,steps,check,|i,effect|{before(i)?;effect()},after)
+}
+pub(crate) fn run_plan_fenced(
+    root:&Path,steps:&[Step],mut check:impl FnMut()->Result<()>,
+    mut effect:impl FnMut(usize,&mut dyn FnMut()->Result<()>)->Result<()>,
+    mut after:impl FnMut(usize)->Result<()>,
+)->Result<String>{
     verify_plan(root,steps)?;let mut applied=Vec::<String>::new();
     for (i,s) in steps.iter().enumerate(){
         let mut attempted=false;
         let result=(||->Result<()> {
             verify(root,s)?;check()?;let path=target(root,&s.path)?;
-            if let Some(image)=&s.after {
-                let mut temp=Temp{path:path.parent().ok_or("Missing parent")?.join(format!(".agent-chat-patch-{}",uuid::Uuid::new_v4())),owned:false};
-                let mut options=OpenOptions::new();options.write(true).create_new(true);
-                #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-                let mut f=options.open(&temp.path).map_err(|e|e.to_string())?;temp.owned=true;
-                f.write_all(&image.bytes).map_err(|e|e.to_string())?;set_mode(&f,image.mode).map_err(|e|e.to_string())?;f.sync_all().map_err(|e|e.to_string())?;drop(f);
-                verify(root,s)?;before(i)?;attempted=true;
-                if s.before.is_some(){fs::rename(&temp.path,&path).map_err(|e|e.to_string())?;temp.owned=false;}else{fs::hard_link(&temp.path,&path).map_err(|e|e.to_string())?;}
-            }else{verify(root,s)?;before(i)?;attempted=true;fs::remove_file(&path).map_err(|e|e.to_string())?;}
+            effect(i,&mut ||{
+                verify(root,s)?;
+                if let Some(image)=&s.after {
+                    let mut temp=Temp{path:path.parent().ok_or("Missing parent")?.join(format!(".agent-chat-patch-{}",uuid::Uuid::new_v4())),owned:false};
+                    let mut options=OpenOptions::new();options.write(true).create_new(true);
+                    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+                    let mut f=options.open(&temp.path).map_err(|e|e.to_string())?;temp.owned=true;
+                    f.write_all(&image.bytes).map_err(|e|e.to_string())?;set_mode(&f,image.mode).map_err(|e|e.to_string())?;f.sync_all().map_err(|e|e.to_string())?;drop(f);
+                    verify(root,s)?;attempted=true;
+                    if s.before.is_some(){fs::rename(&temp.path,&path).map_err(|e|e.to_string())?;temp.owned=false;}
+                    else{fs::hard_link(&temp.path,&path).map_err(|e|e.to_string())?;}
+                }else{
+                    attempted=true;fs::remove_file(&path).map_err(|e|e.to_string())?;
+                }
+                Ok(())
+            })?;
             if snapshot(root,&s.path)?!=s.after{return Err(format!("Postimage verification failed: {}",s.path));}
             after(i)?;applied.push(format!("{} {}",if s.after.is_none(){"Deleted"}else if s.before.is_none(){"Added"}else{"Updated"},s.path));Ok(())
         })();

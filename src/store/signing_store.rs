@@ -1,5 +1,10 @@
 use super::*;
-use crate::{identity::Evidence,message_signing::Receipt};
+use serde_json::{json, Value};
+use crate::{
+    identity::Evidence,
+    message_signing::{DeviceMessageScope, Receipt},
+};
+use super::pool_store::{check_assignment, check_runtime, current_device_lease};
 impl Store {
     pub fn prune_message_signing(&self){self.3.signing.lock().unwrap().prune(approval::now());}
     pub fn message_signing_grant(&self,id:&str,t:&str)->Result<Option<Evidence>>{
@@ -15,8 +20,132 @@ impl Store {
     pub fn local_message_signing_remaining(&self,id:&str)->u64{
         let db=self.0.lock().unwrap();
         let token=db.query_row("SELECT session FROM agents WHERE id=?1",[id],|r|r.get::<_,Option<String>>(0)).ok().flatten();
-        token.map(|t|self.3.signing.lock().unwrap().remaining(id,&approval::session_id(&t),approval::now())).unwrap_or(0)
+        let now=approval::now();
+        if Self::is_pool_chat(&db,id).unwrap_or(false) {
+            // An idle Worker has no chat session yet. A first desktop send
+            // binds the recipient and signs inside the same transaction.
+            let Some((epoch,until)) = current_device_lease(&db).ok().flatten() else { return 0; };
+            return self.3.signing.lock().unwrap().device_proof(&epoch,now)
+                .map_or(0, |_| (until as u64).saturating_sub(now));
+        }
+        token.map(|t|self.3.signing.lock().unwrap().remaining(id,&approval::session_id(&t),now)).unwrap_or(0)
     }
+    /// Context bound by the exact SQLite transaction which wrote the owner's
+    /// message. No runtime input, generated tool result or question answer
+    /// without managed provenance can acquire this scope.
+    pub(super) fn managed_owner_message_scope(
+        db: &Connection, chat: &str, mid: i64,
+    ) -> Result<Option<DeviceMessageScope>> {
+        let epoch=Self::execution_access_db(db,chat)?.epoch;
+        let scope=db.query_row(
+            "SELECT o.run_id,o.role,o.assignment_id,e.revision FROM messages m
+              JOIN pool_message_origin o ON o.message_id=m.id
+              JOIN pool_assignments a ON a.id=o.assignment_id AND a.run_id=o.run_id
+              JOIN inbox_entries e ON e.message_id=m.id
+              WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND o.source='desktop'
+                AND a.chat_id=m.agent AND a.ended_at IS NULL AND m.id>a.after_id AND e.kind='message'",
+            params![mid,chat],
+            |r| {
+                Ok(DeviceMessageScope {
+                    chat_id: chat.into(), run_id:r.get(0)?, recipient_role:r.get(1)?,
+                    assignment_id:r.get(2)?, message_id:mid, revision:r.get(3)?,
+                    project_sha256:None, execution_epoch:epoch, project_write_epoch:0,
+                })
+            },
+        ).optional().map_err(err)?;
+        let Some(mut scope)=scope else {return Ok(None);};
+        if let Some(workspace)=Self::managed_workspace_db(db,chat,Some(&scope.assignment_id))? {
+            scope.project_sha256=Some(approval::b64(&approval::hash(workspace.root.as_bytes())));
+            scope.project_write_epoch=Self::managed_workspace_write_policy(db,&workspace)?.1;
+        }
+        Ok(Some(scope))
+    }
+
+    pub(crate) fn managed_owner_message_authentication(
+        &self, run: &str, token: &str, assignment: &str, mid: i64,
+    ) -> Result<Value> {
+        let db=self.0.lock().unwrap();
+        let r=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&r,assignment)?;
+        let scope=Self::managed_owner_message_scope(&db,&a.chat_id,mid)?
+            .filter(|s|s.assignment_id==assignment&&s.run_id==run)
+            .ok_or("Unknown owner message for this assignment")?;
+        let Some((epoch,_))=current_device_lease(&db)? else{
+            return Ok(json!({"verification":"no_active_authorization","current_owner_message":false,"delegation":null,"receipt":null}));
+        };
+        let signer=self.3.signing.lock().unwrap();
+        let now=approval::now();
+        let receipt=signer.device_receipt(&epoch,assignment,mid,now);
+        let receipt_is_current = receipt.is_some_and(|x|
+            x.body.scope==scope)
+            && Self::latest_managed_owner_message(&db,assignment)?==Some(mid)
+            && Self::inbox_state(&db,&a.chat_id)?.inbox_revision==scope.revision;
+        Ok(json!({"verification":if receipt.is_some(){"signed"}else{"receipt_unavailable"},
+            "current_owner_message":receipt_is_current,
+            "delegation":receipt.and_then(|_|signer.device_proof(&epoch,now)),
+            "receipt":receipt}))
+    }
+
+    // Link a work attempt to the exact verified live instruction. This only
+    // narrows existing project/executor permissions; it never creates any.
+    pub(super) fn check_signed_managed_task(
+        &self, db: &Connection, chat: &str, run: &str, assignment: &str, mid: i64, root:&str,
+        patch:&str,
+    ) -> Result<()> {
+        let workspace=Self::managed_workspace_db(db,chat,Some(assignment))?
+            .filter(|w|w.root==root).ok_or("No matching authorized working folder for this signed task")?;
+        if Self::managed_workspace_write_policy(db,&workspace)?.0 {
+            return Err("Project writes are forbidden by the owner".into());
+        }
+        let exact_root=approval::b64(&approval::hash(root.as_bytes()));
+        let scope=Self::managed_owner_message_scope(db,chat,mid)?
+            .filter(|s|s.assignment_id==assignment&&s.run_id==run
+                && s.recipient_role=="worker" && s.project_sha256.as_deref()==Some(exact_root.as_str()))
+            .ok_or("Signed task does not belong to this worker and working folder")?;
+        if Self::latest_managed_owner_message(db,assignment)?!=Some(mid) {
+            return Err("STEERING_REQUIRED: signed task is not the latest owner instruction".into());
+        }
+        let after:i64=db.query_row("SELECT after_id FROM pool_assignments WHERE id=?1",[assignment],|r|r.get(0)).map_err(err)?;
+        if Self::pool_mutation_revision(db,chat,after)?!=scope.revision {
+            return Err("STEERING_REQUIRED: signed task revision changed".into());
+        }
+        let (epoch,_)=current_device_lease(db)?.ok_or("Device authorization expired before this signed task could run")?;
+        let now=approval::now();
+        let signer=self.3.signing.lock().unwrap();
+        let receipt=signer.device_receipt(&epoch,assignment,mid,now)
+            .filter(|r|r.body.scope==scope)
+            .ok_or("No active trusted signature for this exact task, project and assignment")?;
+        let proof=signer.device_proof(&epoch,now).ok_or("No active device signing authorization")?;
+        let (text,paths,answer,image):(String,String,Option<String>,Option<String>)=db.query_row(
+            "SELECT m.text,coalesce(c.attachments,'[]'),c.question_answer,i.info FROM messages m
+              LEFT JOIN message_composer c ON c.message_id=m.id
+              LEFT JOIN message_images i ON i.message_id=m.id WHERE m.id=?1",
+            [mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).map_err(err)?;
+        let paths:Vec<String>=from_json(&paths)?;
+        let answer:Option<QuestionAnswer>=answer.as_deref().map(from_json).transpose()?;
+        let image:Option<crate::attachments::ImageInfo>=image.as_deref().map(from_json).transpose()?;
+        let payload=crate::message_signing::MessagePayload{
+            text:&text,attachments:&paths,question_answer:answer.as_ref(),image:image.as_ref(),
+        };
+        receipt.verify_payload(&proof.authorization.message_public_key,&payload)?;
+        for path in crate::patch::managed_delete_paths(patch)? {
+            if !text.lines().any(|line|line.strip_prefix("Delete project file: ")==Some(path)
+                || line.strip_prefix("Удалить файл проекта: ")==Some(path)) {
+                return Err("Deletion needs the exact project-relative file path explicitly declared in the signed owner task".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn latest_managed_owner_message(db: &Connection, assignment: &str) -> Result<Option<i64>> {
+        db.query_row(
+            "SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+             WHERE o.assignment_id=?1 AND m.role='user' AND o.source='desktop'",
+            [assignment], |r|r.get(0),
+        ).map_err(err)
+    }
+
     /// The native owner can stop signing; there is no remote start/stop shortcut.
     pub fn local_stop_message_signing(&self,id:&str){
         let _db=self.0.lock().unwrap();

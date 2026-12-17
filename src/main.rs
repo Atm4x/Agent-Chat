@@ -5,6 +5,7 @@ mod process_gate;
 #[cfg(windows)]
 mod windows_process;
 mod local_tool;
+mod managed_path;
 mod file_read;
 mod patch;
 #[cfg(any(feature="desktop",test))]
@@ -65,6 +66,10 @@ mod pool;
 #[cfg(all(debug_assertions,feature="desktop"))]
 mod pool_demo;
 mod database_lock;
+#[cfg(feature="desktop")]
+mod desktop_preferences;
+#[cfg(feature="desktop")]
+mod codex_mcp;
 #[cfg(feature = "desktop")]
 mod spatial_ui;
 #[cfg(feature = "desktop")]
@@ -98,11 +103,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return math_worker::run();
     }
     let path = std::env::var_os("AGENT_CHAT_DB").unwrap_or_else(|| "agent-chat.sqlite3".into());
-    let demo = args.iter().any(|a|a=="--pool-demo");
+    let harness = args.iter().position(|a|a=="--harness-smoke"||a=="--owner-auth-smoke")
+        .map(|i|args.get(i+1).map(|id|(id.clone(),args[i]=="--owner-auth-smoke")).ok_or_else(||std::io::Error::other("Pass a unique harness UUID")))
+        .transpose()?;
+    if harness.is_some() && !cfg!(all(debug_assertions,feature="desktop",windows)) {
+        return Err(std::io::Error::other("Harness smoke requires a Windows debug desktop build").into());
+    }
+    let demo = args.iter().any(|a|a=="--pool-demo") || harness.is_some();
     if demo && (!cfg!(all(debug_assertions,feature="desktop")) || args.iter().any(|a|a=="--server-only")) {
         return Err(std::io::Error::other("Pool demo requires a debug desktop build").into());
     }
     let path=if demo{std::path::PathBuf::from(":memory:")}else{std::path::PathBuf::from(path)};
+    #[cfg(feature="desktop")]
+    let default_workspace=if !demo&&!args.iter().any(|a|a=="--server-only") {
+        #[cfg(windows)]
+        let profile=std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let profile=std::env::var_os("HOME");
+        if let Some(profile)=profile {
+            let profile=std::path::PathBuf::from(profile);
+            let lexical=profile.join(".chatagent").join("workspace");
+            managed_path::ensure_state_outside_workspace(&path,&lexical).map_err(std::io::Error::other)?;
+            match managed_path::prepare_default_workspace(&profile) {
+                Ok(root)=>{
+                    managed_path::ensure_state_outside_workspace(&path,&root).map_err(std::io::Error::other)?;
+                    Some(root)
+                }
+                Err(e)=>{eprintln!("Agent Chat default workspace unavailable: {e}");None}
+            }
+        }else{None}
+    }else{None};
     // Do not run Store startup recovery until this process owns the database.
     let _database_guard=database_lock::acquire(&path)?;
     let port = std::env::var("AGENT_CHAT_PORT")
@@ -117,8 +147,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )))?;
     let addr = listener.local_addr()?;
     let store = store::Store::open_with_desktop(&path, cfg!(feature="desktop") && !args.iter().any(|a|a=="--server-only")).map_err(std::io::Error::other)?;
+    #[cfg(feature="desktop")]
+    if !demo && path!=std::path::Path::new(":memory:") && !args.iter().any(|a|a=="--server-only")
+        && let Some(file)=desktop_preferences::default_file()
+        && let Err(e)=store.enable_desktop_preferences(file) {
+        eprintln!("Agent Chat app settings: {e}");
+    }
+    #[cfg(feature="desktop")]
+    if let Some(root)=default_workspace.as_deref() {
+        store.install_default_pool_workspace(root).map_err(std::io::Error::other)?;
+    }
     #[cfg(all(debug_assertions,feature="desktop"))]
-    if demo {pool_demo::seed(&store).map_err(std::io::Error::other)?;}
+    if demo && harness.is_none() {pool_demo::seed(&store).map_err(std::io::Error::other)?;}
+    #[cfg(all(debug_assertions,feature="desktop",windows))]
+    if let Some((id,real_owner))=harness.as_ref() {pool_demo::harness(&store,id,&format!("http://{addr}/mcp"),*real_owner).map_err(std::io::Error::other)?;}
     println!("MCP listening at http://{addr}/mcp");
     let idle_store=store.clone();
     rt.spawn(async move {
@@ -134,11 +176,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     if args.iter().any(|a| a == "--server-only") {
         rt.block_on(tokio::signal::ctrl_c())?;
+        rt.block_on(store.drain_app_shutdown());
+        store.finish_exit().map_err(std::io::Error::other)?;
         return Ok(());
     }
     #[cfg(feature = "desktop")]
-    { ui::run(store.clone(), format!("http://{addr}/mcp"),demo); store.finish_exit().map_err(std::io::Error::other)?; }
+    { ui::run(store.clone(), format!("http://{addr}/mcp"),!demo && path!=std::path::Path::new(":memory:")); }
     #[cfg(not(feature = "desktop"))]
     rt.block_on(tokio::signal::ctrl_c())?;
+    rt.block_on(store.drain_app_shutdown());
+    store.finish_exit().map_err(std::io::Error::other)?;
     Ok(())
 }

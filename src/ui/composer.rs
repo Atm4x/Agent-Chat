@@ -292,3 +292,32 @@ fn draft_image(d: &DraftImage) -> El {
                 }),
         )
 }
+
+pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&mut Vec<El>)->El {
+    use rune_kit::{headless::Popover,Placement,popover};
+    use super::{Icon,conversation_controls::menu_item};
+    let allowed=selected.is_some_and(|a|!a.archived) && !s.image_pick_open;
+    let trigger=Icon::Plus.button(tr("Attach files")).key("attach-files")
+        .help(tr("Attach files or paste a clipboard image")).help_above()
+        .disabled(!allowed).press_on_return()
+        .on_press(|s:&mut State|{
+            s.close_controls();
+            s.attachment_menu=!s.attachment_menu;
+        });
+    Popover::new("composer-attachments")
+        .trigger(trigger).open(s.attachment_menu&&allowed)
+        .placement(Placement::TopEnd).gap(6.).label(tr("Attachments"))
+        .on_close(|s:&mut State|s.attachment_menu=false)
+        .content_with(||{
+            let menu=col().w(214.).padding(5.).gap(2.)
+                .child(menu_item(Icon::File,tr("Attach files")).key("browse-attachment-files").press_on_return()
+                    .on_press(|s:&mut State,tx:&mut rune::Tx|{s.attachment_menu=false;s.pick_files(tx);}))
+                .child(menu_item(Icon::File,tr("Attach image snapshot")).key("browse-attachment-image").press_on_return()
+                    .on_press(|s:&mut State,tx:&mut rune::Tx|{s.attachment_menu=false;s.pick_image(tx);}))
+                .child(menu_item(Icon::Copy,tr("Paste clipboard image")).key("paste-clipboard-image").press_on_return()
+                    .help(tr("Reads only the current clipboard item after you choose this action."))
+                    .on_press(|s:&mut State,tx:&mut rune::Tx|s.paste_current_clipboard_image(tx)));
+            popover::raised(kit,menu,9.).fill(c(PANEL))
+        })
+        .build(layer)
+}

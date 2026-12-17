@@ -1,0 +1,441 @@
+//! Opt-in, single-key, local Codex registration. No agent session is launched here.
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json, value::RawValue};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+pub(crate) const NAME: &str = "agent_chat";
+pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
+pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
+pub(crate) const TOOLS: [&str; 19] = [
+    "read_chat_skill",
+    "managed_connect",
+    "managed_status",
+    "managed_read_inbox",
+    "managed_ack_message",
+    "managed_read_conversation",
+    "managed_get_project_context",
+    "managed_report_activity",
+    "managed_send_message",
+    "managed_finish_task",
+    "managed_disconnect",
+    "managed_request_owner_authorization",
+    "managed_verify_owner_message",
+    "managed_read_project_file",
+    "managed_project_read_result",
+    "managed_request_patch",
+    "managed_project_operation_result",
+    "managed_read_markdown_attachment",
+    "managed_read_image",
+];
+const KEY: &str = "mcp_servers.agent_chat";
+
+pub(crate) fn manual_toml() -> String {
+    let entries = TOOLS.map(|t| format!("  \"{t}\",")).join("\n");
+    format!("[mcp_servers.{NAME}]\nurl = \"{ENDPOINT}\"\nenabled = true\nenabled_tools = [\n{entries}\n]\n")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status { Unknown, NotConnected, Configured, Conflict, CliUnavailable, CheckFailed }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Detail { None, Connected, Disconnected, ToolsVerified, ToolsUnverified, WrongEndpoint, WriteRejected }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Report { pub status: Status, pub detail: Detail }
+impl Report {
+    pub(crate) const fn new(status: Status, detail: Detail) -> Self { Self { status, detail } }
+}
+
+// The Config API returns a view of the user's configuration, not a targeted get
+// request. Only deserialize the one named server and layer/version metadata.
+// Unknown options in that one server are deliberately retained and cause a conflict.
+#[derive(Default, Deserialize)]
+struct ServerMap { #[serde(default)] agent_chat: Option<Value> }
+#[derive(Deserialize)]
+struct Config { #[serde(default)] mcp_servers: Option<ServerMap> }
+impl Config { fn entry(&self) -> Option<&Value> { self.mcp_servers.as_ref()?.agent_chat.as_ref() } }
+#[derive(Deserialize)]
+struct LayerName {
+    #[serde(rename="type")] kind: String,
+    file: Option<PathBuf>,
+    profile: Option<String>,
+}
+#[derive(Deserialize)]
+struct Layer { name: LayerName, version: String, config: Config }
+#[derive(Deserialize)]
+struct Snapshot { config: Config, layers: Vec<Layer> }
+struct UserVersion<'a> { path: &'a Path, version: &'a str }
+
+fn desired() -> Value { json!({"url": ENDPOINT, "enabled": true, "enabled_tools": TOOLS}) }
+fn exactly(value: &Value, effective: bool) -> bool {
+    let Some(obj) = value.as_object() else { return false };
+    let is_default_extra = |k: &str, v: &Value|
+        effective && ((k == "environment_id" && v.as_str() == Some("local"))
+            || (k == "tool_timeout_sec" && v.is_null()));
+    obj.get("url").and_then(Value::as_str) == Some(ENDPOINT)
+        && obj.get("enabled").and_then(Value::as_bool) == Some(true)
+        && obj.get("enabled_tools").and_then(Value::as_array).is_some_and(|tools|
+            tools.len() == TOOLS.len() && TOOLS.iter().all(|name| tools.iter().any(|t| t.as_str() == Some(name))))
+        && obj.iter().all(|(k,v)| matches!(k.as_str(), "url" | "enabled" | "enabled_tools") || is_default_extra(k,v))
+}
+
+impl Snapshot {
+    fn owner_layer(&self) -> Option<&Layer> {
+        let mut found = self.layers.iter().filter(|l| l.name.kind == "user" && l.name.profile.is_none());
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+    fn user_version(&self) -> Option<UserVersion<'_>> {
+        let owner = self.owner_layer()?;
+        let path = owner.name.file.as_deref().filter(|p| p.is_absolute())?;
+        if owner.version.is_empty() || path.file_name()?.to_str()? != "config.toml" { return None }
+        Some(UserVersion { path, version: &owner.version })
+    }
+    fn classify(&self) -> Status {
+        let Some(local) = self.owner_layer() else { return Status::CheckFailed };
+        if self.layers.iter().any(|other| !std::ptr::eq(other, local) && other.config.entry().is_some()) {
+            return Status::Conflict;
+        }
+        match (local.config.entry(), self.config.entry()) {
+            (None, None) => Status::NotConnected,
+            (Some(l), Some(e)) if exactly(l, false) && exactly(e, true) => Status::Configured,
+            _ => Status::Conflict,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Failure { Unavailable, Incompatible, Protocol, Rejected, Timeout }
+type Result<T> = std::result::Result<T, Failure>;
+
+trait Settings {
+    fn read(&mut self) -> Result<Snapshot>;
+    fn write(&mut self, version: UserVersion<'_>, value: Value) -> Result<()>;
+    fn verify_tools(&mut self) -> Result<bool>;
+}
+
+fn outcome(api: &mut impl Settings, action: Action, endpoint_is_ours: bool) -> Report {
+    use {Detail as D, Status as S};
+    let Ok(snapshot) = api.read() else { return Report::new(S::CheckFailed,D::None) };
+    let status = snapshot.classify();
+    match (action, status) {
+        (Action::Verify, S::Configured) if endpoint_is_ours =>
+            Report::new(status, if api.verify_tools().unwrap_or(false) {D::ToolsVerified} else {D::ToolsUnverified}),
+        (Action::Verify, S::Configured) | (Action::Connect, S::NotConnected) if !endpoint_is_ours =>
+            Report::new(status, D::WrongEndpoint),
+        (Action::Connect,S::NotConnected) | (Action::Disconnect,S::Configured) => {
+            let Some(version) = snapshot.user_version() else { return Report::new(status,D::WriteRejected) };
+            let (value, expected, detail)= match action {
+                Action::Connect => (desired(), S::Configured, D::Connected),
+                _ => (Value::Null, S::NotConnected, D::Disconnected),
+            };
+            let accepted = api.write(version,value).is_ok();
+            // Even a lost response can have committed. Re-check; never blindly
+            // repeat a write, or claim success without matching reread.
+            let latest = api.read().map(|s|s.classify()).unwrap_or(S::CheckFailed);
+            Report::new(latest, if accepted && latest == expected { detail } else { D::WriteRejected })
+        }
+        _ => Report::new(status,D::None),
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    id: Option<u64>,
+    #[serde(borrow)] result: Option<&'a RawValue>,
+    #[serde(borrow)] error: Option<&'a RawValue>,
+}
+#[derive(Deserialize)]
+struct ConfigWrite { status: String }
+#[derive(Deserialize)]
+struct McpStatus { data: Vec<McpRow> }
+#[derive(Deserialize)]
+struct McpRow { name: String, tools: std::collections::BTreeMap<String, serde::de::IgnoredAny> }
+
+struct Rpc {
+    child: Child,
+    input: ChildStdin,
+    output: mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    sequence: u64,
+}
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        // Only our short-lived stdio app-server, never the Codex UI/app or a model.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Rpc {
+    fn open(exe: &Path, isolated_test_home: Option<&Path>) -> Result<Self> {
+        if !exe.is_absolute() || !exe.is_file() { return Err(Failure::Unavailable); }
+        let mut cmd = Command::new(exe);
+        // The installed package's own directory, never a selected project/CWD.
+        cmd.current_dir(exe.parent().ok_or(Failure::Unavailable)?)
+            .arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Some(home) = isolated_test_home { cmd.env("CODEX_HOME", home); }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW, no PowerShell or command line shell.
+        }
+        let mut child = cmd.spawn().map_err(|_| Failure::Unavailable)?;
+        let (Some(input),Some(out))=(child.stdin.take(),child.stdout.take()) else {
+            let _ = child.kill(); let _ = child.wait(); return Err(Failure::Protocol);
+        };
+        let (send, output)=mpsc::sync_channel(2);
+        if std::thread::Builder::new().name("codex-local-stdio".into()).spawn(move || {
+            const MAX: u64 = 4 * 1024 * 1024;
+            let mut out = BufReader::new(out);
+            loop {
+                let mut bytes = Vec::new();
+                if (&mut out).take(MAX).read_until(b'\n', &mut bytes).unwrap_or(0) == 0 || !bytes.ends_with(b"\n") { break }
+                if send.send(bytes).is_err() { break }
+            }
+        }).is_err() {
+            let _ = child.kill(); let _ = child.wait(); return Err(Failure::Protocol);
+        }
+        let mut this = Self { child, input, output, deadline:Instant::now()+Duration::from_secs(14), sequence:0 };
+        #[derive(Deserialize)] struct Initialized { #[serde(rename="serverInfo")] _server_info: Option<serde::de::IgnoredAny> }
+        let _: Initialized = this.call("initialize", json!({
+            "clientInfo":{"name":"agent-chat-local-settings","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":false}
+        }))?;
+        this.send(json!({"method":"initialized","params":{}}))?;
+        Ok(this)
+    }
+    fn send(&mut self, payload: Value) -> Result<()> {
+        (|| -> io::Result<()> {
+            serde_json::to_writer(&mut self.input,&payload)?;
+            self.input.write_all(b"\n")?;
+            self.input.flush()
+        })().map_err(|_|Failure::Protocol)
+    }
+    fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
+        self.sequence += 1;
+        let id=self.sequence;
+        self.send(json!({"id":id,"method":method,"params":params}))?;
+        loop {
+            let time_left = self.deadline.checked_duration_since(Instant::now()).ok_or(Failure::Timeout)?;
+            let bytes = self.output.recv_timeout(time_left).map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout=>Failure::Timeout,
+                mpsc::RecvTimeoutError::Disconnected=>Failure::Protocol,
+            })?;
+            let reply: Envelope = serde_json::from_slice(&bytes).map_err(|_|Failure::Protocol)?;
+            if reply.id != Some(id) { continue; }
+            if let Some(raw_error) = reply.error {
+                #[derive(Deserialize)] struct ErrorCode { code: i64 }
+                let unsupported=serde_json::from_str::<ErrorCode>(raw_error.get()).is_ok_and(|e| e.code == -32601);
+                return Err(if unsupported {Failure::Incompatible} else {Failure::Rejected});
+            }
+            let raw=reply.result.ok_or(Failure::Protocol)?;
+            return serde_json::from_str(raw.get()).map_err(|_|Failure::Incompatible);
+        }
+    }
+}
+impl Settings for Rpc {
+    fn read(&mut self) -> Result<Snapshot> {
+        self.call("config/read", json!({"includeLayers":true}))
+    }
+    fn write(&mut self, current: UserVersion<'_>, value: Value) -> Result<()> {
+        let result: ConfigWrite = self.call("config/value/write",json!({
+            "keyPath":KEY, "value":value, "mergeStrategy":"replace",
+            "filePath":current.path, "expectedVersion":current.version,
+        }))?;
+        if result.status == "ok" { Ok(()) } else { Err(Failure::Rejected) }
+    }
+    fn verify_tools(&mut self) -> Result<bool> {
+        let result: McpStatus = self.call("mcpServerStatus/list",json!({
+            "serverName":NAME, "detail":"toolsAndAuthOnly", "limit":1
+        }))?;
+        Ok(result.data.len() == 1 && result.data[0].name == NAME
+            && result.data[0].tools.len() == TOOLS.len()
+            && TOOLS.iter().all(|t| result.data[0].tools.contains_key(*t)))
+    }
+}
+
+#[cfg(windows)]
+fn installed_cli() -> Option<PathBuf> {
+    use windows::{
+        Win32::{Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS}, Storage::Packaging::Appx::{
+            GetPackagesByPackageFamily,GetPackagePathByFullName,
+        }},
+        core::{PCWSTR,PWSTR,w},
+    };
+    use std::os::windows::ffi::OsStringExt;
+    // Ask the OS for the registered OpenAI desktop package, not PATH, the
+    // current workspace, config values, environment-set commands or a shell.
+    let family = w!("OpenAI.Codex_2p2nqsd0c76g0");
+    let (mut count,mut len)=(0,0);
+    if unsafe { GetPackagesByPackageFamily(family,&mut count,None,&mut len,None) } != ERROR_INSUFFICIENT_BUFFER
+        || count == 0 || count > 64 || len == 0 || len > 65536 { return None; }
+    let mut names=vec![PWSTR::null();count as usize];
+    let mut buffer=vec![0u16;len as usize];
+    if unsafe { GetPackagesByPackageFamily(family,&mut count,Some(names.as_mut_ptr()),&mut len,Some(PWSTR(buffer.as_mut_ptr()))) } != ERROR_SUCCESS { return None; }
+    names.into_iter().take(count as usize).filter_map(|n| {
+        if n.is_null() {return None}
+        // AppModel initialized n to a NUL-terminated full name in buffer.
+        let s=unsafe {PCWSTR(n.0).to_string()}.ok()?;
+        let mut parts=s.split('_');
+        if parts.next()!=Some("OpenAI.Codex") {return None;}
+        let version=parts.next()?.split('.').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>().ok()?;
+        let arch=parts.next()?;
+        let native = matches!((arch,std::env::consts::ARCH),("x64","x86_64")|("x86","x86")|("arm64","aarch64"));
+        let mut size=0;
+        if unsafe {GetPackagePathByFullName(PCWSTR(n.0),&mut size,None)} != ERROR_INSUFFICIENT_BUFFER
+            || size == 0 || size > 32768 {return None;}
+        let mut path=vec![0u16;size as usize];
+        if unsafe {GetPackagePathByFullName(PCWSTR(n.0),&mut size,Some(PWSTR(path.as_mut_ptr())))} != ERROR_SUCCESS {return None;}
+        let last=path.iter().position(|&ch|ch==0)?;
+        let exe=PathBuf::from(std::ffi::OsString::from_wide(&path[..last])).join("app").join("resources").join("codex.exe");
+        exe.is_file().then_some((native,version,exe))
+    }).max_by(|a,b| (a.0,&a.1).cmp(&(b.0,&b.1))).map(|(_,_,p)|p)
+}
+#[cfg(not(windows))]
+fn installed_cli() -> Option<PathBuf> { None }
+
+pub(crate) fn run(action: Action, endpoint_is_ours: bool) -> Report {
+    let Some(cli)=installed_cli() else {return Report::new(Status::CliUnavailable,Detail::None)};
+    match Rpc::open(&cli,None) {
+        Ok(mut api)=>outcome(&mut api, action, endpoint_is_ours),
+        Err(Failure::Unavailable|Failure::Incompatible)=>Report::new(Status::CliUnavailable,Detail::None),
+        Err(_)=>Report::new(Status::CheckFailed,Detail::None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot(local:Option<Value>, effective:Option<Value>, overlaid:bool)->Snapshot {
+        let one=|entry|Config{mcp_servers:Some(ServerMap{agent_chat:entry})};
+        let path=std::env::current_dir().unwrap().join("tests").join("config.toml");
+        let mut layers=vec![Layer{config:one(local),name:LayerName{kind:"user".into(),profile:None,file:Some(path)},version:"1".into()}];
+        if overlaid {layers.push(Layer{config:one(Some(desired())),name:LayerName{kind:"system".into(),profile:None,file:None},version:"system".into()});}
+        Snapshot{config:one(effective),layers}
+    }
+    #[test]
+    fn only_exact_local_config_can_be_disconnected() {
+        let own=desired();
+        let mut effective=own.clone();
+        effective["environment_id"]=json!("local");
+        effective["tool_timeout_sec"]=Value::Null;
+        assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
+        assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
+        assert_eq!(snapshot(Some(own.clone()),Some(own.clone()),true).classify(),Status::Conflict);
+        assert_eq!(snapshot(None,Some(own.clone()),false).classify(),Status::Conflict);
+        for (key,value) in [
+            ("command",json!("dummy")),("bearer_token_env_var",json!("TOKEN")),
+            ("enabled",json!(false)),("disabled_tools",json!(["managed_request_patch"])),
+            ("url",json!("https://example.test/mcp")),("enabled_tools",json!([TOOLS[0]; 19].to_vec())),
+            ("http_headers_helper",json!("dummy")),("tool_timeout_sec",json!(90)),
+        ] {
+            let mut changed=own.clone();changed[key]=value;
+            assert_eq!(snapshot(Some(changed.clone()),Some(changed),false).classify(),Status::Conflict,"{key}");
+        }
+    }
+    struct Fake { status:Status, writes:Vec<Value>, lists:u32, rejected:bool }
+    impl Settings for Fake {
+        fn read(&mut self)->Result<Snapshot> {
+            Ok(match self.status {
+                Status::Configured=>snapshot(Some(desired()),Some(desired()),false),
+                Status::Conflict=>snapshot(None,Some(desired()),true),
+                _=>snapshot(None,None,false),
+            })
+        }
+        fn write(&mut self, v:UserVersion<'_>, value:Value)->Result<()> {
+            assert_eq!(v.version, "1");
+            self.status=if value.is_null(){Status::NotConnected}else{Status::Configured};
+            self.writes.push(value);
+            if self.rejected{Err(Failure::Rejected)}else{Ok(())}
+        }
+        fn verify_tools(&mut self)->Result<bool>{self.lists+=1; Ok(true)}
+    }
+    #[test]
+    fn opt_in_flow_never_writes_when_checking_wrong_port_or_conflicting() {
+        let mut f=Fake{status:Status::NotConnected,writes:vec![],lists:0,rejected:false};
+        for action in [Action::Inspect,Action::Verify,Action::Disconnect,Action::Connect] {
+            outcome(&mut f,action,false);
+        }
+        assert!(f.writes.is_empty());assert_eq!(f.lists,0);
+        assert_eq!(outcome(&mut f,Action::Connect,true), Report::new(Status::Configured,Detail::Connected));
+        assert_eq!(f.writes,vec![desired()]);
+        assert_eq!(outcome(&mut f,Action::Inspect,true).detail,Detail::None);
+        assert_eq!(outcome(&mut f,Action::Verify,true).detail,Detail::ToolsVerified);
+        assert_eq!(outcome(&mut f,Action::Verify,false).detail,Detail::WrongEndpoint);
+        assert_eq!(f.lists,1);
+        assert_eq!(outcome(&mut f,Action::Disconnect,false), Report::new(Status::NotConnected,Detail::Disconnected));
+        assert_eq!(f.writes,vec![desired(),Value::Null]);
+        f.status=Status::Conflict;
+        for action in [Action::Inspect,Action::Verify,Action::Disconnect,Action::Connect] {
+            assert_eq!(outcome(&mut f,action,true).status,Status::Conflict);
+        }
+        assert_eq!(f.writes.len(),2);
+    }
+    #[test]
+    fn uncertain_write_only_checks_never_retries() {
+        let mut f=Fake{status:Status::NotConnected,writes:vec![],lists:0,rejected:true};
+        assert_eq!(outcome(&mut f,Action::Connect,true), Report::new(Status::Configured,Detail::WriteRejected));
+        assert_eq!(f.writes,vec![desired()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="opt-in Windows integration: installed Windows Codex required, uses an ephemeral loopback port"]
+    fn installed_codex_keeps_unrelated_config_and_discovers_only_worker_tools() {
+        use std::net::{Ipv4Addr,TcpListener};
+        let cli=installed_cli().expect("registered OpenAI Codex package");
+        let rt=tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let listener=rt.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0))).unwrap();
+        let for_fixture=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),false).unwrap();
+        let task=rt.spawn(crate::mcp::serve(store,listener));
+        let other=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();other.set_nonblocking(true).unwrap();
+        let home=PathBuf::from("target").canonicalize().unwrap().join("codex-mcp-isolated").join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let config=home.join("config.toml");
+        let retained=format!("# unrelated local fixture must remain untouched\n[mcp_servers.keep_fixture]\nurl = \"http://{}/mcp\"\nenabled = true\n",other.local_addr().unwrap());
+        std::fs::write(&config,&retained).unwrap();
+        let mut api=Rpc::open(&cli,Some(&home)).unwrap();
+        let initial=api.read().unwrap();
+        let version=initial.user_version().unwrap();
+        assert_eq!(std::fs::canonicalize(version.path).unwrap(),std::fs::canonicalize(&config).unwrap());
+        assert_eq!(outcome(&mut api, Action::Inspect,true),Report::new(Status::NotConnected,Detail::None));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),retained);
+        assert_eq!(outcome(&mut api,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
+        let written=std::fs::read_to_string(&config).unwrap();
+        assert!(written.contains(&retained));
+        assert_eq!(outcome(&mut api,Action::Verify,false),Report::new(Status::Configured,Detail::WrongEndpoint));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),written);
+        assert_eq!(other.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock,"discovery must not touch other MCP servers");
+        assert!(api.write(version,Value::Null).is_err(),"a concurrent settings edit must refuse the stale compare-and-set");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),written);
+        assert_eq!(outcome(&mut api,Action::Disconnect,true),Report::new(Status::NotConnected,Detail::Disconnected));
+        assert!(std::fs::read_to_string(&config).unwrap().contains(&retained));
+        // Keep the production URL fixed and uncontacted. Independently prove
+        // discovery against the handler actually bound by this fixture only.
+        let snapshot=api.read().unwrap();
+        let mut isolated=desired();
+        isolated["url"]=json!(for_fixture);
+        api.write(snapshot.user_version().unwrap(),isolated).unwrap();
+        let before_verify=std::fs::read_to_string(&config).unwrap();
+        assert!(api.verify_tools().unwrap());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(),before_verify);
+        assert_eq!(other.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock,"discovery must not touch other MCP servers");
+        let conflict=format!("{retained}\n[mcp_servers.agent_chat]\nurl = \"http://{}/mcp\"\n",other.local_addr().unwrap());
+        std::fs::write(&config,&conflict).unwrap();
+        for action in [Action::Connect,Action::Disconnect,Action::Verify] {
+            assert_eq!(outcome(&mut api,action,true).status,Status::Conflict);
+            assert_eq!(std::fs::read_to_string(&config).unwrap(),conflict);
+        }
+        assert_eq!(other.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock,"conflicting endpoint must not be contacted");
+        task.abort();
+        println!("isolated signed-package Codex: verified exact 19 tools, CAS rejected stale writer, other server unchanged and never contacted");
+    }
+}

@@ -29,34 +29,95 @@ impl Store {
     }
     fn request_local_tool_inner(&self,id:&str,t:&str,key:&str,operation:Operation,root:Option<String>,fixture:bool,scope:Option<&pool_store::ManagedProxyScope<'_>>)->Result<(i64,Call)>{
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;Self::auth(&db,id,t)?;
+        self.require_app_running()?;
         Self::expire_proxy_rows(&db)?;
         let managed_origin=if let Some(scope)=scope {
-            let root=Self::project_binding(&db,id)?.ok_or("Managed reads require a selected project")?;
-            Some(Self::check_managed_proxy_request(&db,scope,id,&root,&operation)?)
+            Some(Self::check_managed_proxy_request(&db,scope,id,&operation)?)
         } else {
-            if Self::is_pool_chat(&db,id)? { return Err("Managed chats require an assigned project-read capability".into()); }
+            if Self::is_pool_chat(&db,id)? { return Err("Managed chats require the active managed assignment and file-bridge route".into()); }
             None
         };
+        let managed_patch=managed_origin.is_some() && matches!(operation,Operation::ApplyPatch{..});
+        // Read admission is independent of signing (older clients may still
+        // supply an owner_message_id for a read). Every write must bind one.
+        let owner_message=scope.and_then(|s|s.owner_message).filter(|_|managed_patch);
         // A request ID identifies an already recorded attempt, not a fresh
         // grant. Replay of its outcome is read-only, even across a resumed
         // logical chat or a changed project. Never requeue the old command.
         let previous:Option<(i64,String)>=db.query_row("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.agent=?1 AND m.role='tool' AND m.request_id=?2",params![id,key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
-        if let Some((mid,raw))=previous{let call:Call=from_json(&raw)?;if call.operation!=operation||root.as_ref().is_some_and(|r|r!=&call.root){return Err("Local tool request_id collision".into());}db.commit().map_err(err)?;return Ok((mid,call));}
+        if let Some((mid,raw))=previous{
+            let call:Call=from_json(&raw)?;
+            let previous_task:Option<i64>=db.query_row("SELECT owner_message_id FROM pool_proxy_owner_tasks WHERE operation_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
+            let requested_root=managed_origin.as_ref().map(|(_,_,w)|&w.root).or(root.as_ref());
+            if call.operation!=operation||requested_root.is_some_and(|r|r!=&call.root)
+                || previous_task!=owner_message {
+                return Err("Local tool request_id collision".into());
+            }
+            db.commit().map_err(err)?;
+            return Ok((mid,call));
+        }
         if !self.3.desktop{return Err("Local tool execution requires the desktop owner interface".into());}
         if root.is_none(){operation.validate()?;}
-        let root=match root {Some(r)=>r,None=>Self::effective_execution_root(&db,id)?.to_str().ok_or("Invalid project path")?.to_owned()};
-        let epoch=if !fixture {Some(Self::check_execution_access(&db,id,&root,&operation)?)}else{None};
+        let root=if let Some((_,_,work))=&managed_origin{work.root.clone()}else{
+            match root {Some(r)=>r,None=>Self::effective_execution_root(&db,id)?.to_str().ok_or("Invalid project path")?.to_owned()}
+        };
+        #[cfg(all(debug_assertions,feature="desktop"))]
+        if managed_origin.is_some() && self.3.harness.get().is_some_and(|(workspace,writer,_)|Path::new(&root)!=workspace||managed_patch&&writer!=id) {
+            return Err("Debug harness access is limited to its fixture and writer assignment".into());
+        }
+        if managed_patch {
+            let task=owner_message.ok_or("A current signed owner task is required for a managed write")?;
+            let (_,assigned,_)=managed_origin.as_ref().expect("checked managed route");
+            let Operation::ApplyPatch{patch}=&operation else {unreachable!()};
+            self.check_signed_managed_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root,patch)?;
+        }
+        let epoch=if !fixture {Some(Self::proxy_operation_epoch(&db,id,&root,&operation)?)}else{None};
         if let Operation::RestoreCheckpoint{checkpoint_id}=operation {Self::validate_restore(&db,id,checkpoint_id,Path::new(&root))?;}
         let session=approval::session_id(t);
-        let revision=if operation.read_only(){Self::inbox_state(&db,id)?.inbox_revision}else{Self::require_steering_clear(&db,id)?};
+        let revision=if operation.read_only(){Self::inbox_state(&db,id)?.inbox_revision}
+            else if let Some((_,a,_))=&managed_origin{Self::pool_mutation_revision(&db,id,a.after_id)?}
+            else{Self::require_steering_clear(&db,id)?};
+        let signed_plan=if managed_patch {
+            let Operation::ApplyPatch{patch}= &operation else {unreachable!()};
+            Some(crate::patch::managed_plan_hash(&crate::patch::patch_plan(Path::new(&root),patch)?)?)
+        }else{None};
         let n:i64=db.query_row("SELECT count(*) FROM proxy_calls p JOIN messages m ON m.id=p.message_id WHERE m.agent=?1 AND p.status IN ('pending','queued') AND p.expires>?2",params![id,approval::now() as i64],|r|r.get(0)).map_err(err)?;if n>=32{return Err("Local operation queue is full".into());}
         let call=Call{operation,root,status:if fixture{"pending"}else{"queued"}.into(),expires_at:approval::now()+600,stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:None,output:None,cancel_requested:false};
-        let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
+        let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
+            db.execute("INSERT INTO pool_proxy_owner_tasks(operation_id,owner_message_id) VALUES(?1,?2)",params![mid,task]).map_err(err)?;
+            Self::audit(&db,id,"tool.signed_task",Some(mid),Some(revision),&format!("owner message #{task}"))?;
+        }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
     }
+    fn proxy_current_root(db:&Connection,chat:&str)->Result<std::path::PathBuf>{
+        if Self::is_pool_chat(db,chat)? {
+            return Self::managed_workspace_db(db,chat,None)?.map(|w|std::path::PathBuf::from(w.root))
+                .ok_or_else(||pool_store::NO_MANAGED_WORKSPACE.into());
+        }
+        Self::effective_execution_root(db,chat)
+    }
+    fn proxy_operation_epoch(db:&Connection,chat:&str,root:&str,op:&Operation)->Result<i64>{
+        if Self::is_pool_chat(db,chat)? {
+            // An epoch prevents reusing admitted work after a project switch;
+            // it is not itself a capability or a read opt-in.
+            return Ok(Self::execution_access_db(db,chat)?.epoch);
+        }
+        Self::check_execution_access(db,chat,root,op)
+    }
+
+    pub(super) fn pool_mutation_revision(db:&Connection,chat:&str,after:i64)->Result<i64>{
+        let current=Self::inbox_state(db,chat)?;
+        let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m
+              LEFT JOIN agent_receipts r ON r.message_id=m.id
+              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0)",
+              params![chat,after],|r|r.get(0)).map_err(err)?;
+        if pending||current.paused {return Err("STEERING_REQUIRED: read and acknowledge this assignment's inbox first".into())}
+        Ok(current.inbox_revision)
+    }
+
     pub fn local_tool_result(&self,id:&str,t:&str,mid:i64)->Result<Call>{
         let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;let raw:String=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND m.agent=?2",params![mid,id],|r|r.get(0)).optional().map_err(err)?.ok_or("Unknown local tool request")?;let mut call:Call=from_json(&raw)?;if matches!(call.status.as_str(),"pending"|"queued")&&call.expires_at<=approval::now(){call.status="expired".into();}Ok(call)
     }
-    fn set_proxy(db:&Connection,mid:i64,call:&Call)->Result<()>{db.execute("UPDATE messages SET text=?2 WHERE id=?1 AND role='tool'",params![mid,json(call)?]).map_err(err)?;db.execute("UPDATE proxy_calls SET status=?2 WHERE message_id=?1",params![mid,call.status]).map_err(err)?;Ok(())}
+    pub(super) fn set_proxy(db:&Connection,mid:i64,call:&Call)->Result<()>{db.execute("UPDATE messages SET text=?2 WHERE id=?1 AND role='tool'",params![mid,json(call)?]).map_err(err)?;db.execute("UPDATE proxy_calls SET status=?2 WHERE message_id=?1",params![mid,call.status]).map_err(err)?;Ok(())}
     #[cfg(test)]
     pub fn decide_local_tool(&self,mid:i64,allow:bool)->Result<()>{
         if !self.3.desktop{return Err("Desktop required".into());}let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
@@ -76,14 +137,16 @@ impl Store {
         let token={let db=self.0.lock().unwrap();let requested=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get::<_,String>(0)).ok().and_then(|raw|from_json::<Call>(&raw).ok()).map_or(true,|c|c.cancel_requested);
             let token=Arc::new(crate::local_tool::ProcessRuntime::new(requested));self.3.active_processes.lock().unwrap().insert(mid,token.clone());token};
         std::thread::spawn(move||{
-            let (mut result,output)=crate::local_tool::execute(call,|progress|{if let Err(e)=store.publish_local_tool(mid,progress){eprintln!("Tool progress persistence failed: {e}");}},||store.admit_proxy_worker(mid),|root,op|store.execute_managed(mid,root,op),&token);
+            let scoped=store.0.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin WHERE message_id=?1 AND source='managed_proxy')",
+                [mid],|r|r.get::<_,bool>(0)).unwrap_or(true);
+            let (mut result,output)=crate::local_tool::execute(call,|progress|{if let Err(e)=store.publish_local_tool(mid,progress){eprintln!("Tool progress persistence failed: {e}");}},||store.admit_proxy_worker(mid),|root,op|store.execute_managed(mid,root,op),&token,scoped);
             if let Err(e)=store.finish_local_tool(mid,&mut result,output.as_ref()){eprintln!("Tool settlement persistence failed: {e}");if let Some(out)=output.as_ref(){let mut stdout=out.stdout.summary(false);let mut stderr=out.stderr.summary(false);stdout.limitation=Some("storage_error".into());stderr.limitation=Some("storage_error".into());result.output=Some(crate::local_tool::OutputSummary{stdout,stderr});}if let Err(e)=store.finish_local_tool(mid,&mut result,None){eprintln!("Tool outcome persistence failed: {e}");}}
             store.3.active_processes.lock().unwrap().remove(&mid);
             if let Err(e)=store.schedule_proxy(){eprintln!("Tool scheduling failed: {e}");}
         });
     }
     /// Existing SQLite ledger is the capacity reservation authority. No separate job queue.
-    fn schedule_proxy(&self)->Result<()> {
+    pub(super) fn schedule_proxy(&self)->Result<()> {
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
         Self::expire_proxy_rows(&db)?;
         let rows=|status:&str|->Result<Vec<(i64,String,String,String,Option<String>)>>{
@@ -95,7 +158,7 @@ impl Store {
         let mut starts=Vec::new();
         for (mid,agent,raw,session,token) in rows("queued")? {
             let mut call:Call=from_json(&raw)?;
-            let invalid=if token.as_ref().is_none_or(|t|approval::session_id(t)!=session){Some("Session changed".into())}else if Self::effective_execution_root(&db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){Some("Project changed".into())}else if let Err(e)=Self::check_execution_access(&db,&agent,&call.root,&call.operation).and_then(|epoch|Self::check_proxy_epoch(&db,mid,epoch)).and_then(|_|Self::check_managed_proxy_worker(&db,mid,&agent,&call.root)){Some(e)}else if !call.operation.read_only()&&!Self::proxy_revision_valid(&db,mid,&agent)?{Some("STEERING_REQUIRED: queued operation is stale".into())}else{None};
+            let invalid=if token.as_ref().is_none_or(|t|approval::session_id(t)!=session){Some("Session changed".into())}else if Self::proxy_current_root(&db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){Some("Authorized working directory changed".into())}else if let Err(e)=Self::proxy_operation_epoch(&db,&agent,&call.root,&call.operation).and_then(|epoch|Self::check_proxy_epoch(&db,mid,epoch)).and_then(|_|self.check_managed_proxy_worker(&db,mid,&agent,&call.root,&call.operation)){Some(e)}else if !call.operation.read_only()&&!Self::proxy_revision_valid(&db,mid,&agent)?{Some("STEERING_REQUIRED: queued operation is stale".into())}else{None};
             if let Some(reason)=invalid {call.status="expired".into();call.stderr=reason;Self::set_proxy(&db,mid,&call)?;Self::finish_managed_proxy(&db,mid,&call.status)?;continue;}
             if call.operation.read_only(){let n=per_chat.entry(agent.clone()).or_default();if reads>=8||*n>=4{continue;}reads+=1;*n+=1;}else{let parallel=matches!(call.operation,Operation::Terminal{..})&&Self::execution_access_db(&db,&agent)?.mode=="host_parallel";if blocked_writer||(writers>0&&(!parallel||!parallel_only||writers>=4)){blocked_writer=true;continue;}writers+=1;parallel_only&=parallel;}
             call.status="running".into();Self::set_proxy(&db,mid,&call)?;Self::audit(&db,&agent,"tool.reserved",Some(mid),Some(Self::inbox_state(&db,&agent)?.inbox_revision),"")?;starts.push((mid,call));
@@ -127,17 +190,24 @@ impl Store {
     pub fn cancel_local_tool_owner(&self,mid:i64)->Result<Call>{if !self.3.desktop{return Err("Local owner interface required".into());}self.cancel_proxy(mid,None)}
     fn proxy_revision_valid(db:&Connection,mid:i64,agent:&str)->Result<bool>{
         let revision:Option<i64>=db.query_row("SELECT revision FROM proxy_steering WHERE message_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
+        if Self::pool_signed_patch_hash(db,mid)?.is_some() {
+            let after:Option<i64>=db.query_row("SELECT a.after_id FROM pool_message_origin o
+                JOIN pool_assignments a ON a.id=o.assignment_id WHERE o.message_id=?1 AND a.ended_at IS NULL",
+                [mid],|r|r.get(0)).optional().map_err(err)?;
+            return Ok(after.and_then(|a|Self::pool_mutation_revision(db,agent,a).ok())==revision && revision.is_some());
+        }
         let current=Self::inbox_state(db,agent)?;Ok(!current.gate_blocked()&&revision==Some(current.inbox_revision))
     }
-    pub(super) fn admit_proxy_worker(&self,mid:i64)->Result<()> {Self::admit_proxy_worker_db(&self.0.lock().unwrap(),mid)}
-    pub(super) fn admit_proxy_worker_db(db:&Connection,mid:i64)->Result<()> {
+    pub(super) fn admit_proxy_worker(&self,mid:i64)->Result<()> {self.admit_proxy_worker_db(&self.0.lock().unwrap(),mid)}
+    pub(super) fn admit_proxy_worker_db(&self,db:&Connection,mid:i64)->Result<()> {
+        self.require_app_running()?;
         let (agent,session,token,raw):(String,String,Option<String>,String)=db.query_row("SELECT m.agent,p.session_id,a.session,m.text FROM proxy_calls p JOIN messages m ON m.id=p.message_id JOIN agents a ON a.id=m.agent WHERE p.message_id=?1 AND p.status='running'",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?.ok_or("Local tool no longer running")?;let call:Call=from_json(&raw)?;
         if call.cancel_requested{return Err("CANCELLED_BEFORE_START".into());}
         if token.as_ref().is_none_or(|t|approval::session_id(t)!=session)||(!call.operation.read_only()&&!Self::proxy_revision_valid(&db,mid,&agent)?) {Self::audit(&db,&agent,"tool.blocked",Some(mid),Some(Self::inbox_state(&db,&agent)?.inbox_revision),"worker_revision_or_session")?;return Err("STEERING_REQUIRED: worker admission rejected".into())}
-        Self::check_managed_proxy_worker(db,mid,&agent,&call.root)?;
+        self.check_managed_proxy_worker(db,mid,&agent,&call.root,&call.operation)?;
         let direct:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_access_epoch WHERE message_id=?1)",[mid],|r|r.get(0)).map_err(err)?;
         if !direct && !cfg!(test){return Err("ACCESS_DENIED: missing operation admission".into());}
-        if direct {let epoch=Self::check_execution_access(db,&agent,&call.root,&call.operation)?;Self::check_proxy_epoch(db,mid,epoch)?;if Self::effective_execution_root(db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){return Err("ACCESS_DENIED: project changed".into());}}
+        if direct {let epoch=Self::proxy_operation_epoch(db,&agent,&call.root,&call.operation)?;Self::check_proxy_epoch(db,mid,epoch)?;if Self::proxy_current_root(db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){return Err("ACCESS_DENIED: authorized working directory changed".into());}}
         Self::audit(&db,&agent,"tool.admitted",Some(mid),Some(Self::inbox_state(&db,&agent)?.inbox_revision),if call.operation.read_only(){"read_only"}else{"mutation"})?;Ok(())
     }
     fn publish_local_tool(&self,mid:i64,progress:crate::local_tool::Progress)->Result<()> {

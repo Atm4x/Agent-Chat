@@ -51,8 +51,26 @@ const DEFS: &[Definition] = &[
         optional: &[],
     },
     Definition {
+        name:"managed_session_change_status",
+        description:"Inspect only the exact owner-exported Restore/Reset request with its short private invitation. No pairing, host access, chat contents, or controller privilege.",
+        required:&["request_id","change_invitation"],
+        optional:&[],
+    },
+    Definition {
+        name:"managed_session_change_feedback",
+        description:"Accept, refuse or report a typed error for this exact owner-exported session change. Acceptance does not settle the old host or authorize stopping it.",
+        required:&["request_id","change_invitation","revision","change_outcome"],
+        optional:&["change_reason"],
+    },
+    Definition {
+        name:"managed_complete_session_change",
+        description:"Only after Dot verifies completion/absence of the exact old host associated with this run, report that scoped result and get one fresh local launch invitation. Never starts/stops a host, guesses a target, or guarantees restored inference context.",
+        required:&["request_id","change_invitation","revision","old_run_id","previous"],
+        optional:&["old_assignment_id","old_chat_id"],
+    },
+    Definition {
         name: "managed_finish_task",
-        description: "Explicitly finish the current acknowledged Worker task in this assignment through the latest user message ID. Starts the 15 minute idle clock; sending a final message alone does not finish a task.",
+        description: "Finish an acknowledged, settled Worker task prefix through the exact user message. A newer queued message is not completed. Prefer a final managed_send_message with reply_to_message_id.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
         optional: &[],
     },
@@ -70,21 +88,45 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect",
-        description: "Consume the accepted one-time invitation. Call inside the specifically requested local host agent. Keep runtime_token private; it is not a legacy session token.",
+        description: "Consume the accepted one-time invitation. Call inside the specifically requested local host agent. Keep runtime_token private; it is not a legacy session token. A Worker starts available (assignment=null) even when launched from a chat. The Leader has a dedicated assignment. Pass any returned assignment.id as the assignment_id input.",
         required: &["run_id", "invitation"],
         optional: &[],
     },
     Definition {
         name: "managed_status",
-        description: "Report local contact and read the current assignment. Available sessions have no chat access. Share no previous assignment context without user authorization.",
+        description: "Report local contact and read the current assignment. The response has assignment.id or assignment=null; no top-level assignment_id. Available sessions have no chat access. Share no previous assignment context without user authorization.",
         required: &["run_id", "runtime_token"],
         optional: &[],
     },
     Definition {
         name: "managed_read_inbox",
-        description: "Read ordered unacknowledged messages newly sent to this assignment; not full conversation history. Wait at most 60s when host permits.",
-        required: &["run_id", "runtime_token", "assignment_id"],
-        optional: &["wait_ms"],
+        description: "Read this exact assignment's ordered inbox or wait for assignment if none is given. If next_action=poll_exact_assignment, recheck managed_status once and call with the confirmed nested assignment.id as assignment_id rather than repeating an unbound poll. Wait at most 60s while host permits; may return idle_expired. No host wake or infinite poll.",
+        required: &["run_id","runtime_token"],
+        optional: &["assignment_id","wait_ms"],
+    },
+    Definition {
+        name: "managed_disconnect",
+        description: "End your own exact local runtime when idle or the host is ending. The server refuses while owner work is pending. This does not stop or verify any host process.",
+        required: &["run_id","runtime_token","disconnect_reason"],
+        optional: &["assignment_id"],
+    },
+    Definition {
+        name: "managed_get_project_context",
+        description: "Inspect only the active Worker's actual managed relative-file boundary after inbox delivery. The optional project picker sets the base directory; a default or absent managed root is not a request to choose a project or sign again. This is not the native host's filesystem scope and grants nothing.",
+        required: &["run_id","runtime_token","assignment_id"],
+        optional: &[],
+    },
+    Definition {
+        name: "managed_request_owner_authorization",
+        description: "Ask the local owner to authorize Windows Hello for new outgoing messages, not to approve a task or tool. References the current owner message only as conversation context; no retroactive signing. Shows one typed card and never prompts on its own.",
+        required: &["run_id","runtime_token","assignment_id","request_id","message_id"],
+        optional: &[],
+    },
+    Definition {
+        name: "managed_verify_owner_message",
+        description: "Fetch detached origin receipt and its public Windows Hello delegation for one owner message in this exact assignment. Pin the owner key independently; verification does not create any tool capability or override approvals.",
+        required: &["run_id", "runtime_token", "assignment_id", "message_id"],
+        optional: &[],
     },
     Definition {
         name: "managed_ack_message",
@@ -94,7 +136,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_send_message",
-        description: "Respond in the exact current assignment. Preserve request_id across retries. A stale assignment never redirects. No implicit forwarding.",
+        description: "Respond in the exact assignment. A final Worker reply may specify reply_to_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying, then re-enter the inbox.",
         required: &[
             "run_id",
             "runtime_token",
@@ -102,7 +144,44 @@ const DEFS: &[Definition] = &[
             "text",
             "request_id",
         ],
-        optional: &["kind"],
+        optional: &["kind","document","reply_to_message_id"],
+    },
+    Definition {
+        name: "managed_read_conversation",
+        description: "Page newest-first through this assignment only. Prior assignments and other chats are inaccessible. Does not deliver or acknowledge inbox messages.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["before_id", "limit"],
+    },
+    Definition {
+        name: "managed_read_markdown_attachment",
+        description: "Read back the immutable Markdown attachment of one of this assignment's own messages. A filename is never opened as a path.",
+        required: &["run_id", "runtime_token", "assignment_id", "message_id"],
+        optional: &[],
+    },
+    Definition {
+        name: "managed_wait_leader",
+        description: "Designated Leader only. Bounded wait for two separate lanes: ordinary messages in your dedicated chat and authenticated structured button events. Never treat conversation text as an authorization or as a control event.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["after_seq", "wait_ms"],
+    },
+    Definition {
+        name: "managed_propose_allocation",
+        description: "Designated Leader posts an advisory budget or task-distribution proposal for the paired Dot. This does not queue a launch, authorize an action, or represent a real cloud quota.",
+        required: &[
+            "run_id",
+            "runtime_token",
+            "assignment_id",
+            "request_id",
+            "proposal_kind",
+            "detail",
+        ],
+        optional: &[],
+    },
+    Definition {
+        name: "managed_read_leader_advice",
+        description: "Paired Dot/controller only. Read advisory proposals; they never grant permission or become executable requests.",
+        required: &["controller_token"],
+        optional: &["after_seq"],
     },
     Definition {
         name: "managed_report_activity",
@@ -118,14 +197,20 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_read_project_file",
-        description: "Queue a bounded read of one project-relative UTF-8 file via the audited native proxy. Requires explicit permission for current assignment; no shell or file writes.",
-        required: &[
-            "run_id",
-            "runtime_token",
-            "assignment_id",
-            "request_id",
-            "path",
-        ],
+        description: "Read a bounded UTF-8 file relative to the selected project or the app-authorized default workspace of the exact active worker assignment. No Hello, signed message or read toggle. Protected paths, links, device paths and parent traversal are denied.",
+        required: &["run_id","runtime_token","assignment_id","request_id","path"],
+        optional: &["owner_message_id"],
+    },
+    Definition {
+        name: "managed_request_patch",
+        description: "Apply a bounded patch relative to the managed workspace for the current acknowledged signed owner task. No per-diff approval; project write blocks, current device lease, scope, file preimage and task revision are enforced immediately before effects. Existing file deletions require literal paths in the signed task. No shell/moves.",
+        required: &["run_id","runtime_token","assignment_id","request_id","owner_message_id","patch"],
+        optional: &[],
+    },
+    Definition {
+        name: "managed_project_operation_result",
+        description: "Read this assignment's recorded project operation outcome or current approval/queue state. Never executes, retries or discloses another assignment.",
+        required: &["run_id", "runtime_token", "assignment_id", "operation_id"],
         optional: &[],
     },
     Definition {
@@ -151,14 +236,26 @@ pub(super) fn tools() -> Vec<Tool> {
                     (
                         (*f).into(),
                         match *f {
-                            "message_id" | "operation_id" | "revision" => {
+                            "message_id" | "owner_message_id" | "reply_to_message_id" | "operation_id" | "revision" => {
                                 json!({"type":"integer","minimum":1})
                             }
                             "after_seq" => json!({"type":"integer","minimum":0}),
+                            "before_id" => json!({"type":"integer","minimum":1}),
+                            "limit" => json!({"type":"integer","minimum":1,"maximum":16}),
+                            "proposal_kind" => json!({"enum":["budget","task_distribution"]}),
+                            "document" => json!({"type":"object","additionalProperties":false,
+                                "required":["name","markdown"],"properties":{
+                                    "name":{"type":"string","maxLength":128},
+                                    "markdown":{"type":"string","maxLength":65536}
+                                }
+                            }),
                             "outcome" => json!({"enum":["accepted","refused","error","confirmed"]}),
-                            "previous" => json!({"enum":["stopped","absent"]}),
+                            "previous" => json!({"enum":["completed","stopped","absent"]}),
+                            "change_outcome" => json!({"enum":["accepted","refused","error"]}),
+                            "change_reason" => json!({"enum":["not_authorized","old_host_unknown","host_route_unavailable","fresh_launch_failed"]}),
                             "wait_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
                             "accept" => json!({"type":"boolean"}),
+                            "disconnect_reason" => json!({"enum":["idle_timeout","host_ending"]}),
                             "kind" => json!({"enum":["final","intermediate"]}),
                             "disposition" => {
                                 json!({"enum":["accepted","declined","reported_stopped"]})
@@ -203,6 +300,34 @@ pub(super) async fn dispatch(
         }
     };
     let ctrl = || string(&v, "controller_token");
+    let change_route=||->crate::store::Result<(&str,&str)>{
+        Ok((string(&v,"request_id")?,string(&v,"change_invitation")?))
+    };
+    let change_revision=||->crate::store::Result<i64>{
+        v["revision"].as_i64().filter(|n|*n>0).ok_or("Invalid session-change revision".into())
+    };
+    match name {
+        "managed_session_change_status"=>{
+            let (id,invite)=change_route()?;
+            return s.pool_session_change_status(id,invite);
+        }
+        "managed_session_change_feedback"=>{
+            let (id,invite)=change_route()?;
+            return s.pool_session_change_feedback(id,invite,change_revision()?,
+                string(&v,"change_outcome")?,optional_string("change_reason")?);
+        }
+        "managed_complete_session_change"=>{
+            let (id,invite)=change_route()?;
+            return s.complete_pool_session_change(id,invite,change_revision()?,
+                string(&v,"previous")?,string(&v,"old_run_id")?,
+                optional_string("old_assignment_id")?,optional_string("old_chat_id")?);
+        }
+        _=>{},
+    }
+    if matches!(name,"managed_pair_controller"|"managed_choose_leader"|"managed_read_leader_advice"
+        |"managed_control_feedback"|"managed_control_handoff"|"managed_prepare_replacement") {
+        s.require_app_running()?;
+    }
     match name {
         "managed_pair_controller" => {
             return s.pair_pool_controller(string(&v, "setup_invitation")?);
@@ -213,6 +338,16 @@ pub(super) async fn dispatch(
                 string(&v, "request_id")?,
                 optional_string("model")?,
             );
+        }
+        "managed_read_leader_advice" => {
+            let cursor = match fields.get("after_seq") {
+                Some(cursor) => cursor
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or("Invalid after_seq")?,
+                None => 0,
+            };
+            return s.pool_leader_advice_page(ctrl()?, cursor);
         }
         "managed_control_handoff" => {
             return s.pool_control_handoff(ctrl()?, string(&v, "request_id")?);
@@ -267,6 +402,7 @@ pub(super) async fn dispatch(
                 tokio::pin!(wake);
                 wake.as_mut().enable();
                 let events = s.pool_control_page(controller, leader, cursor)?;
+                if let Some(signal)=s.app_shutdown_signal(){return Ok(signal);}
                 if !events.is_empty() || tokio::time::Instant::now() >= deadline {
                     let end = events.last().map_or(cursor, |e| e.seq);
                     let timed = events.is_empty() && ms > 0;
@@ -284,6 +420,14 @@ pub(super) async fn dispatch(
         _ => {}
     }
     let run = string(&v, "run_id")?;
+    if s.app_shutdown_signal().is_some(){
+        if let Some(token)=optional_string("runtime_token")? {
+            if let Some(signal)=s.runtime_shutdown_signal(run,token,optional_string("assignment_id")?)? {
+                return Ok(signal);
+            }
+        }
+        s.require_app_running()?;
+    }
     if name == "managed_ack_launch" {
         let accept = v["accept"].as_bool().ok_or("accept must be boolean")?;
         return Ok(
@@ -303,6 +447,15 @@ pub(super) async fn dispatch(
     if name == "managed_status" {
         return s.pool_runtime_state(run, token);
     }
+    if name=="managed_disconnect" {
+        let assignment=fields.get("assignment_id").map(|_|string(&v,"assignment_id")).transpose()?;
+        s.disconnect_managed_runtime(run,token,assignment,string(&v,"disconnect_reason")?)?;
+        return Ok(json!({"local_session":"disconnected","host_stopped":false,"host_status":"not_verified"}));
+    }
+    if name=="managed_read_inbox" {
+        let assignment=fields.get("assignment_id").map(|_|string(&v,"assignment_id")).transpose()?;
+        return managed_inbox_poll(s,run,token,assignment,fields.get("wait_ms"),ctx).await;
+    }
     if name == "managed_report_activity" {
         let assignment = if fields.contains_key("assignment_id") {
             Some(string(&v, "assignment_id")?)
@@ -319,17 +472,50 @@ pub(super) async fn dispatch(
             .ok_or_else(|| format!("Invalid {k}"))
     };
     match name {
-        "managed_finish_task" => {
-            s.finish_pool_task(run, token, assignment, positive("message_id")?)?;
-            Ok(json!({"finished":true,"next_idle_seconds":crate::pool::NEXT_IDLE_SECONDS}))
+        "managed_request_owner_authorization" => {
+            s.request_managed_owner_authorization(run,token,assignment,string(&v,"request_id")?,positive("message_id")?)
         }
-        "managed_read_inbox" => {
-            let ms = if let Some(n) = fields.get("wait_ms") {
-                n.as_u64()
+        "managed_verify_owner_message" => {
+            s.managed_owner_message_authentication(run, token, assignment, positive("message_id")?)
+        }
+        "managed_read_conversation" => {
+            let before = fields
+                .get("before_id")
+                .map(|_| positive("before_id"))
+                .transpose()?;
+            let limit = match fields.get("limit") {
+                Some(x) => x
+                    .as_u64()
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or("Invalid limit")? as usize,
+                None => 8,
+            };
+            s.managed_conversation(run, token, assignment, before, limit)
+        }
+        "managed_read_markdown_attachment" => {
+            s.managed_pool_document(run, token, assignment, positive("message_id")?)
+        }
+        "managed_propose_allocation" => s.propose_pool_allocation(
+            run,
+            token,
+            assignment,
+            string(&v, "request_id")?,
+            string(&v, "proposal_kind")?,
+            string(&v, "detail")?,
+        ),
+        "managed_wait_leader" => {
+            // Validate the Leader credential before acquiring any conversation receipts.
+            s.verify_pool_leader_assignment(run, token, assignment)?;
+            let cursor = match fields.get("after_seq") {
+                Some(x) => x.as_i64().filter(|n| *n >= 0).ok_or("Invalid after_seq")?,
+                None => 0,
+            };
+            let ms = match fields.get("wait_ms") {
+                Some(x) => x
+                    .as_u64()
                     .filter(|n| *n <= 60000)
-                    .ok_or("Invalid wait_ms")?
-            } else {
-                0
+                    .ok_or("Invalid wait_ms")?,
+                None => 0,
             };
             let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
             let notifier = s.notifier();
@@ -338,19 +524,32 @@ pub(super) async fn dispatch(
                 let wake = notifier.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
-                let inbox = s.managed_inbox(run, token, assignment)?;
-                if !inbox.is_empty() || tokio::time::Instant::now() >= deadline {
-                    return Ok(
-                        json!({"assignment_id":assignment,"time_out":inbox.is_empty()&&ms>0,"messages":inbox}),
-                    );
+                if let Some(signal)=s.runtime_shutdown_signal(run,token,Some(assignment))? {return Ok(signal);}
+                let events = s.pool_control_page(None, Some((run, token)), cursor)?;
+                let messages = s.managed_inbox(run, token, assignment)?;
+                if !events.is_empty()
+                    || !messages.is_empty()
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    let timed = events.is_empty() && messages.is_empty() && ms > 0;
+                    let next = events.last().map_or(cursor, |e| e.seq);
+                    return Ok(json!({"assignment_id":assignment,"messages":messages,
+                               "control_events":events,"next_after_seq":next,"timed_out":timed}));
                 }
                 if guard.is_none() {
-                    guard = Some(s.begin_pool_wait(run, token, assignment, deadline.into_std())?);
+                    guard = Some(s.begin_control_wait(run, token, deadline.into_std())?);
                 }
-                tokio::select! {_=ctx.ct.cancelled()=>return Err("Wait cancelled; inbox retained".into()),
+                tokio::select! {_=ctx.ct.cancelled()=>return Err("Leader poll cancelled; lanes retained".into()),
                 _=tokio::time::sleep_until(deadline)=>{},_=&mut wake=>{}}
             }
         }
+        "managed_finish_task" => {
+            let released=s.finish_pool_task(run, token, assignment, positive("message_id")?)?;
+            Ok(json!({"finished":true,"assignment_released":released,
+                "next_action":if released{"poll_application"}else{"return_to_inbox_while_host_permits"},
+                "next_idle_seconds":crate::pool::NEXT_IDLE_SECONDS}))
+        }
+        "managed_get_project_context" => s.pool_project_context_after_delivery(run,token,assignment),
         "managed_ack_message" => {
             s.ack_managed_message(run, token, assignment, positive("message_id")?)?;
             Ok(json!({"acknowledged":true}))
@@ -369,9 +568,22 @@ pub(super) async fn dispatch(
             } else {
                 "final"
             };
-            let mid =
-                s.send_pool_message(run, token, assignment, msg, string(&v, "request_id")?, kind)?;
-            Ok(json!({"message_id":mid}))
+            let doc: Option<crate::store::DocumentPayload> = fields
+                .get("document")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| "Invalid Markdown attachment payload".to_owned())?;
+            let reply_to=fields.get("reply_to_message_id").map(|_|positive("reply_to_message_id")).transpose()?;
+            let (mid,finished)=s.send_pool_composed_bound(run,token,assignment,msg,
+                string(&v,"request_id")?,kind,doc.as_ref(),reply_to)?;
+            let released=match finished {
+                Some(through)=>s.task_lease_released(run,token,assignment,through)?,
+                None=>false,
+            };
+            Ok(json!({"message_id":mid,"finished_through_message_id":finished,
+                "assignment_released":released,
+                "next_action":if released{"poll_application"}else if kind=="final"{"return_to_inbox_while_host_permits"}else{"continue_current_task"}}))
         }
         "managed_read_image" => {
             let mid = positive("message_id")?;
@@ -391,13 +603,536 @@ pub(super) async fn dispatch(
                 path: string(&v, "path")?.into(),
             };
             let (id, call) =
-                s.request_pool_read(run, token, assignment, string(&v, "request_id")?, op)?;
+                s.request_pool_project_operation(run,token,assignment,string(&v,"request_id")?,op,
+                    fields.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?)?;
             Ok(json!({"operation_id":id,"status":call.status}))
         }
-        "managed_project_read_result" => {
+        "managed_request_patch" => {
+            let patch = string(&v, "patch")?;
+            crate::patch::validate_managed_update(patch)?;
+            let op = crate::local_tool::Operation::ApplyPatch {
+                patch: patch.to_owned(),
+            };
+            let (id, call) =
+                s.request_pool_project_operation(run,token,assignment,string(&v,"request_id")?,op,
+                    fields.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?)?;
+            Ok(json!({"operation_id":id,"status":call.status,
+                "needs_desktop_approval":false,"signed_owner_message_id":positive("owner_message_id")?}))
+        }
+        "managed_project_operation_result" | "managed_project_read_result" => {
             let mid = positive("operation_id")?;
             Ok(json!({"operation_id":mid,"call":s.pool_read_result(run,token,assignment,mid)?}))
         }
         _ => Err("Unknown managed tool".into()),
+    }
+}
+
+
+async fn managed_inbox_poll(
+    s:&Store,run:&str,token:&str,assignment:Option<&str>,wait_ms:Option<&Value>,
+    ctx:&RequestContext<RoleServer>,
+)->crate::store::Result<Value>{
+    let ms=wait_ms.map(|x|x.as_u64().filter(|n|*n<=60_000).ok_or("Invalid wait_ms"))
+        .transpose()?.unwrap_or(0);
+    let deadline=tokio::time::Instant::now()+Duration::from_millis(ms);
+    let notifier=s.notifier();
+    let mut guard=None;
+    loop {
+        // Register before checking assignment or inbox; neither owner input
+        // nor acknowledgement may be lost between the DB read and the wait.
+        let wake=notifier.notified();
+        tokio::pin!(wake);wake.as_mut().enable();
+        if let Some(signal)=s.runtime_shutdown_signal(run,token,assignment)? {return Ok(signal);}
+        let mut messages=Vec::new();
+        if let Some(assignment)=assignment {
+            messages=s.managed_inbox(run,token,assignment)?;
+        } else {
+            let status=s.pool_runtime_state(run,token)?;
+            if !status["assignment"].is_null() {
+                return Ok(json!({"assignment":status["assignment"],"messages":[],
+                    "time_out":false,"next_action":"poll_exact_assignment"}));
+            }
+        }
+        let idle=s.managed_idle_view(run,token)?;
+        let expired=messages.is_empty()&&idle.as_ref().is_some_and(|v|v.expired);
+        if !messages.is_empty() || expired || tokio::time::Instant::now()>=deadline {
+            return Ok(json!({"assignment_id":assignment,"time_out":messages.is_empty()&&!expired&&ms>0,
+                "messages":messages,"idle":idle,"idle_expired":expired,
+                "next_action":if expired{"managed_disconnect"}else{"continue_inbox_while_host_permits"}}));
+        }
+        if guard.is_none() {
+            match s.begin_pool_wait_exact(run,token,assignment,deadline.into_std()){
+                Ok(g)=>guard=Some(g),
+                Err(e) if assignment.is_none()&&e.starts_with("Assignment changed")=>continue,
+                Err(e)=>return Err(e),
+            }
+        }
+        let idle_deadline=idle.as_ref().filter(|v|!v.unfinished).and_then(|v|v.deadline_unix)
+            .map(|t|tokio::time::Instant::now()+Duration::from_secs((t-crate::approval::now() as i64).max(0) as u64))
+            .map_or(deadline,|t|t.min(deadline));
+        tokio::select!{
+            _=ctx.ct.cancelled()=>return Err("Wait cancelled; inbox retained".into()),
+            _=tokio::time::sleep_until(idle_deadline)=>{},
+            _=&mut wake=>{},
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod lifecycle_http_tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    struct Client {
+        http:reqwest::Client,
+        url:String,
+        session:Option<String>,
+        protocol:String,
+        sequence:u64,
+    }
+
+    impl Client {
+        async fn connect(url:String)->Self {
+            let mut s=Self{
+                http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
+                url,session:None,protocol:"2025-11-25".into(),sequence:0,
+            };
+            let init=s.rpc("initialize",json!({"protocolVersion":s.protocol,"capabilities":{},
+                "clientInfo":{"name":"Generic lifecycle test client","version":"1"}}),false).await;
+            s.protocol=init["protocolVersion"].as_str().expect("MCP protocol response").into();
+            assert!(s.session.is_some());
+            s.rpc("notifications/initialized",json!({}),true).await;
+            s
+        }
+        async fn rpc(&mut self,method:&str,params:Value,notice:bool)->Value{
+            self.sequence+=1;
+            let mut wire=json!({"jsonrpc":"2.0","method":method,"params":params});
+            if !notice {wire["id"]=json!(self.sequence);}
+            let mut req=self.http.post(&self.url)
+                .header("Content-Type","application/json")
+                .header("Accept","application/json, text/event-stream")
+                .header("MCP-Protocol-Version",&self.protocol);
+            if let Some(session)=&self.session {req=req.header("Mcp-Session-Id",session);}
+            let res=req.body(wire.to_string()).send().await.unwrap();
+            assert!(res.status().is_success(),"MCP HTTP status {}",res.status());
+            if let Some(h)=res.headers().get("Mcp-Session-Id"){self.session=Some(h.to_str().unwrap().into());}
+            if notice{return Value::Null;}
+            let is_sse=res.headers().get("Content-Type").is_some_and(|x|x.to_str().unwrap_or("").contains("text/event-stream"));
+            let body=res.text().await.unwrap();
+            let parsed:Value=if is_sse {body.lines().filter_map(|s|s.strip_prefix("data: "))
+                .filter_map(|s|serde_json::from_str::<Value>(s).ok()).find(|x|x["id"]==self.sequence)
+                .expect("MCP SSE returned the matched id")}else{serde_json::from_str(&body).unwrap()};
+            assert!(parsed.get("error").is_none(),"MCP JSON-RPC returned an error");
+            parsed["result"].clone()
+        }
+        async fn call(&mut self,name:&str,args:Value)->Value{
+            let result=self.rpc("tools/call",json!({"name":name,"arguments":args}),false).await;
+            assert_ne!(result["isError"],true,"Managed tool {name} refused");
+            result["structuredContent"].clone()
+        }
+    }
+
+    fn with(base:&Value,extras:Value)->Value{
+        let mut v=base.clone();
+        v.as_object_mut().unwrap().extend(extras.as_object().unwrap().clone());
+        v
+    }
+
+    /// Spawned as a private child of tests/managed_latency_probe.py. The
+    /// ephemeral synthetic runtime credential is consumed from that pipe and
+    /// never written to disk or forwarded to the command-tool transcript.
+    #[tokio::test]
+    #[ignore="explicit transport benchmark; launch through the private probe"]
+    async fn private_managed_latency_fixture() {
+        assert_eq!(std::env::var("AGENT_CHAT_LATENCY_PRIVATE_PIPE").ok().as_deref(),Some("1"));
+        fn unix_ms()->u64{
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+        }
+        let mode = std::env::var("AGENT_CHAT_LATENCY_PRIVATE_ROUTE").unwrap_or_else(|_| "connected".into());
+        assert!(matches!(mode.as_str(), "connected" | "assigned" | "available" | "lost"));
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic transport benchmark",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        let selected = (mode != "available").then_some(chat.as_str());
+        s.queue_pool_launch(&run,selected,None,"gpt-6.2-sol","worker",20).unwrap();
+        let launch=s.pool_handoff(&run).unwrap();
+        let invite=launch["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let private = if mode == "connected" {
+            let runtime = s.connect_pool_runtime_fixture(&run, invite).unwrap();
+            json!({"url":url,"run_id":run,"runtime_token":runtime.runtime_token,
+                "assignment_id":runtime.assignment.as_ref().unwrap().id})
+        } else {
+            json!({"url":url,"run_id":run,"invitation":invite})
+        };
+        use std::io::Write;
+        println!("PRIVATE_LATENCY_ROUTE {private}");
+        std::io::stdout().flush().unwrap();
+        if mode == "lost" {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if s.pool_snapshot().unwrap().slots[0].phase == "connected" { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("server really committed the connection whose reply is discarded");
+            assert!(s.connect_pool_runtime(&run, invite).is_err(), "consumed invite must be unrecoverable");
+            assert!(!s.pool_snapshot().unwrap().slots[0].listening);
+            println!("LOST_CONNECT_COMMITTED");
+            std::io::stdout().flush().unwrap();
+            // The one-time receipt has a different lifetime than these local
+            // observations. Keep the listener for the already committed HTTP
+            // response, then close; no connection was inferred to be working.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            server.abort();
+            return;
+        }
+        if mode == "assigned" {
+            tokio::time::timeout(Duration::from_secs(8),async {
+                loop {
+                    if s.pool_snapshot().unwrap().slots[0].phase=="connected" {break;}
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("fresh Worker connected before route preparation");
+            s.assign_pool_runtime(&run,&chat).unwrap();
+            println!("PRIVATE_BOUND_READY {}","{}");
+            std::io::stdout().flush().unwrap();
+        }
+        let wait_for_inbox = || async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let slot = &s.pool_snapshot().unwrap().slots[0];
+                    if slot.listening { return slot.assignment_id.clone(); }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("wait until the full MCP client has a pending inbox request")
+        };
+        let first = wait_for_inbox().await;
+        let assignment_id = if mode == "available" {
+            assert!(first.is_none(), "fresh available Worker must first poll without an assignment");
+            let assigned = s.assign_pool_runtime(&run,&chat).unwrap();
+            assert_eq!(wait_for_inbox().await.as_deref(), Some(assigned.id.as_str()));
+            assigned.id
+        } else {
+            first.expect("the first inbox poll must be bound to the exact assignment")
+        };
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let send_start=unix_ms();
+        let mid=s.send_user_composed_to(&chat,Some(&assignment_id),"Synthetic latency probe.",&[],None).unwrap();
+        println!("LATENCY_SENT {}",json!({"send_start_ms":send_start,"send_committed_ms":unix_ms(),"message_id":mid}));
+        std::io::stdout().flush().unwrap();
+        tokio::time::timeout(Duration::from_secs(6),async{
+            while !s.history(&chat).unwrap().iter().any(|m|m.id==mid&&m.read){
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("a private synthetic client ACKed the exact probe");
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore="private stdlib CLI acceptance; never launch a real agent"]
+    async fn private_local_worker_cli_fixture() {
+        assert_eq!(std::env::var("AGENT_CHAT_PRIVATE_CLI_FIXTURE").ok().as_deref(),Some("1"));
+        use std::io::Write;
+        use crate::store::OutboundRecipient::AvailableWorker;
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let first=s.create_pool_chat("CLI fixture A",false).unwrap();
+        let second=s.create_pool_chat("CLI fixture B",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,Some(&first),None,"gpt-6.2-sol","worker",20).unwrap();
+        let info=s.pool_handoff(&run).unwrap();
+        let invite=info["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        println!("PRIVATE_CLI_ROUTE {}",json!({"url":url,"run_id":run,"invitation":invite}));
+        std::io::stdout().flush().unwrap();
+        let wait_free=||async{
+            tokio::time::timeout(Duration::from_secs(12),async{
+                while !s.pool_snapshot().unwrap().slots.iter().any(|x|
+                    x.run_id==run && x.listening && x.assignment_id.is_none()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("real local client is listening at application level");
+        };
+        wait_free().await;
+        let r=AvailableWorker(&run);
+        let unsigned=s.send_user_to_recipient(&first,Some(r),"Unsigned fixture hello.",&[],None).unwrap();
+        tokio::time::timeout(Duration::from_secs(12),async{
+            loop {
+                if s.local_managed_sign_request(&first).unwrap().is_some_and(|x|x.source_message_id==unsigned)
+                    && s.history(&first).unwrap().iter().any(|m|m.id==unsigned && m.read) {break;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("client ACKed unsigned input and sent a typed auth request");
+        let pin=s.authorize_synthetic_owner_for_acceptance();
+        println!("PRIVATE_CLI_TRUSTED_PIN {}",json!({"public_fingerprint":pin}));
+        std::io::stdout().flush().unwrap();
+        let exact="Исправь «тест»: \"alpha\".\nСтрока 2: λ.\n";
+        let signed=s.send_user_to_recipient(&first,Some(r),exact,&[],None).unwrap();
+        wait_free().await;
+        let saved=s.history(&first).unwrap();
+        assert!(saved.iter().any(|m|m.id==signed && m.read && m.text==exact));
+        assert!(saved.iter().any(|m|m.role=="agent" && m.text=="Готово: \"λ\".\nДве строки."));
+        let later=s.send_user_to_recipient(&second,Some(r),"Independent other chat.",&[],None).unwrap();
+        tokio::time::timeout(Duration::from_secs(12),async{
+            while !s.history(&second).unwrap().iter().any(|m|m.id==later && m.read) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("one local client ACKed the second chat");
+        tokio::time::timeout(Duration::from_secs(12),async{
+            while !s.pool_snapshot().unwrap().slots.iter().any(|x|x.run_id==run&&x.listening&&x.chat_id.as_deref()==Some(&second)){
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("exact second-chat poll is outstanding before close");
+        s.drain_app_shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unpaired_session_change_actual_mcp_exact_ticket_to_first_inbox() {
+        for change in ["restore", "reset"] {
+            let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+            s.set_pool_orchestrator(false).unwrap();
+            let chat=s.create_pool_chat("Restore MCP test",false).unwrap();
+            let run=uuid::Uuid::new_v4().to_string();
+            s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+            let launch=s.pool_handoff(&run).unwrap();
+            let invite=launch["invitation"].as_str().unwrap();
+            s.ack_pool_launch(&run,invite,true).unwrap();
+            let old=s.connect_pool_runtime_fixture(&run,invite).unwrap();
+            let a=old.assignment.as_ref().unwrap();
+            s.send_user_composed_to(&chat,Some(&a.id),"Old assignment fixture stays in history.",&[],None).unwrap();
+            if change == "restore" {
+                s.lifecycle_test_age_contact(&run).unwrap();
+            }
+            let id=s.queue_pool_replacement(&run,change).unwrap();
+            let ticket=s.export_pool_session_change(&id).unwrap();
+            let auth=json!({"request_id":id,"change_invitation":ticket["change_invitation"]});
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+            let server=tokio::spawn(super::super::serve(s.clone(),listener));
+            let mut client=Client::connect(url.clone()).await;
+            let old_route=client.call("managed_session_change_status",auth.clone()).await;
+            assert_eq!(old_route["old_run_id"],run);
+            assert_eq!(old_route["old_assignment_id"],a.id);
+            assert!(!old_route.to_string().contains(ticket["change_invitation"].as_str().unwrap()));
+            let ack=client.call("managed_session_change_feedback",with(&auth,json!({"revision":1,"change_outcome":"accepted"}))).await;
+            assert_eq!(ack["state"],"accepted");
+            let claimed=with(&auth,json!({"revision":ack["revision"],"old_run_id":run,"old_assignment_id":a.id,"old_chat_id":chat}));
+            let unknown=client.rpc("tools/call",json!({"name":"managed_complete_session_change","arguments":with(&claimed,json!({"previous":"unknown"}))}),false).await;
+            assert_eq!(unknown["isError"],true);
+            let fresh=client.call("managed_complete_session_change",with(&claimed,json!({"previous":"completed"}))).await;
+            assert_eq!(fresh["host_started"],false);
+            assert_eq!(fresh["launch"]["model"],"gpt-6.2-sol");
+            assert_ne!(fresh["launch"]["run_id"],run);
+            let launch=json!({"run_id":fresh["launch"]["run_id"],"invitation":fresh["launch"]["invitation"]});
+            assert_eq!(client.call("managed_ack_launch",with(&launch,json!({"accept":true}))).await["phase"],"accepted");
+            let mut next=Client::connect(url).await;
+            let live=next.call("managed_connect",launch).await;
+            assert!(live["assignment"].is_null());
+            assert!(live.get("assignment_id").is_none());
+            let free=json!({"run_id":live["run_id"],"runtime_token":live["runtime_token"]});
+            let (routing,mid)=tokio::join!(
+                next.call("managed_read_inbox",with(&free,json!({"wait_ms":4000}))),
+                async{
+                    tokio::time::timeout(Duration::from_secs(3),async{
+                        while !s.pool_snapshot().unwrap().slots.iter().any(|r|r.listening){
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await.expect("restored Worker entered a real application-level wait");
+                    let to=crate::store::OutboundRecipient::AvailableWorker(live["run_id"].as_str().unwrap());
+                    s.send_user_to_recipient(&chat,Some(to),"First restored fixture message.",&[],None).unwrap()
+                }
+            );
+            assert_eq!(routing["next_action"],"poll_exact_assignment");
+            let exact=routing["assignment"]["id"].as_str().unwrap();
+            assert_ne!(a.id,exact);
+            let status=next.call("managed_status",free.clone()).await;
+            assert_eq!(status["assignment"]["id"],exact);
+            let bound=with(&free,json!({"assignment_id":exact}));
+            let page=next.call("managed_read_inbox",with(&bound,json!({"wait_ms":4000}))).await;
+            assert_eq!(page["assignment_id"],exact);
+            assert_eq!(page["messages"].as_array().unwrap().len(),1);
+            assert_eq!(page["messages"][0]["id"],mid);
+            assert_eq!(page["messages"][0]["text"],"First restored fixture message.");
+            assert_eq!(next.call("managed_ack_message",with(&bound,json!({"message_id":mid}))).await["acknowledged"],true);
+            assert!(!s.pool_snapshot().unwrap().controller_paired);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_graceful_close_wakes_worker_leader_and_legacy_without_host_stop() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.set_pool_orchestrator(true).unwrap();
+        let wanted=s.pool_controller_invitation().unwrap();
+        let pair=s.pair_pool_controller(wanted["setup_invitation"].as_str().unwrap()).unwrap();
+        let controller=pair["controller_token"].as_str().unwrap();
+        let leader_id=uuid::Uuid::new_v4().to_string();
+        let leader=s.choose_pool_leader(controller,&leader_id,Some("gpt-6.2-sol")).unwrap();
+        let lead=s.pool_control_handoff(controller,leader["request_id"].as_str().unwrap()).unwrap();
+        let worker=uuid::Uuid::new_v4().to_string();
+        let chat=s.create_pool_chat("Synthetic chat",false).unwrap();
+        s.queue_pool_launch(&worker,Some(&chat),None,"gpt-6.2-sol","worker",30).unwrap();
+        let work=s.pool_handoff(&worker).unwrap();
+        for (run,handoff) in [(&worker,&work),(&leader_id,&lead)] {
+            s.ack_pool_launch(run,handoff["invitation"].as_str().unwrap(),true).unwrap();
+        }
+        let legacy=s.connect("legacy-close","Legacy fixture",None).unwrap();
+        let legacy_auth=json!({"agent_id":"legacy-close","session_token":legacy.session_token});
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let(mut w,mut l,mut old)=tokio::join!(Client::connect(url.clone()),Client::connect(url.clone()),Client::connect(url));
+        let wc=w.call("managed_connect",json!({"run_id":worker,"invitation":work["invitation"]})).await;
+        let lc=l.call("managed_connect",json!({"run_id":leader_id,"invitation":lead["invitation"]})).await;
+        assert!(wc["assignment"].is_null());
+        let route=|c:&Value|{
+            let base=json!({"run_id":c["run_id"],"runtime_token":c["runtime_token"],"wait_ms":4_000});
+            if let Some(a)=c["assignment"]["id"].as_str() {with(&base,json!({"assignment_id":a}))}else{base}
+        };
+        let timed=old.call("read_inbox",with(&legacy_auth,json!({"wait_ms":15}))).await;
+        assert_eq!(timed["timed_out"],true);
+        assert!(timed["server_event"].is_null(),"ordinary expiry is not a shutdown");
+        let seq=s.pool_control_page(Some(controller),None,0).unwrap().last().map_or(0,|e|e.seq);
+        let (w_close,l_close,legacy_close,close_at)=tokio::join!(
+            w.call("managed_read_inbox",route(&wc)),
+            l.call("managed_wait_leader",with(&route(&lc),json!({"after_seq":seq}))),
+            old.call("read_inbox",with(&legacy_auth,json!({"wait_ms":4_000}))),
+            async {
+                tokio::time::timeout(Duration::from_secs(3),async {
+                    loop {
+                        let slots=s.pool_snapshot().unwrap().slots;
+                        if slots.iter().find(|p|p.run_id==worker).is_some_and(|p|p.listening)
+                            && slots.iter().find(|p|p.run_id==leader_id).is_some_and(|p|p.listening)
+                            && s.presence("legacy-close",&legacy.session_token).unwrap() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                }).await.expect("all three clients had a real open poll");
+                let t=tokio::time::Instant::now();
+                s.begin_app_shutdown();
+                t
+            }
+        );
+        assert!(close_at.elapsed()<Duration::from_secs(2),"pollers must not wait their full timeout");
+        for page in [w_close,l_close,legacy_close] {
+            assert_eq!(page["server_event"]["kind"],"app_closing");
+            assert_eq!(page["server_event"]["source"],"local_lifecycle");
+            assert_eq!(page["server_event"]["app_instance_id"],s.instance_id());
+            assert_eq!(page["server_event"]["host_stopped"],false);
+            assert_eq!(page["server_event"]["retry_same_instance"],false);
+            assert_eq!(page["next_action"],"stop_local_wait");
+            assert!(page["messages"].as_array().unwrap().is_empty());
+        }
+        let wrong=w.rpc("tools/call",json!({"name":"managed_read_inbox","arguments":{"run_id":worker,"runtime_token":"invalid"}}),false).await;
+        assert_eq!(wrong["isError"],true,"no close notice sent without runtime authentication");
+        assert!(s.history(&chat).unwrap().is_empty(),"close signal must not create a chat message");
+        assert!(s.require_app_running().is_err());
+        s.drain_app_shutdown().await;
+        assert_eq!(s.app_shutdown_signal().unwrap()["server_event"]["remaining_ms"],0);
+        assert!(close_at.elapsed()<Duration::from_secs(2),"shutdown drain bound");
+        s.finish_exit().unwrap();
+        assert!(s.check_session("legacy-close",&legacy.session_token).is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let hidden_title="private project sentinel";
+        let chat=s.create_pool_chat(hidden_title,false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url.clone()).await;
+        let credential=client.call("managed_connect",json!({"run_id":run,"invitation":invite})).await;
+        assert!(credential["assignment"].is_null());
+        for packet in [&handoff,&credential]{
+            assert!(!packet.to_string().contains(hidden_title));
+        }
+        let auth=json!({"run_id":run,"runtime_token":credential["runtime_token"]});
+        let status=client.call("managed_status",auth.clone()).await;
+        assert!(status["assignment"].is_null());
+
+        let free_args=with(&auth,json!({"wait_ms":4_000}));
+        let (assigned,assignment)=tokio::join!(
+            client.call("managed_read_inbox",free_args),
+            async{
+                tokio::time::timeout(Duration::from_secs(3),async{
+                    while !s.pool_snapshot().unwrap().slots[0].listening {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                }).await.expect("free Worker entered a real bounded wait");
+                s.assign_pool_runtime(&run,&chat).unwrap()
+            }
+        );
+        assert_eq!(assigned["assignment"]["id"],assignment.id);
+        assert!(assigned["messages"].as_array().unwrap().is_empty());
+        assert!(!assigned.to_string().contains(hidden_title));
+        let route=with(&auth,json!({"assignment_id":assignment.id}));
+        let denied=client.rpc("tools/call",json!({"name":"managed_get_project_context","arguments":route}),false).await;
+        assert_eq!(denied["isError"],true);
+        let exercise=[
+            ("First fixture request","First answer","first"),
+            ("Unrelated follow-up question","Second answer","second"),
+        ];
+        for (request,response,key) in exercise {
+            let args=with(&route,json!({"wait_ms":4_000}));
+            let (page,mid)=tokio::join!(
+                client.call("managed_read_inbox",args),
+                async {
+                    tokio::time::timeout(Duration::from_secs(3),async{
+                        while s.pool_snapshot().unwrap().slots[0].status()!="Listening" {
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
+                    }).await.expect("client entered a real inbox wait");
+                    s.send_user_composed_to(&chat,Some(&assignment.id),request,&[],None).unwrap()
+                }
+            );
+            assert_eq!(page["messages"][0]["id"],mid);
+            assert_eq!(page["messages"][0]["text"],request);
+            let received=s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap();
+            assert!(received.delivered&&!received.read);
+            assert_ne!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
+            assert_eq!(client.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await["acknowledged"],true);
+            assert!(s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().read);
+            assert_eq!(client.call("managed_report_activity",with(&route,json!({"detail":"Checking this task"}))).await["recorded"],true);
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
+            let result=client.call("managed_send_message",with(&route,json!({"text":response,
+                "kind":"final","request_id":key,"reply_to_message_id":mid}))).await;
+            assert_eq!(result["finished_through_message_id"],mid);
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Waiting for inbox poll");
+            assert!(s.pool_snapshot().unwrap().slots[0].idle_deadline.is_some());
+        }
+
+        // Old local MCP client goes away. Reinitializing HTTP does not start
+        // a model or change the assignment and must not invent Working.
+        s.lifecycle_test_age_contact(&run).unwrap();
+        assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"No recent signal");
+        let mut fresh_http=Client::connect(url).await;
+        let state=fresh_http.call("managed_status",auth.clone()).await;
+        assert_eq!(state["assignment"]["id"],assignment.id);
+        assert_eq!(state["observed"],"connected");
+        s.lifecycle_test_make_idle_due(&run).unwrap();
+        let idle=fresh_http.call("managed_read_inbox",with(&route,json!({"wait_ms":4_000}))).await;
+        assert_eq!(idle["idle_expired"],true);
+        let disconnected=fresh_http.call("managed_disconnect",with(&route,json!({"disconnect_reason":"idle_timeout"}))).await;
+        assert_eq!(disconnected["local_session"],"disconnected");
+        assert_eq!(disconnected["host_stopped"],false);
+        assert!(!s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.run_id==run));
+        server.abort();
     }
 }

@@ -28,6 +28,8 @@ impl Store {
         if Self::read_pin(&tx)?.as_ref()!=Some(pin){return Err("Owner binding changed".into())}
         approval::verify_assertion(pin,challenge,assertion)?;
         tx.execute("UPDATE owner_config SET pin=NULL WHERE singleton=1",[]).map_err(err)?;
+        tx.execute("DELETE FROM pool_device_lease",[]).map_err(err)?;
+        Self::cancel_managed_writes(&tx,None,"Windows Hello credential revoked")?;
         tx.execute("UPDATE owner_identity SET status='revoked',evidence=NULL WHERE status IN ('pending','proof_ready','close_reserved')",[]).map_err(err)?;
         tx.execute("UPDATE owner_approvals SET status='revoked',proof=NULL,detail='Owner binding revoked',updated=unixepoch() WHERE status IN ('pending','authorized','running')",[]).map_err(err)?;
         tx.commit().map_err(err)?;self.3.signing.lock().unwrap().clear();self.2.notify_waiters();Ok(())
@@ -149,12 +151,18 @@ impl Store {
             tx.execute("UPDATE owner_approvals SET status='dispatched',proof=NULL,detail='Graceful close requested; external exit not verified',updated=unixepoch() WHERE id=?1 AND status='running'",[&request_id]).map_err(err)?;
         }
         tx.execute("UPDATE owner_identity SET status='revoked',evidence=NULL WHERE status IN ('pending','proof_ready','close_reserved')",[]).map_err(err)?;
-        Self::append(&tx,&agent,"agent","Local owner approval verified. Agent Chat is requesting a graceful shutdown; history is saved. External process exit has not been verified.",&format!("owner-close-{request_id}"))?;
+        Self::audit(&tx,&agent,"app.shutdown_authorized",None,None,"No host stop verified")?;
         tx.execute("UPDATE owner_approvals SET status='revoked',proof=NULL,detail='Application closing',updated=unixepoch() WHERE status IN ('pending','authorized','running')",[]).map_err(err)?;
-        tx.execute("UPDATE agents SET session=NULL",[]).map_err(err)?;tx.commit().map_err(err)?;self.2.notify_waiters();Ok(true)
+        tx.commit().map_err(err)?;self.begin_app_shutdown();Ok(true)
     }
     pub fn finish_exit(&self)->Result<()> {
-        let db=self.0.lock().unwrap();db.execute("UPDATE owner_approvals SET status='unknown',proof=NULL,detail='Native window loop returned; external process exit not verified',updated=unixepoch() WHERE status='dispatched'",[]).map_err(err)?;Ok(())
+        // Do not wait indefinitely for an in-flight local job during shutdown.
+        // On restart init invalidates previous credentials and pending approvals.
+        let Ok(mut db)=self.0.try_lock() else{return Ok(());};
+        let tx=db.transaction().map_err(err)?;
+        tx.execute("UPDATE agents SET session=NULL",[]).map_err(err)?;
+        tx.execute("UPDATE owner_approvals SET status='unknown',proof=NULL,detail='Native window loop returned; external process exit not verified',updated=unixepoch() WHERE status='dispatched'",[]).map_err(err)?;
+        tx.commit().map_err(err)?;Ok(())
     }
 }
 #[cfg(test)]

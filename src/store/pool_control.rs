@@ -60,6 +60,17 @@ pub(super) fn init(db: &Connection) -> Result<()> {
            at INTEGER NOT NULL,
            UNIQUE(id,revision)
        );
+       CREATE TABLE IF NOT EXISTS pool_change_targets(
+           request_id TEXT PRIMARY KEY REFERENCES pool_controls(id) ON DELETE CASCADE,
+           assignment_id TEXT REFERENCES pool_assignments(id)
+       );
+       CREATE TABLE IF NOT EXISTS pool_change_tickets(
+           request_id TEXT PRIMARY KEY REFERENCES pool_controls(id) ON DELETE CASCADE,
+           secret_hash TEXT NOT NULL,
+           revision INTEGER NOT NULL,
+           expires_at INTEGER NOT NULL
+       );
+       DELETE FROM pool_change_tickets;
        CREATE TABLE IF NOT EXISTS pool_worker_idle(
            run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
            state TEXT NOT NULL CHECK(state IN ('first','working','between')),
@@ -80,6 +91,17 @@ pub(super) fn init(db: &Connection) -> Result<()> {
        INSERT OR IGNORE INTO pool_control_log(id,revision,state,source,detail,at)
           SELECT id,revision,state,source,detail,unixepoch() FROM pool_controls WHERE revision=1;
     ").map_err(err)?;
+    for column in ["claimed_through","finished_through"] {
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_worker_idle') WHERE name=?1)",
+            [column],|r|r.get(0)).map_err(err)?;
+        if !exists {
+            db.execute_batch(&format!("ALTER TABLE pool_worker_idle ADD COLUMN {column} INTEGER;")).map_err(err)?;
+        }
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pool_final_references (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        requested_through INTEGER, finished_through INTEGER
+    );").map_err(err)?;
     Ok(())
 }
 
@@ -154,21 +176,143 @@ pub(super) fn connected(db: &Connection, run: &str, role: &str) -> Result<()> {
             &id,
             "confirmed",
             "managed_mcp",
-            "A fresh runtime connected. Previous host context was not resumed",
+            "A fresh local MCP runtime connected. Provider context was not verified",
         )?;
     }
     Ok(())
 }
 
-pub(super) fn start_task(db: &Connection, assignment: &str, mid: i64) -> Result<()> {
+/// Storing an owner message never asserts that a Worker received it or is
+/// working. A fresh message refreshes idle timing without consuming/ACKing it.
+pub(super) fn record_queued_task(db: &Connection, assignment: &str, mid: i64) -> Result<()> {
     db.execute("DELETE FROM pool_stop_requests WHERE phase='declined' AND run_id=(SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NULL)",[assignment]).map_err(err)?;
     db.execute(
-        "UPDATE pool_worker_idle SET state='working',deadline=NULL,latest_message=?2 WHERE run_id=(
-           SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NULL)",
-        params![assignment, mid],
-    )
-    .map_err(err)?;
+        "UPDATE pool_worker_idle SET latest_message=?2,
+           deadline=CASE state WHEN 'first' THEN ?3 WHEN 'between' THEN ?4 ELSE NULL END
+         WHERE run_id=(SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NULL)",
+        params![assignment,mid,now()+pool::FIRST_IDLE_SECONDS,now()+pool::NEXT_IDLE_SECONDS],
+    ).map_err(err)?;
     Ok(())
+}
+
+pub(super) fn claim_task(db:&Connection,run:&str,mid:i64)->Result<()> {
+    db.execute(
+        "UPDATE pool_worker_idle SET state='working',deadline=NULL,
+           claimed_through=max(coalesce(claimed_through,0),?2)
+         WHERE run_id=?1 AND ?2>coalesce(finished_through,0)",
+        params![run,mid],
+    ).map_err(err)?;
+    Ok(())
+}
+
+#[derive(Clone,Debug,serde::Serialize)]
+pub(crate) struct IdleView {
+    pub state: String,
+    pub deadline_unix: Option<i64>,
+    pub unfinished: bool,
+    pub expired: bool,
+}
+
+pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>> {
+    db.query_row("SELECT w.state,w.deadline,coalesce(w.latest_message,0)>coalesce(w.finished_through,0)
+                 OR EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
+                    LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE a.run_id=w.run_id AND a.ended_at IS NULL
+                    AND m.id>a.after_id AND m.role='user' AND coalesce(r.acknowledged,0)=0)
+                 FROM pool_worker_idle w WHERE w.run_id=?1",
+        [run],|r|{
+            let state:String=r.get(0)?;
+            let deadline:Option<i64>=r.get(1)?;
+            let unfinished:bool=r.get(2)?;
+            Ok(IdleView {expired:state!="working"&&!unfinished&&deadline.is_some_and(|d|d<=t),
+                state,deadline_unix:deadline,unfinished})
+        },
+    ).optional().map_err(err)
+}
+
+fn operations_pending(db:&Connection,assignment:&str)->Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id
+                 WHERE o.assignment_id=?1 AND pc.status IN ('queued','running'))",
+        [assignment],|r|r.get(0)).map_err(err)
+}
+
+/// Final replies close only a known ACKed prefix. A new owner message queued
+/// concurrently is not part of that prefix and must not be completed/lost.
+/// With old clients, infer only a single unambiguous currently ACKed message.
+pub(super) fn finish_through(
+    db:&Connection,run:&str,a:&pool::Assignment,requested:Option<i64>,compatibility:bool,
+)->Result<Option<i64>> {
+    let Some((state,claimed,finished))=db.query_row(
+        "SELECT state,claimed_through,coalesce(finished_through,0) FROM pool_worker_idle WHERE run_id=?1",
+        [run],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?)),
+    ).optional().map_err(err)? else {
+        return if requested.is_some(){Err("Only an assigned Worker can finish a task".into())}else{Ok(None)};
+    };
+    let through = if let Some(mid)=requested {mid} else {
+        let Some(mid)=claimed.filter(|m|*m>finished) else{return Ok(None);};
+        let count:i64=db.query_row(
+            "SELECT count(*) FROM messages m JOIN agent_receipts r ON r.message_id=m.id
+             JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
+             WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND m.id<=?3 AND r.acknowledged=1",
+            params![a.chat_id,finished.max(a.after_id),mid],|r|r.get(0),
+        ).map_err(err)?;
+        if count!=1 {return Ok(None);}
+        mid
+    };
+    if through<=a.after_id || through<finished {
+        return Err("This completed message is not current for the assignment".into());
+    }
+    let valid=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
+               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
+               WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1)
+           AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
+               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND coalesce(r.acknowledged,0)=0)",
+        params![through,a.chat_id,finished.max(a.after_id)],|r|r.get::<_,bool>(0),
+    ).map_err(err)?;
+    if !valid {
+        return if compatibility {Ok(None)}else{Err("Receive and acknowledge the exact task message and its preceding inbox first".into())};
+    }
+    if through==finished {return Ok(Some(through));}
+    if state!="working" || claimed.is_none_or(|c|c<through) || operations_pending(db,&a.id)? {
+        return if compatibility {Ok(None)}else{Err("Settle the assigned work and queued operations before marking it finished".into())};
+    }
+    let remains=claimed.is_some_and(|c|c>through);
+    db.execute("UPDATE pool_worker_idle SET finished_through=?2,
+            state=CASE WHEN ?3 THEN 'working' ELSE 'between' END,
+            deadline=CASE WHEN ?3 THEN NULL ELSE ?4 END
+          WHERE run_id=?1",
+        params![run,through,remains,now()+pool::NEXT_IDLE_SECONDS],
+    ).map_err(err)?;
+    pool_store::event(db,run,"task.finished","managed_mcp",Some(&a.chat_id),
+        "Acknowledged task prefix finished; subsequent messages retained")?;
+    let followup=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+                        WHERE o.assignment_id=?1 AND o.source='desktop' AND m.role='user' AND m.id>?2)",
+        params![a.id,through], |r|r.get::<_,bool>(0),
+    ).map_err(err)?;
+    if !followup && !remains && !has_open_replacement(db,run)? && stop_id(db,run)?.is_none() {
+        let lease=db.execute(
+            "UPDATE pool_task_leases SET finished_through=?2 WHERE assignment_id=?1 AND finished_through IS NULL",
+            params![a.id,through],
+        ).map_err(err)?;
+        if lease==1 {
+            Store::release_pool_db(db,run,&a.id,"Task settled; Worker is available for any chat","managed_mcp")?;
+        }
+    }
+    Ok(Some(through))
+}
+
+pub(super) fn finished_task_lease(db:&Connection,run:&str,assignment:&str)->Result<Option<i64>> {
+    db.query_row(
+        "SELECT t.finished_through FROM pool_task_leases t JOIN pool_assignments a ON a.id=t.assignment_id
+         WHERE a.id=?1 AND a.run_id=?2 AND a.ended_at IS NOT NULL AND t.finished_through IS NOT NULL",
+        params![assignment,run], |r|r.get(0),
+    ).optional().map_err(err)
+}
+
+pub(super) fn has_open_replacement(db:&Connection,run:&str)->Result<bool>{
+    db.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE run_id=?1 AND kind IN ('restore','reset')
+                    AND state IN ('pending','accepted'))",[run],|r|r.get(0)).map_err(err)
 }
 
 pub(super) fn stop_id(db: &Connection, run: &str) -> Result<Option<String>> {
@@ -212,62 +356,78 @@ pub(super) fn queue_stop(db: &Connection, run: &str, source: &str, detail: &str)
 
 impl Store {
     pub(crate) fn finish_pool_task(
-        &self,
-        run: &str,
-        token: &str,
-        assignment: &str,
-        through: i64,
-    ) -> Result<()> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        let runtime = check_runtime(&tx, run, token)?;
-        let a = pool_store::check_assignment(&tx, &runtime, assignment)?;
-        if runtime.role != pool::WORKER || through <= a.after_id {
-            return Err("Only the assigned worker may finish its current task".into());
+        &self,run:&str,token:&str,assignment:&str,through:i64,
+    )->Result<bool> {
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let runtime=check_runtime(&tx,run,token)?;
+        if finished_task_lease(&tx,run,assignment)?==Some(through) {
+            return Ok(true);
         }
-        let current = tx
-            .query_row(
-                "SELECT state,latest_message FROM pool_worker_idle WHERE run_id=?1",
-                [run],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
-            )
-            .optional()
-            .map_err(err)?
-            .ok_or("Worker has no current task")?;
-        if current.1 != Some(through) {
-            return Err("A newer user message is pending; do not mark it complete".into());
-        }
-        if current.0 == "between" {
-            return Ok(());
-        }
-        let acked=tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-                WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1)
-               AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-                WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND coalesce(r.acknowledged,0)=0)
-               AND NOT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id
-                WHERE o.assignment_id=?4 AND pc.status IN ('queued','running'))",
-            params![through,a.chat_id,a.after_id,a.id],|r|r.get::<_,bool>(0),
-        ).map_err(err)?;
-        if current.0 != "working" || !acked {
-            return Err(
-                "Acknowledge this task inbox and finish its queued operations first".into(),
-            );
-        }
-        tx.execute(
-            "UPDATE pool_worker_idle SET state='between',deadline=?2 WHERE run_id=?1",
-            params![run, now() + pool::NEXT_IDLE_SECONDS],
-        )
-        .map_err(err)?;
-        pool_store::event(
-            &tx,
-            run,
-            "task.finished",
-            "managed_mcp",
-            Some(&a.chat_id),
-            "Worker explicitly finished the acknowledged task; 15 minute idle window",
-        )?;
+        let a=pool_store::check_assignment(&tx,&runtime,assignment)?;
+        finish_through(&tx,run,&a,Some(through),false)?;
+        let released=finished_task_lease(&tx,run,assignment)?==Some(through);
         tx.commit().map_err(err)?;
+        self.clear_pool_activity(&runtime,Some(assignment));
+        self.2.notify_waiters();
+        Ok(released)
+    }
+
+    pub(crate) fn task_lease_released(&self,run:&str,token:&str,assignment:&str,mid:i64)->Result<bool> {
+        let db=self.0.lock().unwrap();
+        check_runtime(&db,run,token)?;
+        Ok(finished_task_lease(&db,run,assignment)?==Some(mid))
+    }
+
+    pub(crate) fn managed_idle_view(&self,run:&str,token:&str)->Result<Option<IdleView>> {
+        let db=self.0.lock().unwrap();
+        check_runtime(&db,run,token)?;
+        idle_view(&db,run,now())
+    }
+
+    pub(crate) fn disconnect_managed_runtime(
+        &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,
+    )->Result<()> {
+        self.disconnect_managed_runtime_at(run,token,assignment,reason,now())
+    }
+
+    pub(super) fn disconnect_managed_runtime_at(
+        &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,t:i64,
+    )->Result<()> {
+        if !matches!(reason,"idle_timeout"|"host_ending"){
+            return Err("Unknown managed disconnect reason".into());
+        }
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let runtime=check_runtime(&tx,run,token)?;
+        let current=pool_assignment(&tx,run)?;
+        if current.as_ref().map(|a|a.id.as_str())!=assignment {
+            return Err("Assignment changed; recheck the route before disconnecting".into());
+        }
+        let idle=idle_view(&tx,run,t)?;
+        let unacknowledged=if let Some(a)=&current{
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
+                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0)",
+                params![a.chat_id,a.after_id],|r|r.get::<_,bool>(0)).map_err(err)?
+        }else{false};
+        if unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished)
+            || current.as_ref().map(|a|operations_pending(&tx,&a.id)).transpose()?.unwrap_or(false) {
+            return Err("An owner message or active task is pending; reconnect to the inbox instead of disconnecting".into());
+        }
+        if reason=="idle_timeout" && !idle.as_ref().is_some_and(|v|v.expired){
+            return Err("The idle deadline has not expired; return to the inbox".into());
+        }
+        if let Some(a)=&current {
+            Self::release_pool_db(&tx,run,&a.id,"Runtime ended local MCP session; conversation retained","managed_mcp")?;
+        }
+        let held=has_open_replacement(&tx,run)?;
+        tx.execute("UPDATE pool_runs SET phase=?2,runtime_hash=NULL,
+                     invitation_hash=NULL WHERE id=?1",params![run,if held{"reconcile"}else{"disconnected"}]).map_err(err)?;
+        pool_store::event(&tx,run,"runtime.disconnected","managed_mcp",current.as_ref().map(|a|a.chat_id.as_str()),
+            "Runtime voluntarily disconnected the local MCP session; host stop not reported")?;
+        // Never translate this local receipt to a provider stop confirmation.
+        tx.commit().map_err(err)?;
+        self.clear_pool_activity(&runtime,assignment);
         self.2.notify_waiters();
         Ok(())
     }
@@ -276,49 +436,37 @@ impl Store {
         self.tick_pool_idle_at(now())
     }
     pub(super) fn tick_pool_idle_at(&self, t: i64) -> Result<usize> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        let rows = {
-            let mut rows=tx.prepare(
-                "SELECT r.id,w.state FROM pool_worker_idle w JOIN pool_runs r ON r.id=w.run_id
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let runs={
+            let mut query=tx.prepare(
+                "SELECT r.id FROM pool_worker_idle w JOIN pool_runs r ON r.id=w.run_id
                  WHERE r.role='worker' AND r.phase='connected' AND w.state IN ('first','between') AND w.deadline<=?1
-                   AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=r.id)
+                   AND coalesce(w.latest_message,0)<=coalesce(w.finished_through,0)
+                   AND NOT EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
+                       LEFT JOIN agent_receipts ar ON ar.message_id=m.id WHERE a.run_id=r.id AND a.ended_at IS NULL
+                       AND m.id>a.after_id AND m.role='user' AND coalesce(ar.acknowledged,0)=0)
+                   AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=r.id AND s.phase IN ('pending','accepted'))
                    AND NOT EXISTS(SELECT 1 FROM pool_controls c WHERE c.run_id=r.id
                        AND c.kind IN ('restore','reset') AND c.state IN ('pending','accepted'))
-                   AND NOT EXISTS(SELECT 1 FROM pool_message_origin o JOIN proxy_calls p ON p.message_id=o.message_id
-                       WHERE o.run_id=r.id AND p.status IN ('queued','running'))
                  ORDER BY w.deadline LIMIT 6",
             ).map_err(err)?;
-            rows.query_map([t], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(err)?
+            query.query_map([t-pool::IDLE_DISCONNECT_GRACE_SECONDS],|r|r.get::<_,String>(0))
+                .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
-        let mut n = 0;
-        for (run, state) in rows {
-            let detail = if state == "first" {
-                "20 minutes idle after connect without a first task"
-            } else {
-                "15 minutes idle after an explicitly finished task"
-            };
-            if queue_stop(&tx, &run, "idle_timeout", detail)? {
-                pool_store::event(
-                    &tx,
-                    &run,
-                    "idle.stop_requested",
-                    "idle_timeout",
-                    None,
-                    detail,
-                )?;
-                n += 1;
+        let mut n=0;
+        for run in runs {
+            if let Some(a)=pool_assignment(&tx,&run)? {
+                if operations_pending(&tx,&a.id)? {continue;}
+                Self::release_pool_db(&tx,&run,&a.id,"Idle local route expired without a disconnect receipt","idle_timeout")?;
             }
+            tx.execute("UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE id=?1",[&run]).map_err(err)?;
+            pool_store::event(&tx,&run,"idle.reconcile","idle_timeout",None,
+                "No graceful local disconnect receipt; host status was not verified")?;
+            n+=1;
         }
         tx.commit().map_err(err)?;
-        if n > 0 {
-            self.2.notify_waiters();
-        }
+        if n>0 {self.2.notify_waiters();}
         Ok(n)
     }
 }
@@ -406,6 +554,111 @@ pub(super) fn recent(db: &Connection) -> Result<Vec<ControlEvent>> {
         .map_err(err)
 }
 
+const CHANGE_TICKET_SECONDS:i64=5*60;
+
+struct ChangeRequest {
+    id:String,run:String,kind:String,state:String,revision:i64,chat:Option<String>,
+    replacement:Option<String>,slot:i64,model:String,role:String,phase:String,minutes:i64,
+    seen:Option<i64>,lease:Option<i64>,
+}
+
+fn require_host_disposition(previous:&str)->Result<()> {
+    if !matches!(previous,"completed"|"stopped"|"absent"){
+        return Err("Dot must verify the exact old host ended or is absent; unknown is not a disposition".into());
+    }
+    Ok(())
+}
+
+fn replacement_request(db:&Connection,id:&str)->Result<ChangeRequest>{
+    db.query_row("SELECT c.id,c.run_id,c.kind,c.state,c.revision,c.chat_id,c.replacement,
+                     r.slot,r.model,r.role,r.phase,r.minutes,r.last_seen,r.lease_expires_at
+                  FROM pool_controls c JOIN pool_runs r ON r.id=c.run_id
+                 WHERE c.id=?1 AND c.kind IN ('restore','reset')",[id],|r|Ok(ChangeRequest{
+        id:r.get(0)?,run:r.get(1)?,kind:r.get(2)?,state:r.get(3)?,revision:r.get(4)?,chat:r.get(5)?,
+        replacement:r.get(6)?,slot:r.get(7)?,model:r.get(8)?,role:r.get(9)?,phase:r.get(10)?,
+        minutes:r.get(11)?,seen:r.get(12)?,lease:r.get(13)?,
+    })).optional().map_err(err)?.ok_or_else(||"Unknown session change".into())
+}
+
+fn latest_change_assignment(db:&Connection,run:&str)->Result<Option<(String,String,i64)>>{
+    db.query_row("SELECT id,chat_id,started_at FROM pool_assignments WHERE run_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",
+        [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
+}
+
+fn captured_change_target(db:&Connection,id:&str)->Result<Option<Option<String>>>{
+    db.query_row("SELECT assignment_id FROM pool_change_targets WHERE request_id=?1",[id],|r|r.get(0))
+        .optional().map_err(err)
+}
+
+fn ensure_change_target(db:&Connection,change:&ChangeRequest)->Result<Option<String>>{
+    if let Some(target)=captured_change_target(db,&change.id)? {return Ok(target);}
+    // Compatibility for a pre-upgrade button request: recover only a
+    // uniquely matching historical target at that request's original timestamp.
+    let at:i64=db.query_row("SELECT at FROM pool_control_log WHERE id=?1 AND revision=1",[&change.id],|r|r.get(0)).map_err(err)?;
+    let target=if let Some(chat)=change.chat.as_deref(){
+        let mut q=db.prepare("SELECT id FROM pool_assignments WHERE run_id=?1 AND chat_id=?2
+               AND started_at<=?3 AND (ended_at IS NULL OR ended_at>=?3) LIMIT 2").map_err(err)?;
+        let found=q.query_map(params![change.run,chat,at],|r|r.get::<_,String>(0)).map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        if found.len()==1 {
+            found.into_iter().next()
+        }else if found.is_empty()&&change.phase=="reconcile"&&pool_assignment(db,&change.run)?.is_none() {
+            // The old protocol was also allowed to queue a Restore after a
+            // restart, in which case it captured the last historical chat.
+            Some(latest_change_assignment(db,&change.run)?
+                .filter(|(_,expected,started)|expected==chat&&*started<=at)
+                .map(|(assignment,_,_)|assignment)
+                .ok_or("Cannot recover the previous assignment; cancel this request and retry")?)
+        }else{
+            return Err("Cannot recover a unique assignment for this older request; cancel it and retry".into());
+        }
+    }else{
+        if pool_assignment(db,&change.run)?.is_some()||latest_change_assignment(db,&change.run)?.is_some_and(|(_,_,started)|started>at){
+            return Err("Original free run is ambiguous; cancel the older request and retry".into());
+        }
+        None
+    };
+    verify_change_target(db,change,target.as_deref())?;
+    db.execute("INSERT INTO pool_change_targets(request_id,assignment_id) VALUES(?1,?2)",
+        params![change.id,target]).map_err(err)?;
+    Ok(target)
+}
+
+fn verify_change_target(db:&Connection,change:&ChangeRequest,target:Option<&str>)->Result<()>{
+    if !matches!(change.phase.as_str(),"connected"|"reconcile") || stop_id(db,&change.run)?.is_some() {
+        return Err("The old local session changed; no other slot or host can be substituted".into());
+    }
+    let live=pool_assignment(db,&change.run)?;
+    let matches=if let Some(active)=live {
+        target==Some(active.id.as_str())&&change.chat.as_deref()==Some(active.chat_id.as_str())
+    }else if let Some(target)=target{
+        change.phase=="reconcile"&&latest_change_assignment(db,&change.run)?
+            .is_some_and(|(id,chat,_)|id==target&&change.chat.as_deref()==Some(chat.as_str()))
+    }else{change.chat.is_none()};
+    if !matches {return Err("The old assignment or intended chat changed; start a new exact request".into());}
+    Ok(())
+}
+
+fn checked_change_ticket(db:&Connection,id:&str,invite:&str)->Result<(ChangeRequest,i64)>{
+    if invite.is_empty()||invite.len()>128{return Err("Invalid or expired session-change handoff".into());}
+    let ticket:Option<(i64,i64)>=db.query_row("SELECT revision,expires_at FROM pool_change_tickets
+        WHERE request_id=?1 AND secret_hash=?2 AND expires_at>?3",
+        params![id,hash(invite),now()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+    let (revision,expires)=ticket.ok_or("Invalid or expired session-change handoff; copy a new one privately")?;
+    let change=replacement_request(db,id)?;
+    if revision!=change.revision||!matches!(change.state.as_str(),"pending"|"accepted"){
+        return Err("The exact session-change handoff is already settled or was advanced through another route".into());
+    }
+    Ok((change,expires))
+}
+
+fn change_export_view(c:&ChangeRequest,target:Option<&str>,expires:i64)->Value{
+    json!({"request_id":c.id,"kind":c.kind,"state":c.state,"revision":c.revision,"expires_at":expires,
+        "old_run_id":c.run,"old_assignment_id":target,"old_chat_id":c.chat,"slot":c.slot,
+        "model":c.model,"role":c.role,"previous_local_status":c.phase,"replacement_run_id":c.replacement,
+        "authority":"one_exact_session_change","external_action_taken":false,"host_verified":false})
+}
+
 impl Store {
     pub(crate) fn set_pool_orchestrator(&self, enabled: bool) -> Result<()> {
         self.require_pool_owner()?;
@@ -429,6 +682,30 @@ impl Store {
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
+    }
+
+    pub(crate) fn pool_leader_advice_page(&self, token: &str, after: i64) -> Result<Value> {
+        let db = self.0.lock().unwrap();
+        paired(&db, token)?;
+        let mut q = db
+            .prepare(
+                "SELECT seq,run_id,request_id,kind,detail,at FROM pool_leader_advice
+                             WHERE seq>?1 ORDER BY seq LIMIT 16",
+            )
+            .map_err(err)?;
+        let rows = q
+            .query_map([after], |r| {
+                Ok(json!({
+                    "seq":r.get::<_,i64>(0)?,"run_id":r.get::<_,String>(1)?,
+                    "request_id":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?,
+                    "detail":r.get::<_,String>(4)?,"at":r.get::<_,i64>(5)?,"advisory_only":true,
+                }))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        let next = rows.last().and_then(|v| v["seq"].as_i64()).unwrap_or(after);
+        Ok(json!({"proposals":rows,"next_after_seq":next}))
     }
 
     pub(crate) fn pool_controller_invitation(&self) -> Result<Value> {
@@ -634,16 +911,12 @@ impl Store {
         if stop_id(&tx, run)?.is_some() {
             return Err("Resolve the pending stop request first".into());
         }
-        let chat = if let Some(active) = pool_assignment(&tx, run)? {
-            Some(active.chat_id)
-        } else if phase == "reconcile" {
-            tx.query_row(
-                "SELECT chat_id FROM pool_assignments WHERE run_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",
-                [run],|r|r.get(0),
-            ).optional().map_err(err)?
-        } else {
-            None
-        };
+        let target=if let Some(active)=pool_assignment(&tx,run)? {
+            Some((active.id,active.chat_id))
+        }else if phase=="reconcile"{
+            latest_change_assignment(&tx,run)?.map(|(assignment,chat,_)|(assignment,chat))
+        }else{None};
+        let chat=target.as_ref().map(|(_,chat)|chat.clone());
         let id = Uuid::new_v4().to_string();
         create(
             &tx,
@@ -658,6 +931,8 @@ impl Store {
                 "Owner requested replacement of this session; keep conversation history"
             },
         )?;
+        tx.execute("INSERT INTO pool_change_targets(request_id,assignment_id) VALUES(?1,?2)",
+            params![id,target.as_ref().map(|(assignment,_)|assignment)]).map_err(err)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(id)
@@ -715,77 +990,171 @@ impl Store {
     }
 
     pub(crate) fn pool_prepare_replacement(
-        &self,
-        token: &str,
-        id: &str,
-        previous: &str,
+        &self, token: &str, id: &str, previous: &str,
     ) -> Result<Value> {
-        if !matches!(previous, "stopped" | "absent") {
-            return Err("Dot must confirm the old host session stopped or is absent".into());
-        }
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        paired(&tx, token)?;
-        let (run, kind, state, requested, replacement): (
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-        ) = tx
-            .query_row(
-                "SELECT run_id,kind,state,chat_id,replacement FROM pool_controls WHERE id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()
-            .map_err(err)?
-            .ok_or("Unknown session change")?;
-        if !matches!(kind.as_str(), "restore" | "reset") || state != "accepted" {
+        require_host_disposition(previous)?;
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        paired(&tx,token)?;
+        let change=replacement_request(&tx,id)?;
+        if change.state!="accepted" {
             return Err("Dot must accept this exact session change first".into());
         }
-        if let Some(run) = replacement {
+        if let Some(run)=change.replacement {
             return Ok(json!({"replacement_run_id":run,"fresh":true}));
         }
-        let (slot, model, role, phase): (i64, String, String, String) = tx
-            .query_row(
-                "SELECT slot,model,role,phase FROM pool_runs WHERE id=?1",
-                [&run],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_err(err)?;
-        if !matches!(phase.as_str(), "connected" | "reconcile") {
-            return Err("Target session changed; do not make an uncorrelated replacement".into());
-        }
-        if let Some(a) = pool_assignment(&tx, &run)? {
-            Self::release_pool_db(
-                &tx,
-                &run,
-                &a.id,
-                "Dot confirmed previous host settlement; starting a fresh connection",
-                "dot_controller",
-            )?;
-        }
-        tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[&run]).map_err(err)?;
-        let chat = requested.filter(|chat| Self::available_chat(&tx, chat, None).is_ok());
-        let next = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO pool_runs(id,slot,model,role,minutes,phase,requested_chat,requested_at) VALUES(?1,?2,?3,?4,20,'pending',?5,?6)",
-            params![next,slot,model,role,chat,now()],
-        ).map_err(err)?;
-        tx.execute(
-            "UPDATE pool_controls SET replacement=?2,revision=revision+1,detail=?3 WHERE id=?1",
-            params![
-                id,
-                next,
-                "Previous host settlement reported by Dot; new local connection is pending"
-            ],
-        )
-        .map_err(err)?;
-        log(&tx, id, "dot_controller")?;
+        let target=ensure_change_target(&tx,&change)?;
+        let next=Self::reserve_replacement(&tx,&change,target.as_deref(),"dot_controller")?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
-        Ok(json!({"replacement_run_id":next,"fresh":true,"requested_chat":chat}))
+        Ok(json!({"replacement_run_id":next,"fresh":true,"requested_chat":change.chat}))
+    }
+
+    /// The caller already authenticated one owner-issued route and asserted an
+    /// exact host disposition. SQLite reserves the old slot/chat and the fresh
+    /// runtime atomically. No host API is called here.
+    fn reserve_replacement(
+        db:&Connection,change:&ChangeRequest,target:Option<&str>,actor:&str,
+    )->Result<String>{
+        verify_change_target(db,change,target)?;
+        if change.kind=="restore"&&change.phase=="connected"&&change.seen.is_some_and(|s|now()-s<=pool::HEARTBEAT_SECONDS)
+            && change.lease.is_some_and(|t|t>now()) {
+            return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());
+        }
+        if let Some(a)=pool_assignment(db,&change.run)? {
+            Self::release_pool_db(db,&change.run,&a.id,
+                "Dot reported settlement of the exact old host; reserving a fresh connection",actor)?;
+        }
+        if let Some(chat)=change.chat.as_deref() { Self::available_chat(db,chat,Some(&change.run))?; }
+        let retired=db.execute(
+            "UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL
+             WHERE id=?1 AND phase IN ('connected','reconcile')",[&change.run],
+        ).map_err(err)?;
+        if retired!=1 { return Err("Previous local run changed; no replacement was reserved".into()); }
+        let next=Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO pool_runs(id,slot,model,role,minutes,phase,requested_chat,requested_at)
+               VALUES(?1,?2,?3,?4,?5,'pending',?6,?7)",
+            params![next,change.slot,change.model,change.role,change.minutes,change.chat,now()],
+        ).map_err(err)?;
+        let changed=db.execute(
+            "UPDATE pool_controls SET replacement=?2,revision=revision+1,detail=?3
+             WHERE id=?1 AND state='accepted' AND replacement IS NULL AND revision=?4",
+            params![change.id,next,"Previous host settlement reported by Dot; new local connection is pending",change.revision],
+        ).map_err(err)?;
+        if changed!=1 {return Err("Session change already advanced; no extra runtime was reserved".into());}
+        log(db,&change.id,actor)?;
+        Ok(next)
+    }
+
+    /// Owner desktop export. Rotating a handoff revokes the old one; only its
+    /// hash is persisted and the manual recipient obtains no controller access.
+    pub(crate) fn export_pool_session_change(&self,id:&str)->Result<Value>{
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let change=replacement_request(&tx,id)?;
+        if !matches!(change.state.as_str(),"pending"|"accepted")||change.replacement.is_some(){
+            return Err("This session change is no longer waiting for the old host".into());
+        }
+        let target=ensure_change_target(&tx,&change)?;
+        verify_change_target(&tx,&change,target.as_deref())?;
+        let invite=approval::nonce()?;
+        let expires=now()+CHANGE_TICKET_SECONDS;
+        tx.execute("INSERT INTO pool_change_tickets(request_id,secret_hash,revision,expires_at) VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(request_id) DO UPDATE SET secret_hash=excluded.secret_hash,revision=excluded.revision,expires_at=excluded.expires_at",
+            params![id,hash(&invite),change.revision,expires]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        let mut result=change_export_view(&change,target.as_deref(),expires);
+        result["change_invitation"]=json!(invite);
+        result["device_id"]=json!(self.device_id());
+        result["broker_app_instance_id"]=json!(self.instance_id());
+        Ok(result)
+    }
+
+    pub(crate) fn pool_session_change_status(&self,id:&str,invite:&str)->Result<Value>{
+        self.require_app_running()?;
+        let db=self.0.lock().unwrap();
+        let (change,expires)=checked_change_ticket(&db,id,invite)?;
+        let target=captured_change_target(&db,id)?.ok_or("Session change has no recorded target")?;
+        if change.replacement.is_none(){verify_change_target(&db,&change,target.as_deref())?;}
+        Ok(change_export_view(&change,target.as_deref(),expires))
+    }
+
+    pub(crate) fn pool_session_change_feedback(
+        &self,id:&str,invite:&str,revision:i64,outcome:&str,reason:Option<&str>,
+    )->Result<Value>{
+        self.require_app_running()?;
+        let detail=match (outcome,reason) {
+            ("accepted",None)=>"Dot accepted; exact previous host disposition is still required",
+            ("refused",Some("not_authorized"))=>"Dot declined this session change",
+            ("error",Some("old_host_unknown"))=>"Dot could not verify the exact previous host; no replacement was made",
+            ("error",Some("host_route_unavailable"))=>"Dot could not access a supported host route",
+            ("error",Some("fresh_launch_failed"))=>"Dot reported the fresh launch failed; actual host status may still require reconciliation",
+            _=>return Err("Choose an exact session-change disposition and permitted reason".into()),
+        };
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let (change,_)=checked_change_ticket(&tx,id,invite)?;
+        if revision!=change.revision {return Err("Session change changed; use its current revision".into());}
+        if outcome=="accepted"&&(change.state!="pending"||change.replacement.is_some()){
+            return Err("The exact session change has already been accepted".into());
+        }
+        if (change.replacement.is_some()&&reason!=Some("fresh_launch_failed"))
+            || (change.replacement.is_none()&&reason==Some("fresh_launch_failed")){
+            return Err("Report only an outcome consistent with this request's current phase".into());
+        }
+        if let Some(child)=change.replacement.as_deref(){
+            // A fresh run may have reached its host. Keep its slot reserved
+            // after an ambiguous failure, even if it has no local connection.
+            tx.execute("UPDATE pool_runs SET phase='reconcile',invitation_hash=NULL
+                        WHERE id=?1 AND phase IN ('pending','accepted')",[child]).map_err(err)?;
+        }else if outcome=="accepted" {
+            let target=captured_change_target(&tx,id)?.ok_or("Session change has no recorded target")?;
+            verify_change_target(&tx,&change,target.as_deref())?;
+        }
+        transition(&tx,id,outcome,"owner_export_handoff",detail)?;
+        let revision=revision+1;
+        if outcome=="accepted"{
+            tx.execute("UPDATE pool_change_tickets SET revision=?2 WHERE request_id=?1",params![id,revision]).map_err(err)?;
+        }else{
+            tx.execute("DELETE FROM pool_change_tickets WHERE request_id=?1",[id]).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(json!({"state":outcome,"revision":revision,"external_action_taken":false}))
+    }
+
+    pub(crate) fn complete_pool_session_change(
+        &self,id:&str,invite:&str,revision:i64,previous:&str,old_run:&str,old_assignment:Option<&str>,old_chat:Option<&str>,
+    )->Result<Value>{
+        self.require_app_running()?;
+        require_host_disposition(previous)?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let (change,expires)=checked_change_ticket(&tx,id,invite)?;
+        if revision!=change.revision||change.state!="accepted"||change.replacement.is_some(){
+            return Err("Session change must be accepted at its exact revision; a completed handoff cannot issue another invitation".into());
+        }
+        let target=captured_change_target(&tx,id)?.ok_or("Session change has no recorded target")?;
+        if change.run!=old_run || target.as_deref()!=old_assignment || change.chat.as_deref()!=old_chat {
+            return Err("The reported previous host is not bound to this exact old run/assignment/chat".into());
+        }
+        let next=Self::reserve_replacement(&tx,&change,target.as_deref(),"owner_export_handoff")?;
+        let launch_secret=approval::nonce()?;
+        let launch_expires=now()+pool::INVITATION_SECONDS;
+        tx.execute("UPDATE pool_runs SET invitation_hash=?2,invitation_expires_at=?3 WHERE id=?1 AND phase='pending'",
+            params![next,hash(&launch_secret),launch_expires]).map_err(err)?;
+        tx.execute("UPDATE pool_change_tickets SET revision=?2 WHERE request_id=?1",
+            params![id,revision+1]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(json!({"request_id":id,"revision":revision+1,"state":"accepted","fresh":true,
+            "requested_chat":change.chat,"replacement_run_id":next,"launch":{"run_id":next,"invitation":launch_secret,
+            "expires_at":launch_expires,"model":change.model,"role":change.role,"duration_minutes":change.minutes},
+            "handoff_expires_at":expires,"host_started":false,"host_report_independently_verified":false}))
     }
 
     pub(crate) fn pool_control_handoff(&self, token: &str, id: &str) -> Result<Value> {
@@ -842,15 +1211,30 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
-        let deletable=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND is_main=0)
+        let is_main=tx.query_row("SELECT is_main FROM pool_chats WHERE id=?1",[chat],
+            |r|r.get::<_,bool>(0)).optional().map_err(err)?.ok_or("This chat no longer exists.")?;
+        if Self::pool_leader_chat_id(&tx)?.as_deref()==Some(chat) {
+            return Err("The Leader chat is reserved and cannot be deleted.".into());
+        }
+        let deletable=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1)
             AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1)
+            AND NOT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)
             AND NOT EXISTS(SELECT 1 FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL)
             AND NOT EXISTS(SELECT 1 FROM pool_runs WHERE requested_chat=?1 AND phase IN ('pending','accepted'))
             AND NOT EXISTS(SELECT 1 FROM pool_controls WHERE chat_id=?1 AND state IN ('pending','accepted'))
             AND NOT EXISTS(SELECT 1 FROM proxy_calls pc JOIN messages m ON m.id=pc.message_id
                  WHERE m.agent=?1 AND pc.status='running')",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !deletable {
-            return Err("This chat is Main, already deleted, or still has an assignment or pending operation".into());
+            return Err("This chat still has an assignment or pending operation, or has already been deleted. Finish the task or cancel the request and try again.".into());
+        }
+        if is_main {
+            // Preserve the invariant that Main exists, but never reuse its
+            // identity, grants, signature revisions or history.
+            let replacement=Uuid::new_v4().to_string();
+            let resume=approval::nonce()?;
+            tx.execute("UPDATE pool_chats SET is_main=0 WHERE id=?1",[chat]).map_err(err)?;
+            tx.execute("INSERT INTO agents(id,name,resume) VALUES(?1,'Main',?2)",params![replacement,resume]).map_err(err)?;
+            tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,1)",[replacement]).map_err(err)?;
         }
         Self::revoke_agent(&tx, chat, "Conversation explicitly deleted by owner")?;
         Self::revoke_proxy(&tx, chat)?;
@@ -910,7 +1294,7 @@ mod tests {
     fn worker(s: &Store, chat: Option<&str>) -> pool::Credentials {
         let (r, t) = launch(s, chat);
         s.ack_pool_launch(&r, &t, true).unwrap();
-        s.connect_pool_runtime(&r, &t).unwrap()
+        s.connect_pool_runtime_fixture(&r, &t).unwrap()
     }
     fn row(s: &Store, r: &str) -> pool::Slot {
         s.pool_snapshot()
@@ -922,90 +1306,85 @@ mod tests {
     }
 
     #[test]
-    fn idle_before_first_task_is_measured_only_from_authenticated_connect() {
-        let s = s();
-        let (run, secret) = launch(&s, None);
-        s.ack_pool_launch(&run, &secret, true).unwrap();
-        assert_eq!(row(&s, &run).idle_deadline, None);
-        assert_eq!(s.tick_pool_idle_at(now() + 3600).unwrap(), 0);
-        let r = s.connect_pool_runtime(&run, &secret).unwrap();
-        let slot = row(&s, &run);
-        let deadline = slot.idle_deadline.unwrap();
-        assert_eq!(slot.connected_at.unwrap() + 20 * 60, deadline);
-        assert_eq!(s.tick_pool_idle_at(deadline - 1).unwrap(), 0);
-        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(), 1);
-        assert_eq!(s.tick_pool_idle_at(deadline + 1800).unwrap(), 0);
-        let slot = row(&s, &run);
-        assert_eq!(slot.phase, "connected");
-        assert_eq!(slot.stop_phase.as_deref(), Some("pending"));
-        assert!(s.pool_runtime_state(&run, &r.runtime_token).is_ok());
-        let latest = s.pool_snapshot().unwrap().control.remove(0);
-        assert_eq!(
-            (
-                latest.kind.as_str(),
-                latest.state.as_str(),
-                latest.source.as_str()
-            ),
-            ("stop", "pending", "idle_timeout")
-        );
+    fn idle_before_first_task_allows_graceful_disconnect_then_reconciles_silent_hosts() {
+        let s=s();
+        let (run,secret)=launch(&s,None);
+        s.ack_pool_launch(&run,&secret,true).unwrap();
+        assert_eq!(row(&s,&run).idle_deadline,None);
+        let r=s.connect_pool_runtime_fixture(&run,&secret).unwrap();
+        let slot=row(&s,&run);
+        let deadline=slot.idle_deadline.unwrap();
+        assert_eq!(slot.connected_at.unwrap()+20*60,deadline);
+        assert!(s.disconnect_managed_runtime_at(&run,&r.runtime_token,None,"idle_timeout",deadline-1).is_err());
+        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(),0);
+        assert!(idle_view(&s.0.lock().unwrap(),&run,deadline).unwrap().unwrap().expired);
+        s.disconnect_managed_runtime_at(&run,&r.runtime_token,None,"idle_timeout",deadline).unwrap();
+        assert!(s.pool_runtime_state(&run,&r.runtime_token).is_err());
+        assert!(!s.pool_snapshot().unwrap().slots.iter().any(|r|r.run_id==run));
+        assert!(!s.pool_snapshot().unwrap().control.iter().any(|e|e.kind=="stop"));
+
+        let silent=worker(&s,None);
+        let deadline=row(&s,&silent.run_id).idle_deadline.unwrap();
+        assert_eq!(s.tick_pool_idle_at(deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS-1).unwrap(),0);
+        assert_eq!(s.tick_pool_idle_at(deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS).unwrap(),1);
+        let slot=row(&s,&silent.run_id);
+        assert_eq!(slot.phase,"reconcile");
+        assert!(slot.stop_phase.is_none());
+        assert!(s.pool_runtime_state(&silent.run_id,&silent.runtime_token).is_err());
+        assert!(s.pool_snapshot().unwrap().recent.iter().any(|e|e.event=="idle.reconcile"));
     }
 
     #[test]
-    fn active_task_and_plain_final_do_not_authorize_an_idle_stop() {
-        let s = s();
-        let chat = s.create_pool_chat("Notebook", false).unwrap();
-        let r = worker(&s, Some(&chat));
-        let a = r.assignment.as_ref().unwrap();
-        let earlier = s
-            .send_user_composed_to(&chat, Some(&a.id), "First message", &[], None)
-            .unwrap();
-        s.managed_inbox(&r.run_id, &r.runtime_token, &a.id).unwrap();
-        s.ack_managed_message(&r.run_id, &r.runtime_token, &a.id, earlier)
-            .unwrap();
-        let last = s
-            .send_user_composed_to(&chat, Some(&a.id), "Follow-up message", &[], None)
-            .unwrap();
-        assert!(
-            s.finish_pool_task(&r.run_id, &r.runtime_token, &a.id, earlier)
-                .is_err()
-        );
-        s.send_pool_message(
-            &r.run_id,
-            &r.runtime_token,
-            &a.id,
-            "Progress",
-            "progress",
-            "final",
-        )
-        .unwrap();
-        assert_eq!(s.tick_pool_idle_at(now() + 3600).unwrap(), 0);
-        assert!(s.release_pool_assignment(&r.run_id, &a.id).is_err());
-        assert_eq!(row(&s, &r.run_id).idle_deadline, None);
-        assert!(
-            s.finish_pool_task(&r.run_id, &r.runtime_token, &a.id, last)
-                .is_err()
-        );
-        s.managed_inbox(&r.run_id, &r.runtime_token, &a.id).unwrap();
-        s.ack_managed_message(&r.run_id, &r.runtime_token, &a.id, last)
-            .unwrap();
-        let before = now();
-        s.finish_pool_task(&r.run_id, &r.runtime_token, &a.id, last)
-            .unwrap();
-        let deadline = row(&s, &r.run_id).idle_deadline.unwrap();
-        assert!((before + 900..=now() + 900).contains(&deadline));
-        assert_eq!(s.tick_pool_idle_at(deadline - 1).unwrap(), 0);
-        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(), 1);
-        assert!(
-            s.send_user_composed_to(
-                &chat,
-                Some(&a.id),
-                "Must not arrive while stopping",
-                &[],
-                None
-            )
-            .is_err()
-        );
-        assert_eq!(row(&s, &r.run_id).phase, "connected");
+    fn reply_watermark_does_not_eat_concurrent_follow_up_or_actively_working_task() {
+        let s=s();
+        let chat=s.create_pool_chat("Notebook",false).unwrap();
+        let r=worker(&s,Some(&chat));
+        let a=r.assignment.as_ref().unwrap();
+        let earlier=s.send_user_composed_to(&chat,Some(&a.id),"First message",&[],None).unwrap();
+        let queued=row(&s,&r.run_id);
+        assert_eq!(queued.worker_state.as_deref(),Some("first"));
+        assert_ne!(queued.status(),"Working");
+        assert!(queued.pending_owner_work);
+        assert!(!s.history(&chat).unwrap()[0].delivered);
+        s.managed_inbox(&r.run_id,&r.runtime_token,&a.id).unwrap();
+        s.ack_managed_message(&r.run_id,&r.runtime_token,&a.id,earlier).unwrap();
+        s.pool_report_activity(&r.run_id,&r.runtime_token,Some(&a.id),"Checking fixture").unwrap();
+        assert_eq!(row(&s,&r.run_id).status(),"Working");
+        let later=s.send_user_composed_to(&chat,Some(&a.id),"Follow-up message",&[],None).unwrap();
+        assert!(s.disconnect_managed_runtime_at(&r.run_id,&r.runtime_token,Some(&a.id),"idle_timeout",now()+3600).is_err());
+        let reply=s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
+            "First response","first-final","final",None,Some(earlier)).unwrap();
+        assert_eq!(reply.1,Some(earlier));
+        let between=row(&s,&r.run_id);
+        assert_eq!(between.worker_state.as_deref(),Some("between"));
+        assert_eq!(between.activity,None);
+        assert_ne!(between.status(),"Working");
+        assert!(between.pending_owner_work);
+        assert!(s.release_pool_assignment(&r.run_id,&a.id).is_err());
+        assert!(s.finish_pool_task(&r.run_id,&r.runtime_token,&a.id,later).is_err());
+        assert_eq!(s.tick_pool_idle_at(now()+3600).unwrap(),0);
+        let poll=s.begin_pool_wait(&r.run_id,&r.runtime_token,&a.id,Instant::now()+Duration::from_secs(30)).unwrap();
+        assert_eq!(row(&s,&r.run_id).status(),"Listening");
+        let second=s.managed_inbox(&r.run_id,&r.runtime_token,&a.id).unwrap();
+        assert_eq!(second.iter().map(|m|m.id).collect::<Vec<_>>(),[later]);
+        drop(poll);
+        s.ack_managed_message(&r.run_id,&r.runtime_token,&a.id,later).unwrap();
+        s.pool_report_activity(&r.run_id,&r.runtime_token,Some(&a.id),"Checking the follow-up").unwrap();
+        // An identical old final retry cannot complete the follow-up or clear its report.
+        assert_eq!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
+          "First response","first-final","final",None,Some(earlier)).unwrap(),reply);
+        assert_eq!(row(&s,&r.run_id).status(),"Working");
+        assert!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
+          "First response","first-final","final",None,Some(later)).is_err());
+        let before=now();
+        assert_eq!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
+          "Second response","second-final","final",None,Some(later)).unwrap().1,Some(later));
+        let deadline=row(&s,&r.run_id).idle_deadline.unwrap();
+        assert!((before+900..=now()+900).contains(&deadline));
+        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(),0);
+        s.disconnect_managed_runtime_at(&r.run_id,&r.runtime_token,Some(&a.id),"idle_timeout",deadline).unwrap();
+        assert!(s.pool_runtime_state(&r.run_id,&r.runtime_token).is_err());
+        assert_eq!(s.history(&chat).unwrap().len(),4);
     }
 
     #[test]
@@ -1039,7 +1418,7 @@ mod tests {
             pool::ORCHESTRATOR_NEEDS_OPEN_SLOT
         );
         assert_eq!(s.pool_snapshot().unwrap(), full);
-        s.forget_pool_runtime(workers.last().unwrap()).unwrap();
+        s.forget_pool_runtime(workers.last().unwrap(),true).unwrap();
 
         s.set_pool_orchestrator(true).unwrap();
         assert_eq!(
@@ -1066,7 +1445,7 @@ mod tests {
         s.ack_pool_launch(&id, invite, true).unwrap();
         assert_preserved("accepted");
         assert!(row(&s, &id).connected_at.is_none());
-        s.connect_pool_runtime(&id, invite).unwrap();
+        s.connect_pool_runtime_fixture(&id, invite).unwrap();
         assert_preserved("connected");
         assert!(row(&s, &id).stop_phase.is_none());
 
@@ -1154,7 +1533,7 @@ mod tests {
                 s.set_pool_orchestrator(false).unwrap_err(),
                 pool::ORCHESTRATOR_LEADER_OCCUPIED
             );
-            s.forget_pool_runtime(&id).unwrap();
+            s.forget_pool_runtime(&id,true).unwrap();
             s.set_pool_orchestrator(false).unwrap();
         }
         {
@@ -1196,7 +1575,62 @@ mod tests {
             .unwrap()
             .to_owned();
         s.ack_pool_launch(&id, &invite, true).unwrap();
-        let leader = s.connect_pool_runtime(&id, &invite).unwrap();
+        let leader = s.connect_pool_runtime_fixture(&id, &invite).unwrap();
+        let dedicated = leader.assignment.as_ref().unwrap();
+        assert_eq!(
+            s.pool_snapshot().unwrap().leader_chat_id.as_deref(),
+            Some(dedicated.chat_id.as_str())
+        );
+        let before = s.pool_control_page(Some(&token), None, 0).unwrap();
+        let message = s
+            .send_user_composed_to(
+                &dedicated.chat_id,
+                Some(&dedicated.id),
+                "Planning only",
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            s.managed_inbox(&id, &leader.runtime_token, &dedicated.id)
+                .unwrap()[0]
+                .id,
+            message
+        );
+        s.ack_managed_message(&id, &leader.runtime_token, &dedicated.id, message)
+            .unwrap();
+        s.send_pool_message(
+            &id,
+            &leader.runtime_token,
+            &dedicated.id,
+            "Advisory response",
+            "leader-chat",
+            "intermediate",
+        )
+        .unwrap();
+        let proposal = s
+            .propose_pool_allocation(
+                &id,
+                &leader.runtime_token,
+                &dedicated.id,
+                &Uuid::new_v4().to_string(),
+                "budget",
+                "Suggest one worker; owner decides",
+            )
+            .unwrap();
+        assert_eq!(proposal["advisory_only"], true);
+        assert_eq!(proposal["control_request_created"], false);
+        assert_eq!(
+            s.pool_leader_advice_page(&token, 0).unwrap()["proposals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(s.pool_leader_advice_page("not-a-controller", 0).is_err());
+        assert_eq!(s.pool_control_page(Some(&token), None, 0).unwrap(), before);
+        assert!(s.release_pool_assignment(&id, &dedicated.id).is_err());
+        assert!(s.archive_pool_chat(&dedicated.chat_id, true).is_err());
         let own = s.create_pool_chat("Ordinary discussion", false).unwrap();
         assert!(s.assign_pool_runtime(&id, &own).is_err());
         let w = worker(&s, Some(&own));
@@ -1270,6 +1704,139 @@ mod tests {
     }
 
     #[test]
+    fn free_slot_requires_explicit_local_only_for_unknown_host_and_revokes_scoped_routes() {
+        let s=s();
+        let chat=s.create_pool_chat("Synthetic release audit",false).unwrap();
+        let worker=worker(&s,Some(&chat));
+        let assignment=worker.assignment.as_ref().unwrap();
+        let mid=s.send_pool_message(&worker.run_id,&worker.runtime_token,&assignment.id,"History to retain","one","final").unwrap();
+        s.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[&worker.run_id]).unwrap();
+        let id=s.queue_pool_replacement(&worker.run_id,"restore").unwrap();
+        let handoff=s.export_pool_session_change(&id).unwrap();
+        let ticket=handoff["change_invitation"].as_str().unwrap();
+        assert!(s.forget_pool_runtime(&worker.run_id,false).unwrap_err().contains("host may still"));
+        assert!(s.pool_session_change_status(&id,ticket).is_ok());
+        assert_eq!(s.pool_snapshot().unwrap().slots.len(),1);
+        s.forget_pool_runtime(&worker.run_id,true).unwrap();
+        assert!(s.pool_snapshot().unwrap().slots.is_empty(),"local release does not launch a new host");
+        assert!(s.pool_session_change_status(&id,ticket).is_err());
+        assert!(s.pool_runtime_state(&worker.run_id,&worker.runtime_token).is_err());
+        assert_eq!(s.history(&chat).unwrap()[0].id,mid);
+        let snap=s.pool_snapshot().unwrap();
+        let release=snap.recent.iter().find(|e|e.event=="runtime.forgotten").unwrap();
+        assert!(release.detail.contains("no host stop command"));
+        assert_eq!(snap.control.iter().find(|e|e.id==id).unwrap().state,"error");
+
+        let (pending,invite)=launch(&s,Some(&chat));
+        s.ack_pool_launch(&pending,&invite,true).unwrap();
+        assert!(s.forget_pool_runtime(&pending,false).is_err(),"an accepted launch can still be active");
+        let graceful=s.connect_pool_runtime_fixture(&pending,&invite).unwrap();
+        s.disconnect_managed_runtime(&graceful.run_id,&graceful.runtime_token,
+            Some(&graceful.assignment.as_ref().unwrap().id),"host_ending").unwrap();
+        assert!(s.pool_snapshot().unwrap().slots.is_empty());
+        s.forget_pool_runtime(&graceful.run_id,false).unwrap();
+        assert_eq!(s.history(&chat).unwrap()[0].id,mid);
+        assert!(s.pool_snapshot().unwrap().slots.is_empty());
+    }
+
+    #[test]
+    fn unpaired_restore_ticket_reserves_exact_target_once_even_after_old_mcp_leaves() {
+        let s=s();
+        s.set_pool_orchestrator(false).unwrap();
+        let chat=s.create_pool_chat("Restore fixture",false).unwrap();
+        let old=worker(&s,Some(&chat));
+        let assignment=old.assignment.as_ref().unwrap();
+        let mid=s.send_pool_message(&old.run_id,&old.runtime_token,&assignment.id,"Keep fixture history","seed","final").unwrap();
+        s.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[&old.run_id]).unwrap();
+        let id=s.queue_pool_replacement(&old.run_id,"restore").unwrap();
+        let first=s.export_pool_session_change(&id).unwrap();
+        let handoff=s.export_pool_session_change(&id).unwrap();
+        let invite=handoff["change_invitation"].as_str().unwrap();
+        assert_ne!(first["change_invitation"],invite);
+        assert!(s.pool_session_change_status(&id,first["change_invitation"].as_str().unwrap()).is_err());
+        assert_eq!(handoff["old_run_id"],old.run_id);
+        assert_eq!(handoff["old_assignment_id"],assignment.id);
+        assert_eq!(handoff["old_chat_id"],chat);
+        assert!(!handoff.to_string().contains("Keep fixture history"));
+        assert!(!s.pool_snapshot().unwrap().controller_paired);
+        assert!(s.pair_pool_controller(invite).is_err());
+        assert!(s.pool_control_page(Some(invite),None,0).is_err());
+        assert!(s.pool_control_handoff(invite,&id).is_err());
+        assert!(s.release_pool_assignment(&old.run_id,&assignment.id).is_err());
+        let complete=|revision,previous,run:&str,assignment:Option<&str>,chat:Option<&str>|
+            s.complete_pool_session_change(&id,invite,revision,previous,run,assignment,chat);
+        assert!(complete(1,"completed",&old.run_id,Some(&assignment.id),Some(&chat)).is_err());
+
+        let accepted=s.pool_session_change_feedback(&id,invite,1,"accepted",None).unwrap();
+        assert_eq!(accepted["revision"],2);
+        assert_eq!(row(&s,&old.run_id).replacement_state.as_deref(),Some("accepted"));
+        assert!(s.pool_session_change_feedback(&id,invite,1,"accepted",None).is_err());
+        assert!(complete(2,"unknown",&old.run_id,Some(&assignment.id),Some(&chat)).is_err());
+        assert!(complete(2,"absent","wrong-run",Some(&assignment.id),Some(&chat)).is_err());
+        assert!(complete(2,"absent",&old.run_id,Some("wrong-assignment"),Some(&chat)).is_err());
+        assert!(complete(2,"absent",&old.run_id,Some(&assignment.id),None).is_err());
+
+        s.disconnect_managed_runtime(&old.run_id,&old.runtime_token,Some(&assignment.id),"host_ending").unwrap();
+        assert_eq!(row(&s,&old.run_id).phase,"reconcile");
+        assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(),Some(&chat),None,"gpt-6.2-sol","worker",20).is_err());
+        let old_slot=row(&s,&old.run_id).slot;
+        assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(),None,Some(old_slot),"gpt-6.2-sol","worker",20).is_err());
+
+        let call=||complete(2,"completed",&old.run_id,Some(&assignment.id),Some(&chat));
+        let new=std::thread::scope(|scope|{
+            let x=scope.spawn(&call);let y=scope.spawn(&call);
+            match (x.join().unwrap(),y.join().unwrap()) {
+                (Ok(result),Err(_))|(Err(_),Ok(result))=>result,
+                otherwise=>panic!("Expected one fresh invitation: {otherwise:?}"),
+            }
+        });
+        let child=new["replacement_run_id"].as_str().unwrap();
+        assert_eq!(row(&s,child).slot,old_slot);
+        assert_eq!(row(&s,child).model,"gpt-6.3-astra");
+        assert_eq!(new["host_started"],false);
+        assert_eq!(new["host_report_independently_verified"],false);
+        assert!(complete(3,"completed",&old.run_id,Some(&assignment.id),Some(&chat)).is_err());
+        assert!(s.export_pool_session_change(&id).is_err());
+        let secret=new["launch"]["invitation"].as_str().unwrap();
+        s.ack_pool_launch(child,secret,true).unwrap();
+        let fresh=s.connect_pool_runtime_fixture(child,secret).unwrap();
+        assert_eq!(fresh.assignment.as_ref().unwrap().chat_id,chat);
+        assert!(s.connect_pool_runtime_fixture(child,secret).is_err());
+        assert!(s.pool_session_change_status(&id,invite).is_err());
+        assert_eq!(s.history(&chat).unwrap()[0].id,mid);
+        assert_eq!(row(&s,child).replacement_state.as_deref(),Some("confirmed"));
+    }
+
+    #[test]
+    fn change_ticket_expiry_stale_revision_and_unknown_host_do_not_grant_replacement() {
+        let s=s();
+        let old=worker(&s,None);
+        let id=s.queue_pool_replacement(&old.run_id,"reset").unwrap();
+        let invite=s.export_pool_session_change(&id).unwrap()["change_invitation"].as_str().unwrap().to_owned();
+        s.0.lock().unwrap().execute("UPDATE pool_change_tickets SET expires_at=unixepoch() WHERE request_id=?1",[&id]).unwrap();
+        assert!(s.pool_session_change_status(&id,&invite).is_err());
+        assert_eq!(row(&s,&old.run_id).phase,"connected");
+        let another=worker(&s,None);
+        let separate=s.queue_pool_replacement(&another.run_id,"reset").unwrap();
+        let other=s.export_pool_session_change(&separate).unwrap()["change_invitation"].as_str().unwrap().to_owned();
+        assert!(s.pool_session_change_status(&id,&other).is_err());
+        let unknown=s.pool_session_change_feedback(&separate,&other,1,"error",Some("old_host_unknown")).unwrap();
+        assert_eq!(unknown["state"],"error");
+        assert_eq!(row(&s,&another.run_id).replacement_state.as_deref(),Some("error"));
+        assert!(s.pool_session_change_status(&separate,&other).is_err());
+        let old_export=s.export_pool_session_change(&id).unwrap()["change_invitation"].as_str().unwrap().to_owned();
+        let ctl=paired_fixture(&s);
+        s.pool_control_feedback(Some(&ctl),None,&id,1,"accepted","Paired Dot accepted").unwrap();
+        assert!(s.pool_session_change_status(&id,&old_export).is_err());
+        let new_export=s.export_pool_session_change(&id).unwrap();
+        assert_eq!(new_export["state"],"accepted");
+        assert_eq!(new_export["revision"],2);
+        let exact=s.pool_prepare_replacement(&ctl,&id,"completed").unwrap();
+        assert_ne!(exact["replacement_run_id"],old.run_id);
+        assert!(s.pool_session_change_status(&id,new_export["change_invitation"].as_str().unwrap()).is_err());
+    }
+
+    #[test]
     fn reset_replaces_session_only_after_correlated_dot_report_and_actual_connect() {
         let s = s();
         let token = paired_fixture(&s);
@@ -1337,7 +1904,7 @@ mod tests {
                 .state,
             "accepted"
         );
-        let fresh = s.connect_pool_runtime(child, &secret).unwrap();
+        let fresh = s.connect_pool_runtime_fixture(child, &secret).unwrap();
         assert_eq!(fresh.assignment.as_ref().unwrap().chat_id, chat);
         assert!(
             s.managed_inbox(
@@ -1378,7 +1945,11 @@ mod tests {
         )
         .unwrap();
         assert!(s.delete_pool_chat(&chat).is_err());
-        assert!(s.delete_pool_chat(&pin).is_err());
+        s.delete_pool_chat(&pin).unwrap();
+        let new_main=s.create_pool_chat("Main",true).unwrap();
+        assert_ne!(pin,new_main);
+        assert!(s.history(&new_main).unwrap().is_empty());
+        assert!(!s.agents().unwrap().iter().any(|a|a.id==pin));
         assert!(s.queue_pool_replacement(&r.run_id, "restore").is_err());
         s.0.lock()
             .unwrap()
@@ -1386,7 +1957,7 @@ mod tests {
             .unwrap();
         assert!(s.queue_pool_replacement(&r.run_id, "restore").is_ok());
         assert!(s.delete_pool_chat(&chat).is_err());
-        s.forget_pool_runtime(&r.run_id).unwrap();
+        s.forget_pool_runtime(&r.run_id,true).unwrap();
         s.delete_pool_chat(&chat).unwrap();
         assert!(s.history(&chat).unwrap().is_empty());
         assert!(!s.agents().unwrap().iter().any(|a| a.id == chat));

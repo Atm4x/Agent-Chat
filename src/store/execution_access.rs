@@ -127,7 +127,19 @@ impl Store {
         db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,?2,?3,1,?4) ON CONFLICT(agent) DO UPDATE SET root=excluded.root,mode=excluded.mode,epoch=execution_access.epoch+1,native_shell=excluded.native_shell",params![id,root,mode,native_shell]).map_err(err)?;
         Self::audit(&db,id,"access.changed",None,None,mode)?;db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();Ok(())
     }
-    pub(super) fn revoke_execution_for_project(db:&Connection,id:&str)->Result<()>{db.execute("UPDATE execution_access SET mode='disabled',root='',native_shell=0,epoch=epoch+1 WHERE agent=?1",[id]).map_err(err)?;db.execute("UPDATE operation_permissions SET status='revoked' WHERE agent=?1 AND status IN ('pending','active')",[id]).map_err(err)?;Ok(())}
+    pub(super) fn revoke_execution_for_project(db:&Connection,id:&str)->Result<()> {
+        if Self::is_pool_chat(db,id)? {
+            // Managed reads no longer create an access row. Persist an epoch
+            // anyway, otherwise changing away and back could revive a signature.
+            db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,'','disabled',1,0)
+               ON CONFLICT(agent) DO UPDATE SET mode='disabled',root='',native_shell=0,epoch=execution_access.epoch+1",
+               [id]).map_err(err)?;
+        } else {
+            db.execute("UPDATE execution_access SET mode='disabled',root='',native_shell=0,epoch=epoch+1 WHERE agent=?1",[id]).map_err(err)?;
+        }
+        db.execute("UPDATE operation_permissions SET status='revoked' WHERE agent=?1 AND status IN ('pending','active')",[id]).map_err(err)?;
+        Ok(())
+    }
     pub(super) fn expire_connection_permissions(db:&Connection,id:&str)->Result<()>{if db.execute("UPDATE operation_permissions SET status='expired' WHERE agent=?1 AND (status='pending' OR (status='active' AND lifetime='connection'))",[id]).map_err(err)?>0{Self::advance_access(db,id)?;}Ok(())}
     pub(super) fn check_proxy_epoch(db:&Connection,mid:i64,epoch:i64)->Result<()> {
         let saved:Option<i64>=db.query_row("SELECT epoch FROM proxy_access_epoch WHERE message_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;

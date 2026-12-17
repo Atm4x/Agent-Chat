@@ -1,16 +1,16 @@
 # Agent Chat: Workers and an optional Leader
 
-Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune version do not change; migration adds control tables without rewriting chat history. There are exactly two managed roles. A **Worker** handles a conversation. At most one optional **Leader** listens to typed control events, not a chat. When orchestration is off, all six slots accept Workers or legacy connections. Turning it on reserves one of the six slots for the Leader; five slots remain available to Workers or legacy connections. A legacy MCP connection remains pinned to its original conversation and also counts toward the six-slot limit.
+Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune version do not change; migration adds control tables without rewriting chat history. There are exactly two managed roles. A **Worker** handles a conversation. At most one optional **Leader** has its own persistent conversation and a separate typed control feed. When orchestration is off, all six slots accept Workers or legacy connections. Turning it on reserves one of the six slots for the Leader; five slots remain available to Workers or legacy connections. A legacy MCP connection remains pinned to its original conversation and also counts toward the six-slot limit.
 
 ## Desktop workflow
 
-1. Use **New chat** to create a conversation. Right-click a conversation, use its ellipsis, or press **Shift+F10** while it is focused to act on that conversation without selecting it. Archiving and deleting ask separately for confirmation. Main is protected. Deleting a conversation does not terminate any host, and cannot be done while it has a live assignment or pending operation.
-2. In the composer toolbar, **Choose agent** shows every occupied slot. Only available Workers with recent authenticated contact can be chosen. Busy, inactive, pending and Leader slots stay visible with a reason and cannot be selected. To switch away from a Worker, use **Agents → ⋮ → Release from chat** first. Choosing a Worker never delivers previous chat messages. The current model and status are in the header; the optional project sits below the editor at the left.
+1. Use **New chat** to create a conversation. Right-click a conversation, use its ellipsis, or press **Shift+F10** while it is focused to act on that conversation without selecting it. Archiving and deleting ask separately for confirmation. The Leader conversation is reserved. Deleting Main explicitly replaces it with a new empty Main. Deletion does not stop a host and is blocked while the conversation has an active assignment or pending operation.
+2. In the composer toolbar, **Choose agent** shows every occupied slot. Only available Workers with recent authenticated contact can be chosen. Busy, inactive, pending and Leader slots stay visible with a reason and cannot be selected. Sending to an idle Worker acquires the conversation only for that task; finishing returns it to the shared pool unless newer work in the same chat is pending. Choosing a Worker never delivers previous chat messages. The current model and status are in the header; the optional project sits below the editor at the left.
 3. **Choose agent → Launch worker** (or **+** in **Agents**) chooses a requested model from GPT-6.3 Astra or GPT-6.2 Sol. Ordinary launches always request a Worker. This creates a durable request, not a live model. **Copy launch handoff** is the operator fallback when there is no Leader/controller listener.
 4. **Restore** on an inactive agent and **Reset session** request a fresh connection from Dot. Local history is retained. The old session is not disconnected by that button. Dot must verify that the old host session stopped or is absent before reserving a fresh connection in its slot. A new authenticated MCP connection confirms the new run; it does not imply the old provider inference context resumed.
-5. The top-right **Agent sessions** gear opens one compact overlay. There are five Worker positions and one Leader position. Use **+** beside the desired empty Worker slot. If no Leader is available, copy the private request from the pending slot and send it to your Dot yourself. Accepted means only the controller accepted; the Agent Chat connection must authenticate separately. An inactive slot may have no recent signal and is not reported as connected.
+5. The top-right **Agent sessions** gear opens one compact overlay. It shows six Worker positions with orchestration off, or five Worker positions and one Leader position with orchestration on. Use **+** beside the desired empty Worker slot. If no Leader is available, copy the private request from the pending slot and send it to your Dot yourself. Accepted means only the controller accepted; the Agent Chat connection must authenticate separately. An inactive slot may have no recent signal and is not reported as connected.
 6. The sidebar search filters conversation and project names locally. The chat header ellipsis offers only actions for the current conversation and its session; use the chat list ellipsis for **Archived chats**. The local MCP address is available under **App settings**. Archives stay available and read-only.
-7. **App settings** at the bottom of the chat list opens the separate English/Русский language dialog. The choice is saved locally and does not change transcripts or MCP data.
+7. **App settings** contains the desktop language, Windows Hello, and a separate **Codex MCP** page. Codex registration is off by default. See [local Worker transport](AGENT_WORKER_TRANSPORT.md).
 
 ## Set up Dot and the optional Leader
 
@@ -22,15 +22,14 @@ Native Rust/Rune candidate based on v0.125.0. The package and pinned Rune versio
 
 ## Worker idleness and project access
 
-- After the authenticated managed connection, a Worker has **20 minutes idle** before the first task. Sending to its exact assignment starts work and suspends the timer. A final message is not task completion by itself. After acknowledging all task messages and settling queued project reads, the Worker calls `managed_finish_task` with its current assignment and latest user message ID. That starts **15 minutes idle**.
-- A timer expiring creates one typed Stop request. It does not kill a host, claim a remote exit, or free the slot. There is no idle stop while a task is active. The Leader is exempt from Worker idle timers. Legacy clients do not use the managed finish-task contract, so their connection uses its existing lifecycle. On an app restart potentially running managed sessions require reconciliation rather than an invented resume.
-- The existing Windows Hello settings enroll one pinned public key per app device. Under composer **Project → Access**, optionally verify the device for up to 24 h (cleared on app restart) and explicitly grant bounded project reads to the current assignment. The managed route only reads approved UTF-8 files within that project through the existing typed proxy. Attribution and status appear in the app. A new assignment or project requires a new grant. No managed shell or writes. There is no interception of native PowerShell, external host tools or cloud reasoning.
-- There is no provider quota feed, configured remote execution environment, automatic host launcher/stopper, nor unbounded background model in this app. A future remote typed adapter would require its own verified transport, explicit operation allowlist, environment identity, UI proof/approval and assignment-scoped results; it would not inherit an arbitrary terminal capability.
+- An authenticated Worker waits up to **20 minutes** for its first task or **15 minutes** after finishing. Active work is not interrupted by an idle timer. An exact final reply or explicit finish settles only the acknowledged prefix; pending work in the same conversation is not lost.
+- On quiet expiry the Worker uses the typed local disconnect. Without a graceful receipt the app reconciles the stale route; neither path is proof that the remote host stopped. The Leader is exempt from Worker idle timers. Restart never resumes the old model or assignment silently.
+- Managed filesystem scope and the native platform's permissions are separate. There is no provider quota feed, automatic host launcher or stopper, managed build/shell, interception of host tool calls, or unbounded background model in this app. See [managed instructions](skill_sections/managed_pool.md) for the host-facing protocol.
 
 ## Validate
 
 ```powershell
-cargo build --locked --offline -j2
+cargo build --locked --offline -j2 --bins
 cargo test --locked --offline -j2 --bin agent-chat
 .\target\debug\agent-chat.exe --pool-demo
 ```
@@ -39,3 +38,69 @@ The debug demo ignores the normal database and uses an in-memory scripted transc
 
 
 A project’s square-and-pencil button (revealed on row hover or keyboard focus) creates and opens a new chat bound to that exact project directory. It does not launch a Worker or copy any project grants. A pending launch occupies one row; click it to reopen the separate copy popover. Copying neither sends the request nor acknowledges it.
+
+## Managed harness limits
+
+The Leader speaks in its dedicated pinned conversation; regular text and budget/task advice are not control events. Ctrl-channel events remain privileged, and advice never launches a host or updates authorization. The current assignment is the scope for all transcript cursors. The owner's full desktop history is retained; agents cannot page before their own assignment fence. Only managed_read_inbox delivers messages for ACK; history queries do not.
+
+Markdown is an immutable UTF-8 payload (up to 64 KiB), not a path. Agent identity, model/run assignment, name, size and digest belong to the message. Save from the visible message into a new file via the native dialog. No trimming, newline normalization, or resolving supplied filenames as paths.
+
+The attachment menu has a **Paste clipboard image** fallback that reads only the current item once, after a click. A Windows clipboard-history choice remains an OS action; Agent Chat does not read or enumerate clipboard history or paste on window activation. A changed chat/recipient during async clipboard delivery discards the result.
+
+### Windows Hello and managed owner messages
+
+Use **App settings → Windows Hello** to pair and authorize this installation.
+One successful device authorization signs native outgoing owner messages for
+connected managed Workers and the Leader for up to 24 hours in this process.
+Renewing, revoking or restarting ends the old signer. No private signing key is
+saved or exported. Copy only the public fingerprint from these settings and
+share it out of band with the controlling Dot for independent verification.
+
+The Worker can read bounded source files in its active assignment from the
+selected project or the dedicated default workspace. Windows Hello, a signature and a read switch are not
+required for reads. Protected names, links and out-of-scope paths are denied.
+**Forbid project writes** applies across this project's managed chats; it
+cancels work queued for that project and prevents further effects of running
+work. Turning it off requires a fresh signed task before work resumes.
+
+For writes, send the work instruction after authorizing; previous messages are
+not signed retroactively. A current, acknowledged and independently verified
+signed task allows bounded source patches (including multiple files and additions)
+without a second diff confirmation. Explicit deletions require the exact paths
+in the signed task; affected paths and checkpoints appear in the tool receipt.
+A Worker may post a typed request for identity authorization in an ordinary chat.
+Confirm Windows Hello yourself; this does not approve any task. All new messages
+you send are signed automatically, with no second prompt.
+No managed build/test or shell command is provided by this harness; legacy routes are unchanged.
+
+### Isolated owner-operated acceptance
+
+From this checkout, set `AGENT_CHAT_PORT=0`, then launch
+`.\target\debug\agent-chat.exe --owner-auth-smoke <new UUID>` on Windows.
+This uses a memory DB and one disposable project under `target/harness-smoke`.
+It does not launch a model, use a test key, open production data or copy a project.
+Give the one-time handoff only to the intended Worker via the controlling Dot.
+The owner sends an ordinary initial message while unauthorized. Worker can read
+the fixture, write is refused, and Worker invokes the typed identity request.
+Owner confirms real Windows Hello in app settings, then supplies only the public
+fingerprint in the private controlling Dot conversation. After trust is anchored,
+owner sends a new ordinary message asking to fix the fixture. Only the intended
+Worker receives the owner-provided fingerprint independently of MCP. It verifies
+the proof and exact payload, ACKs and submits the patch. No assertion, PIN,
+credential or invitation is pasted into a conversation. The code check through
+this harness is a fresh read of the edited file; command execution requires a
+separate future restricted executor.
+
+## Optional projects and the offline verifier
+
+Choose a project only to set the managed file working directory. Without a project, normal desktop Agent Chat uses a dedicated `~/.chatagent/workspace` (Windows: `%USERPROFILE%\.chatagent\workspace`), not the app cwd. The main database, credentials and verifier stay outside that directory. Its managed relative file tools become available to an assigned Worker after the first actual owner message is delivered. A current signed task is still required for writes, and changing project invalidates previous scope. For an explicit path elsewhere, use only a separately permitted native platform workspace; a message or the presence of a path is not a filesystem grant. No workspace is needed to chat or to check a signed message.
+
+Run `cargo build --locked --offline -j2 --bins` to build Agent Chat and its sibling `target/debug/agent-chat-verifier.exe`. Dot sends the intended agent a verifier from a trusted build (or its independent digest) and the separate public owner fingerprint from the owner. See [Independent verifier](MANAGED_VERIFIER.md).
+
+On graceful close, active authenticated MCP polls receive a structured `app_closing` server event during a short drain. It is not a user message or proof of a host stop. Nonpolling or unreachable clients are not guaranteed to see it; they should treat a missing signal as an uncertain transport disconnect.
+
+### Offline Restore/Reset handoff
+
+The slot menu contains exactly **Session details**, **Restore session**, and **Reset session**. The red Reset action is for replacing a session, not deleting conversation history. Stop remains a separate action in Session details. When the Leader is unavailable, the pending session change immediately shows **Copy request**. Paste it only into the private conversation with the authorized Dot or Leader. No controller pairing is required. The request lets Dot inspect and settle that one change locally after verifying the exact previous host disposition. It does not stop or start a host by itself. Copying again revokes the previous short-lived handoff. The conversation remains the same; the local MCP run/assignment is new, even if the hosting platform can re-enter the same agent.
+
+Use **Session details → Free slot** to end only Agent Chat's local tracking. A pending launch's invitation is cancelled; if a host may already be active, the app asks for explicit local-only confirmation. Chat history stays and no host is stopped or replaced. Verify the previous host separately before launching another.

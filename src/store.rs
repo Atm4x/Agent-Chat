@@ -12,7 +12,14 @@ pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, Arc<tokio::sync::Notify>, Arc<OwnerRuntime>, Arc<Mutex<HashMap<String, Activity>>>, Arc<Mutex<HashMap<String,usize>>>);
 
-struct OwnerRuntime { instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>> }
+struct OwnerRuntime { instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
+    #[cfg(feature="desktop")]
+    desktop_preferences:std::sync::OnceLock<std::path::PathBuf>,
+    #[cfg(all(debug_assertions,feature="desktop"))]
+    harness: std::sync::OnceLock<(std::path::PathBuf,String,bool)>,
+    closing_at: std::sync::OnceLock<Instant>,
+}
+const SHUTDOWN_DRAIN: Duration=Duration::from_millis(650);
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Activity {
     pub state: String,
@@ -78,6 +85,8 @@ pub struct Message {
     pub question_answer: Option<composer_store::QuestionAnswer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::pool::Origin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentInfo>,
 }
 #[derive(Serialize)]
 pub struct Credentials {
@@ -122,10 +131,41 @@ impl Store {
         Self::init_history_projection(&db)?;
         Self::init_pool(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new())}), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
+            #[cfg(all(debug_assertions,feature="desktop"))]
+            harness:std::sync::OnceLock::new(),
+            #[cfg(feature="desktop")]
+            desktop_preferences:std::sync::OnceLock::new(),
+            closing_at:std::sync::OnceLock::new(),
+        }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn enable_desktop_preferences(&self,file:std::path::PathBuf)->Result<()> {
+        if !self.3.desktop || !file.is_absolute(){return Err("Invalid desktop settings path".into());}
+        self.3.desktop_preferences.set(file).map_err(|_|"Desktop settings already configured")?;
+        // Import only the selected database's old preference. A previously
+        // saved app-level choice always wins, even over another database.
+        let file=self.3.desktop_preferences.get().unwrap();
+        if crate::desktop_preferences::read(file).map_err(|e|e.to_string())?.is_none()
+            && let Some(old)=self.legacy_desktop_language()? {
+            crate::desktop_preferences::migrate(file,&old).map_err(|e|e.to_string())?;
+        }
+        Ok(())
     }
     #[cfg(feature="desktop")]
     pub(crate) fn desktop_language(&self) -> Result<Option<String>> {
+        if let Some(file)=self.3.desktop_preferences.get()
+            && let Some(language)=crate::desktop_preferences::read(file).map_err(|e|e.to_string())? {
+            return Ok(Some(language));
+        }
+        self.legacy_desktop_language()
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn desktop_locale_default(&self)->&'static str {
+        if self.3.desktop_preferences.get().is_some(){crate::desktop_preferences::system_language()}else{"en"}
+    }
+    #[cfg(feature="desktop")]
+    fn legacy_desktop_language(&self)->Result<Option<String>> {
         let db=self.0.lock().unwrap();
         let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_preferences')",[],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !exists { return Ok(None); }
@@ -134,6 +174,9 @@ impl Store {
     #[cfg(feature="desktop")]
     pub(crate) fn set_desktop_language(&self, language:&str) -> Result<()> {
         if !self.3.desktop || !matches!(language,"ru"|"en") {return Err("Invalid desktop language".into());}
+        if let Some(file)=self.3.desktop_preferences.get(){
+            return crate::desktop_preferences::write(file,language).map_err(|e|e.to_string());
+        }
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction().map_err(err)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS desktop_preferences(singleton INTEGER PRIMARY KEY CHECK(singleton=1), language TEXT NOT NULL CHECK(language IN ('en','ru')))").map_err(err)?;
@@ -195,6 +238,30 @@ impl Store {
         })
     }
     pub fn check_session(&self,id:&str,t:&str)->Result<()> {Self::auth(&self.0.lock().unwrap(),id,t)}
+    /// Local lifecycle signal; never appended to the owner's conversation.
+    pub(crate) fn begin_app_shutdown(&self) {
+        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); }
+    }
+    pub(crate) fn require_app_running(&self)->Result<()> {
+        if self.3.closing_at.get().is_some(){Err("Agent Chat is closing; no operation was started".into())}else{Ok(())}
+    }
+    pub(crate) fn app_shutdown_signal(&self)->Option<serde_json::Value>{
+        self.3.closing_at.get().map(|started|serde_json::json!({
+            "messages":[],"message":null,"events":[],"control_events":[],
+            "timed_out":false,"time_out":false,"idle_expired":false,"pending":false,
+            "server_event":{"kind":"app_closing","version":1,"app_instance_id":self.instance_id(),
+             "remaining_ms":SHUTDOWN_DRAIN.saturating_sub(started.elapsed()).as_millis() as u64,
+             "source":"local_lifecycle","host_stopped":false,"retry_same_instance":false},
+            "next_action":"stop_local_wait"
+        }))
+    }
+    pub(crate) async fn drain_app_shutdown(&self){
+        self.begin_app_shutdown();
+        if let Some(t)=self.3.closing_at.get(){
+            tokio::time::sleep(SHUTDOWN_DRAIN.saturating_sub(t.elapsed())).await;
+        }
+    }
+
     fn auth(db: &Connection, id: &str, t: &str) -> Result<()> {
         if db
             .query_row(
@@ -361,19 +428,37 @@ impl Store {
     fn commit_local_message(&self,db:rusqlite::Transaction<'_>,id:&str,session:Option<&str>,mid:i64,text:&str)->Result<()> {
         // One origin-signing path for text, path references, question answers
         // and image snapshots. The DB owns the metadata being signed.
+        let lease = pool_store::current_device_lease(&db)?;
+        let managed = Self::is_pool_chat(&db,id)?;
         let mut signer=self.3.signing.lock().unwrap();
-        if let Some(t)=session {
-            let session_id=approval::session_id(t);let now=approval::now();
-            if signer.remaining(id,&session_id,now)>0 {
+        let now=approval::now();
+        let binding=session.map(approval::session_id);
+        let mut receipt=None;
+        let mut used_legacy=false;
+        if let Some(binding)=binding.as_deref() {
+            let scope=if managed && lease.is_some() {
+                Some(Self::managed_owner_message_scope(&db,id,mid)?
+                    .ok_or("Managed message has no current recipient provenance")?)
+            } else {None};
+            let legacy=!managed && signer.remaining(id,binding,now)>0;
+            if scope.is_some() || legacy {
                 let (paths,answer,image):(String,Option<String>,Option<String>)=db.query_row("SELECT coalesce((SELECT attachments FROM message_composer WHERE message_id=?1),'[]'),(SELECT question_answer FROM message_composer WHERE message_id=?1),(SELECT info FROM message_images WHERE message_id=?1)",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(err)?;
                 let attachments:Vec<String>=from_json(&paths)?;
                 let question_answer:Option<QuestionAnswer>=answer.as_deref().map(from_json).transpose()?;
                 let image:Option<crate::attachments::ImageInfo>=image.as_deref().map(from_json).transpose()?;
                 let payload=crate::message_signing::MessagePayload{text,attachments:&attachments,question_answer:question_answer.as_ref(),image:image.as_ref()};
-                signer.sign(id,&session_id,mid,&payload,now)?;
+                if let (Some(scope),Some((epoch,_)))=(scope,&lease) {
+                    let signed=signer.sign_device(epoch,scope,&payload,now)?;
+                    Self::audit(&db,id,"owner_message.signed",Some(mid),Some(signed.body.scope.revision),"device_message_authorization")?;
+                    receipt=Some(signed);
+                } else if legacy {
+                    signer.sign(id,binding,mid,&payload,now)?;
+                    used_legacy=true;
+                }
             }
         }
-        if let Err(e)=db.commit().map_err(err) {signer.stop_agent(id);return Err(e);}
+        if let Err(e)=db.commit().map_err(err) {if used_legacy {signer.stop_agent(id);} return Err(e);}
+        if let Some(receipt)=receipt { signer.record_device_receipt(receipt); }
         self.2.notify_waiters();
         Ok(())
     }
@@ -399,6 +484,9 @@ impl Store {
             delivered: r.get(6)?,
             sent_at_local: r.get(9)?,
             origin: match r.as_ref().column_index("pool_origin") {
+                Ok(i)=>r.get::<_,Option<String>>(i)?.map(|s|composer_store::decode(s,i)).transpose()?, Err(_)=>None,
+            },
+            document: match r.as_ref().column_index("pool_document") {
                 Ok(i)=>r.get::<_,Option<String>>(i)?.map(|s|composer_store::decode(s,i)).transpose()?, Err(_)=>None,
             },
             attachments: r.get::<_,Option<String>>(7)?.map(|s|composer_store::decode(s,7)).transpose()?.unwrap_or_default(),
@@ -465,7 +553,7 @@ impl Store {
     pub fn history(&self, id: &str) -> Result<Vec<Message>> {
         let db = self.0.lock().unwrap();
         Self::expire_proxy(&db)?;
-        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
+        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
         q.query_map([id], Self::message)
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
@@ -491,7 +579,7 @@ impl Store {
 mod composer_store;
 mod history_projection;
 #[cfg(feature="desktop")]
-pub(crate) use composer_store::{merge_paths, QuestionRequest};
+pub(crate) use composer_store::{merge_paths, OutboundRecipient, QuestionRequest};
 pub(crate) use composer_store::QuestionAnswer;
 #[cfg(any(feature="desktop",test))]
 mod history_store;
@@ -511,6 +599,9 @@ pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
 mod pool_store;
 mod pool_control;
+mod pool_harness;
+pub(crate) use pool_harness::DeviceSignRequest;
+pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};
 mod execution_access;
 #[cfg(feature="desktop")]
 pub(crate) use execution_access::PermissionRequest;

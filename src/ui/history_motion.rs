@@ -140,7 +140,7 @@ impl HistoryMotion {
 mod tests {
     use super::*;
     use crate::{history_visibility::HistoryVisibility,tool_timeline};
-    fn row(id:i64,role:&str)->Message {Message{id,role:role.into(),text:String::new(),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None}}
+    fn row(id:i64,role:&str)->Message {Message{id,role:role.into(),text:String::new(),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}}
     #[cfg(feature="rune-wheel-exhaustion-preview")]
     #[test]
     fn continuous_history_exhaustion_obeys_scope_geometry_and_dedup() {

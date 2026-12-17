@@ -5,6 +5,7 @@ mod history_motion;
 mod agent_pool;
 mod icons;
 mod i18n;
+mod codex_mcp_settings;
 use i18n::{UiLanguage, tr};
 use composer::DraftImage;
 use icons::Icon;
@@ -40,6 +41,7 @@ pub(crate) struct State {
     /// A conversation selection; does not choose or own a runtime.
     active: Option<String>,
     pool_ui: agent_pool::PoolUi,
+    codex_mcp: codex_mcp_settings::Pane,
     saved_history: HashMap<String,HistoryRequest>,
     history: HistoryProjection,
     history_visibility: crate::history_visibility::HistoryVisibility,
@@ -79,6 +81,7 @@ pub(crate) struct State {
     search_scope: Option<SearchScope>,
     tool_animation_epoch: std::time::Instant,
     image_pick_open: bool,
+    attachment_menu: bool,
     image_job: Option<(String,std::sync::mpsc::Receiver<crate::store::Result<(String,String,crate::attachments::ImageAttachment)>>)>,
     image_drafts: HashMap<String,DraftImage>,
     image_preview_open:bool,
@@ -96,6 +99,8 @@ pub(crate) struct State {
     approval_seconds: u64,
     identity: Option<crate::identity::Record>,
     owner_signing_remaining: u64,
+    managed_sign_request: Option<crate::store::DeviceSignRequest>,
+    managed_write_forbidden: Option<bool>,
     hello_job: crate::owner_worker::Worker<HelloResult>,
     last_incoming: i64,
     last_tick: Option<std::time::Instant>,
@@ -165,12 +170,13 @@ impl State {
             sound: std::env::var_os("AGENT_CHAT_MUTE").is_none(),
             unread_total: 0,
             title_unread:None,
-            language: UiLanguage::from_saved(store.desktop_language().ok().flatten().as_deref()),
+            language: UiLanguage::with_default(store.desktop_language().ok().flatten().as_deref(),store.desktop_locale_default()),
             store,
             endpoint,
             agents: vec![],
             active: None,
             pool_ui: Default::default(),
+            codex_mcp: Default::default(),
             saved_history: HashMap::new(),
             history: HistoryProjection::default(),
             history_visibility: Default::default(),
@@ -200,14 +206,14 @@ impl State {
             search_more: false,
             search_lane:None, search_pending:None, search_scope:None,
             tool_animation_epoch: std::time::Instant::now(),
-            image_pick_open: false,
+            image_pick_open: false,attachment_menu:false,
             image_job: None,
             image_drafts:HashMap::new(),
             image_preview_open:false,image_zoom:rune_kit::ImageZoom::new(),
             visual: VisualState::default(),
             math: math::Client::default(),
             controls:None, drop_over:false, permission_requests:vec![], project_draft:TextEdit::new(""), project_pick_open:false,
-            pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,hello_job:crate::owner_worker::Worker::new(),
+            pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,managed_sign_request:None,managed_write_forbidden:None,hello_job:crate::owner_worker::Worker::new(),
         };
         s.refresh();
         s
@@ -219,7 +225,7 @@ impl State {
     fn refresh_history(&mut self,force_follow:bool,mut tx:Option<&mut rune::Tx>)->bool {
         let _refresh_profile=crate::history_profile::phase("refresh");
         let prev = (
-            self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),
+            self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,
         );
         match self.store.agents() {
             Ok(a) => self.agents = a,
@@ -316,9 +322,12 @@ impl State {
         self.question_drafts.retain(|id,_|self.agents.iter().any(|a|&a.id==id&&a.pending_questions>0));
         self.store.prune_message_signing();
         self.owner_signing_remaining=self.active.as_ref().map(|id|self.store.local_message_signing_remaining(id)).unwrap_or(0);
+        let managed_chat=self.active.as_ref().filter(|id|self.agents.iter().any(|a|&a.id==*id&&a.managed));
+        self.managed_sign_request=managed_chat.and_then(|id|self.store.local_managed_sign_request(id).ok().flatten());
+        self.managed_write_forbidden=managed_chat.and_then(|id|self.store.local_pool_project_write_forbidden(id).ok());
         let clock=crate::approval::now();let clock_changed=self.pool_ui.panel&&self.pool_ui.clock!=clock;
         self.pool_ui.clock=clock;
-        let metadata_changed=pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone());
+        let metadata_changed=pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden);
         let timeline_profile=crate::history_profile::phase("timeline");
         match &history_change {
             HistoryChange::Unchanged=>{},
@@ -584,12 +593,29 @@ impl State {
     fn paste_attachment(&mut self,content:&rune::ClipboardContent)->bool{
         if !content.files().is_empty(){self.append_file_paths(content.files());return true;}
         let Some(image)=content.image() else{return false;};
+        self.paste_image_payload(image)
+    }
+    fn paste_image_payload(&mut self,image:&rune::clipboard::ClipboardImage)->bool {
         let Some(agent)=self.active.clone() else{return true;};
         if !self.image_slot(&agent){return true;}
         if image.png().len()>crate::attachments::MAX_BYTES{self.error="Clipboard image exceeds 16 MiB".into();return true;}
         let target=match self.store.image_target(&agent){Ok(t)=>t,Err(e)=>{self.error=e;return true;}};
         let bytes=image.png().to_vec();
         self.start_image_import(agent,target,move||crate::attachments::decode("Clipboard image.png",bytes));true
+    }
+    fn paste_current_clipboard_image(&mut self,tx:&mut rune::Tx) {
+        self.attachment_menu=false;
+        let Some(chat)=self.active.clone() else{return};
+        let route=self.current_managed_assignment(&chat).map(str::to_owned);
+        tx.read_clipboard(move|s:&mut State,content,_|{
+            if s.active.as_deref()!=Some(&chat)
+                || s.current_managed_assignment(&chat)!=route.as_deref()
+                || s.agents.iter().find(|a|a.id==chat).is_none_or(|a|a.archived) {
+                return;
+            }
+            if let Some(image)=content.image(){s.paste_image_payload(image);}
+            else{s.error=tr("No image in the current clipboard selection.").into();}
+        });
     }
     fn pick_image(&mut self, tx:&mut rune::Tx) {
         if self.image_pick_open || self.image_job.is_some(){return;}
@@ -628,6 +654,7 @@ impl State {
         }
         self.close_controls();
         self.pool_ui.chat_list=false;
+        self.attachment_menu=false;
         if let Some(root)=self.agents.iter().find(|a|a.id==id).and_then(|a|a.project_root.as_deref()) {
             self.pool_ui.collapsed_projects.remove(root);
         }
@@ -714,9 +741,9 @@ impl State {
             if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.image_draft().is_none() {
                 return;
             }
-            let expected=self.pool_ui.draft_recipient.get(id).and_then(|a|a.as_deref());
+            let expected=self.outbound_recipient(id);
             let image=self.image_draft().map(|d|(d.target.as_str(),&d.attachment));
-            let result=self.store.send_user_composed_to(id,expected,&self.draft.text,&self.draft_attachments,image);
+            let result=self.store.send_user_to_recipient(id,expected,&self.draft.text,&self.draft_attachments,image);
             match result {
                 Ok(_) => {
                     self.draft.replace_text("");
@@ -726,7 +753,7 @@ impl State {
                     self.set_history_request(HistoryRequest::Latest);
                     self.refresh();
                 }
-                Err(e) => self.error = e,
+                Err(e) => self.error = tr(&e).into(),
             }
         }
     }
@@ -818,10 +845,23 @@ fn receipt(m: &Message) -> El {
     }else{
         (Shape::new().stroke(vec![[9.,2.],[13.,3.],[16.,7.],[15.,12.],[12.,15.],[7.,15.],[3.,12.],[2.,7.],[5.,3.],[9.,2.]],1.25,color).stroke(vec![[9.,5.],[9.,9.],[12.,10.]],1.35,color),tr("Queued"),"Persisted locally, not yet included in a tool response.")
     };
-    let status = row().key("message-receipt").size(if read{46.}else if delivered{74.}else{63.},17.).shrink().gap(4.).items_center().label(label).help(format!("{label} · {tip}"))
-        .child(canvas(shape.view_box(20.,17.)).size(15.,13.))
-        .child(l(label,10.5,450.,if read{ACCENT}else{MUTED}).shrink());
-    row().h(17.).shrink().gap(6.).items_center().children(message_time(m)).child(status)
+    let status=row().key("message-receipt").min_w(0.).h(16.).gap(4.).items_center()
+        .label(label).help(format!("{label} · {tip}"))
+        .child(canvas(shape.view_box(20.,17.)).size(15.,13.).shrink())
+        .child(l(label,10.5,450.,if read{ACCENT}else{MUTED})
+            .key("message-receipt-label").min_w(0.).truncate());
+    row().key("message-receipt-metadata").min_w(0.).h(16.).gap(6.).items_center()
+        .children(message_time(m)).child(status)
+}
+fn message_receipt_footer(m:&Message)->El {
+    row().key("message-receipt-footer").w_full().min_w(0.).items_center().justify_end().child(receipt(m))
+}
+fn user_message_bubble(m:&Message,content:El,compact:bool)->El {
+    let bubble=col().key("outgoing-message-bubble").min_w(0.).max_w(590.).shrink().gap(3.)
+        .px(13.).pt(8.).pb(6.).radius(15.).fill(c(BUBBLE));
+    let bubble=if compact {bubble}else{bubble.w_full()};
+    bubble.child(col().key("outgoing-message-body").min_w(0.).w_full().child(content))
+        .child(message_receipt_footer(m))
 }
 fn plain_user_text(text:&str)->bool {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -850,27 +890,68 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         let expanded=s.expanded_runtime_notices.contains(&mid);
         let summary=runtime_notice_summary(m);
         return col().key(format!("msg-{}",m.id)).w_full().gap(4.).items_center()
-            .child(row().max_w(650.).min_w(0.).gap(6.).items_center().px(7.).py(3.).radius(6.).hover(c(PANEL)).role("button").focusable(true).label(tr("Runtime notice"))
-                .child(l(if expanded{"⌄"}else{"›"},13.,500.,MUTED)).child(l(summary,11.5,450.,MUTED).truncate().min_w(0.))
-                .child(receipt(m)).on_press(move|s:&mut State|{if !s.expanded_runtime_notices.remove(&mid){s.expanded_runtime_notices.insert(mid);}}))
-            .children(expanded.then(||col().w_full().max_w(650.).padding(10.).radius(7.).fill(c(SURFACE)).child(l(&m.text,12.,400.,MUTED).selectable(true))));
+            .child(col().max_w(650.).min_w(0.).gap(1.).px(7.).py(3.).radius(6.).hover(c(PANEL))
+                .role("button").focusable(true).label(tr("Runtime notice"))
+                .child(row().w_full().min_w(0.).gap(6.).items_center()
+                    .child(l(if expanded{"▾"}else{"›"},13.,500.,MUTED))
+                    .child(l(summary,11.5,450.,MUTED).truncate().min_w(0.)))
+                .child(message_receipt_footer(m))
+                .on_press(move|s:&mut State|{if !s.expanded_runtime_notices.remove(&mid){s.expanded_runtime_notices.insert(mid);}}))
+            .children(expanded.then(||col().w_full().max_w(650.).padding(10.).radius(7.).fill(c(SURFACE))
+                .child(l(&m.text,12.,400.,MUTED).selectable(true))));
     }
     if user {
-        let compact=choice.is_none() && m.image.is_none() && m.attachments.is_empty() && m.question_answer.is_none() && plain_user_text(&m.text);
-        let bubble=col().min_w(0.).max_w(590.).gap(3.).px(13.).py(8.).radius(15.).fill(c(BUBBLE));
-        let bubble=if compact {
-            bubble.child(l(&m.text,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere().trailing_on_last_line(8.,receipt(m)))
+        let compact=choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(&m.text);
+        let content=if compact {
+            l(&m.text,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
         }else{
-            bubble.w_full().children((!m.attachments.is_empty()).then(||composer::files(&m.attachments,false))).children((!m.text.trim().is_empty()&&!m.image.as_ref().is_some_and(|i|i.local_path.as_ref().is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256)))).then_some(body)).children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
-                .child(row().w_full().justify_end().child(receipt(m)))
+            col().min_w(0.).gap(3.)
+                .children((!m.attachments.is_empty()).then(||composer::files(&m.attachments,false)))
+                .children((!m.text.trim().is_empty()&&!m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
+                    .is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256))))
+                    .then_some(body))
+                .children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
         };
-        return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start().child(bubble);
+        return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
+            .child(user_message_bubble(m,content,compact));
     }
     row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
         .child(col().grow(1.).min_w(0.).gap(6.)
             .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,crate::pool::role_label(&o.role)),11.5,650.,ACCENT)))
-            .child(body).children(m.image.as_ref().map(|info|attachment_card(m.id,info,s))).children(message_time(m)))
+            .child(body).children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
+            .children(m.document.as_ref().map(|info|document_card(m.id,agent,info)))
+            .children(message_time(m)))
+}
+fn document_card(mid:i64,chat:&str,info:&crate::store::DocumentInfo)->El{
+    let chat=chat.to_owned();
+    row().key(format!("markdown-attachment-{mid}")).min_w(0.).max_w(430.).gap(8.).px(8.).py(5.)
+        .items_center().radius(8.).fill(c(SURFACE))
+        .child(Icon::File.draw(18.,MUTED))
+        .child(col().grow(1.).min_w(0.)
+            .child(l(&info.name,12.5,600.,INK).truncate().min_w(0.))
+            .child(l(format!("Markdown · {} {}",info.size_bytes,tr("bytes")),11.,420.,MUTED)))
+        .child(agent_pool::btn(tr("Save Markdown"),false).key(format!("save-markdown-{mid}")).press_on_return()
+            .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                if s.active.as_deref()!=Some(chat.as_str()){return;}
+                let (info,bytes)=match s.store.desktop_pool_document(&chat,mid){
+                    Ok(value)=>value,Err(e)=>{s.error=e;return;}
+                };
+                let options=rune::FileDialogOptions{title:tr("Save Markdown").into(),file_name:Some(info.name),..Default::default()}
+                    .filter("Markdown",&["md"]).add_to_recent(false);
+                tx.save_file(options,move |s:&mut State,result,_| match result {
+                    Ok(Some(path))=>{
+                        use std::io::Write;
+                        match std::fs::OpenOptions::new().create_new(true).write(true).open(path)
+                            .and_then(|mut file|file.write_all(&bytes).and_then(|()|file.sync_all())) {
+                            Ok(())=>s.error.clear(),
+                            Err(e)=>s.error=format!("{}: {e}",tr("Could not save Markdown to a new file")),
+                        }
+                    },
+                    Ok(None)=>{},
+                    Err(e)=>s.error=e.to_string(),
+                });
+            }))
 }
 fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
     let expanded=s.expanded_image==Some(mid);
@@ -890,16 +971,45 @@ fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
     if let Some(path)=&info.local_path{let path=path.clone();let nav=path.clone();actions=actions.child(local_button("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(local_button("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
     root.child(l(&info.name,13.,550.,INK)).child(l(format!("{} × {} · {} · {}",info.width,info.height,size,info.mime),11.,400.,MUTED)).child(actions)
 }
-fn signing_icon(remaining: u64) -> El {
-    let active = remaining > 0;
-    let tip = if active {
-        format!("Signing active · {:02}:{:02}:{:02} remaining. Authorship only, no action permission.", remaining/3600, (remaining/60)%60, remaining%60)
-    } else {
-        tr("Messages are unsigned. Open trusted device settings.").into()
+fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
+    let active=remaining>0;
+    let attention=hello.and_then(|device|{
+        let now=crate::approval::now() as i64;
+        if active && device.lease_expires_at.is_some_and(|t|t>now){return None;}
+        Some(tr(if !device.enrolled {
+            "Windows Hello is not configured. Open app settings to connect it."
+        }else if device.authorization_expired || device.lease_expires_at.is_some_and(|t|t<=now){
+            "Your Windows Hello authorization expired. Open app settings to renew it."
+        }else{
+            "Windows Hello is paired but not authorized for this app session."
+        }))
+    });
+    let (button,tip)=if let Some(hint)=attention {
+        let warning=col().size(11.,11.).absolute(19.,2.).radius(5.5).fill(c("#d71935"))
+            .items_center().justify_center().key("composer-hello-badge").a11y_hidden()
+            .child(l("!",9.,750.,"#ffffff").a11y_hidden());
+        let button=col().size(32.,32.).shrink().radius(7.).items_center().justify_center()
+            .hover(c(HOVER)).press(c(EDGE)).role("button").focusable(true)
+            .label(format!("{}: {hint}",tr("Message signing")))
+            .child(Icon::Shield.draw(17.,"#ff565f")).child(warning);
+        (button,hint.to_owned())
+    }else{
+        let tip=if active {
+            format!("{} {:02}:{:02}:{:02}",tr("Signing active. Time remaining:"),
+                    remaining/3600,(remaining/60)%60,remaining%60)
+        }else{
+            tr("Messages are unsigned. Open chat signing settings.").into()
+        };
+        ((if active{Icon::ShieldVerified}else{Icon::Shield}).button(tr("Message signing")),tip)
     };
-    (if active { Icon::ShieldVerified } else { Icon::Shield }).button(tr("Message signing"))
-        .key("composer-signing").help(tip).help_above().on_press(|s: &mut State| {
-            if s.controls == Some(ControlTab::Settings) { s.close_controls() } else { s.open_controls(ControlTab::Settings) }
+    button.key("composer-signing").help(tip).help_above().on_press(|s: &mut State| {
+            if s.active.as_ref().is_some_and(|chat|s.agents.iter().any(|a|a.id==*chat&&a.managed)){
+                s.open_pool_form(agent_pool::Form::Preferences);
+            } else if s.controls == Some(ControlTab::Settings) {
+                s.close_controls();
+            } else {
+                s.open_controls(ControlTab::Settings);
+            }
         })
 }
 
@@ -908,23 +1018,20 @@ fn signing_icon(remaining: u64) -> El {
 fn local_button(text: &str, primary: bool) -> El {
     col().padding(10.).radius(9.).fill(c(if primary { ACCENT } else { PANEL })).hover(c(if primary { "#a4cafa" } else { EDGE })).child(l(text,13.,600.,if primary { BG } else { INK }))
 }
-fn owner_settings(s:&State)->El {
+fn chat_identity_settings(s:&State)->El {
     let mut panel=col().w_full().gap(7.)
-        .child(l("Trusted device",13.,600.,INK))
-        .child(l(format!("Device: {}",s.store.device_id()),11.,400.,MUTED).selectable(true))
-        .child(l("Only Agent Chat actions. Does not grant Dot or platform permissions.",12.,400.,MUTED));
-    if let Some(pin)=&s.pin {
-        panel=panel.child(l("Owner credential paired",13.,600.,ACCENT)).child(l(format!("Fingerprint: {}",pin.fingerprint()),11.,400.,INK).selectable(true))
-            .child(local_button("Revoke binding (Windows Hello)",false).disabled(s.hello_job.busy()).on_press(|s:&mut State|s.revoke_owner()));
-    } else if let Some(pin)=&s.pending_pin {
-        panel=panel.child(l("Confirm this credential for the local broker. For an external verifier, pin this fingerprint through its own trusted setup.",12.,400.,MUTED))
-            .child(l(pin.fingerprint(),12.,500.,INK).selectable(true))
-            .child(row().gap(8.).child(local_button("Pin locally",true).disabled(s.hello_job.busy()).on_press(|s:&mut State|s.commit_owner())).child(local_button(tr("Cancel"),false).on_press(|s:&mut State|s.pending_pin=None)));
-    } else {
-        panel=panel.child(l(if s.store.owner_available(){"No owner credential paired"}else{"Windows Hello unavailable in this build / platform"},12.,500.,MUTED))
-            .child(local_button("Pair this PC",true).disabled(!s.store.owner_available()||s.hello_job.busy()).on_press(|s:&mut State|s.enroll_owner()));
-    }
+        .child(l(tr("Chat identity and signing"),13.,600.,INK));
     if let Some(agent)=&s.active {
+        if s.agents.iter().any(|a|a.id==*agent&&a.managed) {
+            let status = if s.owner_signing_remaining>0 {
+                tr("Owner messages are signed in the active device session.")
+            } else {
+                tr("Owner messages are unsigned without device authorization.")
+            };
+            return panel.child(l(status,12.,500.,if s.owner_signing_remaining>0 {ACCENT}else{MUTED}))
+                .child(local_button(tr("Windows Hello in app settings"),false)
+                    .on_press(|s:&mut State|s.open_pool_form(agent_pool::Form::Preferences)));
+        }
         if s.owner_signing_remaining>0 {
             let agent=agent.clone();
             panel=panel.child(l(format!("Signing active · {:02}:{:02} remaining",s.owner_signing_remaining/60,s.owner_signing_remaining%60),12.,500.,ACCENT)).child(local_button("Stop signing messages",false).on_press(move |s:&mut State|{s.store.local_stop_message_signing(&agent);s.refresh();}));
@@ -1031,8 +1138,30 @@ fn sensitive_request_card(agent:&str,r:&crate::store::PermissionRequest)->El {
             .child(local_button("Decline",false).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&decline_id,&decline_key,"declined"){s.error=e;}else{s.error.clear();}s.refresh();}))
             .child(local_button(tr("Approve"),true).help(tr("Confirms this action only; does not grant OS or platform permissions")).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&id,&key,"connection"){s.error=e;}else{s.error.clear();}s.refresh();})))
 }
+fn managed_hello_card(s:&State,agent:&str,request:&crate::store::DeviceSignRequest)->El {
+    let chat=agent.to_owned(); let captured=request.clone();
+    let has_lease=s.pool_ui.snapshot.device.lease_expires_at.is_some();
+    let target=format!("composer-{agent}");
+    let action=if has_lease {"Return to chat"}else if s.pin.is_some() {"Authorize with Windows Hello"}else{"Set up Windows Hello"};
+    col().key("managed-hello-request").w_full().gap(6.).padding(10.).radius(10.).fill(c(PANEL)).border(1.,c(EDGE))
+        .child(l(tr("Agent requests Windows Hello"),13.,630.,INK))
+        .child(l(tr(if has_lease {"New messages are signed automatically. Previous messages do not change."}
+            else {"Verify your identity to sign new messages automatically. This does not approve any task."}),12.,450.,MUTED).wrap())
+        .child(row().items_center().justify_end().gap(6.)
+            .child(agent_pool::btn(tr("Dismiss"),false).key("managed-hello-dismiss").on_press(move|s:&mut State|{
+                if let Err(e)=s.store.dismiss_managed_sign_request(&chat,&captured){s.error=e;}else{s.refresh();}
+            }))
+            .child(agent_pool::btn(tr(action),true).key("managed-hello-action")
+                .disabled(!has_lease&&(s.hello_job.busy()||!s.store.owner_available()))
+                .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                    if has_lease {tx.focus(target.clone(),true);}
+                    else if s.pin.is_some(){s.authorize_device();}
+                    else{s.open_pool_form(agent_pool::Form::Preferences);}
+                })))
+}
 fn composer_requests(s:&State,agent:&str)->Option<El> {
     let mut cards=Vec::new();
+    if let Some(r)=&s.managed_sign_request {cards.push(managed_hello_card(s,agent,r));}
     if let Some(r)=s.approval.as_ref().filter(|r|r.status=="pending"){cards.push(approval_panel(s,agent,r));}
     if let Some(r)=s.identity.as_ref().filter(|r|r.status=="pending"){cards.push(identity_card(s,agent,r,true));}
     let mut pending=s.permission_requests.iter().filter(|r|r.mode=="sensitive"&&r.status=="pending");
@@ -1264,10 +1393,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
     let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.image_pick_open && !s.preparing_image()
         && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || s.image_draft().is_some());
-    let attach = Icon::Plus.button(tr("Attach files")).key("attach-files")
-        .help(tr("Attach local paths · any file · drag files into chat")).help_above()
-        .disabled(selected.is_none_or(|a|a.archived) || s.image_pick_open)
-        .on_press(|s:&mut State,tx: &mut rune::Tx|s.pick_files(tx));
+    let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
     let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).px(11.).py(8.).gap(3.).radius(14.)
         .fill(c(PANEL)).border(1., c(if s.drop_over { ACCENT } else { EDGE }))
         .child(col().min_h(33.).min_w(0.).px(2.).pt(3.).child(rune::auto_grow(input, 1, 6)))
@@ -1278,7 +1404,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
             .child(spacer().grow(1.))
             .child(attach)
-            .child(signing_icon(s.owner_signing_remaining))
+            .child(signing_icon(s.owner_signing_remaining,selected.filter(|a|a.managed).map(|_|&s.pool_ui.snapshot.device)))
             .child(composer::send_button(can_send)));
     let composer = col().w_full().px(if narrow { 14. } else { 32. }).pt(7.).pb(10.).items_center().gap(4.)
         .children(composer_requests(s,agent))
@@ -1326,7 +1452,7 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0));
     s.last_incoming=incoming.0;
-    let changed=s.poll_hello() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let changed=s.poll_hello() | s.codex_mcp.poll() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if s.sound {crate::notifications::sound();}
         if !s.focused || !s.visible || s.unread_total>0 {crate::notifications::attention(true);}
@@ -1338,7 +1464,7 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     }
     changed || animate || search_changed
 }
-pub fn run(store: Store, endpoint: String, demo:bool) {
+pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     rune::orderly_exit();
     if let Err(e)=store.create_pool_chat("Main",true){eprintln!("Managed chat startup: {e}");}
     let mut spec=AppSpec::new("Agent Chat",(1200.,850.),||panic!("initialized by app"),view);
@@ -1347,7 +1473,7 @@ pub fn run(store: Store, endpoint: String, demo:bool) {
         s.focused=focused;s.last_tick=None;
         if focused {crate::notifications::attention(false);}
         poll_ui(s,0.,tx);
-    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{let _=s.visual.flush(&s.store);});
+    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
     if std::env::var_os("AGENT_CHAT_CPU_ONLY").is_some(){app=app.cpu_first(rune::CpuFirst::Only);}
     app=crate::frame_profile::attach(app);
     let h=app.handle();let notify=store.notifier();
@@ -1361,8 +1487,11 @@ pub fn run(store: Store, endpoint: String, demo:bool) {
             }
         });
     });
-    let _ = demo;
-    app.init(move||State::new(store,endpoint)).run();
+    app.init(move|| {
+        let mut state=State::new(store,endpoint);
+        state.codex_mcp.enabled=enable_codex_settings;
+        state
+    }).run();
     stop.store(true,std::sync::atomic::Ordering::Release);let _=thread.join();
 }
 
@@ -1377,21 +1506,49 @@ mod owner_card_tests {
         for text in ["**bold**", "`src/main.rs`", "See src/main.rs", "a\nb", "$x^2$", "[link](https://example.com)", "- item", "# heading"] { assert!(!plain_user_text(text), "{text}"); }
     }
     #[test]
-    fn message_time_and_receipt_share_one_non_overlapping_trailing_row() {
-        fn view(m:&Message,_:&mut rune::Cx<Message>)->El {
-            col().w_full().child(l(&m.text,14.,400.,INK).w_full().min_w(0.).wrap_anywhere().trailing_on_last_line(8.,receipt(m)))
+    fn multilingual_receipt_footer_stays_below_body_and_inside_narrow_bubble() {
+        fn view(state:&(Message,UiLanguage),_:&mut rune::Cx<(Message,UiLanguage)>)->El {
+            let _language=i18n::enter(state.1);
+            let m=&state.0;
+            row().w_full().justify_end().child(user_message_bubble(
+                m,l(&m.text,14.,400.,INK).min_w(0.).wrap_anywhere().selectable(true),plain_user_text(&m.text)
+            ))
         }
-        for (read,delivered) in [(false,false),(false,true),(true,true)] {
-            for width in [140.,350.] {
-                let m=Message{id:1,role:"user".into(),text:"A message that can wrap on a narrow viewport.".into(),read,delivered,kind:"final".into(),sent_at_local:Some("2026-12-09 19:42".into()),image:None,attachments:vec![],question_answer:None,origin:None};
-                let mut rt=rune::Runtime::new(m,view,(width,200.),rune::Env::new(true,1.));rt.frame(0.);
-                let elements=rt.elements();
-                let rect=|key:&str|elements.iter().find(|e|e.key.as_deref()==Some(key)).unwrap().rect;
-                let time=rect("message-time");let status=rect("message-receipt");
-                assert!(time[2]>0.&&status[2]>0.,"time {time:?}, status {status:?}");
-                assert!(time[0]+time[2]<=status[0]+0.5,"overlapping time {time:?} and receipt {status:?}");
-                assert!(time[1]<status[1]+status[3]&&status[1]<time[1]+time[3]);
-                assert!(time[0]>=-0.5&&status[0]+status[2]<=width+0.5,"metadata outside viewport {width}: {time:?} {status:?}");
+        let texts=[
+            (UiLanguage::English,"Narrow windows must keep message text and delivery status separate.\nHere is a second line."),
+            (UiLanguage::Russian,"Даже длинное русское сообщение должно помещаться в узком окне.\nЭто вторая строка, а статус доставки должен оставаться под текстом."),
+            (UiLanguage::Russian,"Длинноеоднословона русском не выталкивает время и отметку о прочтении за края пузыря."),
+        ];
+        for (locale,text) in texts {
+            for (read,delivered) in [(false,false),(false,true),(true,true)] {
+                for width in [140.,215.,350.] {
+                    let m=Message{id:1,role:"user".into(),text:text.into(),read,delivered,
+                        kind:"final".into(),sent_at_local:Some("2026-12-09 19:42".into()),image:None,
+                        attachments:vec![],question_answer:None,origin:None,document:None};
+                    let mut rt=rune::Runtime::new((m,locale),view,(width,370.),rune::Env::new(true,1.));
+                    rt.frame(0.);
+                    let elements=rt.elements();
+                    let rect=|key:&str|elements.iter().find(|e|e.key.as_deref()==Some(key)).unwrap().rect;
+                    let bubble=rect("outgoing-message-bubble");
+                    let body=rect("outgoing-message-body");
+                    let footer=rect("message-receipt-footer");
+                    assert!(bubble[0]>=-0.5&&bubble[0]+bubble[2]<=width+0.5,
+                        "the entire bubble must fit in viewport {width}: {bubble:?}");
+                    assert!(body[0]>=bubble[0]-0.5&&body[0]+body[2]<=bubble[0]+bubble[2]+0.5,
+                        "the body escaped its bubble {bubble:?}: {body:?}");
+                    let time=rect("message-time");let status=rect("message-receipt");
+                    let label=rect("message-receipt-label");
+                    assert!(footer[1]>=body[1]+body[3]-0.5,"footer overlaps body: {footer:?}, {body:?}");
+                    assert!(time[0]+time[2]<=status[0]+0.5,"time overlaps status: {time:?}, {status:?}");
+                    assert!(time[1]<status[1]+status[3]&&status[1]<time[1]+time[3]);
+                    for item in [time,status,label] {
+                        assert!(item[2]>0.&&item[0]>=bubble[0]-0.5&&item[0]+item[2]<=bubble[0]+bubble[2]+0.5
+                            &&item[0]+item[2]<=width+0.5,"metadata escaped narrow {width}: {item:?}; {bubble:?}");
+                    }
+                    let received=elements.iter().find(|e|e.key.as_deref()==Some("message-receipt")).unwrap();
+                    let _language=i18n::enter(locale);
+                    assert_eq!(received.label.as_deref(),Some(tr(if read{"Read"}else if delivered{"Delivered"}else{"Queued"})));
+                }
             }
         }
     }
@@ -1412,6 +1569,55 @@ mod owner_card_tests {
         assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));assert!(s.image_job.is_none());
         s.send();assert!(s.image_draft().is_none());assert!(s.draft_attachments.is_empty());
         let msg=store.pull("a",&a.session_token,0).unwrap().unwrap();assert_eq!(msg.text,"draft");assert_eq!(msg.attachments,vec![path.to_str().unwrap()]);assert!(msg.image.unwrap().local_path.is_none());assert!(store.pull("b",&b.session_token,0).unwrap().is_none());
+    }
+    #[test]
+    fn harness_clipboard_routes_exact_image_through_ctrl_v_and_selected_item_button() {
+        let s=Store::open(std::path::Path::new(":memory:")).unwrap();
+        s.connect("a","A",None).unwrap();
+        let image=crate::attachments::fixture();
+        let photo=rune::clipboard::ClipboardImage::from_png(image.bytes.clone()).unwrap();
+        let board=rune::clipboard::memory();
+        let initial=rune::ClipboardContent::new("").with_image(photo.clone());
+        board.set_content(initial);
+        let mut rt=rune::Runtime::new(State::new(s.clone(),"https://example.test/mcp".into()),
+            view,(1100.,740.),rune::Env::new(true,1.));
+        rt.use_clipboard(&board);
+        rt.update(|st,tx|{st.select("a".into());st.draft.replace_text("Keep the draft");tx.focus("composer-a",true);});
+        rt.frame(0.016);
+        let await_image=|rt:&mut rune::Runtime<State>|{
+            let end=std::time::Instant::now()+Duration::from_secs(5);
+            while rt.state.image_draft().is_none(){
+                rt.update(|st,_|{st.poll_image();});rt.frame(0.016);
+                assert!(std::time::Instant::now()<end,"clipboard image not attached");
+                std::thread::sleep(Duration::from_millis(6));
+            }
+        };
+        rt.key(rune::KeyEvent {key:rune::Key::Command('v'),mods:rune::Mods{cmd:true,ctrl:true,..Default::default()}});
+        await_image(&mut rt);
+        assert_eq!(rt.state.image_draft().unwrap().attachment.bytes,image.bytes);
+        assert_eq!(rt.state.draft.text,"Keep the draft");
+        assert!(s.history("a").unwrap().is_empty());
+
+        // Simulate what the OS leaves as the current item after a user selection.
+        // No OS clipboard/history access is made; never attach on focus alone.
+        rt.update(|st,_|{st.image_drafts.remove("a");});
+        rt.window_focus(false);
+        board.set_content(rune::ClipboardContent::new("other format ignored").with_image(photo));
+        rt.window_focus(true);
+        rt.frame(0.016);
+        assert!(rt.state.image_draft().is_none());
+        let click=|rt:&mut rune::Runtime<State>,key:&str|{
+            let e=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap();
+            let [x,y,w,h]=e.rect;rt.pointer_move(x+w/2.,y+h/2.);
+            rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
+            for _ in 0..24{rt.frame(0.016);}
+        };
+        click(&mut rt,"attach-files");
+        click(&mut rt,"paste-clipboard-image");
+        await_image(&mut rt);
+        assert_eq!(rt.state.image_draft().unwrap().attachment.bytes,image.bytes);
+        assert_eq!(rt.state.draft.text,"Keep the draft");
+        assert!(s.history("a").unwrap().is_empty());
     }
     #[test]
     fn file_paths_are_separate_and_preserve_unusual_names() {
@@ -1439,7 +1645,7 @@ mod history_ui_tests {
     }
     fn fixture_call(mid:i64)->Message {
         let call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("fixture-output-{mid}"),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false};
-        Message{id:mid,role:"tool".into(),text:serde_json::to_string(&call).unwrap(),read:true,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None}
+        Message{id:mid,role:"tool".into(),text:serde_json::to_string(&call).unwrap(),read:true,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}
     }
     fn fixture_view(s:&State,_:&mut rune::Cx<State>)->El {
         let tool_timeline::Entry::Tools(g)=&s.tool_timeline[0] else{panic!()};
@@ -2112,7 +2318,7 @@ mod history_ui_tests {
     fn virtual_history_preview_reveals_unmounted_nested_group() {
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..32{rt.frame(0.016);}}
         let store=Store::open(std::path::Path::new(":memory:")).unwrap();let mut s=State::new(store,"fixture".into());s.virtual_history=true;s.set_history_request(HistoryRequest::Fixed{first:1,last:5064});
-        let ordinary=|id|Message{id,role:"agent".into(),text:("A long message.\n\n").repeat(8),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None};
+        let ordinary=|id|Message{id,role:"agent".into(),text:("A long message.\n\n").repeat(8),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None};
         s.history.rows=(1..=32).map(ordinary).chain((33..=5032).map(fixture_call)).chain((5033..=5064).map(ordinary)).collect();
         for m in &s.history.rows {if m.role!="tool"{s.parsed.insert(m.id,Presentation::parse(&m.text));}}
         s.tool_timeline=tool_timeline::group(&s.history.rows);s.expanded_tool_groups.insert(33);s.expanded_tools.insert(4832,33);

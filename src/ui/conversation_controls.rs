@@ -115,14 +115,17 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
         // A project is an actual per-chat directory binding, not a second taxonomy.
         // Match/group by canonical path so identical display names never share a policy.
         let mut projects: std::collections::BTreeMap<&str, Vec<&Agent>> = Default::default();
-        for a in matching.clone().filter(|a| !a.is_main) {
+        for a in matching
+            .clone()
+            .filter(|a| !a.is_main && !s.is_leader_chat(&a.id))
+        {
             if let Some(root) = a.project_root.as_deref() {
                 projects.entry(root).or_default().push(a);
             }
         }
         let direct = matching
             .clone()
-            .filter(|a| a.is_main || a.project_root.is_none());
+            .filter(|a| a.is_main || s.is_leader_chat(&a.id) || a.project_root.is_none());
         list = list
             .children(direct.clone().next().map(|_| side_heading(tr("Chats"))))
             .children(direct.map(|a| tab(s, a, Some(&a.id) == s.active.as_ref(), false, k)));
@@ -321,7 +324,13 @@ pub(super) fn header(
     layer: &mut Vec<El>,
 ) -> El {
     let name = selected
-        .map(|a| a.name.as_str())
+        .map(|a| {
+            if s.is_leader_chat(&a.id) && a.name == "Leader" {
+                tr("Leader")
+            } else {
+                a.name.as_str()
+            }
+        })
         .unwrap_or_else(|| tr("No conversation"));
     let status = selected.map(|a| {
         let line = row().min_w(0.).items_center().gap(5.);
@@ -491,7 +500,7 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
                 .on_select(move |s: &mut State| open_session_panel(s, &run)),
         );
     }
-    if !a.is_main {
+    if !s.is_leader_chat(chat) {
         let help = if blocked {
             tr("Release the worker or cancel its request first")
         } else {
@@ -500,7 +509,7 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
         if header || a.managed {
             menu = menu.separator_keyed("chat-history-start");
         }
-        if a.managed {
+        if a.managed && !a.is_main {
             let id = chat.clone();
             let archive = !a.archived;
             menu = menu.item(
@@ -537,8 +546,8 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
                     s.open_pool_form(Form::Delete { chat: id.clone() })
                 }),
         );
-    } else if !header && slot.is_none() && start.is_none() {
-        menu = menu.group_label(tr("Main is pinned and cannot be deleted."));
+    } else {
+        menu = menu.separator_keyed("chat-history-start").group_label(tr("Leader chat is pinned."));
     }
     menu
 }
@@ -689,7 +698,7 @@ pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<
         .as_deref()
         .and_then(|p| std::path::Path::new(p).file_name())
         .and_then(|n| n.to_str());
-    let label = root.unwrap_or(tr("Local project"));
+    let label = root.unwrap_or(tr(if a.managed {"No project"} else {"Local project"}));
     let trigger = quiet_button(format!("Project: {label}"))
         .key("composer-project")
         .px(13.)
@@ -795,7 +804,7 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
     col().w_full().gap(9.).child(heading(tr("Project directory (optional)")))
         .child(row().w_full().items_center().gap(6.).child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path").label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(9.).color(c(INK)).fill(c(BG)).radius(7.).placeholder(tr("Absolute project directory…"),c(MUTED)).on_edit(|s:&mut State|&mut s.project_draft)).child(action(tr("Browse…")).disabled(s.project_pick_open).on_press(|s:&mut State,tx: &mut rune::Tx|s.browse_project(tx))))
         .child(note(tr("A project sets the task scope and starting directory. Local execution works without a project. Changing this binding clears execution trust.")))
-        .child(row().items_center().gap(6.).child(action(tr("Use default")).disabled(s.project_pick_open).on_press(|s:&mut State|s.save_project(true))).child(spacer()).child(col().px(12.).py(7.).radius(7.).fill(c(ACCENT)).hover(c(INK)).child(l(tr("Save"),12.,600.,BG)).disabled(s.project_pick_open||s.project_draft.text.trim().is_empty()).on_press(|s:&mut State|s.save_project(false))))
+        .child(row().items_center().gap(6.).child(action(tr(if a.managed {"No project"} else {"Use default"})).disabled(s.project_pick_open).on_press(|s:&mut State|s.save_project(true))).child(spacer()).child(col().px(12.).py(7.).radius(7.).fill(c(ACCENT)).hover(c(INK)).child(l(tr("Save"),12.,600.,BG)).disabled(s.project_pick_open||s.project_draft.text.trim().is_empty()).on_press(|s:&mut State|s.save_project(false))))
         .child(separator()).child(row().items_center().gap(6.).child(note(if a.managed{tr("Managed access")}else{tr("Local execution")})).child(spacer()).child(action(if a.managed{tr("Manage")}else{access_name(mode)}).on_press(|s:&mut State|s.open_controls(Tab::Access))))
 }
 fn access(s: &State, selected: Option<&Agent>) -> El {
@@ -1027,7 +1036,12 @@ fn settings(s: &State) -> El {
                 ),
         )
         .child(separator())
-        .child(owner_settings(s))
+        .child(chat_identity_settings(s))
+        .child(
+            action(tr("Windows Hello in app settings"))
+                .key("chat-open-global-device-settings")
+                .on_press(|s: &mut State| s.open_pool_form(agent_pool::Form::Preferences)),
+        )
         .children(
             s.active
                 .as_ref()

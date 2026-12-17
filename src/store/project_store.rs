@@ -25,7 +25,12 @@ impl Store {
     }
     #[cfg(any(feature="desktop",test))]
     pub fn local_project_context(&self,id:&str)->Result<ProjectContext> {
-        let db=self.0.lock().unwrap();Ok(project_context::context(Self::project_binding(&db,id)?.as_deref()))
+        let db=self.0.lock().unwrap();
+        let bound=Self::project_binding(&db,id)?;
+        if bound.is_none()&&Self::is_pool_chat(&db,id)? {
+            return Ok(ProjectContext{root:None,source:"none",available:false,detail:Some("No project selected".into())});
+        }
+        Ok(project_context::context(bound.as_deref()))
     }
     /// Local owner UI only: a project directory is not an authorization grant.
     #[cfg(any(feature="desktop",test))]

@@ -12,11 +12,11 @@ Independent conversations, six local slots, Workers, and one optional Leader cho
 
 - Rust 1.100.0, Git, Python 3.11+ (dependency restoration).
 - Linux: C toolchain, libxkbcommon development library and an X11/Wayland environment.
-- Windows: MSVC C++ build tools and Windows SDK. This migration candidate has not been built or tested on Windows in this environment.
-- Restore the exact dependency export `neuromita-rust-git-bundle-2026-12-10-6c20454b.zip` from the owner's library (the separate Rune Git bundle is the upstream source reference, not a complete registry vendor export).
+- Windows: MSVC C++ build tools and Windows SDK; see [the Windows build guide](BUILD.md).
+- For locked offline builds, obtain the separate dependency export described in [BUILD.md](BUILD.md). It is not included in this repository; a Rune Git bundle alone is not the registry vendor export.
 
 ```sh
-python prepare_vendor.py /path/to/neuromita-rust-git-bundle-2026-12-10-6c20454b.zip
+python prepare_vendor.py /path/to/pinned-dependency-export.zip
 cargo build --locked --offline
 cargo run --locked --offline
 ```
@@ -495,7 +495,7 @@ Named datasets are immutable structural record arrays in ordinary expressions, u
 
 ### v0.75 — optional project and primary local tool route
 
-Project information is not a local execution prerequisite. Fresh trusted connections can use Access without a project. The effective execution directory is the canonical selected project, launcher project, or application working directory if neither exists. An invalid configured directory fails closed. New explicit host Enable permits the native shell by default; `AGENT_CHAT_TERMINAL_BACKEND` overrides it, including `disabled`. Legacy grants are migrated with native default off; no automatic new permission. Typed reads/managed patches retain relative containment and scope/epoch checks. Shell is not a sandbox: obey the project task boundary and do not route around denied operations. `connect_agent.workspace`, `get_project_context.execution` and `get_terminal_environment` expose actual typed read/write and shell status, including when no project exists. External host tools cannot be intercepted by this local MCP service. Prefer Agent Chat operations and process steering envelopes; if a separately authorized external capability is required, explicitly checkpoint the inbox.
+For the **legacy trusted local connection** described in this section, project information is not a local execution prerequisite. Fresh trusted connections can use Access without a project. The effective execution directory is the canonical selected project, launcher project, or application working directory if neither exists. An invalid configured directory fails closed. New explicit host Enable permits the native shell by default; `AGENT_CHAT_TERMINAL_BACKEND` overrides it, including `disabled`. Legacy grants are migrated with native default off; no automatic new permission. Typed reads/managed patches retain relative containment and scope/epoch checks. Shell is not a sandbox: obey the project task boundary and do not route around denied operations. `connect_agent.workspace`, `get_project_context.execution` and `get_terminal_environment` expose actual typed read/write and shell status, including when no project exists. External host tools cannot be intercepted by this local MCP service. Prefer Agent Chat operations and process steering envelopes; if a separately authorized external capability is required, explicitly checkpoint the inbox.
 
 
 ### v0.76.0 — message send time and explicit local wait outcomes
@@ -552,3 +552,7 @@ Compound array and record descriptors are immutable shared `Arc` trees. Dataset 
 ### v0.86: shared expression projection runtime
 
 Bounded call operands and lambda arguments avoid unnecessary heap allocation and cloning. Numeric maps directly construct the immutable numeric vector from a bounded stack buffer. Expression-based table/repeat rows and scene groups use the same exact-dependency projection memo with up to four entries per authored source. Render/event clones share the memo; a fitted scene holds a separate literal snapshot, and current event geometry and keys are resolved from the original source. Neither memo changes persistence, author syntax, or execution policy. The headless-only allocator profile and its limits are in `evidence/v86/PROFILE.md`.
+
+## Current managed Agent Chat runtime
+
+For managed Workers and the optional Leader, use [the Agent Pool guide](AGENT_POOL_GUIDE.md) [the offline verifier](MANAGED_VERIFIER.md), and [the local Codex/Worker connection guide](AGENT_WORKER_TRANSPORT.md). Managed Workers do not fall back to the app cwd: the user-selected project, if present, or the dedicated desktop default workspace is the local file boundary. The platform's own native workspace and permissions remain separate. Build the Windows app and verifier together with `cargo build --locked --offline -j2 --bins`.

@@ -7,11 +7,12 @@ pub(super) enum UiLanguage {
     Russian,
 }
 impl UiLanguage {
-    pub(super) fn from_saved(value: Option<&str>) -> Self {
-        if value == Some("ru") {
-            Self::Russian
-        } else {
-            Self::English
+    pub(super) fn with_default(value:Option<&str>,detected:&str)->Self {
+        match value {
+            Some("ru")=>Self::Russian,
+            Some("en")=>Self::English,
+            _ if detected=="ru"=>Self::Russian,
+            _=>Self::English,
         }
     }
     pub(super) fn code(self) -> &'static str {
@@ -95,6 +96,19 @@ pub(super) fn tr(text: &str) -> &str {
             "Удаляет локальную историю только после подтверждения"
         }
         "Delete conversation" => "Удаление чата",
+        "This deletes Main's local history and replaces it with an empty Main. It does not stop any host." => "История главного чата будет удалена, на его месте появится новый пустой чат. Сессии агентов не остановятся.",
+        "This chat still has an assignment or pending operation, or has already been deleted. Finish the task or cancel the request and try again." => "Чат занят задачей или запросом либо уже удалён. Дождитесь завершения работы или отмените запрос и попробуйте снова.",
+        "This chat no longer exists." => "Этого чата больше нет.",
+        "The Leader chat is reserved and cannot be deleted." => "Чат руководителя закреплён и не удаляется.",
+        "Choose a regular managed chat for this Worker." => "Выберите обычный чат для этого рабочего.",
+        "This Worker is no longer in the pool. Choose another Worker; your draft is kept." => "Этого рабочего больше нет в списке. Выберите другого. Черновик сохранён.",
+        "The Leader can only receive messages in its dedicated chat." => "Руководителю можно писать только в его чате.",
+        "This Worker has a session change pending. Wait for it or choose another Worker; your draft is kept." => "У рабочего ожидается смена сессии. Дождитесь её завершения или выберите другого. Черновик сохранён.",
+        "This Worker is not currently connected. Restore it or choose another Worker; your draft is kept." => "Рабочий сейчас не подключён. Восстановите его или выберите другого. Черновик сохранён.",
+        "This Worker is handling another chat. Wait for its task to finish or choose another Worker; your draft is kept." => "Рабочий занят в другом чате. Дождитесь завершения задачи или выберите другого. Черновик сохранён.",
+        "This Worker reached its idle limit. Restore it or choose another Worker; your draft is kept." => "Время ожидания рабочего истекло. Восстановите его или выберите другого. Черновик сохранён.",
+        "This chat is already assigned or awaiting a launch" => "У чата уже есть рабочий или ожидается запуск.",
+        "Choose an unarchived managed conversation" => "Выберите чат, который не находится в архиве.",
         "Delete permanently" => "Удалить навсегда",
         "This deletes the local messages and attachments. It does not stop any host. Session audit metadata can remain." => {
             "Локальные сообщения и вложения будут удалены. Хост не остановится. Записи о действиях могут сохраниться."
@@ -125,12 +139,32 @@ pub(super) fn tr(text: &str) -> &str {
         "View stop request…" => "Открыть запрос на остановку…",
         "View launch request…" => "Открыть запрос на запуск…",
         "Session details" => "Сведения о сессии",
+        "Restore this session" => "Восстановить сессию",
+        "Reset this session" => "Сбросить сессию",
+        "Session change requested" => "Смена сессии запрошена",
+        "Session change accepted" => "Смена сессии принята",
+        "Session change failed" => "Не удалось сменить сессию",
+        "Session change refused" => "Смена сессии отклонена",
+        "Send the private request to Dot or your Leader." => "Отправьте приватный запрос Dot или руководителю.",
+        "Private session request copied. Not sent." => "Приватный запрос скопирован, но не отправлен.",
+        "Manual fallback if the Leader does not pick up the request." => "На случай, если руководитель не заберёт запрос.",
+        "Reset requests a fresh session. The conversation history stays." => "Сброс запрашивает новую сессию. История чата сохранится.",
         "Close details" => "Закрыть сведения",
         "Recent activity" => "Недавняя активность",
         "Go to chat" => "Перейти в чат",
         "Release from chat" => "Освободить агента",
         "Keep chat history; make this Worker available" => "Сохранить историю и освободить агента",
         "Release local slot" => "Освободить локальный слот",
+        "Free slot" => "Освободить слот",
+        "Free locally only" => "Освободить только локально",
+        "This frees the local slot only; it never stops the host." =>
+            "Освобождает только локальный слот и не останавливает агента на хосте.",
+        "Cancel the pending launch and revoke its invitation. Chat history stays." =>
+            "Запрос запуска и приглашение будут отменены. История чата сохранится.",
+        "The host may still be running. This revokes local access and invitations only; chat history stays. Verify the old host before starting another." =>
+            "Агент на хосте может ещё работать. Отзовутся только локальный доступ и приглашения, история сохранится. Перед новым запуском проверьте состояние прежнего агента.",
+        "The host may still be running. Confirm local-only release or verify that the host ended." =>
+            "Агент на хосте может ещё работать. Подтвердите локальное освобождение или проверьте, что агент завершился.",
         "Release local slot…" => "Освободить локальный слот…",
         "Cancel request…" => "Отменить запрос…",
         "This action revokes Agent Chat access. It does not stop a running host agent." => {
@@ -209,6 +243,12 @@ pub(super) fn tr(text: &str) -> &str {
         "Available" => "Свободен",
         "Unavailable" => "Недоступен",
         "Working" => "Работает",
+        "Waiting for inbox poll" => "Ждёт чтения чата",
+        "Available · listening" => "Свободен · слушает",
+        "Host status not verified" => "Состояние хоста не подтверждено",
+        "Acknowledged task open; idle timer paused" => "Задание принято, таймер простоя на паузе",
+        "Waiting for the worker to acknowledge queued work" => "Ждём, пока рабочий подтвердит получение сообщения",
+        "No recent host contact. Wait for reconnect or request Restore; queued messages are not delivered." => "Нет свежего контакта с хостом. Дождитесь подключения или запросите восстановление. Сообщения в очереди ещё не доставлены.",
         "Listening" => "Слушает",
         "Listening · legacy" => "Слушает · старый MCP",
         "Legacy connection" => "Старое подключение",
@@ -235,6 +275,14 @@ pub(super) fn tr(text: &str) -> &str {
         "Dot activity" => "Действия Dot",
         "Host not confirmed stopped" => "Остановка хоста не подтверждена",
         "Local project" => "Локальный проект",
+        "No project" => "Без проекта",
+        "Working folder" => "Рабочая папка",
+        "No project selected. The managed file bridge uses the dedicated default workspace." =>
+            "Проект не выбран. Файловые инструменты используют выделенную рабочую папку по умолчанию.",
+        "No authorized working folder is available to the managed file bridge. Chat and signing still work." =>
+            "Файловым инструментам не выдана рабочая папка. Чат и подпись работают.",
+        "For another location, the agent needs an explicitly permitted platform workspace." =>
+            "Для другой папки агенту нужен разрешённый доступ в рабочей среде платформы.",
         "Project" => "Проект",
         "Project and access" => "Проект и доступ",
         "Project directory" => "Папка проекта",
@@ -256,7 +304,10 @@ pub(super) fn tr(text: &str) -> &str {
         "Send message" => "Отправить сообщение",
         "Send · Enter" => "Отправить · Enter",
         "Message signing" => "Подпись сообщений",
-        "Messages are unsigned. Open trusted device settings." => {
+        "Windows Hello is not configured. Open app settings to connect it." => "Windows Hello не настроен. Подключите его в настройках приложения.",
+        "Your Windows Hello authorization expired. Open app settings to renew it." => "Срок авторизации Windows Hello истёк. Подтвердите её снова в настройках приложения.",
+        "Windows Hello is paired but not authorized for this app session." => "Windows Hello привязан, но не авторизован для текущего запуска приложения.",
+        "Messages are unsigned. Open chat signing settings." => {
             "Сообщения не подписаны. Открыть настройки доверенного устройства."
         }
         "No messages yet" => "Сообщений пока нет",
@@ -353,6 +404,50 @@ pub(super) fn tr(text: &str) -> &str {
             "Проект не выбран. Откройте вкладку «Проект»."
         }
         "Set up Windows Hello" => "Настроить Windows Hello",
+        "Windows Hello in app settings" => "Windows Hello в настройках приложения",
+        "One authorization signs your managed messages for up to 24 hours in this process. Project and platform permissions are separate." => {
+            "Одно подтверждение подписывает ваши сообщения агентам до 24 часов в этом процессе. Доступ к проекту и разрешения платформы действуют отдельно."
+        }
+        "Signing active. Time remaining:" => "Подпись активна. Осталось:",
+        "Owner messages are signed in the active device session." => "Сообщения владельца подписываются в авторизованной сессии устройства.",
+        "Owner messages are unsigned without device authorization." => "Без авторизации устройства сообщения владельца не подписываются.",
+        "Isolated fixture identity; Windows Hello was not used." => {
+            "Изолированная тестовая учётная запись. Windows Hello не использовался."
+        }
+        "Authorized until" => "Авторизовано до",
+        "Device not authorized" => "Устройство не авторизовано",
+        "Windows Hello credential paired" => "Учётные данные Windows Hello привязаны",
+        "Authorize device" => "Авторизовать устройство",
+        "Reauthorize device" => "Авторизовать повторно",
+        "Public owner fingerprint" => "Публичный отпечаток владельца",
+        "Copy public fingerprint" => "Скопировать публичный отпечаток",
+        "Patch diff" => "Изменения патча",
+        "Forbid project writes" => "Запретить запись в проект",
+        "Scoped reads are available to the active worker." => "Подключённый рабочий может читать файлы в рамках проекта.",
+        "Connect a worker to read this project." => "Подключите рабочего, чтобы он мог читать этот проект.",
+        "Writes are blocked for this project; reads are unaffected." => "Запись в этот проект заблокирована. Чтение по-прежнему доступно.",
+        "Writes require an active device authorization and a current signed task." => "Для записи нужны авторизованное устройство и актуальное подписанное задание.",
+        "Agent requests Windows Hello" => "Агент запрашивает Windows Hello",
+        "Authorize with Windows Hello" => "Подтвердить через Windows Hello",
+        "Return to chat" => "Вернуться к чату",
+        "New messages are signed automatically. Previous messages do not change." => "Новые сообщения подписываются автоматически. Предыдущие сообщения не меняются.",
+        "Verify your identity to sign new messages automatically. This does not approve any task." => "Подтвердите личность, чтобы новые сообщения подписывались автоматически. Это не одобряет никаких заданий.",
+        "Remove Windows Hello binding" => "Удалить привязку Windows Hello",
+        "Confirm this credential for the local broker." => {
+            "Подтвердите привязку к этому приложению."
+        }
+        "Confirm Windows Hello pairing" => "Подтвердить привязку Windows Hello",
+        "The Leader conversation does not grant project access." => {
+            "Чат руководителя не даёт доступ к проекту."
+        }
+        "Scope is this assignment and project only. Reads are bounded; each patch needs its own review. No shell or interception." => {
+            "Доступ только для этого назначения и проекта. Чтение ограничено, каждый патч требует отдельного подтверждения. Без командной оболочки и перехвата."
+        }
+        "Authorize this device in app settings before granting project reads." => {
+            "Перед доступом к проекту авторизуйте устройство в настройках приложения."
+        }
+        "Chat identity and signing" => "Проверка личности и подпись чата",
+
         "Verify device for up to 24 h" => "Подтвердить устройство на срок до 24 ч",
         "Verification alone does not grant file access. Enable it separately for this assignment." => {
             "Подтверждение устройства само по себе не даёт доступ к файлам. Разрешите его отдельно для этого назначения."
@@ -399,6 +494,30 @@ pub(super) fn tr(text: &str) -> &str {
         "Destination" => "Назначение",
         "Status" => "Статус",
         "App settings" => "Настройки приложения",
+        "Local Codex integration, off until you connect it." => "Локальное подключение Codex. Не включается само.",
+        "Back to app settings" => "К настройкам",
+        "Not checked" => "Не проверено",
+        "Not connected" => "Не подключено",
+        "Configured in Codex" => "Подключено в Codex",
+        "Conflicting Codex entry" => "Конфликт настройки Codex",
+        "Supported Codex CLI unavailable" => "Поддерживаемый Codex CLI недоступен",
+        "Could not check Codex settings" => "Не удалось проверить настройки Codex",
+        "Unavailable in demo mode" => "Недоступно в деморежиме",
+        "Checking Codex…" => "Проверяем Codex…",
+        "19 Worker tools over local loopback. No credentials are stored and no model is started." => "19 инструментов рабочего агента, только на этом ПК. Без сохранения ключей и запуска модели.",
+        "Saved. Restart MCP in Codex to apply it to an open client." => "Сохранено. Чтобы применить настройку в открытом Codex, перезапустите MCP в его настройках.",
+        "Removed from Codex settings. Restart MCP in Codex to unload it from an open client." => "Отключено в настройках. Чтобы убрать инструменты из открытого Codex, перезапустите MCP в его настройках.",
+        "Codex sees all 19 Worker tools. No model was started." => "Codex видит все 19 инструментов. Модель не запускалась.",
+        "The entry is saved, but Codex did not confirm the 19 tools. Make sure Agent Chat is running on port 8765." => "Настройка сохранена, но Codex не подтвердил 19 инструментов. Проверьте, что Agent Chat запущен на порту 8765.",
+        "This Agent Chat instance does not use port 8765." => "Agent Chat запущен не на порту 8765.",
+        "Codex did not confirm the change. Check again before retrying; another configuration edit may have intervened." => "Codex не подтвердил изменение. Проверьте ещё раз перед повтором: возможно, настройки изменились.",
+        "Another agent_chat entry already exists. Agent Chat will not replace or remove it." => "Уже есть другая настройка с именем agent_chat. Agent Chat не заменит и не удалит её.",
+        "For manual setup, first check Codex’s MCP settings; only add agent_chat if that name is free." => "Для ручной настройки проверьте список MCP в Codex. Добавляйте agent_chat, только если имя свободно.",
+        "Configure" => "Настроить",
+        "Disconnect" => "Отключить",
+        "Verify" => "Проверить",
+        "Codex setup guide" => "Справка Codex",
+        "Copy TOML" => "Скопировать TOML",
         "Preferences apply to this desktop app only." => {
             "Настройки действуют только в этом приложении."
         }
@@ -407,6 +526,29 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "Done" => "Готово",
         "Enable orchestrator" => "Включить оркестратора",
+        "Leader disconnected" => "Руководитель не подключён",
+        "Leader chat is pinned." => "Чат руководителя закреплён.",
+        "Save Markdown" => "Сохранить Markdown",
+        "Attachments" => "Вложения",
+        "Attach files or paste a clipboard image" => "Прикрепить файлы или вставить изображение",
+        "Paste clipboard image" => "Вставить изображение из буфера",
+        "Reads only the current clipboard item after you choose this action." => {
+            "Читает только текущий элемент буфера по вашему нажатию."
+        }
+        "No image in the current clipboard selection." => {
+            "В выбранном элементе буфера нет изображения."
+        }
+
+        "Review this exact change. Approval applies to this patch only." => {
+            "Проверьте точную правку. Разрешение действует только на этот патч."
+        }
+        "Decline patch" => "Отклонить патч",
+        "Approve this patch" => "Одобрить этот патч",
+        "Awaiting review" => "Ждёт подтверждения",
+        "Patch preview" => "Предпросмотр патча",
+
+        "Could not save Markdown to a new file" => "Не удалось сохранить Markdown в новый файл",
+        "bytes" => "байт",
         crate::pool::ORCHESTRATOR_NEEDS_OPEN_SLOT => {
             "Освободите один рабочий слот, чтобы включить оркестратора."
         }

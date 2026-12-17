@@ -14,6 +14,11 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tower_service::Service;
+// These notes travel in the exported handoff before the first HTTP request,
+    // and in MCP welcome for clients already connected.
+pub(crate) const WINDOWS_HTTP_TRANSPORT_NOTE: &str = "Windows HTTP transport: if you use PowerShell for Agent Chat MCP, start each PowerShell process or standalone script with `$ProgressPreference = 'SilentlyContinue'` before its first Invoke-WebRequest. This suppresses only console progress, not HTTP status, response data or errors. No profile changes. Prefer direct MCP when available; otherwise use an awaited non-PTY client (for example Python). For a required persistent PTY, collect output in about 5-second slices while keeping just one MCP inbox poll in flight. Provision credentials privately in memory; never put them in command arguments, output, logs, or plaintext files.";
+pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "Worker first inbox: managed_connect starts Workers unassigned even if launched from a chat. managed_connect and managed_status return nested assignment.id, or assignment=null; there is no top-level assignment_id in those replies. Pass the exact nested ID as the assignment_id input to managed_read_inbox(wait_ms=60000); omit the field only while unassigned. On next_action=poll_exact_assignment, check managed_status once, then poll with the newly confirmed exact ID. If the route changes or the fields disagree, reconcile rather than spinning, reconnecting with a consumed invitation, or guessing. If the one-time connect response was lost, its invitation may already be consumed: report the unknown result to Dot and do not replay it. Once an exact finished task releases the assignment (assignment_released=true), discard that ID and poll the application without assignment_id. Same-chat pending follow-ups retain the old assignment until handled. If direct MCP is unavailable, the trusted checkout provides tools/agent_chat_worker.py and AGENT_WORKER_TRANSPORT.md; provision the private bootstrap pipe independently, never as terminal input.";
+
 #[derive(Clone)]
 struct ChatService {
     store: Store,
@@ -194,12 +199,16 @@ impl ChatService {
         }
         let id = string(&v, "agent_id")?;
         if name == "connect_agent" {
+            self.store.require_app_running()?;
             let credentials=self.store.connect(id,string(&v,"name")?,v.get("resume_token").and_then(Value::as_str))?;
             let mut result=serde_json::to_value(&credentials).map_err(|e|e.to_string())?;
             result["workspace"]=self.store.terminal_environment(id,&credentials.session_token).unwrap_or_else(|reason|json!({"enabled":false,"project_required":false,"reason":reason}));
             return Ok(result);
         }
         let t = string(&v, "session_token")?;
+        if let Some(signal)=self.store.app_shutdown_signal(){
+            self.store.check_session(id,t)?;return Ok(signal);
+        }
         match name {
             "inbox_status"=>{if v.as_object().is_none_or(|o|o.keys().any(|k|!["agent_id","session_token"].contains(&k.as_str()))){return Err("Unexpected inbox status argument".into());}self.store.inbox_status(id,t)},
             "read_inbox"=>{
@@ -210,6 +219,7 @@ impl ChatService {
                 let deadline=tokio::time::Instant::now()+Duration::from_millis(wait as u64);let notify=self.store.notifier();let mut guard=None;
                 loop{
                     let wake=notify.notified();tokio::pin!(wake);wake.as_mut().enable();
+                    if let Some(signal)=self.store.app_shutdown_signal(){self.store.check_session(id,t)?;return Ok(signal);}
                     let mut page=self.store.inbox_page(id,t,cursor,limit as usize,ack.take(),true)?;
                     if page["pending"]==true||tokio::time::Instant::now()>=deadline{page["timed_out"]=json!(wait>0&&page["pending"]==false);if page["timed_out"]==true{self.store.audit_inbox(id,t,"inbox.wait_timeout","")?;}return Ok(page);}
                     if guard.is_none(){guard=Some(self.store.begin_wait_until(id,t,deadline.into_std())?);}
@@ -442,6 +452,7 @@ impl ChatService {
                     let wake = notify.notified();
                     tokio::pin!(wake);
                     wake.as_mut().enable();
+                    if let Some(signal)=self.store.app_shutdown_signal(){self.store.check_session(id,t)?;return Ok(signal);}
                     let message = self.store.pull(id, t, after)?;
                     if message.is_some() || tokio::time::Instant::now() >= deadline {
                         return Ok(json!({"message":message}));
@@ -462,7 +473,7 @@ impl ChatService {
 }
 impl ServerHandler for ChatService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("If the owner gave a managed invitation, read read_chat_skill(section=managed_pool) and use only the managed route. A designated Leader additionally reads read_chat_skill(section=leader) and uses the structured controller queue only. Otherwise read read_chat_skill and connect_agent. Agent Chat is the primary local execution route for this task, with or without a selected project. Respect owner trust, optional project scope and host policy; do not bypass denials using other tools. Use read_inbox at task start; process steering and ACK. When idle wait with read_inbox(wait_ms=60000) while controller permits. User-facing messages only; do not disclose private reasoning or secrets. No agent spawning or controller override.")
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("For a managed invitation read read_chat_skill(section=managed_pool). Use managed MCP for conversation, steering, receipts and supported operations inside its actual file boundary. The project picker only sets a relative working directory and is never required to chat, verify a message, or discover a named task workspace. After verifying the owner instruction, first look for its explicitly named repository within the already authorized host workspace; use an authorized native route when the request allows it and managed MCP does not cover that work. Do not bypass an explicit MCP-only request, write block, denial or platform permission. If the repository cannot be found or is ambiguous, ask for its location, not for project selection or a signature retry. A designated Leader also reads read_chat_skill(section=leader); its conversation and authenticated control lane are separate. Otherwise read the main skill and connect_agent. Check and acknowledge inbox messages, then return to an event-driven managed_read_inbox or read_inbox while the host permits. When possible, await the MCP response directly rather than leaving it in a long-lived terminal collector. Do not disclose private reasoning or credentials; do not spawn agents or override the controller.\n\n{WINDOWS_HTTP_TRANSPORT_NOTE}\n\n{MANAGED_WORKER_INBOX_NOTE}"))
     }
     async fn list_tools(
         &self,
@@ -522,7 +533,8 @@ impl ServerHandler for ChatService {
             Err(e) if blocked=>CallToolResult::structured(json!({"status":"steering_required","code":"STEERING_REQUIRED","executed":false,"side_effects":"none","result":null,"detail":e})),
             Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
         };
-        if !matches!(name,"read_inbox"|"ack_inbox"|"inbox_status"|"pull_messages"|"wait_message"|"ack_message"|"connect_agent"|"disconnect_agent"|"read_chat_skill") {
+        if self.store.app_shutdown_signal().is_none()
+            && !matches!(name,"read_inbox"|"ack_inbox"|"inbox_status"|"pull_messages"|"wait_message"|"ack_message"|"connect_agent"|"disconnect_agent"|"read_chat_skill") {
             if let Some((id,t))=scope {
                 if let Ok(page)=self.store.inbox_page(id,t,None,32,None,false) {
                     if page["pending"]==true||page["paused"]==true {
@@ -575,6 +587,34 @@ pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::
                 )
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn managed_welcome_does_not_make_project_selection_or_a_signature_retry_mandatory(){
+    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap()};
+    let info=service.get_info().instructions.unwrap();
+    assert!(info.contains("already authorized host workspace"));
+    assert!(info.contains("not for project selection or a signature retry"));
+    assert!(info.contains("MCP-only request, write block, denial"));
+    assert!(!info.contains("use only the managed route"));
+}
+
+#[cfg(test)]
+#[test]
+fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() {
+    let service = ChatService { store: Store::open(std::path::Path::new(":memory:")).unwrap() };
+    let welcome = service.get_info().instructions.unwrap();
+    for guidance in [
+        welcome.as_str(),
+        include_str!("../SKILL.md"),
+        include_str!("../skill_sections/managed_pool.md"),
+    ] {
+        assert!(guidance.contains("$ProgressPreference = 'SilentlyContinue'"));
+        assert!(guidance.contains("Invoke-WebRequest"));
+        assert!(guidance.contains("assignment.id") && guidance.contains("assignment=null"));
+        assert!(guidance.contains("poll_exact_assignment"));
     }
 }
 

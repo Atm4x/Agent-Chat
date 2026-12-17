@@ -185,23 +185,37 @@ impl Store {
         self.send_user_composed_to(id,None,text,paths,image)
     }
     pub(crate) fn send_user_composed_to(&self,id:&str,assignment:Option<&str>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64>{
+        self.append_owner_composed(id,assignment.map(OutboundRecipient::Assignment),text,paths,image,false)
+    }
+
+    pub(crate) fn send_user_to_recipient(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64> {
+        self.require_app_running()?;
+        if recipient.is_some() {self.require_pool_owner()?;}
+        self.append_owner_composed(id,recipient,text,paths,image,true)
+    }
+
+    fn append_owner_composed(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,lease:bool)->Result<i64>{
         let paths = merge_paths(
             &[],
-            &paths
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect::<Vec<_>>(),
+            &paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
         )?;
         if paths.is_empty() && image.is_none() {
-            if assignment.is_none() { return self.send_user(id,text); }
+            if recipient.is_none() { return self.send_user(id,text); }
             if text.trim().is_empty() { return Err("Message cannot be empty".into()); }
         }
         if text.len() > 65536 {
             return Err("Invalid message size".into());
         }
         let mut conn = self.0.lock().unwrap();
-        let db = conn.transaction().map_err(err)?;
+        let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let assigned=match recipient {
+            Some(OutboundRecipient::AvailableWorker(run))=>Some(Self::claim_worker_for_owner_send(&db,run,id)?),
+            Some(OutboundRecipient::Assignment(id))=>Some(id.to_owned()),
+            None=>None,
+        };
+        let assignment=assigned.as_deref();
         Self::check_pool_outbound(&db,id,assignment)?;
+        if lease && let Some(a)=assignment {Self::mark_owner_task_lease(&db,a)?;}
         let (resume,session):(String,Option<String>)=db.query_row("SELECT resume,session FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         if image.is_some_and(|(target,_)|target!=resume){return Err("Chat was replaced before sending image".into());}
         // Attachment-only messages are legitimate; do not fabricate body text.
@@ -222,6 +236,12 @@ impl Store {
         self.commit_local_message(db, id, session.as_deref(), mid, text)?;
         Ok(mid)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OutboundRecipient<'a> {
+    Assignment(&'a str),
+    AvailableWorker(&'a str),
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(
