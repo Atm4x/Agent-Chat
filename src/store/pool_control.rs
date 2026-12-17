@@ -2,7 +2,7 @@
 //! owns no external network client and never interprets conversation text.
 use super::pool_store::{self, check_runtime, free_slots, has_active_leader, pool_assignment};
 use super::*;
-use crate::pool::{self, ControlEvent};
+use crate::pool::{self, ControlEvent, OwnerSessionChangeHandoff};
 use serde_json::{Value, json};
 
 fn now() -> i64 {
@@ -91,6 +91,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
        INSERT OR IGNORE INTO pool_control_log(id,revision,state,source,detail,at)
           SELECT id,revision,state,source,detail,unixepoch() FROM pool_controls WHERE revision=1;
     ").map_err(err)?;
+    let has_owner_cancelled:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_controls') WHERE name='owner_cancelled')",[],|r|r.get(0),
+    ).map_err(err)?;
+    if !has_owner_cancelled {
+        db.execute_batch("ALTER TABLE pool_controls ADD COLUMN owner_cancelled INTEGER NOT NULL DEFAULT 0
+            CHECK(owner_cancelled IN (0,1));").map_err(err)?;
+    }
     for column in ["claimed_through","finished_through"] {
         let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_worker_idle') WHERE name=?1)",
             [column],|r|r.get(0)).map_err(err)?;
@@ -121,7 +128,8 @@ pub(super) fn create(
 fn log(db: &Connection, id: &str, source: &str) -> Result<()> {
     db.execute(
         "INSERT INTO pool_control_log(id,revision,replacement,state,source,detail,at)
-            SELECT id,revision,replacement,state,?2,detail,?3 FROM pool_controls WHERE id=?1",
+            SELECT id,revision,replacement,CASE WHEN owner_cancelled=1 THEN 'cancelled' ELSE state END,
+                   ?2,detail,?3 FROM pool_controls WHERE id=?1",
         params![id, source, now()],
     )
     .map_err(err)?;
@@ -562,6 +570,29 @@ struct ChangeRequest {
     seen:Option<i64>,lease:Option<i64>,
 }
 
+
+fn rotate_replacement_invitation(db:&Connection,change:&ChangeRequest)->Result<Value>{
+    let child=change.replacement.as_deref().ok_or("No replacement is reserved")?;
+    let invitation=approval::nonce()?;
+    let expires=now()+CHANGE_TICKET_SECONDS;
+    let issued=db.execute(
+        "UPDATE pool_runs SET invitation_hash=?2,invitation_expires_at=?3
+          WHERE id=?1 AND phase IN ('pending','accepted') AND runtime_hash IS NULL
+            AND slot=?4 AND role=?5 AND model=?6 AND requested_chat IS ?7",
+        params![child,hash(&invitation),expires,change.slot,change.role,change.model,change.chat],
+    ).map_err(err)?;
+    if issued!=1{return Err("The replacement is no longer waiting to connect".into());}
+    // An earlier decision bearer cannot report an outcome after the owner
+    // switches to re-delivery. Only the exact existing run can receive this code.
+    db.execute("DELETE FROM pool_change_tickets WHERE request_id=?1",[&change.id]).map_err(err)?;
+    pool_store::event(db,child,"invitation.refreshed","desktop",change.chat.as_deref(),
+        "Renewed a private connection invitation for the same replacement; no host command was sent")?;
+    Ok(json!({"request_id":change.id,"revision":change.revision,"run_id":child,
+        "role":change.role,"model":change.model,"invitation":invitation,"expires_at":expires,
+        "host_started":false,"same_reserved_run_only":true}))
+}
+
+
 fn require_host_disposition(previous:&str)->Result<()> {
     if !matches!(previous,"completed"|"stopped"|"absent"){
         return Err("Dot must verify the exact old host ended or is absent; unknown is not a disposition".into());
@@ -954,15 +985,16 @@ impl Store {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
         let actor = authorize(&tx, controller, leader)?;
-        let (kind, run, old, clock, replacement): (String, String, String, i64, Option<String>) =
+        let (kind, run, old, clock, replacement, owner_cancelled): (String, String, String, i64, Option<String>, bool) =
             tx.query_row(
-                "SELECT kind,run_id,state,revision,replacement FROM pool_controls WHERE id=?1",
+                "SELECT kind,run_id,state,revision,replacement,owner_cancelled FROM pool_controls WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
             )
             .optional()
             .map_err(err)?
             .ok_or("Unknown control request")?;
+        if owner_cancelled {return Err("This session-change request was cancelled by the owner".into());}
         if old == outcome {
             return Ok(json!({"state":old,"revision":clock}));
         }
@@ -976,11 +1008,14 @@ impl Store {
             if kind == "stop" {
                 tx.execute("UPDATE pool_stop_requests SET phase='declined',invitation_hash=NULL WHERE run_id=?1 AND phase IN ('pending','accepted')",[&run]).map_err(err)?;
             }
-            if kind == "launch" || replacement.is_some() {
-                let affected = replacement.as_deref().unwrap_or(&run);
-                // An accepted launch may already have reached the host. Do not release that slot on ambiguous feedback.
+            if let Some(replacement)=replacement.as_deref() {
+                // A code for the reserved run may have reached a host without
+                // a local handshake. Never free that replacement implicitly.
+                tx.execute("UPDATE pool_runs SET phase='reconcile',invitation_hash=NULL,invitation_expires_at=NULL
+                    WHERE id=?1 AND phase IN ('pending','accepted')",[replacement]).map_err(err)?;
+            }else if kind=="launch" {
                 tx.execute("UPDATE pool_runs SET phase=CASE WHEN phase='pending' THEN 'declined' ELSE 'reconcile' END,
-                    invitation_hash=NULL WHERE id=?1 AND phase IN ('pending','accepted')",[affected]).map_err(err)?;
+                    invitation_hash=NULL,invitation_expires_at=NULL WHERE id=?1 AND phase IN ('pending','accepted')",[&run]).map_err(err)?;
             }
         }
         transition(&tx, id, outcome, actor, detail)?;
@@ -1048,17 +1083,80 @@ impl Store {
         Ok(next)
     }
 
-    /// Owner desktop export. Rotating a handoff revokes the old one; only its
-    /// hash is persisted and the manual recipient obtains no controller access.
-    pub(crate) fn export_pool_session_change(&self,id:&str)->Result<Value>{
+
+    /// Local owner only; this revokes the exact request, never sends a host stop
+    /// or rolls back an earlier confirmed host effect. A possibly launched
+    /// replacement stays reserved and requires normal host reconciliation.
+    pub(crate) fn cancel_pool_session_change(&self,id:&str,revision:i64)->Result<bool>{
         self.require_pool_owner()?;
         self.require_app_running()?;
         let mut db=self.0.lock().unwrap();
-        let tx=db.transaction().map_err(err)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let change=replacement_request(&tx,id)?;
-        if !matches!(change.state.as_str(),"pending"|"accepted")||change.replacement.is_some(){
-            return Err("This session change is no longer waiting for the old host".into());
+        if change.revision!=revision || !matches!(change.state.as_str(),"pending"|"accepted") {
+            return Err("The session-change request has already changed. Refresh its status.".into());
         }
+        let affected=if let Some(child)=change.replacement.as_deref(){
+            let kept=tx.execute("UPDATE pool_runs SET phase='reconcile',invitation_hash=NULL,invitation_expires_at=NULL
+                WHERE id=?1 AND phase IN ('pending','accepted','reconcile') AND runtime_hash IS NULL",[child]).map_err(err)?;
+            if kept!=1{return Err("The replacement already changed. Refresh its status.".into());}
+            pool_store::event(&tx,child,"replacement.cancelled_locally","desktop",change.chat.as_deref(),
+                "The pending local invitation was revoked; the slot remains reserved for host reconciliation")?;
+            true
+        }else{false};
+        let detail=if affected {
+            "Owner cancelled the local request. The replacement needs host reconciliation; no host was stopped."
+        }else{
+            "Owner cancelled the session-change request. No host was stopped."
+        };
+        // Preserve the existing SQL state CHECK for upgrades. The explicit local
+        // cancellation bit distinguishes this from a Dot refusal in all views.
+        let changed=tx.execute("UPDATE pool_controls SET state='refused',owner_cancelled=1,
+            revision=revision+1,detail=?3 WHERE id=?1 AND revision=?2 AND state IN ('pending','accepted')",
+            params![id,revision,detail]).map_err(err)?;
+        if changed!=1 {return Err("The session-change request has already changed. Refresh its status.".into());}
+        tx.execute("DELETE FROM pool_change_tickets WHERE request_id=?1",[id]).map_err(err)?;
+        log(&tx,id,"desktop_button")?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(affected)
+    }
+
+    /// The button uses the concrete request revision rendered by the desktop,
+    /// not a stale slot number. Refreshing never creates a second request/run.
+    pub(crate) fn refresh_owner_session_change(&self,id:&str,revision:i64)->Result<OwnerSessionChangeHandoff>{
+        self.owner_session_change_handoff(id,Some(revision),true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_pool_session_change(&self,id:&str)->Result<Value>{
+        match self.owner_session_change_handoff(id,None,false)? {
+            OwnerSessionChangeHandoff::Decision(payload)=>Ok(payload),
+            OwnerSessionChangeHandoff::ConnectReserved(_)=>unreachable!("Fixture requested a decision bearer only"),
+        }
+    }
+
+    fn owner_session_change_handoff(&self,id:&str,revision:Option<i64>,allow_connection:bool)->Result<OwnerSessionChangeHandoff>{
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let change=replacement_request(&tx,id)?;
+        if revision.is_some_and(|expected|expected!=change.revision)
+            || !matches!(change.state.as_str(),"pending"|"accepted") {
+            return Err("The session-change request has already changed. Refresh its status.".into());
+        }
+        if change.replacement.is_some() {
+            if !allow_connection || change.state!="accepted" {
+                return Err("This session change is no longer waiting for the old host".into());
+            }
+            let mut payload=rotate_replacement_invitation(&tx,&change)?;
+            payload["device_id"]=json!(self.device_id());
+            tx.commit().map_err(err)?;
+            self.2.notify_waiters();
+            return Ok(OwnerSessionChangeHandoff::ConnectReserved(payload));
+        }
+        // This is a new short bearer, not a new durable Restore/Reset intent.
         let target=ensure_change_target(&tx,&change)?;
         verify_change_target(&tx,&change,target.as_deref())?;
         let invite=approval::nonce()?;
@@ -1071,7 +1169,8 @@ impl Store {
         result["change_invitation"]=json!(invite);
         result["device_id"]=json!(self.device_id());
         result["broker_app_instance_id"]=json!(self.instance_id());
-        Ok(result)
+        self.2.notify_waiters();
+        Ok(OwnerSessionChangeHandoff::Decision(result))
     }
 
     pub(crate) fn pool_session_change_status(&self,id:&str,invite:&str)->Result<Value>{
@@ -1832,6 +1931,204 @@ mod tests {
         assert!(s.pool_session_change_status(&id,invite).is_err());
         assert_eq!(s.history(&chat).unwrap()[0].id,mid);
         assert_eq!(row(&s,child).replacement_state.as_deref(),Some("confirmed"));
+    }
+
+
+    fn decision(h:OwnerSessionChangeHandoff)->Value{
+        match h {OwnerSessionChangeHandoff::Decision(v)=>v,_=>panic!("expected a decision bearer")}
+    }
+    fn connection(h:OwnerSessionChangeHandoff)->Value{
+        match h {OwnerSessionChangeHandoff::ConnectReserved(v)=>v,_=>panic!("expected a same-run connection bearer")}
+    }
+    fn allow_reset(s:&Store,run:&str)->(String,String,i64){
+        let id=s.queue_pool_replacement(run,"reset").unwrap();
+        let exported=s.export_pool_session_change(&id).unwrap();
+        let code=exported["change_invitation"].as_str().unwrap().to_owned();
+        let revision=s.pool_session_change_feedback(&id,&code,1,"accepted",None).unwrap()["revision"].as_i64().unwrap();
+        (id,code,revision)
+    }
+
+    #[test]
+    fn durable_change_request_survives_expiry_and_restart_with_exact_binding() {
+        struct SessionChangeFixture(std::path::PathBuf);
+        impl Drop for SessionChangeFixture {
+            fn drop(&mut self){
+                for file in ["fixture.sqlite3","fixture.sqlite3-wal","fixture.sqlite3-shm","fixture.sqlite3-journal"] {
+                    let _=std::fs::remove_file(self.0.join(file));
+                }
+                let _=std::fs::remove_dir(&self.0);
+            }
+        }
+        let target=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let fixture=SessionChangeFixture(target.join(format!("session-change-reopen-{}",Uuid::new_v4())));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let path=fixture.0.join("fixture.sqlite3");
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        let chat=store.create_pool_chat("Synthetic restart",false).unwrap();
+        let worker=worker(&store,Some(&chat));
+        let assignment=worker.assignment.as_ref().unwrap();
+        let message=store.send_pool_message(&worker.run_id,&worker.runtime_token,&assignment.id,
+            "History survives","restart-fixture","final").unwrap();
+        let (id,old_code,revision)=allow_reset(&store,&worker.run_id);
+        store.lifecycle_test_expire_change_ticket(&id).unwrap();
+        assert!(store.pool_session_change_status(&id,&old_code).is_err());
+        let shown=row(&store,&worker.run_id);
+        assert!(shown.replacement_code_expired && shown.replacement_in_progress);
+        assert_eq!(shown.replacement_revision,Some(revision));
+        drop(store);
+        let reopened=Store::open_with_desktop(&path,true).unwrap();
+        let shown=row(&reopened,&worker.run_id);
+        assert_eq!(shown.replacement_request_id.as_deref(),Some(id.as_str()));
+        assert_eq!(shown.replacement_revision,Some(revision));
+        assert_eq!(shown.replacement_state.as_deref(),Some("accepted"));
+        assert_eq!(shown.phase,"reconcile");
+        assert!(shown.replacement_code_expiry.is_none(),"restart revokes just the temporary bearer");
+        let copied=decision(reopened.refresh_owner_session_change(&id,revision).unwrap());
+        assert_eq!(copied["request_id"],id);
+        assert_eq!(copied["old_assignment_id"],assignment.id);
+        assert_eq!(copied["old_chat_id"],chat);
+        let current=copied["change_invitation"].as_str().unwrap();
+        assert!(reopened.pool_session_change_status(&id,current).is_ok());
+        assert!(reopened.cancel_pool_session_change(&id,revision-1).is_err());
+        assert!(!reopened.cancel_pool_session_change(&id,revision).unwrap());
+        assert!(reopened.pool_session_change_status(&id,current).is_err());
+        assert_eq!(row(&reopened,&worker.run_id).replacement_state.as_deref(),Some("cancelled"));
+        assert_eq!(reopened.history(&chat).unwrap()[0].id,message);
+        drop(reopened);
+        let reopened=Store::open_with_desktop(&path,true).unwrap();
+        assert_eq!(row(&reopened,&worker.run_id).replacement_state.as_deref(),Some("cancelled"));
+        let next=reopened.queue_pool_replacement(&worker.run_id,"restore").unwrap();
+        assert_ne!(next,id);
+        assert!(reopened.cancel_pool_session_change(&id,revision).is_err());
+        assert_eq!(row(&reopened,&worker.run_id).replacement_request_id.as_deref(),Some(next.as_str()));
+    }
+
+    #[test]
+    fn expired_legacy_target_can_be_cancelled_without_guessing_an_assignment() {
+        let s=s();
+        let old=worker(&s,None);
+        let id=s.queue_pool_replacement(&old.run_id,"reset").unwrap();
+        s.0.lock().unwrap().execute("DELETE FROM pool_change_targets WHERE request_id=?1",[&id]).unwrap();
+        s.0.lock().unwrap().execute("UPDATE pool_controls SET chat_id='synthetic-unrecoverable-target' WHERE id=?1",[&id]).unwrap();
+        assert!(s.refresh_owner_session_change(&id,1).is_err());
+        assert!(!s.cancel_pool_session_change(&id,1).unwrap());
+        let unchanged=row(&s,&old.run_id);
+        assert_eq!(unchanged.phase,"connected");
+        assert_eq!(unchanged.replacement_state.as_deref(),Some("cancelled"));
+        assert!(s.pool_runtime_state(&old.run_id,&old.runtime_token).is_ok());
+    }
+
+    #[test]
+    fn same_replacement_refresh_and_cancel_never_spawn_or_free_possible_host() {
+        for cancel in [false,true] {
+            let s=s();
+            let controller=paired_fixture(&s);
+            let old=worker(&s,None);
+            let (id,decision_code,revision)=allow_reset(&s,&old.run_id);
+            let ticket=s.complete_pool_session_change(&id,&decision_code,revision,"completed",&old.run_id,None,None).unwrap();
+            let child=ticket["replacement_run_id"].as_str().unwrap();
+            let initial=ticket["launch"]["invitation"].as_str().unwrap();
+            let current=ticket["revision"].as_i64().unwrap();
+            assert!(s.lifecycle_test_expire_invitation(child).is_ok());
+            let shown=row(&s,child);
+            assert!(shown.replacement_code_expired&&shown.replacement_reserved&&shown.replacement_in_progress);
+            assert_eq!(shown.status(),"Waiting for replacement connection");
+            assert!(s.pool_handoff(child).is_err(),"no second launch prompt for a replacement");
+            assert!(s.forget_pool_runtime(child,false).is_err());
+            let renewed=connection(s.refresh_owner_session_change(&id,current).unwrap());
+            assert_eq!(renewed["request_id"],id);
+            assert_eq!(renewed["run_id"],child);
+            assert_eq!(renewed["host_started"],false);
+            assert_eq!(renewed["same_reserved_run_only"],true);
+            let fresh=renewed["invitation"].as_str().unwrap();
+            assert_ne!(initial,fresh);
+            assert!(s.pool_session_change_status(&id,&decision_code).is_err());
+            assert!(s.connect_pool_runtime_with_consent(child,initial,Some("worker")).is_err());
+            if cancel {
+                assert!(s.cancel_pool_session_change(&id,current).unwrap());
+                assert!(s.connect_pool_runtime_with_consent(child,fresh,Some("worker")).is_err());
+                assert!(s.refresh_owner_session_change(&id,current).is_err());
+                assert!(s.pool_prepare_replacement(&controller,&id,"completed").is_err());
+                assert!(s.pool_control_handoff(&controller,&id).is_err());
+                // Even a "refused" callback cannot look idempotently successful after owner cancellation.
+                assert!(s.pool_control_feedback(Some(&controller),None,&id,current+1,"refused","Late feedback").is_err());
+                let kept=row(&s,child);
+                assert_eq!(kept.phase,"reconcile");
+                assert_eq!(kept.replacement_state.as_deref(),Some("cancelled"));
+                assert!(!kept.replacement_in_progress);
+                assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(),None,Some(kept.slot),"gpt-6.2-sol","worker",20).is_err());
+                assert!(s.pool_control_page(Some(&controller),None,0).unwrap().iter().any(|e|e.id==id&&e.state=="cancelled"));
+            }else{
+                let connected=s.connect_pool_runtime_with_consent(child,fresh,Some("worker")).unwrap();
+                assert_eq!(connected.run_id,child);
+                assert_eq!(row(&s,child).replacement_state.as_deref(),Some("confirmed"));
+                assert!(s.cancel_pool_session_change(&id,current).is_err());
+                assert!(s.connect_pool_runtime_with_consent(child,fresh,Some("worker")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_or_cancel_racing_complete_never_issues_two_replacements() {
+        for cancel in [false,true] {
+            let s=s();
+            let old=worker(&s,None);
+            let (id,code,revision)=allow_reset(&s,&old.run_id);
+            let fence=std::sync::Barrier::new(2);
+            let (other,complete)=std::thread::scope(|scope|{
+                let a=scope.spawn(||{
+                    fence.wait();
+                    if cancel {
+                        s.cancel_pool_session_change(&id,revision).map(|_|None)
+                    }else{
+                        s.refresh_owner_session_change(&id,revision).map(Some)
+                    }
+                });
+                let b=scope.spawn(||{
+                    fence.wait();
+                    s.complete_pool_session_change(&id,&code,revision,"completed",&old.run_id,None,None)
+                });
+                (a.join().unwrap(),b.join().unwrap())
+            });
+            assert_ne!(other.is_ok(),complete.is_ok(),"exactly one old-revision operation wins");
+            let reserved=match (other,complete){
+                (Ok(None),Err(_))=>None,
+                (Ok(Some(new)),Err(_))=>{
+                    let new=decision(new);
+                    Some(s.complete_pool_session_change(&id,new["change_invitation"].as_str().unwrap(),revision,
+                        "completed",&old.run_id,None,None).unwrap())
+                },
+                (Err(_),Ok(result))=>Some(result),
+                _=>unreachable!(),
+            };
+            assert!(s.complete_pool_session_change(&id,&code,revision,"completed",&old.run_id,None,None).is_err());
+            let count:i64=s.0.lock().unwrap().query_row("SELECT count(*) FROM pool_runs",[],|r|r.get(0)).unwrap();
+            assert_eq!(count,if reserved.is_some(){2}else{1});
+        }
+    }
+
+
+    #[test]
+    fn cancellation_racing_code_refresh_revokes_every_possible_bearer(){
+        let s=s();
+        let old=worker(&s,None);
+        let id=s.queue_pool_replacement(&old.run_id,"reset").unwrap();
+        let original=s.export_pool_session_change(&id).unwrap();
+        let before=original["change_invitation"].as_str().unwrap();
+        let barrier=std::sync::Barrier::new(2);
+        let (refresh,closed)=std::thread::scope(|scope|{
+            let x=scope.spawn(||{barrier.wait();s.refresh_owner_session_change(&id,1)});
+            let y=scope.spawn(||{barrier.wait();s.cancel_pool_session_change(&id,1)});
+            (x.join().unwrap(),y.join().unwrap())
+        });
+        assert!(!closed.unwrap());
+        assert!(s.pool_session_change_status(&id,before).is_err());
+        if let Ok(refreshed)=refresh {
+            let code=decision(refreshed);
+            assert!(s.pool_session_change_status(&id,code["change_invitation"].as_str().unwrap()).is_err());
+        }
+        assert_eq!(row(&s,&old.run_id).replacement_state.as_deref(),Some("cancelled"));
     }
 
     #[test]

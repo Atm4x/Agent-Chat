@@ -15,7 +15,7 @@ use std::{
 pub(crate) const NAME: &str = "agent_chat";
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 38] = [
+pub(crate) const TOOLS: [&str; 41] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -54,6 +54,11 @@ pub(crate) const TOOLS: [&str; 38] = [
     "managed_resize_terminal",
     "managed_get_plan",
     "managed_update_plan",
+    // The same server can take a private code for one exact Restore/Reset.
+    // These are not pairing, shared controller or Leader privileges.
+    "managed_session_change_status",
+    "managed_session_change_feedback",
+    "managed_complete_session_change",
 ];
 const KEY: &str = "mcp_servers.agent_chat";
 
@@ -127,7 +132,7 @@ impl Snapshot {
         match (local.config.entry(), self.config.entry()) {
             (None, None) => Status::NotConnected,
             (Some(l), Some(e)) if exact_tools(l, false,&TOOLS) && exact_tools(e, true,&TOOLS) => Status::Configured,
-            (Some(l),Some(e)) if [19,25,34].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
+            (Some(l),Some(e)) if [19,25,34,38].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
             _ => Status::Conflict,
         }
     }
@@ -182,7 +187,7 @@ struct McpStatus { data: Vec<McpRow> }
 struct McpRow { name: String, tools: std::collections::BTreeMap<String, Box<RawValue>> }
 
 impl McpStatus {
-    fn verifies_worker_catalog(&self)->bool {
+    fn verifies_agent_chat_catalog(&self)->bool {
         let [row]=self.data.as_slice()else{return false;};
         if row.name!=NAME||row.tools.len()!=TOOLS.len()||!TOOLS.iter().all(|t|row.tools.contains_key(*t)){
             return false;
@@ -197,7 +202,26 @@ impl McpStatus {
         let exact_roles=consent["enum"].as_array().is_some_and(|roles|
             roles.len()==2&&["worker","leader"].iter().all(|role|roles.iter().any(|v|v.as_str()==Some(*role))));
         exact_fields&&exact_roles&&consent["type"]=="string"
+            && scoped_change_schema(row,"managed_session_change_status",&["request_id","change_invitation"],&[])
+            && scoped_change_schema(row,"managed_session_change_feedback",
+                &["request_id","change_invitation","revision","change_outcome"],&["change_reason"])
+            && scoped_change_schema(row,"managed_complete_session_change",
+                &["request_id","change_invitation","revision","old_run_id","previous"],&["old_assignment_id","old_chat_id"])
     }
+}
+
+fn scoped_change_schema(row:&McpRow, name:&str, required:&[&str], optional:&[&str])->bool {
+    let Some(tool)=row.tools.get(name)else{return false;};
+    let Ok(value)=serde_json::from_str::<Value>(tool.get())else{return false;};
+    let schema=&value["inputSchema"];
+    let Some(fields)=schema["properties"].as_object()else{return false;};
+    let Some(actual)=schema["required"].as_array()else{return false;};
+    schema["type"]=="object"
+        && fields.len()==required.len()+optional.len()
+        && required.iter().chain(optional).all(|key|fields.contains_key(*key))
+        && actual.len()==required.len()
+        && required.iter().all(|key|actual.iter().any(|entry|entry.as_str()==Some(*key)))
+        && fields["request_id"]["type"]=="string" && fields["change_invitation"]["type"]=="string"
 }
 
 struct Rpc {
@@ -303,7 +327,7 @@ impl Settings for Rpc {
         let result: McpStatus = self.call("mcpServerStatus/list",json!({
             "serverName":NAME, "detail":"toolsAndAuthOnly", "limit":1
         }))?;
-        Ok(result.verifies_worker_catalog())
+        Ok(result.verifies_agent_chat_catalog())
     }
 }
 
@@ -374,11 +398,11 @@ mod tests {
         effective["tool_timeout_sec"]=Value::Null;
         assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
         assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
-        let mut previous=own.clone();
-        previous["enabled_tools"]=json!(&TOOLS[..19]);
-        assert_eq!(snapshot(Some(previous.clone()),Some(previous.clone()),false).classify(),Status::UpgradeAvailable);
-        previous["enabled_tools"]=json!(&TOOLS[..25]);
-        assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
+        for n in [19,25,34,38] {
+            let mut previous=own.clone();
+            previous["enabled_tools"]=json!(&TOOLS[..n]);
+            assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
+        }
         assert_eq!(snapshot(Some(own.clone()),Some(own.clone()),true).classify(),Status::Conflict);
         assert_eq!(snapshot(None,Some(own.clone()),false).classify(),Status::Conflict);
         for (key,value) in [
@@ -436,17 +460,57 @@ mod tests {
         assert_eq!(f.writes,vec![desired()]);
     }
 
+
+    fn schema_fixture(required:&[&str],optional:&[&str])->Value{
+        let properties=required.iter().chain(optional)
+            .map(|&field|(field.to_owned(),json!({"type":"string"})))
+            .collect::<serde_json::Map<String,Value>>();
+        json!({"inputSchema":{"type":"object","required":required,"properties":properties}})
+    }
+
+    #[test]
+    fn only_the_three_ticket_scoped_restore_tools_extend_the_worker_catalog(){
+        assert_eq!(&TOOLS[38..],&[
+            "managed_session_change_status",
+            "managed_session_change_feedback",
+            "managed_complete_session_change",
+        ]);
+        for admin in ["managed_pair_controller","managed_control_events","managed_control_feedback",
+            "managed_control_handoff","managed_choose_leader","managed_prepare_replacement","managed_ack_launch"]{
+            assert!(!TOOLS.contains(&admin),"{admin} must not be exposed");
+        }
+        let mut before=desired();
+        before["enabled_tools"]=json!(&TOOLS[..38]);
+        assert_eq!(snapshot(Some(before.clone()),Some(before.clone()),false).classify(),Status::UpgradeAvailable);
+        before["enabled_tools"][38-1]=json!("managed_control_handoff");
+        assert_eq!(snapshot(Some(before.clone()),Some(before),false).classify(),Status::Conflict);
+    }
+
     #[test]
     fn verify_requires_current_connect_schema_even_with_same_worker_names(){
         let catalog=TOOLS.into_iter().map(|name|(name.to_owned(),json!({}))).collect::<serde_json::Map<String,Value>>();
         let mut wire=json!({"data":[{"name":NAME,"tools":catalog}]});
-        let verify=|wire:&Value| serde_json::from_str::<McpStatus>(&wire.to_string()).unwrap().verifies_worker_catalog();
+        let verify=|wire:&Value| serde_json::from_str::<McpStatus>(&wire.to_string()).unwrap().verifies_agent_chat_catalog();
         assert!(!verify(&wire),"old catalog can have the same Worker names");
         wire["data"][0]["tools"]["managed_connect"]=json!({"inputSchema":{
             "required":["run_id","invitation"],
             "properties":{"accept_role":{"type":"string","enum":["worker","leader"]}}
         }});
+        assert!(!verify(&wire),"advertised names alone do not prove exact bearer schemas");
+        wire["data"][0]["tools"]["managed_session_change_status"]=
+            schema_fixture(&["request_id","change_invitation"],&[]);
+        wire["data"][0]["tools"]["managed_session_change_feedback"]=
+            schema_fixture(&["request_id","change_invitation","revision","change_outcome"],&["change_reason"]);
+        wire["data"][0]["tools"]["managed_complete_session_change"]=
+            schema_fixture(&["request_id","change_invitation","revision","old_run_id","previous"],&["old_assignment_id","old_chat_id"]);
         assert!(verify(&wire));
+        let mut shared=wire.clone();
+        shared["data"][0]["tools"]["managed_session_change_status"]=
+            schema_fixture(&["request_id","controller_token"],&[]);
+        assert!(!verify(&shared),"a shared controller schema is not the owner-exported scope");
+        let mut missing=wire.clone();
+        missing["data"][0]["tools"].as_object_mut().unwrap().remove("managed_session_change_feedback");
+        assert!(!verify(&missing));
         wire["data"][0]["tools"]["managed_connect"]["inputSchema"]["required"]=json!(["run_id","invitation","accept_role"]);
         assert!(!verify(&wire),"legacy preaccepted clients must remain supported");
     }
@@ -474,6 +538,10 @@ mod tests {
         assert_eq!(std::fs::canonicalize(version.path).unwrap(),std::fs::canonicalize(&config).unwrap());
         assert_eq!(outcome(&mut api, Action::Inspect,true),Report::new(Status::NotConnected,Detail::None));
         assert_eq!(std::fs::read_to_string(&config).unwrap(),retained);
+        let mut previous=desired();
+        previous["enabled_tools"]=json!(&TOOLS[..38]);
+        api.write(initial.user_version().unwrap(),previous).unwrap();
+        assert_eq!(outcome(&mut api,Action::Inspect,true),Report::new(Status::UpgradeAvailable,Detail::None));
         assert_eq!(outcome(&mut api,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
         let written=std::fs::read_to_string(&config).unwrap();
         assert!(written.contains(&retained));
@@ -504,4 +572,92 @@ mod tests {
         task.abort();
         println!("isolated signed-package Codex: verified exact {} tools and role consent schema; CAS rejected stale writer; other server unchanged and never contacted",TOOLS.len());
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="opt-in Windows integration: uses installed Codex app-server, an isolated profile, and no model turn"]
+    fn installed_codex_reloads_exact_scoped_restore_tools_into_same_thread() {
+        use std::net::Ipv4Addr;
+        let cli=installed_cli().expect("registered OpenAI Codex package");
+        let rt=tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let listener=rt.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0))).unwrap();
+        let endpoint=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let old=uuid::Uuid::new_v4().to_string();
+        store.queue_pool_launch(&old,None,None,"gpt-6.2-sol","worker",20).unwrap();
+        let launch=store.pool_handoff(&old).unwrap();
+        store.connect_pool_runtime_with_consent(&old,launch["invitation"].as_str().unwrap(),Some("worker")).unwrap();
+        let id=store.queue_pool_replacement(&old,"reset").unwrap();
+        let exported=store.export_pool_session_change(&id).unwrap();
+        let unrelated=store.queue_pool_launch(&uuid::Uuid::new_v4().to_string(),None,None,"gpt-6.2-sol","worker",20).unwrap();
+        let task=rt.spawn(crate::mcp::serve(store.clone(),listener));
+        let home=PathBuf::from("target").canonicalize().unwrap().join("codex-mcp-isolated").join(uuid::Uuid::new_v4().to_string());
+        let workspace=home.join("test-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(home.join("config.toml"),"# isolated test; do not use a normal Codex profile\n").unwrap();
+        let mut api=Rpc::open(&cli,Some(&home)).unwrap();
+        api.deadline=Instant::now()+Duration::from_secs(50);
+        let mut previous=desired();
+        previous["url"]=json!(endpoint);
+        previous["enabled_tools"]=json!(&TOOLS[..38]);
+        let current=api.read().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(current.user_version().unwrap().path).unwrap(),
+            std::fs::canonicalize(home.join("config.toml")).unwrap(),
+            "must use only the isolated profile"
+        );
+        api.write(current.user_version().unwrap(),previous).unwrap();
+        let start:Value=api.call("thread/start",json!({"ephemeral":true,"cwd":workspace})).unwrap();
+        let thread=start["thread"]["id"].as_str().expect("same ephemeral thread");
+        let discovery=json!({"threadId":thread,"serverName":NAME,"detail":"toolsAndAuthOnly","limit":1});
+        let before:McpStatus=api.call("mcpServerStatus/list",discovery.clone()).unwrap();
+        assert_eq!(before.data[0].tools.len(),38);
+        assert!(TOOLS[38..].iter().all(|tool|!before.data[0].tools.contains_key(*tool)));
+        let mut updated=desired();
+        updated["url"]=json!(endpoint);
+        let latest=api.read().unwrap();
+        api.write(latest.user_version().unwrap(),updated).unwrap();
+        let _:Value=api.call("config/mcpServer/reload",Value::Null).unwrap();
+        let after:McpStatus=api.call("mcpServerStatus/list",discovery).unwrap();
+        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 41-tools catalog and scoped inputs");
+        let mut call=|name:&str,arguments:Value|->Result<Value>{
+            api.call("mcpServer/tool/call",json!({"threadId":thread,"server":NAME,"tool":name,"arguments":arguments}))
+        };
+        let success=|result:Result<Value>|->Value{
+            let wire=result.expect("tool RPC returns");
+            assert_ne!(wire["isError"],true,"the scoped tool must succeed through Codex");
+            wire["structuredContent"].clone()
+        };
+        let rejected=|result:Result<Value>|{
+            assert!(result.is_err()||result.is_ok_and(|wire|wire["isError"]==true));
+        };
+        let auth=json!({"request_id":id,"change_invitation":exported["change_invitation"]});
+        rejected(call("managed_session_change_status",json!({"request_id":id})));
+        rejected(call("managed_session_change_status",json!({"request_id":unrelated,"change_invitation":exported["change_invitation"]})));
+        rejected(call("managed_session_change_status",json!({"request_id":id,"change_invitation":"not-the-code"})));
+        assert_eq!(success(call("managed_session_change_status",auth.clone()))["old_run_id"],old);
+        let mut decision=auth.clone();
+        decision["revision"]=json!(1);
+        decision["change_outcome"]=json!("accepted");
+        let accepted=success(call("managed_session_change_feedback",decision.clone()));
+        assert_eq!(accepted["state"],"accepted");
+        rejected(call("managed_session_change_feedback",decision));
+        let mut complete=auth;
+        complete["revision"]=accepted["revision"].clone();
+        complete["old_run_id"]=json!("wrong-local-run");
+        complete["previous"]=json!("completed");
+        rejected(call("managed_complete_session_change",complete.clone()));
+        complete["old_run_id"]=json!(old);
+        complete["previous"]=json!("unknown");
+        rejected(call("managed_complete_session_change",complete.clone()));
+        complete["previous"]=json!("completed");
+        let fresh=success(call("managed_complete_session_change",complete.clone()));
+        assert_eq!(fresh["host_started"],false);
+        assert_eq!(fresh["host_report_independently_verified"],false);
+        assert_ne!(fresh["replacement_run_id"],old);
+        rejected(call("managed_complete_session_change",complete));
+        assert_eq!(store.pool_snapshot().unwrap().slots.len(),2,"one synthetic replacement plus the unrelated reserved run");
+        task.abort();
+        println!("Same installed Codex app-server thread: 38 -> reload -> 41; exact one-request Restore capability and negative checks passed; no inference or host launch.");
+    }
+
 }

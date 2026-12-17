@@ -72,7 +72,7 @@ fn status_text(status: Status) -> (&'static str,&'static str) {
     match status {
         Status::Unknown => ("Not checked", MUTED),
         Status::NotConnected => ("Not connected", MUTED),
-        Status::UpgradeAvailable => ("Coding tools available", "#edb876"),
+        Status::UpgradeAvailable => ("Agent Chat tools update available", "#edb876"),
         Status::Configured => ("Configured in Codex", "#b6d480"),
         Status::Conflict => ("Conflicting Codex entry", "#edb876"),
         Status::CliUnavailable => ("Supported Codex CLI unavailable", "#edb876"),
@@ -91,14 +91,14 @@ fn detail_text(detail: Detail) -> Option<&'static str> {
 }
 
 fn tool_count()->El{
-    l(format!("{} {}",tr("Worker tools on local loopback:"),codex_mcp::TOOLS.len()),11.5,450.,MUTED)
+    l(format!("{} {}",tr("Agent Chat tools on local loopback:"),codex_mcp::TOOLS.len()),11.5,450.,MUTED)
         .wrap().min_w(0.).key("codex-mcp-tool-count")
 }
 fn verification_note(detail:Detail)->El{
     let line=match detail{
-        Detail::ToolsVerified=>format!("{} {}. {}",tr("Worker tools confirmed by Codex:"),
+        Detail::ToolsVerified=>format!("{} {}. {}",tr("Agent Chat tools confirmed by Codex:"),
             codex_mcp::TOOLS.len(),tr("No model was started.")),
-        Detail::ToolsUnverified=>tr("The entry is saved, but Codex did not verify the current Worker connection schema. Start the updated Agent Chat on port 8765 and reload MCP in Codex.").into(),
+        Detail::ToolsUnverified=>tr("The entry is saved, but Codex did not verify the current Agent Chat tool list and schemas. Start the updated Agent Chat on port 8765 and reload MCP in Codex.").into(),
         other=>detail_text(other).map(tr).unwrap_or_default().into(),
     };
     l(line,11.5,450.,MUTED).wrap().min_w(0.).key("codex-mcp-result")
@@ -113,6 +113,7 @@ pub(super) fn body(s: &State) -> El {
             .child(l(tr(status),13.,650.,tint).key("codex-mcp-status").min_w(0.).wrap()))
         .child(l(codex_mcp::ENDPOINT,11.5,550.,INK).key("codex-mcp-endpoint").min_w(0.).wrap_anywhere().selectable(true))
         .child(tool_count())
+        .child(note("Restore and Reset need the exact private code from the owner."))
         .child(note("Configure saves no credentials and starts no model."));
     if !p.enabled {return body;}
     if p.job.is_none() {

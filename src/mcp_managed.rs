@@ -965,7 +965,7 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test]
-    async fn managed_skill_returns_the_private_owner_pin_launch_reminder(){
+    async fn managed_skill_returns_private_pin_and_exact_host_route_instructions(){
         let store=Store::open(Path::new(":memory:")).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
@@ -978,6 +978,10 @@ pub(super) mod lifecycle_http_tests {
         assert!(skill.contains("Do not wait for the agent to ask or ask the owner to send it again"));
         assert!(skill.contains("Dot asks the owner once in private"));
         assert!(skill.contains("the MCP under verification")&&skill.contains("does not replace checking the signatures"));
+        assert!(skill.contains("privately persist the exact Agent Chat")&&skill.contains("its saved subagent address"));
+        assert!(skill.contains("it is not an MCP field")&&skill.contains("not required for addressing"));
+        assert!(skill.contains("cross-check the mapping after the matching")&&skill.contains("independently verified host disposition separately"));
+        assert!(skill.contains("Retain the old mapping when adding a new one")&&skill.contains("error/old_host_unknown"));
         let leader=client.call("read_chat_skill",json!({"section":"leader"})).await;
         assert!(leader["skill"].as_str().unwrap().contains("to the intended Leader at launch or restore"));
         client.close().await;
@@ -1135,6 +1139,40 @@ pub(super) mod lifecycle_http_tests {
             }
         }).await.expect("exact second-chat poll is outstanding before close");
         s.drain_app_shutdown().await;
+        server.abort();
+    }
+
+
+    #[tokio::test]
+    async fn local_cancellation_rejects_late_session_change_mcp_calls(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",20).unwrap();
+        let launch=s.pool_handoff(&run).unwrap();
+        let old=s.connect_pool_runtime_with_consent(&run,launch["invitation"].as_str().unwrap(),Some("worker")).unwrap();
+        let id=s.queue_pool_replacement(&run,"reset").unwrap();
+        let ticket=s.export_pool_session_change(&id).unwrap();
+        let auth=json!({"request_id":id,"change_invitation":ticket["change_invitation"]});
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        assert!(!catalog["tools"].as_array().unwrap().iter().any(|tool|tool["name"]=="managed_cancel_session_change"));
+        let accepted=client.call("managed_session_change_feedback",with(&auth,json!({"revision":1,"change_outcome":"accepted"}))).await;
+        let revision=accepted["revision"].as_i64().unwrap();
+        assert!(!s.cancel_pool_session_change(&id,revision).unwrap());
+        for (name,args) in [
+            ("managed_session_change_status",auth.clone()),
+            ("managed_session_change_feedback",with(&auth,json!({"revision":revision,"change_outcome":"refused","change_reason":"not_authorized"}))),
+            ("managed_complete_session_change",with(&auth,json!({"revision":revision,"old_run_id":run,"previous":"completed"}))),
+        ] {
+            let refused=client.rpc("tools/call",json!({"name":name,"arguments":args}),false).await;
+            assert_eq!(refused["isError"],true,"a late {name} must not revive a cancelled request");
+        }
+        assert!(s.pool_runtime_state(&run,&old.runtime_token).is_ok());
+        assert_eq!(s.pool_snapshot().unwrap().slots.len(),1);
+        client.close().await;
         server.abort();
     }
 

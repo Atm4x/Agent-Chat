@@ -527,6 +527,9 @@ impl Store {
         if phase != "pending" {
             return Err("Only a pending request can issue an invitation".into());
         }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE replacement=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
+            return Err("Use the existing session-change request to refresh this replacement connection.".into());
+        }
         let expires_at = now() + pool::INVITATION_SECONDS;
         tx.execute(
             "UPDATE pool_runs SET invitation_hash=?2,invitation_expires_at=?3 WHERE id=?1",
@@ -906,6 +909,11 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls
+            WHERE replacement=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted'))",
+            [run],|r|r.get::<_,bool>(0)).map_err(err)? {
+            return Err("Cancel the active session-change request before freeing this slot.".into());
+        }
         let prior: String = tx
             .query_row("SELECT phase FROM pool_runs WHERE id=?1", [run], |r| {
                 r.get(0)
@@ -1066,12 +1074,9 @@ impl Store {
                  WHERE o.run_id=r.id AND o.assignment_id=a.id AND p.status='running'
                     AND NOT EXISTS(SELECT 1 FROM pool_signed_patch_plans pp WHERE pp.operation_id=p.message_id)),
                (SELECT phase FROM pool_stop_requests WHERE run_id=r.id AND phase IN ('pending','accepted')),
-               w.state,w.deadline,EXISTS(SELECT 1 FROM pool_controls ct WHERE ct.run_id=r.id AND ct.kind IN ('restore','reset') AND ct.state IN ('pending','accepted')),
+               w.state,w.deadline,coalesce(ch.state IN ('pending','accepted'),0),
                    coalesce(w.latest_message,0)>coalesce(w.finished_through,0),
-               (SELECT ct.id FROM pool_controls ct WHERE (ct.run_id=r.id OR ct.replacement=r.id)
-                   AND ct.kind IN ('restore','reset') ORDER BY ct.rowid DESC LIMIT 1),
-               (SELECT ct.state FROM pool_controls ct WHERE (ct.run_id=r.id OR ct.replacement=r.id)
-                   AND ct.kind IN ('restore','reset') ORDER BY ct.rowid DESC LIMIT 1),
+               ch.id,CASE WHEN ch.owner_cancelled=1 THEN 'cancelled' ELSE ch.state END,
                (SELECT coalesce(v.preview ->> '$.operation.tool.name',v.preview ->> '$.operation.kind','tool')
                  FROM pool_message_origin o JOIN proxy_calls p ON p.message_id=o.message_id
                  LEFT JOIN history_tool_previews v ON v.message_id=o.message_id
@@ -1084,8 +1089,15 @@ impl Store {
                  WHERE m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
                     AND m.id>coalesce(w.finished_through,0) AND m.id<=w.latest_message
                     AND coalesce(ar.acknowledged,0)=0)
-               END
+               END,
+               ch.revision,ch.replacement IS NOT NULL,
+               CASE WHEN ch.replacement=r.id AND r.invitation_hash IS NOT NULL THEN r.invitation_expires_at
+                    WHEN ch.replacement IS NULL AND ticket.revision=ch.revision THEN ticket.expires_at END
              FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
+            LEFT JOIN pool_controls ch ON ch.id=(SELECT ct.id FROM pool_controls ct
+               WHERE (ct.run_id=r.id OR ct.replacement=r.id) AND ct.kind IN ('restore','reset')
+               ORDER BY ct.rowid DESC LIMIT 1)
+            LEFT JOIN pool_change_tickets ticket ON ticket.request_id=ch.id
             LEFT JOIN agents c ON c.id=coalesce(a.chat_id,CASE WHEN r.phase IN ('pending','accepted') THEN r.requested_chat END)
              LEFT JOIN chat_projects x ON x.agent=a.chat_id
              LEFT JOIN pool_worker_idle w ON w.run_id=r.id
@@ -1184,6 +1196,10 @@ impl Store {
                     pending_owner_work:r.get(20)?,
                     replacement_request_id:r.get(21)?,
                     replacement_state:r.get(22)?,
+                    replacement_revision:r.get(25)?,
+                    replacement_reserved:r.get(26)?,
+                    replacement_code_expiry:r.get(27)?,
+                    replacement_code_expired:r.get::<_,Option<i64>>(27)?.is_some_and(|expiry|expiry<=t),
                 })
             })
             .map_err(err)?
@@ -1230,6 +1246,10 @@ impl Store {
                     replacement_in_progress: false,
                     replacement_request_id:None,
                     replacement_state:None,
+                    replacement_revision:None,
+                    replacement_reserved:false,
+                    replacement_code_expiry:None,
+                    replacement_code_expired:false,
                 })
             })
             .map_err(err)?
@@ -1270,6 +1290,13 @@ impl Store {
     pub(crate) fn lifecycle_test_age_contact(&self,run:&str)->Result<()> {
         self.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=unixepoch()-?2 WHERE id=?1",
             params![run,pool::HEARTBEAT_SECONDS+1]).map_err(err)?;
+        Ok(())
+    }
+
+
+    #[cfg(test)]
+    pub(crate) fn lifecycle_test_expire_change_ticket(&self,id:&str)->Result<()> {
+        self.0.lock().unwrap().execute("UPDATE pool_change_tickets SET expires_at=unixepoch()-1 WHERE request_id=?1",[id]).map_err(err)?;
         Ok(())
     }
 

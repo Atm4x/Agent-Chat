@@ -80,13 +80,26 @@ pub struct Slot {
     pub replacement_in_progress: bool,
     pub replacement_request_id:Option<String>,
     pub replacement_state:Option<String>,
+    pub replacement_revision:Option<i64>,
+    pub replacement_reserved:bool,
+    pub replacement_code_expiry:Option<i64>,
+    pub replacement_code_expired:bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum OwnerSessionChangeHandoff {
+    Decision(serde_json::Value),
+    ConnectReserved(serde_json::Value),
 }
 
 impl Slot {
     pub fn status(&self) -> &'static str {
         match self.replacement_state.as_deref() {
             Some("pending")=>return "Session change requested",
+            Some("accepted") if self.replacement_reserved=>return "Waiting for replacement connection",
             Some("accepted")=>return "Session change accepted",
+            Some("cancelled") if self.replacement_reserved=>return "Change cancelled; verify host",
+            Some("cancelled") if self.phase!="connected"||self.stale=>return "Session change cancelled",
             Some("error")=>return "Session change failed",
             Some("refused")=>return "Session change refused",
             _=>{},

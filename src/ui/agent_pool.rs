@@ -17,6 +17,7 @@ pub(super) struct PoolUi {
     pub slot_menu: Option<i64>,
     handoff_run: Option<String>,
     private_handoff: Option<PrivateHandoff>,
+    held_change_handoff:Option<(String,rune::SecretCopy)>,
     pub modal: Option<Form>,
     launch_draft: Option<LaunchDraft>,
     inline_action: Option<Form>,
@@ -33,6 +34,7 @@ pub(super) struct PoolUi {
 struct PrivateHandoff{
     copy:rune::SecretCopy,
     launch_run:Option<String>,
+    change_request:Option<String>,
 }
 
 #[derive(Clone)]
@@ -107,6 +109,7 @@ impl Default for PoolUi {
             slot_menu: None,
             handoff_run: None,
             private_handoff: None,
+            held_change_handoff:None,
             modal: None,
             launch_draft: None,
             inline_action: None,
@@ -373,7 +376,7 @@ impl State {
                 .snapshot
                 .slots
                 .iter()
-                .any(|r| r.run_id == *run && r.phase == "pending")
+                .any(|r| r.run_id == *run && r.phase == "pending" && !r.replacement_in_progress)
         }) {
             self.pool_ui.handoff_run = None;
         }
@@ -385,7 +388,7 @@ impl State {
             .snapshot
             .slots
             .iter()
-            .any(|r| r.run_id == run && r.phase == "pending")
+            .any(|r| r.run_id == run && r.phase == "pending" && !r.replacement_in_progress)
         {
             return;
         }
@@ -397,12 +400,13 @@ impl State {
         self.pool_ui.handoff_run = Some(run.to_owned());
     }
 
-    fn queue_private_handoff(&mut self,text:String,launch_run:Option<String>,tx:&mut rune::Tx){
+    fn queue_private_handoff(&mut self,text:String,launch_run:Option<String>,change_request:Option<String>,tx:&mut rune::Tx){
         if let Some(previous)=self.pool_ui.private_handoff.take(){previous.copy.clear_now();}
+        if let Some((_,previous))=self.pool_ui.held_change_handoff.take(){previous.clear_now();}
         // Rune's Windows secret clipboard excludes this individual write from
         // history and cloud sync, then wipes it if unchanged.
         self.pool_ui.private_handoff=Some(PrivateHandoff{
-            copy:tx.copy_secret(text,std::time::Duration::from_secs(120)),launch_run,
+            copy:tx.copy_secret(text,std::time::Duration::from_secs(120)),launch_run,change_request,
         });
         self.error.clear();
         self.pool_ui.notice=tr("Copying private request…").into();
@@ -418,6 +422,7 @@ impl State {
                 if self.pool_ui.handoff_run.as_deref()==Some(run.as_str()){self.pool_ui.handoff_run=None;}
                 self.pool_ui.notice=tr("Request copied. Not sent.").into();
             }else{
+                if let Some(id)=pending.change_request {self.pool_ui.held_change_handoff=Some((id,pending.copy));}
                 self.pool_ui.notice=tr("Private session request copied. Not sent.").into();
             }
         }else{
@@ -431,11 +436,11 @@ impl State {
         match self.store.pool_handoff(run) {
             Ok(payload) => {
                 let text = format!(
-                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. Privately retain the exact association between this run_id and the host's session identifier if the platform exposes one; model name alone cannot identify a previous host. Independently provision the intended agent with the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not include a project path, filename, assignment text, private chat transcript, or first task in the launch prompt. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. {HOST_ROUTE_HANDOFF} Independently provision the intended agent with the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not include a project path, filename, assignment text, private chat transcript, or first task in the launch prompt. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
-                self.queue_private_handoff(text,Some(run.to_owned()),tx);
+                self.queue_private_handoff(text,Some(run.to_owned()),None,tx);
             }
             Err(e) => {
                 self.error = e;
@@ -443,15 +448,45 @@ impl State {
             }
         }
     }
-    fn copy_change_handoff(&mut self,id:&str,tx:&mut rune::Tx) {
-        match self.store.export_pool_session_change(id) {
-            Ok(payload)=>{
+    fn copy_change_handoff(&mut self,id:&str,revision:i64,tx:&mut rune::Tx) {
+        match self.store.refresh_owner_session_change(id,revision) {
+            Ok(pool::OwnerSessionChangeHandoff::Decision(payload))=>{
                 let text=format!(
-                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. Record your decision with managed_session_change_feedback using the current revision, change_outcome=accepted (or refused/error with a typed reason). For completed/absent host state, correlate the exact previous run ID and old assignment/chat with the actual prior platform session; a model label or stale desktop connection is not enough. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Do not paste the project, transcript, filename or task into a fresh launch. Give the intended agent the generic Agent Chat skill and have it read the managed inbox immediately. Independently provision the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not call the app or host connected until the matching new managed_connect. Retain the exact previous-to-new route mapping privately if the host exposes it. No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. If pending, record your decision with managed_session_change_feedback and the current revision, change_outcome=accepted (or refused/error with a typed reason). If already accepted, use the current revision from status without accepting again; this fresh code is still for the same request. Look up the saved host routing reference for the exact old_run_id and match the exported old assignment/chat when present. Verify completion, stop or absence of that exact prior host execution using a supported host route; a model label or stale desktop connection is not enough. A missing route is not proof of absence. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Do not paste the project, transcript, filename or task into a fresh launch. Give the intended agent the generic Agent Chat skill and have it read the managed inbox immediately. Independently provision the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Only the matching new managed_connect confirms the Agent Chat connection. {HOST_ROUTE_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
-                self.queue_private_handoff(text,None,tx);
+                self.queue_private_handoff(text,None,Some(id.into()),tx);
+                self.refresh();
+            }
+
+            Ok(pool::OwnerSessionChangeHandoff::ConnectReserved(payload))=>{
+                let text=format!(
+                    "I request re-delivery of a fresh one-time connection code for the exact Agent Chat replacement already reserved at {}. This is not a request to start another host, stop one, or create another slot. Dot: look up the saved host routing reference for the exact replacement run_id below and privately pass this code only to that same intended existing agent. If the route is unknown, the agent already connected, or no supported delivery is available, stop and report that fact; do not spawn another agent, guess by model, or reuse a previous code. The intended runtime reads managed_pool and calls managed_connect with the exact run_id, invitation and accept_role. Only that matching handshake confirms the Agent Chat connection. If the result is uncertain, reconcile before any retry. {OWNER_VERIFICATION_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    self.endpoint,crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,crate::mcp::MANAGED_WORKER_INBOX_NOTE,
+                    crate::mcp::MANAGED_WORKSPACE_NOTE,payload
+                );
+                self.queue_private_handoff(text,None,Some(id.into()),tx);
+                self.refresh();
+            }
+            Err(e)=>{self.error=tr(&e).into();self.refresh();}
+        }
+    }
+
+    fn cancel_change_request(&mut self,id:&str,revision:i64) {
+        match self.store.cancel_pool_session_change(id,revision) {
+            Ok(held_replacement)=>{
+                if self.pool_ui.private_handoff.as_ref().is_some_and(|p|p.change_request.as_deref()==Some(id)) {
+                    if let Some(copy)=self.pool_ui.private_handoff.take(){copy.copy.clear_now();}
+                }
+                if self.pool_ui.held_change_handoff.as_ref().is_some_and(|(request,_)|request==id) {
+                    if let Some((_,copy))=self.pool_ui.held_change_handoff.take(){copy.clear_now();}
+                }
+                self.error.clear();
+                self.pool_ui.notice=tr(if held_replacement {
+                    "Request cancelled locally. The replacement slot stays reserved; no host was stopped."
+                }else{"Request cancelled. No host was stopped."}).into();
+                self.refresh();
             }
             Err(e)=>{self.error=tr(&e).into();self.refresh();}
         }
@@ -531,12 +566,11 @@ impl State {
                     self.close_controls();
                     self.pool_ui.panel=true;
                 }
-                self.pool_ui.notice = if kind == "reset" {
+                self.pool_ui.notice = tr(if kind == "reset" {
                     "Reset queued. The old session has not been stopped."
                 } else {
                     "Restore queued. The old session has not been stopped."
-                }
-                .into();
+                }).into();
                 self.refresh();
             }
             Err(e) => self.error = e,
@@ -586,6 +620,16 @@ impl State {
         });
     }
 }
+
+
+const HOST_ROUTE_HANDOFF: &str = concat!(
+    "Dot: as soon as the host successfully creates or re-enters the intended agent, privately persist a mapping from the exact Agent Chat run_id ",
+    "to the host routing reference for that exact agent (on Dot, its saved subagent address). Keep it available for later Restore or Reset. ",
+    "A stable host session ID, if available, is additional evidence, not required for addressing and not the Agent Chat run_id. ",
+    "Record host launch separately from Agent Chat connection and cross-check the mapping after the matching managed_connect. ",
+    "Keep the previous run_id, assignment_id and chat_id when present and any verified host disposition as separate facts; add the new mapping without overwriting the old one. ",
+    "Do not identify a host from a model label or slot. Keep this record out of transcripts and logs and never include invitations, tokens or other credentials.",
+);
 
 const OWNER_VERIFICATION_HANDOFF: &str = concat!(
     "Dot: if you already have the confirmed owner-provided public key or fingerprint for this same owner, device and current registration, ",
@@ -1248,9 +1292,46 @@ fn compact_slot_action(r: &Slot, form: &Form) -> El {
         )
 }
 
+
+fn session_change_controls(r:&Slot,manual:bool)->Option<El> {
+    let (Some(id),Some(revision))=(&r.replacement_request_id,r.replacement_revision)else{return None;};
+    if !r.replacement_in_progress {
+        return (r.replacement_state.as_deref()==Some("cancelled")).then(||note(if r.replacement_reserved {
+            "The replacement slot stays reserved until its host status is verified."
+        }else{"Session change cancelled"}).key(format!("slot-session-change-outcome-{}",r.slot)));
+    }
+    let copy_id=id.clone();
+    let cancel_id=id.clone();
+    let instruction=if r.replacement_reserved {
+        "Send a connection code only to this same replacement. Do not start another agent."
+    } else if manual {
+        "Send the private code to Dot or your Leader. Only the code expires, not the request."
+    } else {
+        "The request stays open. Use the private code if the Leader does not pick it up."
+    };
+    let copy_title=match (r.replacement_reserved,r.replacement_code_expiry) {
+        (true,None)=>"Copy connection code",
+        (true,Some(_))=>"Refresh and copy connection code",
+        (false,None)=>"Copy private code",
+        (false,Some(_))=>"Refresh and copy private code",
+    };
+    Some(col().key(format!("slot-session-change-form-{}",r.slot)).w_full().gap(5.).padding(8.)
+        .radius(7.).fill(c(BG)).child(note(instruction))
+        .children(r.replacement_code_expired.then(||note("The code expired. The request is still open.").key("expired-session-change-code")))
+        .child(btn(tr(copy_title),manual).w_full().key(format!("slot-copy-session-change-{}",r.slot))
+            .on_press(move|s:&mut State,tx:&mut rune::Tx|s.copy_change_handoff(&copy_id,revision,tx)))
+        .child(btn(tr("Cancel session-change request"),false).w_full().key(format!("slot-cancel-session-change-{}",r.slot))
+            .help(tr(if r.replacement_reserved {
+                "Cancel the local request and revoke its code. The replacement slot stays reserved; this never stops the host."
+            } else {
+                "Cancel only this request and revoke its code. The existing session and history stay unchanged."
+            }))
+            .on_press(move|s:&mut State|s.cancel_change_request(&cancel_id,revision))))
+}
+
 fn occupied_slot(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
     let manual=!live_orchestrator(&s.pool_ui.snapshot);
-    let change=r.replacement_request_id.as_ref().filter(|_|r.replacement_in_progress);
+    let show_details=s.pool_ui.detail.as_deref()==Some(r.run_id.as_str());
     col().key(format!("slot-block-{}",r.slot)).w_full().gap(2.)
         .child(slot_row(s,r,k,layer))
         .children((manual && r.stop_phase.is_some()).then(|| {
@@ -1258,21 +1339,9 @@ fn occupied_slot(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
             row().w_full().items_center().px(4.).child(spacer().grow(1.)).child(btn(tr("Copy stop handoff"),false)
                .key(format!("slot-inline-stop-copy-{}",r.slot)).on_press(move|s:&mut State,tx:&mut rune::Tx|s.copy_stop_handoff(&run,tx)))
         }))
-        .children(change.map(|id|{
-            let id=id.clone();
-            let copy=btn(tr("Copy request"),manual).key(format!("slot-copy-session-change-{}",r.slot))
-                .on_press(move|s:&mut State,tx:&mut rune::Tx|s.copy_change_handoff(&id,tx));
-            if manual {
-                col().key(format!("slot-session-change-form-{}",r.slot)).w_full().gap(6.).padding(8.)
-                    .radius(7.).fill(c(BG)).child(note(tr("Send the private request to Dot or your Leader.")))
-                    .child(copy.w_full())
-            }else{
-                row().w_full().items_center().px(4.).child(spacer().grow(1.))
-                    .child(copy.help(tr("Manual fallback if the Leader does not pick up the request.")))
-            }
-        }))
+        .children((!show_details&&r.replacement_in_progress).then(||session_change_controls(r,manual)).flatten())
         .children(s.pool_ui.inline_action.as_ref().filter(|f|action_run(f)==Some(r.run_id.as_str())).map(|f|compact_slot_action(r,f)))
-        .children((s.pool_ui.detail.as_deref()==Some(r.run_id.as_str())).then(||details_card(s,r).key("agent-context-details")))
+        .children(show_details.then(||details_card(s,r).key("agent-context-details")))
 }
 
 fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -1482,7 +1551,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
             popover::raised(k, list, 10.).fill(c(PANEL))
         })
         .build(layer);
-    let pending = r.phase == "pending";
+    let pending = r.phase == "pending" && !r.replacement_in_progress;
     let label = format!("{name}: {short}");
     let status = if pending {
         conversation_controls::quiet_button(label)
@@ -1580,9 +1649,10 @@ fn details_card(s: &State, r: &Slot) -> El {
                 ),
         )
         .child(flag(tr(r.status()), status_color(r)))
+        .children(session_change_controls(r,!live_orchestrator(&s.pool_ui.snapshot)))
         .child({
             let target=run.clone();
-            btn(tr("Free slot"),true).w_full().key(format!("slot-forget-{}",r.slot))
+            btn(tr("Free slot"),true).w_full().key(format!("slot-forget-{}",r.slot)).disabled(r.replacement_in_progress&&r.replacement_reserved)
                 .help(tr("This frees the local slot only; it never stops the host."))
                 .on_press(move|s:&mut State|s.open_pool_form(Form::Forget{run:target.clone()}))
         })
@@ -1615,7 +1685,7 @@ fn details_card(s: &State, r: &Slot) -> El {
     if r.phase == "legacy" {
         return detail.child(note("Legacy MCP stays in this chat. Disconnecting does not stop its host."));
     }
-    if r.phase == "pending" {
+    if r.phase == "pending" && !r.replacement_in_progress {
         let target = run.clone();
         detail = detail.child(
             btn(tr("Open launch request"), true)
@@ -2353,6 +2423,12 @@ mod tests {
         assert!(text.contains("poll_exact_assignment") && text.contains("managed_status once"));
         assert!(text.contains("agent-chat-verifier") && text.contains("do not trust a verifier"));
         assert!(text.contains(OWNER_VERIFICATION_HANDOFF));
+        assert_eq!(text.matches(HOST_ROUTE_HANDOFF).count(),1,"one private host-route reminder per actual prompt");
+        assert!(text.contains("the host routing reference for that exact agent"));
+        assert!(text.contains("on Dot, its saved subagent address"));
+        assert!(text.contains("additional evidence, not required for addressing"));
+        assert!(text.contains("cross-check the mapping after the matching managed_connect"));
+        assert!(text.contains("without overwriting the old one")&&text.contains("never include invitations, tokens or other credentials"));
         assert!(text.contains("privately give it to the intended Worker or Leader immediately at launch or restore"));
         assert!(text.contains("Do not wait for the agent to ask or ask the owner to send it again"));
         assert!(text.contains("report the unknown result to Dot and do not replay it"));
@@ -3363,7 +3439,7 @@ mod tests {
         for width in [1080.,437.] {
             let (store,_,chat,connection)=fixture();
             store.set_pool_orchestrator(false).unwrap();
-            store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
+            let assignment=store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
             store.age_demo_pool_contact(&connection.run_id).unwrap();
             store.set_desktop_language("ru").unwrap();
             let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
@@ -3404,15 +3480,127 @@ mod tests {
             }
             click(&mut rt,"slot-copy-session-change-1");
             let text=clipboard.text().expect("private prompt should be copied only by the explicit button");
-            assert_transport_bootstrap(&text);
-            assert!(text.contains("managed_session_change_status")&&text.contains("managed_complete_session_change"));
-            assert!(text.contains("change_invitation")&&text.contains(&connection.run_id));
-            assert!(!text.contains("controller_token")&&!text.contains("runtime_token"));
+            assert_session_change_prompt(&text,"restore",&connection.run_id,&assignment.id,&chat);
             let state=store.pool_snapshot().unwrap();
             assert!(!state.controller_paired);
             assert_eq!(state.slots[0].replacement_state.as_deref(),Some("pending"));
             assert_eq!(state.slots[0].phase,"connected");
         }
+    }
+
+
+    fn assert_session_change_prompt(text:&str,kind:&str,run:&str,assignment:&str,chat:&str) {
+        assert_transport_bootstrap(text);
+        assert!(text.contains("managed_session_change_status")&&text.contains("managed_complete_session_change"));
+        assert!(text.contains("change_invitation")&&text.contains("change_reason=old_host_unknown"));
+        assert!(text.contains("A missing route is not proof of absence"));
+        assert!(text.contains("without accepting again; this fresh code is still for the same request"));
+        assert!(!text.contains("controller_token")&&!text.contains("runtime_token"));
+        let handoff:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(handoff["kind"],kind);
+        assert_eq!(handoff["old_run_id"],run);
+        assert_eq!(handoff["old_assignment_id"],assignment);
+        assert_eq!(handoff["old_chat_id"],chat);
+        assert!(handoff.get("host_agent_ref").is_none(),"routing is a private host record, not a local payload field");
+    }
+
+    #[test]
+    fn native_reset_handoff_preserves_exact_local_binding_and_private_host_route_reminder() {
+        let (store,_,chat,connection)=fixture();
+        store.set_pool_orchestrator(false).unwrap();
+        let assignment=store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
+            super::super::view,(1080.,760.),rune::Env::new(true,1.));
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        settle(&mut rt);
+        click(&mut rt,"pool-open");
+        click(&mut rt,"slot-more-1");
+        click(&mut rt,"slot-reset-1");
+        click(&mut rt,"pool-confirm-reset");
+        assert!(clipboard.text().is_none());
+        click(&mut rt,"slot-copy-session-change-1");
+        let text=clipboard.text().expect("Reset also uses the exact private session-change prompt");
+        assert_session_change_prompt(&text,"reset",&connection.run_id,&assignment.id,&chat);
+        let state=store.pool_snapshot().unwrap();
+        assert_eq!(state.slots[0].phase,"connected","copying does not stop or replace the old host");
+        assert_eq!(state.slots[0].replacement_state.as_deref(),Some("pending"));
+    }
+
+
+    #[test]
+    fn native_expired_session_change_can_be_refreshed_and_cancelled_in_localized_details(){
+        for (width,lang,refresh,cancel) in [
+            (1080.,"en","Refresh and copy private code","Cancel session-change request"),
+            (437.,"ru","Обновить приватный код","Отменить запрос"),
+        ]{
+            let (store,_,chat,old)=fixture();
+            store.set_desktop_language(lang).unwrap();
+            let assignment=store.assign_pool_runtime(&old.run_id,&chat).unwrap();
+            let id=store.queue_pool_replacement(&old.run_id,"reset").unwrap();
+            let obsolete=store.export_pool_session_change(&id).unwrap()["change_invitation"].as_str().unwrap().to_owned();
+            store.lifecycle_test_expire_change_ticket(&id).unwrap();
+            let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
+                super::super::view,(width,760.),rune::Env::new(true,1.));
+            let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+            settle(&mut rt);
+            click(&mut rt,"pool-open");
+            click(&mut rt,"slot-more-1");
+            click(&mut rt,"slot-detail-1");
+            let label=|rt:&rune::Runtime<State>,key:&str|{
+                rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).and_then(|e|e.label)
+            };
+            assert_eq!(label(&rt,"slot-copy-session-change-1").as_deref(),Some(refresh));
+            assert_eq!(label(&rt,"slot-cancel-session-change-1").as_deref(),Some(cancel));
+            click(&mut rt,"slot-copy-session-change-1");
+            let copied=clipboard.text().expect("explicit private code copy");
+            let fresh:serde_json::Value=serde_json::from_str(copied.lines().last().unwrap()).unwrap();
+            assert_eq!(fresh["request_id"],id);
+            assert_eq!(fresh["old_assignment_id"],assignment.id);
+            assert_ne!(fresh["change_invitation"],obsolete);
+            let fresh_code=fresh["change_invitation"].as_str().unwrap();
+            assert!(store.pool_session_change_status(&id,fresh_code).is_ok());
+            click(&mut rt,"slot-cancel-session-change-1");
+            assert!(label(&rt,"slot-copy-session-change-1").is_none());
+            assert!(clipboard.text().is_none(),"only the owner's just-cancelled secret is removed from the clipboard");
+            assert!(store.pool_session_change_status(&id,fresh_code).is_err());
+            let state=store.pool_snapshot().unwrap();
+            assert_eq!(state.slots[0].phase,"connected");
+            assert_eq!(state.slots[0].replacement_state.as_deref(),Some("cancelled"));
+            assert_eq!(state.slots[0].assignment_id.as_deref(),Some(assignment.id.as_str()));
+        }
+    }
+
+    #[test]
+    fn native_reserved_replacement_copy_never_prompts_another_host_launch() {
+        let (store,_,_,old)=fixture();
+        let id=store.queue_pool_replacement(&old.run_id,"reset").unwrap();
+        let export=store.export_pool_session_change(&id).unwrap();
+        let code=export["change_invitation"].as_str().unwrap();
+        let accepted=store.pool_session_change_feedback(&id,code,1,"accepted",None).unwrap();
+        let replacement=store.complete_pool_session_change(&id,code,accepted["revision"].as_i64().unwrap(),
+            "completed",&old.run_id,None,None).unwrap();
+        let run=replacement["replacement_run_id"].as_str().unwrap();
+        store.lifecycle_test_expire_invitation(run).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
+            super::super::view,(1080.,760.),rune::Env::new(true,1.));
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        settle(&mut rt);
+        click(&mut rt,"pool-open");
+        assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("slot-open-request-1")));
+        click(&mut rt,"slot-copy-session-change-1");
+        let text=clipboard.text().unwrap();
+        assert!(text.contains("not a request to start another host"));
+        assert!(!text.contains("I authorize Dot to launch"));
+        let private:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(private["run_id"],run);
+        assert!(private.get("change_invitation").is_none());
+        let next=private["invitation"].as_str().unwrap();
+        click(&mut rt,"slot-cancel-session-change-1");
+        assert!(store.connect_pool_runtime_with_consent(run,next,Some("worker")).is_err());
+        let slot=store.pool_snapshot().unwrap().slots.remove(0);
+        assert_eq!(slot.run_id,run);
+        assert_eq!(slot.phase,"reconcile");
+        assert_eq!(slot.replacement_state.as_deref(),Some("cancelled"));
     }
 
     #[test]

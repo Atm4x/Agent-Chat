@@ -33,7 +33,7 @@ Building offline? Follow [BUILD.md](BUILD.md) for the separate, verified depende
 
 ## Connect an agent
 
-1. **Give the host a way to reach Agent Chat.** The default endpoint is `http://127.0.0.1:8765/mcp`. Use an authorized MCP client that can reach that local listener. For local Codex, open **App settings → Codex MCP → Configure**, then **Verify**. This configures that Codex profile; it does not connect a cloud host, select a model or launch one.
+1. **Give the host a way to reach Agent Chat.** The default endpoint is `http://127.0.0.1:8765/mcp`. Use an authorized MCP client that can reach that local listener. For local Codex, open **App settings → Codex MCP → Configure**, then **Verify**. If Agent Chat offers a tool update for an existing profile, press **Configure** again and reload MCP in Codex (or restart an open Codex client). This configures that local profile; it does not connect a cloud host, select a model or launch one.
 2. **Invite a Worker.** Open **Agent sessions**, press **+** and choose the requested model. Use **Copy request** and send the one-time handoff privately to your controlling Dot, the assistant that can launch the requested model on an authorized host. The intended agent accepts its own slot and waits for your messages. A pending request does not mean a Worker is running.
 3. **Send a first task.** Open a chat, choose the available Worker in the composer, and send a message. The project picker is optional; the Worker gets its task from the inbox, not from the invitation. For a first check, ask it to restate a short question or inspect a small file in an authorized folder.
 
