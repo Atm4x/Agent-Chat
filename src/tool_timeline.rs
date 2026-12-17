@@ -157,6 +157,26 @@ fn append_entry(entries: &mut Vec<Entry>, index: usize, message: &Message) {
     }
 }
 
+/// Keep the existing lazy tool groups, but never let a shared assignment
+/// merge consecutive records from two distinct ledger passes.
+pub(crate) fn split_pass_groups(entries:&mut Vec<Entry>, passes:&std::collections::HashMap<i64,crate::store::AgentPass>) {
+    if passes.is_empty(){return;}
+    let pass=|mid|passes.get(&mid).map(|p|p.id);
+    if !entries.iter().any(|entry|matches!(entry,Entry::Tools(g) if g.calls.windows(2).any(|w|pass(w[0].id)!=pass(w[1].id)))){return;}
+    for entry in std::mem::take(entries){
+        let Entry::Tools(group)=entry else{entries.push(entry);continue;};
+        if !group.calls.windows(2).any(|w|pass(w[0].id)!=pass(w[1].id)){entries.push(Entry::Tools(group));continue;}
+        let mut current=ToolGroup::default();
+        for call in group.calls{
+            if current.calls.last().is_some_and(|last|pass(last.id)!=pass(call.id)){
+                entries.push(Entry::Tools(std::mem::take(&mut current)));
+            }
+            current.push(call);
+        }
+        entries.push(Entry::Tools(current));
+    }
+}
+
 pub fn group(messages: &[Message]) -> Vec<Entry> {
     let mut entries = Vec::new();
     for (index, message) in messages.iter().enumerate() {

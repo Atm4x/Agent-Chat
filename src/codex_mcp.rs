@@ -15,7 +15,7 @@ use std::{
 pub(crate) const NAME: &str = "agent_chat";
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 41] = [
+pub(crate) const TOOLS: [&str; 42] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -59,6 +59,7 @@ pub(crate) const TOOLS: [&str; 41] = [
     "managed_session_change_status",
     "managed_session_change_feedback",
     "managed_complete_session_change",
+    "managed_dot_dispatch",
 ];
 const KEY: &str = "mcp_servers.agent_chat";
 
@@ -132,7 +133,7 @@ impl Snapshot {
         match (local.config.entry(), self.config.entry()) {
             (None, None) => Status::NotConnected,
             (Some(l), Some(e)) if exact_tools(l, false,&TOOLS) && exact_tools(e, true,&TOOLS) => Status::Configured,
-            (Some(l),Some(e)) if [19,25,34,38].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
+            (Some(l),Some(e)) if [19,25,34,38,41].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
             _ => Status::Conflict,
         }
     }
@@ -207,21 +208,39 @@ impl McpStatus {
                 &["request_id","change_invitation","revision","change_outcome"],&["change_reason"])
             && scoped_change_schema(row,"managed_complete_session_change",
                 &["request_id","change_invitation","revision","old_run_id","previous"],&["old_assignment_id","old_chat_id"])
+            && dot_dispatch_schema(row)
     }
 }
 
-fn scoped_change_schema(row:&McpRow, name:&str, required:&[&str], optional:&[&str])->bool {
-    let Some(tool)=row.tools.get(name)else{return false;};
-    let Ok(value)=serde_json::from_str::<Value>(tool.get())else{return false;};
-    let schema=&value["inputSchema"];
-    let Some(fields)=schema["properties"].as_object()else{return false;};
-    let Some(actual)=schema["required"].as_array()else{return false;};
-    schema["type"]=="object"
+fn dot_dispatch_schema(row:&McpRow)->bool {
+    scope_schema(row,"managed_dot_dispatch",&["controller_token","chat_id","run_id","action"],&["request_id","text"])
+        .is_some_and(|schema|{
+            let fields=&schema["properties"];
+            ["controller_token","chat_id","run_id","action","request_id","text"].iter()
+                .all(|field|fields[*field]["type"]=="string")
+                && fields["action"]["enum"].as_array().is_some_and(|items|
+                    items.len()==3 && ["status","send","request_restore"].iter()
+                        .all(|action|items.iter().any(|item|item.as_str()==Some(*action))))
+        })
+}
+
+fn scoped_change_schema(row:&McpRow,name:&str,required:&[&str],optional:&[&str])->bool {
+    scope_schema(row,name,required,optional).is_some_and(|schema|
+        schema["properties"]["request_id"]["type"]=="string"
+        && schema["properties"]["change_invitation"]["type"]=="string")
+}
+
+fn scope_schema(row:&McpRow,name:&str,required:&[&str],optional:&[&str])->Option<Value> {
+    let value=serde_json::from_str::<Value>(row.tools.get(name)?.get()).ok()?;
+    let schema=value.get("inputSchema")?;
+    let fields=schema["properties"].as_object()?;
+    let actual=schema["required"].as_array()?;
+    (schema["type"]=="object"
         && fields.len()==required.len()+optional.len()
         && required.iter().chain(optional).all(|key|fields.contains_key(*key))
         && actual.len()==required.len()
-        && required.iter().all(|key|actual.iter().any(|entry|entry.as_str()==Some(*key)))
-        && fields["request_id"]["type"]=="string" && fields["change_invitation"]["type"]=="string"
+        && required.iter().all(|key|actual.iter().any(|entry|entry.as_str()==Some(*key))))
+        .then(||schema.clone())
 }
 
 struct Rpc {
@@ -398,7 +417,7 @@ mod tests {
         effective["tool_timeout_sec"]=Value::Null;
         assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
         assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
-        for n in [19,25,34,38] {
+        for n in [19,25,34,38,41] {
             let mut previous=own.clone();
             previous["enabled_tools"]=json!(&TOOLS[..n]);
             assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
@@ -469,12 +488,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_ticket_scoped_restore_tools_extend_the_worker_catalog(){
-        assert_eq!(&TOOLS[38..],&[
+    fn only_exact_restore_and_delegation_tools_extend_the_worker_catalog(){
+        assert_eq!(&TOOLS[38..41],&[
             "managed_session_change_status",
             "managed_session_change_feedback",
             "managed_complete_session_change",
         ]);
+        assert_eq!(&TOOLS[41..],&["managed_dot_dispatch"]);
         for admin in ["managed_pair_controller","managed_control_events","managed_control_feedback",
             "managed_control_handoff","managed_choose_leader","managed_prepare_replacement","managed_ack_launch"]{
             assert!(!TOOLS.contains(&admin),"{admin} must not be exposed");
@@ -503,7 +523,15 @@ mod tests {
             schema_fixture(&["request_id","change_invitation","revision","change_outcome"],&["change_reason"]);
         wire["data"][0]["tools"]["managed_complete_session_change"]=
             schema_fixture(&["request_id","change_invitation","revision","old_run_id","previous"],&["old_assignment_id","old_chat_id"]);
+        assert!(!verify(&wire),"missing exact Dot delegation schema");
+        wire["data"][0]["tools"]["managed_dot_dispatch"]=schema_fixture(
+            &["controller_token","chat_id","run_id","action"],&["request_id","text"]);
+        wire["data"][0]["tools"]["managed_dot_dispatch"]["inputSchema"]["properties"]["action"]["enum"]=
+            json!(["status","send","request_restore"]);
         assert!(verify(&wire));
+        let mut wrong_dot_scope=wire.clone();
+        wrong_dot_scope["data"][0]["tools"]["managed_dot_dispatch"]["inputSchema"]["required"]=json!(["controller_token","chat_id","action"]);
+        assert!(!verify(&wrong_dot_scope));
         let mut shared=wire.clone();
         shared["data"][0]["tools"]["managed_session_change_status"]=
             schema_fixture(&["request_id","controller_token"],&[]);
@@ -589,6 +617,15 @@ mod tests {
         let id=store.queue_pool_replacement(&old,"reset").unwrap();
         let exported=store.export_pool_session_change(&id).unwrap();
         let unrelated=store.queue_pool_launch(&uuid::Uuid::new_v4().to_string(),None,None,"gpt-6.2-sol","worker",20).unwrap();
+        let dot_chat=store.create_pool_chat("Dot integration fixture",false).unwrap();
+        let dot_target=uuid::Uuid::new_v4().to_string();
+        let setup=store.pool_controller_invitation().unwrap();
+        let paired=store.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
+        store.queue_pool_launch(&dot_target,Some(&dot_chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let offer=store.pool_handoff(&dot_target).unwrap();
+        let runtime=store.connect_pool_runtime_with_consent(&dot_target,offer["invitation"].as_str().unwrap(),Some("worker")).unwrap();
+        store.assign_pool_runtime(&dot_target,&dot_chat).unwrap();
+        store.desktop_grant_dot(&dot_chat,&dot_target).unwrap();
         let task=rt.spawn(crate::mcp::serve(store.clone(),listener));
         let home=PathBuf::from("target").canonicalize().unwrap().join("codex-mcp-isolated").join(uuid::Uuid::new_v4().to_string());
         let workspace=home.join("test-workspace");
@@ -598,7 +635,7 @@ mod tests {
         api.deadline=Instant::now()+Duration::from_secs(50);
         let mut previous=desired();
         previous["url"]=json!(endpoint);
-        previous["enabled_tools"]=json!(&TOOLS[..38]);
+        previous["enabled_tools"]=json!(&TOOLS[..41]);
         let current=api.read().unwrap();
         assert_eq!(
             std::fs::canonicalize(current.user_version().unwrap().path).unwrap(),
@@ -610,15 +647,15 @@ mod tests {
         let thread=start["thread"]["id"].as_str().expect("same ephemeral thread");
         let discovery=json!({"threadId":thread,"serverName":NAME,"detail":"toolsAndAuthOnly","limit":1});
         let before:McpStatus=api.call("mcpServerStatus/list",discovery.clone()).unwrap();
-        assert_eq!(before.data[0].tools.len(),38);
-        assert!(TOOLS[38..].iter().all(|tool|!before.data[0].tools.contains_key(*tool)));
+        assert_eq!(before.data[0].tools.len(),41);
+        assert!(TOOLS[41..].iter().all(|tool|!before.data[0].tools.contains_key(*tool)));
         let mut updated=desired();
         updated["url"]=json!(endpoint);
         let latest=api.read().unwrap();
         api.write(latest.user_version().unwrap(),updated).unwrap();
         let _:Value=api.call("config/mcpServer/reload",Value::Null).unwrap();
         let after:McpStatus=api.call("mcpServerStatus/list",discovery).unwrap();
-        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 41-tools catalog and scoped inputs");
+        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 42-tool catalog and scoped inputs");
         let mut call=|name:&str,arguments:Value|->Result<Value>{
             api.call("mcpServer/tool/call",json!({"threadId":thread,"server":NAME,"tool":name,"arguments":arguments}))
         };
@@ -630,6 +667,14 @@ mod tests {
         let rejected=|result:Result<Value>|{
             assert!(result.is_err()||result.is_ok_and(|wire|wire["isError"]==true));
         };
+        let dot_args=json!({"controller_token":paired["controller_token"],"chat_id":dot_chat,"run_id":dot_target,"action":"status"});
+        assert!(success(call("managed_dot_dispatch",dot_args.clone())).is_object());
+        let mut bad_scope=dot_args.clone();
+        bad_scope["run_id"]=json!(old);
+        rejected(call("managed_dot_dispatch",bad_scope));
+        let mut wrong_role=dot_args;
+        wrong_role["controller_token"]=json!(runtime.runtime_token);
+        rejected(call("managed_dot_dispatch",wrong_role));
         let auth=json!({"request_id":id,"change_invitation":exported["change_invitation"]});
         rejected(call("managed_session_change_status",json!({"request_id":id})));
         rejected(call("managed_session_change_status",json!({"request_id":unrelated,"change_invitation":exported["change_invitation"]})));
@@ -655,9 +700,9 @@ mod tests {
         assert_eq!(fresh["host_report_independently_verified"],false);
         assert_ne!(fresh["replacement_run_id"],old);
         rejected(call("managed_complete_session_change",complete));
-        assert_eq!(store.pool_snapshot().unwrap().slots.len(),2,"one synthetic replacement plus the unrelated reserved run");
+        assert_eq!(store.pool_snapshot().unwrap().slots.len(),3,"one synthetic replacement, the unrelated reserved run, and the delegated Worker");
         task.abort();
-        println!("Same installed Codex app-server thread: 38 -> reload -> 41; exact one-request Restore capability and negative checks passed; no inference or host launch.");
+        println!("Same installed Codex app-server thread: 41 -> reload -> 42; exact Restore and Dot grant routes checked; no inference or host launch.");
     }
 
 }

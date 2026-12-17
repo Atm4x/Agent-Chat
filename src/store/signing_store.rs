@@ -150,7 +150,8 @@ impl Store {
     pub(super) fn latest_managed_owner_message(db: &Connection, assignment: &str) -> Result<Option<i64>> {
         db.query_row(
             "SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
-             WHERE o.assignment_id=?1 AND m.role='user' AND o.source='desktop'",
+             WHERE o.assignment_id=?1 AND m.role='user' AND o.source IN ('desktop','dot_delegated')
+               AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
             [assignment], |r|r.get(0),
         ).map_err(err)
     }

@@ -419,13 +419,15 @@ impl Store {
         let r = check_runtime(&db, run, token)?;
         let a = check_assignment(&db, &r, assignment)?;
         let mut q=db.prepare(
-            "SELECT m.id,m.role,m.text,coalesce(k.kind,'final'),d.info,coalesce(ar.acknowledged,0)
+            "SELECT m.id,CASE WHEN o.source='dot_delegated' THEN 'dot' ELSE m.role END,m.text,
+               CASE WHEN o.source='dot_delegated' THEN 'dot_delegated' ELSE coalesce(k.kind,'final') END,d.info,coalesce(ar.acknowledged,0)
              FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
              LEFT JOIN message_kinds k ON k.message_id=m.id
              LEFT JOIN pool_chat_documents d ON d.message_id=m.id
              LEFT JOIN agent_receipts ar ON ar.message_id=m.id
              WHERE m.agent=?1 AND m.id>?2 AND m.id<?3
-               AND (m.role='user' OR (m.role='agent' AND o.assignment_id=?4))
+               AND ((m.role='user' AND (coalesce(o.source,'')<>'dot_delegated' OR
+                     (o.assignment_id=?4 AND ar.message_id IS NOT NULL))) OR (m.role='agent' AND o.assignment_id=?4))
              ORDER BY m.id DESC LIMIT ?5"
         ).map_err(err)?;
         let rows = q

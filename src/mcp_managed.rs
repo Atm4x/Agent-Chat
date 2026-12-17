@@ -181,6 +181,12 @@ const DEFS: &[Definition] = &[
         optional:&["old_assignment_id","old_chat_id"],
     },
     Definition {
+        name:"managed_dot_dispatch",
+        description:"Send a Dot-authored instruction, inspect readiness, or request a typed Restore for one owner-delegated chat and exact Worker run. Requires the paired controlling Dot credential. This is not an owner signature, host start/stop, or a grant of tool access. Send requires request_id and text; reuse the ID only for the identical Send. Status accepts an optional request_id to look up that Send. Restore accepts neither.",
+        required:&["controller_token","chat_id","run_id","action"],
+        optional:&["request_id","text"],
+    },
+    Definition {
         name: "managed_finish_task",
         description: "Finish an acknowledged, settled Worker task prefix through the exact user message. A newer queued message is not completed. Prefer a final managed_send_message with reply_to_message_id.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
@@ -384,6 +390,8 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "markdown":{"type":"string","maxLength":65536}
                                 }
                             }),
+                            "action" if d.name=="managed_dot_dispatch" => json!({"type":"string","enum":["status","send","request_restore"]}),
+                            "text" if d.name=="managed_dot_dispatch" => json!({"type":"string","minLength":1,"maxLength":16000}),
                             "outcome" => json!({"enum":["accepted","refused","error","confirmed"]}),
                             "previous" => json!({"enum":["completed","stopped","absent"]}),
                             "change_outcome" => json!({"enum":["accepted","refused","error"]}),
@@ -460,6 +468,17 @@ pub(super) async fn dispatch(
         v["revision"].as_i64().filter(|n|*n>0).ok_or("Invalid session-change revision".into())
     };
     match name {
+        "managed_dot_dispatch"=>{
+            s.require_app_running()?;
+            let action=string(&v,"action")?;
+            let request=optional_string("request_id")?;
+            let text=optional_string("text")?;
+            if !matches!((action,request,text),
+                ("status",_,None)|("send",Some(_),Some(_))|("request_restore",None,None)){
+                return Err("Invalid Dot delegation action or arguments".into());
+            }
+            return s.dot_dispatch(ctrl()?,string(&v,"chat_id")?,string(&v,"run_id")?,action,request,text);
+        }
         "managed_session_change_status"=>{
             let (id,invite)=change_route()?;
             return s.pool_session_change_status(id,invite);
@@ -1370,6 +1389,175 @@ pub(super) mod lifecycle_http_tests {
         assert!(close_at.elapsed()<Duration::from_secs(2),"shutdown drain bound");
         s.finish_exit().unwrap();
         server.abort();
+    }
+
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn dot_delegation_mcp_exact_worker_and_non_owner_steering() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Dot fixture",false).unwrap();
+        let other=s.create_pool_chat("Another chat",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        let elsewhere=uuid::Uuid::new_v4().to_string();
+        let setup=s.pool_controller_invitation().unwrap();
+        let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
+        let token=controller["controller_token"].as_str().unwrap();
+        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let offer=s.pool_handoff(&run).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut dot=Client::connect(url.clone()).await;
+        let mut worker=Client::connect(url).await;
+        let runtime=worker.call("managed_connect",json!({"run_id":run,"invitation":offer["invitation"],"accept_role":"worker"})).await;
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let scoped=json!({"controller_token":token,"chat_id":chat,"run_id":run,"action":"status"});
+        let rejected=|args|json!({"name":"managed_dot_dispatch","arguments":args});
+        assert_eq!(dot.rpc("tools/call",rejected(scoped.clone()),false).await["isError"],true);
+        s.desktop_grant_dot(&chat,&run).unwrap();
+        assert_eq!(dot.call("managed_dot_dispatch",scoped.clone()).await["readiness"],"connected");
+        let digit=token.find(|c:char|c.is_ascii_alphabetic()).expect("synthetic token has an ASCII letter");
+        let mut changed_case=token.to_owned();
+        let byte=token.as_bytes()[digit];
+        let flip=if byte.is_ascii_uppercase(){byte.to_ascii_lowercase()}else{byte.to_ascii_uppercase()};
+        changed_case.replace_range(digit..digit+1,&char::from(flip).to_string());
+        for changes in [
+            json!({"controller_token":runtime["runtime_token"]}),
+            json!({"controller_token":changed_case}),
+            json!({"controller_token":format!("{token}a")}),
+            json!({"chat_id":other}),
+            json!({"run_id":elsewhere}),
+            json!({"action":"status","text":"Never accept content attached to status."}),
+            json!({"action":"send"}),
+            json!({"action":"send","request_id":"unexpected","text":"x","owner_receipt_available":true}),
+        ] {
+            assert_eq!(dot.rpc("tools/call",rejected(with(&scoped,changes)),false).await["isError"],true);
+        }
+        let route=json!({"run_id":run,"runtime_token":runtime["runtime_token"],"assignment_id":assignment.id});
+        s.authorize_synthetic_owner_for_acceptance();
+        let original=s.send_user_composed_to(&chat,Some(&assignment.id),"Start the harmless fixture.",&[],None).unwrap();
+        worker.call("managed_read_inbox",route.clone()).await;
+        worker.call("managed_ack_message",with(&route,json!({"message_id":original}))).await;
+        let message=with(&scoped,json!({"action":"send","request_id":"fixture-dot-1","text":"Summarize only the first result."}));
+        let sent=dot.call("managed_dot_dispatch",message.clone()).await;
+        let repeat=dot.call("managed_dot_dispatch",message.clone()).await;
+        assert_eq!(sent["state"],"queued");
+        assert_eq!(sent["author"],"Dot");
+        assert_eq!(sent["owner_signed"],false);
+        assert!(sent["message_id"].as_i64().is_some(),"live exact assignment should have a durable id");
+        assert_eq!(sent["message_id"],repeat["message_id"],"retry returns same durable message");
+        assert_eq!(dot.rpc("tools/call",rejected(with(&message,json!({"text":"Different payload."}))),false).await["isError"],true);
+        let page=worker.call("managed_read_inbox",route.clone()).await;
+        let rows=page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(),1);
+        let row=&rows[0];
+        let mid=row["id"].as_i64().unwrap();
+        assert_eq!(row["text"],message["text"]);
+        assert!(row["sender"].as_str().is_some_and(|sender|sender.eq_ignore_ascii_case("dot")));
+        assert_eq!(row["owner_receipt_available"],false);
+        let proof=worker.rpc("tools/call",json!({"name":"managed_verify_owner_message","arguments":with(&route,json!({"message_id":mid}))}),false).await;
+        assert!(proof["isError"]==true||proof["structuredContent"]["receipt"].is_null());
+        assert_ne!(proof["structuredContent"]["current_owner_message"],true);
+        worker.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
+        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==mid&&m.delivered&&m.read));
+        assert!(s.history(&other).unwrap().is_empty());
+        let status=dot.call("managed_dot_dispatch",with(&scoped,json!({"request_id":"fixture-dot-1"}))).await;
+        assert_eq!(status["message"]["state"],"read");
+        let revocable=with(&scoped,json!({"action":"send","request_id":"fixture-dot-2","text":"Never deliver this revoked instruction."}));
+        let revocable_id=dot.call("managed_dot_dispatch",revocable).await["message_id"].as_i64().unwrap();
+        s.desktop_revoke_dot(&chat).unwrap();
+        assert_eq!(dot.rpc("tools/call",rejected(message),false).await["isError"],true);
+        let rejected_page=worker.call("managed_read_conversation",route.clone()).await;
+        assert!(rejected_page["messages"].as_array().unwrap().iter().any(|m|m["id"]==mid),
+            "already-delivered history stays visible");
+        assert!(!rejected_page["messages"].as_array().unwrap().iter().any(|m|m["id"]==revocable_id),
+            "never deliver an undelivered revoked instruction via history");
+        let revoked_inbox=worker.call("managed_read_inbox",route).await;
+        assert!(revoked_inbox["messages"].as_array().unwrap().is_empty());
+        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==mid));
+        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==revocable_id&&!m.delivered));
+        worker.close().await;
+        dot.close().await;
+        server.abort();
+    }
+
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn dot_delegation_mcp_offline_requires_exact_restored_worker_and_live_grant() {
+        for revoke in [false,true] {
+            let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+            let chat=s.create_pool_chat("Dot offline fixture",false).unwrap();
+            let run=uuid::Uuid::new_v4().to_string();
+            let setup=s.pool_controller_invitation().unwrap();
+            let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
+            let token=controller["controller_token"].as_str().unwrap();
+            s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+            let offer=s.pool_handoff(&run).unwrap();
+            s.ack_pool_launch(&run,offer["invitation"].as_str().unwrap(),true).unwrap();
+            let old=s.connect_pool_runtime_fixture(&run,offer["invitation"].as_str().unwrap()).unwrap();
+            let old_assignment=&old.assignment.as_ref().unwrap().id;
+            s.desktop_grant_dot(&chat,&run).unwrap();
+            s.lifecycle_test_age_contact(&run).unwrap();
+            let other=uuid::Uuid::new_v4().to_string();
+            s.queue_pool_launch(&other,None,None,"gpt-6.2-sol","worker",20).unwrap();
+            let other_offer=s.pool_handoff(&other).unwrap();
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+            let server=tokio::spawn(super::super::serve(s.clone(),listener));
+            let mut dot=Client::connect(url.clone()).await;
+            let mut next=Client::connect(url).await;
+            let route=json!({"controller_token":token,"chat_id":chat,"run_id":run,"action":"status"});
+            assert_eq!(dot.call("managed_dot_dispatch",route.clone()).await["readiness"],"offline_or_unconfirmed");
+            let queued=with(&route,json!({"action":"send","request_id":"offline-instruction","text":"Restate the offline fixture."}));
+            let waiting=dot.call("managed_dot_dispatch",queued).await;
+            assert_eq!(waiting["state"],"queued");
+            assert!(waiting["message_id"].is_null());
+            assert!(s.history(&chat).unwrap().is_empty(),"offline instruction has not entered an inbox");
+            let impostor=next.call("managed_connect",json!({"run_id":other,"invitation":other_offer["invitation"],"accept_role":"worker"})).await;
+            assert!(impostor["assignment"].is_null(),"same-model Worker has no task");
+            let request=with(&route,json!({"action":"request_restore"}));
+            let restore=dot.call("managed_dot_dispatch",request.clone()).await;
+            assert_eq!(restore["host_started"],false);
+            assert_eq!(restore["requires_existing_restore_verification"],true);
+            let id=restore["restore_request_id"].as_str().unwrap();
+            assert_eq!(dot.call("managed_dot_dispatch",request).await["restore_request_id"],id);
+            let ticket=s.export_pool_session_change(id).unwrap();
+            let auth=json!({"request_id":id,"change_invitation":ticket["change_invitation"]});
+            let status=dot.call("managed_session_change_status",auth.clone()).await;
+            assert_eq!(status["old_run_id"],run);
+            assert_eq!(status["old_assignment_id"],*old_assignment);
+            let accepted=dot.call("managed_session_change_feedback",with(&auth,json!({"revision":status["revision"],"change_outcome":"accepted"}))).await;
+            let completion=with(&auth,json!({"revision":accepted["revision"],"old_run_id":run,"old_assignment_id":old_assignment,"old_chat_id":chat}));
+            let unknown=dot.rpc("tools/call",json!({"name":"managed_complete_session_change","arguments":with(&completion,json!({"previous":"unknown"}))}),false).await;
+            assert_eq!(unknown["isError"],true);
+            let fresh=dot.call("managed_complete_session_change",with(&completion,json!({"previous":"completed"}))).await;
+            assert_eq!(fresh["host_started"],false);
+            let launch=&fresh["launch"];
+            assert_ne!(launch["run_id"],run);
+            assert_ne!(launch["run_id"],other);
+            if revoke {s.desktop_revoke_dot(&chat).unwrap();}
+            let connected=next.call("managed_connect",json!({"run_id":launch["run_id"],"invitation":launch["invitation"],"accept_role":"worker"})).await;
+            if revoke {
+                assert!(connected["assignment"].is_null());
+                assert!(s.history(&chat).unwrap().is_empty());
+                assert_eq!(dot.rpc("tools/call",json!({"name":"managed_dot_dispatch","arguments":route}),false).await["isError"],true);
+            } else {
+                let active=next.call("managed_status",json!({"run_id":connected["run_id"],"runtime_token":connected["runtime_token"]})).await;
+                let assignment=active["assignment"]["id"].as_str().expect("exact restored Worker has queued assignment");
+                assert_ne!(assignment,old_assignment);
+                let inbox=next.call("managed_read_inbox",json!({"run_id":connected["run_id"],"runtime_token":connected["runtime_token"],"assignment_id":assignment})).await;
+                let message=&inbox["messages"][0];
+                assert_eq!(message["text"],"Restate the offline fixture.");
+                assert!(message["sender"].as_str().is_some_and(|sender|sender.eq_ignore_ascii_case("dot")));
+                assert_eq!(message["owner_receipt_available"],false);
+                let status=dot.call("managed_dot_dispatch",with(&route,json!({"request_id":"offline-instruction"}))).await;
+                assert_eq!(status["effective_run_id"],connected["run_id"]);
+                assert_eq!(status["message"]["state"],"delivered");
+            }
+            next.close().await;
+            dot.close().await;
+            server.abort();
+        }
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

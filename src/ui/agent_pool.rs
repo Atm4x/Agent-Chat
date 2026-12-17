@@ -621,7 +621,6 @@ impl State {
                 self.attachment_drafts.remove(chat);
                 self.image_drafts.remove(chat);
                 self.question_drafts.remove(chat);
-                self.saved_history.remove(chat);
                 if self.active.as_deref() == Some(chat) {
                     self.active = None;
                     self.reset_history();
@@ -1863,6 +1862,69 @@ fn global_device_settings(s: &State) -> El {
     section
 }
 
+// Owner-only access panel. Do not select by model label or transfer a grant on slot reuse.
+fn delegated_dot_access(s:&State,chat:&Agent)->El {
+    let chat_id=&chat.id;
+    let mut section=col().key("dot-delegation").w_full().gap(6.).padding(8.).radius(6.).fill(c(PANEL))
+        .child(heading("Dot delegation"))
+        .child(note("Dot messages are marked separately. They do not carry your Windows Hello signature or grant extra tool access."))
+        .child(note("Dot can request Restore for this Worker, but cannot start or stop it here. Queued instructions are delivered only while delegation is active."));
+    match s.store.desktop_dot_grant(chat_id) {
+        Ok(Some((run,expires_at)))=>{
+            let minutes=expires_at.saturating_sub(crate::approval::now() as i64).max(0).saturating_add(59).div_euclid(60);
+            let worker=s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run);
+            section=section.child(note(format!("{} {} {}",tr("Until expiry:"),minutes,tr("min"))).key("dot-delegation-expiry"));
+            section=if let Some(slot)=worker{
+                section.child(note(format!("{} #{} \u{00b7} {} \u{00b7} {}",tr("Worker slot"),slot.slot,pool::model_label(&slot.model),tr(slot.status()))))
+            }else{
+                section.child(note("The delegated Worker is currently unavailable."))
+            };
+            let id=chat_id.clone();
+            return section.child(btn("Revoke Dot delegation",false).press_on_return().key("dot-delegation-revoke")
+                .on_press(move|s:&mut State|{
+                    if s.active.as_deref()!=Some(id.as_str()){return;}
+                    match s.store.desktop_revoke_dot(&id){Ok(())=>s.error.clear(),Err(e)=>s.error=tr(&e).into()}
+                    s.refresh();
+                }));
+        }
+        Ok(None)=>{},
+        Err(e)=>return section.child(note(e)),
+    }
+    if chat.archived {return section.child(note("This conversation is archived."));}
+    if !s.pool_ui.snapshot.controller_paired {
+        return section.child(note("Pair the controlling Dot before turning on delegation.").key("dot-delegation-unpaired"));
+    }
+    let slots=&s.pool_ui.snapshot.slots;
+    let associated=|r:&Slot|r.role==pool::WORKER&&
+        (r.chat_id.as_deref()==Some(chat_id.as_str())
+            || (r.chat_id.is_none()&&(r.requested_chat.as_deref()==Some(chat_id.as_str())
+                || s.history.rows.iter().any(|m|m.origin.as_ref().is_some_and(|o|o.run_id==r.run_id)))));
+    let preferred=s.pool_ui.preferred_worker.get(chat_id);
+    let candidate=if let Some(run)=preferred {
+        slots.iter().find(|r|r.run_id==*run&&r.role==pool::WORKER&&
+            (associated(r)||s.sendable_worker(chat_id,run).is_some()))
+    }else if let Some(current)=s.pool_slot_for_chat(chat_id).filter(|r|r.role==pool::WORKER){
+        Some(current)
+    }else{
+        let mut candidates=slots.iter().filter(|r|associated(r));
+        let first=candidates.next();
+        if candidates.next().is_some(){None}else{first}
+    };
+    let Some(slot)=candidate else {
+        return section.child(note("Choose a Worker in this chat first.").key("dot-delegation-worker-needed"));
+    };
+    let id=chat_id.clone();
+    let run=slot.run_id.clone();
+    section.child(note(format!("{} #{} \u{00b7} {}",tr("Worker slot"),slot.slot,pool::model_label(&slot.model))))
+        .child(note("Only this chat and this Worker, for up to one hour. You can revoke it at any time."))
+        .child(btn("Allow Dot to message this Worker",false).press_on_return().key("dot-delegation-grant")
+            .on_press(move|s:&mut State|{
+                if s.active.as_deref()!=Some(id.as_str()){return;}
+                match s.store.desktop_grant_dot(&id,&run){Ok(())=>s.error.clear(),Err(e)=>s.error=tr(&e).into()}
+                s.refresh();
+            }))
+}
+
 pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
     if s.is_leader_chat(&chat.id) {
         return note(tr("The Leader conversation does not grant project access."));
@@ -1951,7 +2013,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
             }))
             .child(note(tr("Revocation blocks new commands; stop an already running process from its tool card.")).key("managed-host-running-note"));
     }
-    body=body.child(profile);
+    body=body.child(profile).child(delegated_dot_access(s,chat));
     body.child(btn(tr("Windows Hello in app settings"),false)
         .key(if from_project{"project-open-global-device-settings"}else{"workspace-open-global-device-settings"})
         .on_press(|s:&mut State|s.open_pool_form(Form::Preferences)))
@@ -2305,6 +2367,48 @@ mod tests {
         (s, a, b, connection)
     }
 
+
+
+    #[test]
+    fn native_dot_delegation_controls_are_scoped_and_revocable() {
+        fn view(s:&State,_:&mut rune::Cx<State>)->El {
+            let _language=super::super::i18n::enter(s.language);
+            let chat=s.agents.iter().find(|r|Some(r.id.as_str())==s.active.as_deref()).unwrap();
+            col().w_full().h_full().padding(10.).child(delegated_dot_access(s,chat))
+        }
+        let (store,a,b,credentials)=fixture();
+        let run=credentials.run_id;
+        let mut state=State::new(store.clone(),"fixture".into());
+        state.set_ui_language(UiLanguage::Russian);
+        state.active=Some(a.clone());state.refresh();
+        state.pool_ui.preferred_worker.insert(a.clone(),run.clone());
+        let mut rt=rune::Runtime::new(state,view,(540.,620.),rune::Env::new(true,1.));
+        settle(&mut rt);
+        assert!(rt.find("dot-delegation-unpaired").is_some());
+        assert!(rt.find("dot-delegation-grant").is_none());
+        let invitation=store.pool_controller_invitation().unwrap();
+        let paired=store.pair_pool_controller(invitation["setup_invitation"].as_str().unwrap()).unwrap();
+        let token=paired["controller_token"].as_str().unwrap();
+        rt.update(|s,_|{s.refresh();});
+        settle(&mut rt);
+        click(&mut rt,"dot-delegation-grant");
+        assert!(rt.find("dot-delegation-revoke").is_some());
+        assert_eq!(store.desktop_dot_grant(&a).unwrap().unwrap().0,run);
+        assert!(store.desktop_dot_grant(&b).unwrap().is_none());
+        let reply=store.dot_dispatch(token,&a,&run,"send",Some("fixture-native-dot"),Some("Continue the test.")).unwrap();
+        assert_eq!(reply["author"],"Dot");
+        assert_eq!(reply["owner_signed"],false);
+        assert!(store.history(&a).unwrap().iter().any(|m|m.kind=="dot_delegated"
+            && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated"&&o.run_id==run)));
+
+        rt.update(|s,_|{s.select(b.clone());});settle(&mut rt);
+        assert!(rt.find("dot-delegation-revoke").is_none());
+        assert!(rt.find("dot-delegation-worker-needed").is_some());
+        rt.update(|s,_|{s.select(a.clone());});settle(&mut rt);
+        click(&mut rt,"dot-delegation-revoke");
+        assert!(store.desktop_dot_grant(&a).unwrap().is_none());
+        assert!(rt.find("dot-delegation-grant").is_some());
+    }
 
     fn native_type_draft(rt:&mut rune::Runtime<State>,chat:&str,text:&str){
         click(rt,&format!("composer-{chat}"));

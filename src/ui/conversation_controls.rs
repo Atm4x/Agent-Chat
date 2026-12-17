@@ -671,25 +671,27 @@ fn sidebar_actions(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
-    selected
-        .filter(|a| {
-            s.live_history()
-                && (s.history_visibility.tail_gap() || s.history.bounds.has_newer || a.unread > 0)
-        })
-        .map(|a| {
-            let label = if a.unread > 0 {
-                format!("Latest ({})", a.unread)
-            } else {
-                tr("Latest").into()
-            };
-            row().w_full().px(24.).items_center().child(spacer()).child(
-                agent_pool::btn(label, false)
-                    .key("history-jump-latest")
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                        s.change_history(HistoryRequest::Latest, tx)
-                    }),
-            )
-        })
+    selected.filter(|_| s.history_visibility.tail_gap() || s.history.bounds.has_newer).map(|_| {
+        let label=tr("Jump to latest message");
+        let glyph=rune::canvas(rune::Shape::new()
+            .stroke(vec![[8.,2.5],[8.,13.]],1.5,c(INK))
+            .stroke(vec![[3.5,8.5],[8.,13.],[12.5,8.5]],1.5,c(INK))
+            .view_box(16.,16.)).size(18.,18.).a11y_hidden();
+        col().key("history-jump-layer").h(36.).pin(Some(0.),None,Some(0.),Some(10.)).items_center()
+            .child(col().key("history-jump-latest").size(36.,36.).radius(18.).items_center().justify_center()
+            .fill(c(PANEL)).border(1.,c(EDGE)).hover(c(HOVER)).press(c(EDGE))
+            .role("button").focusable(true).press_on_return().label(label).help(label).help_above()
+            .child(glyph)
+            .on_press(|s:&mut State,tx:&mut rune::Tx|{
+                if !s.live_history()||s.history.bounds.has_newer {
+                    // Older virtual pages do not contain the tail; switch pages and land there without traversing unrelated rows.
+                    s.change_history(HistoryRequest::Latest,tx);
+                } else {
+                    s.history_motion.discard_intent();
+                    tx.scroll_to_bottom(s.history_key());
+                }
+            }))
+    })
 }
 
 pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<El>) -> El {

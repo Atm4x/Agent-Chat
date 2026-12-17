@@ -694,6 +694,8 @@ impl Store {
             // A launch hint is not a capability or an inbox binding.
             None
         };
+        if role==pool::WORKER {Self::flush_dot_on_connect(&tx,id)?;}
+        let assignment=if assignment.is_some(){assignment}else{pool_assignment(&tx,id)?};
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(RuntimeCredentials {
@@ -855,6 +857,7 @@ impl Store {
             "SELECT chat_id FROM pool_assignments WHERE id=?1 AND run_id=?2 AND ended_at IS NULL",
             params![assignment,run], |r| r.get(0),
         ).optional().map_err(err)?.ok_or("Assignment already changed")?;
+        Self::disconnect_agent_pass(db,assignment)?;
         Self::revoke_proxy(db, &chat)?;
         Self::expire_questions(db, &chat)?;
         Self::revoke_agent(db, &chat, "Managed assignment ended")?;
@@ -926,6 +929,7 @@ impl Store {
             "desktop",
         )?;
         tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
         self.2.notify_waiters();
         Ok(())
     }
@@ -1002,6 +1006,7 @@ impl Store {
                     (SELECT id FROM pool_controls WHERE run_id=?1 OR replacement=?1)",[run]).map_err(err)?;
         tx.execute("UPDATE pool_stop_requests SET phase='declined',invitation_hash=NULL WHERE run_id=?1 AND phase IN ('pending','accepted')",[run]).map_err(err)?;
         tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
         self.2.notify_waiters();
         Ok(())
     }
@@ -1486,6 +1491,7 @@ impl Store {
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
                  WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
+                 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
@@ -1520,7 +1526,7 @@ impl Store {
             )
             .map_err(err)?;
             out.push(InboxEntry {
-                sender:if kind=="message"{"user"}else{"runtime"},
+                sender:match kind.as_str(){"message"=>"user","dot_delegated"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
                     signer.device_receipt(epoch,assignment,id,now).is_some()),
@@ -1557,11 +1563,12 @@ impl Store {
         if n == 0 {
             return Err("Message was not delivered to this assignment".into());
         }
-        if r.role==pool::WORKER {
-            let from_owner=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin
-                WHERE message_id=?1 AND assignment_id=?2 AND source='desktop')",
-                params![mid,a.id],|r|r.get::<_,bool>(0)).map_err(err)?;
-            if from_owner {control::claim_task(&tx,run,mid)?;}
+        let from_owner=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin
+            WHERE message_id=?1 AND assignment_id=?2 AND run_id=?3 AND source IN ('desktop','dot_delegated'))",
+            params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if from_owner {
+            if r.role==pool::WORKER {control::claim_task(&tx,run,mid)?;}
+            Self::claim_agent_pass(&tx,&a,run,mid)?;
         }
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
@@ -1676,15 +1683,19 @@ impl Store {
                 done
             } else {
                 let done=if r.role==pool::WORKER {
-                    control::finish_through(&tx,run,&a,reply_to,reply_to.is_none())?
+                    control::finish_through(&tx,run,&a,reply_to,reply_to.is_none(),Some(mid))?
                 }else if reply_to.is_some(){return Err("Only a Worker can finish a task".into());}
-                else{None};
+                else{Self::finish_agent_pass(&tx,&a,run,None,Some(mid))?;None};
                 tx.execute("INSERT INTO pool_final_references(message_id,requested_through,finished_through)
                     VALUES(?1,?2,?3)",params![mid,reply_to,done]).map_err(err)?;
                 done
             }
-        }else{None};
+        }else{
+            if !existed{Self::append_agent_pass_row(&tx,&a,run,mid)?;}
+            None
+        };
         tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
         if kind=="final"&&!existed {self.clear_pool_activity(&r,Some(assignment));}
         self.2.notify_waiters();
         Ok((mid,finished))
@@ -1755,6 +1766,7 @@ impl Store {
             "INSERT INTO pool_message_origin(message_id,run_id,assignment_id,model,role,source) VALUES (?1,?2,?3,?4,?5,?6)",
             params![mid,r.run_id,a.id,r.model,r.role,source],
         ).map_err(err)?;
+        if source=="managed_proxy"{Self::append_agent_pass_row(db,a,&r.run_id,mid)?;}
         Ok(())
     }
 
@@ -1943,7 +1955,8 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         let state=Self::inbox_state(&db,&a.chat_id)?;
         let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0",
+            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
+                 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
             params![a.chat_id,a.after_id],|row|row.get(0)).map_err(err)?;
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
             "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
@@ -2003,7 +2016,7 @@ impl Store {
     pub(super) fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
                         JOIN pool_message_origin o ON o.message_id=m.id
-                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop')",
+                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source IN ('desktop','dot_delegated'))",
             params![chat,assignment],|q|q.get(0)).map_err(err)
     }
     /// Managed bridge never inherits the desktop process CWD or legacy env

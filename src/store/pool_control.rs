@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 fn now() -> i64 {
     approval::now() as i64
 }
-fn hash(s: &str) -> String {
+pub(super) fn hash(s: &str) -> String {
     approval::b64(&approval::hash(s.as_bytes()))
 }
 fn note(s: &str) -> Result<()> {
@@ -222,10 +222,10 @@ pub(crate) struct IdleView {
 }
 
 pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>> {
-    db.query_row("SELECT w.state,w.deadline,coalesce(w.latest_message,0)>coalesce(w.finished_through,0)
+    db.query_row("SELECT w.state,w.deadline,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0) AND coalesce(w.latest_message,0) NOT IN (SELECT message_id FROM pool_dot_suppressed))
                  OR EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
                     LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE a.run_id=w.run_id AND a.ended_at IS NULL
-                    AND m.id>a.after_id AND m.role='user' AND coalesce(r.acknowledged,0)=0)
+                    AND m.id>a.after_id AND m.role='user' AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))
                  FROM pool_worker_idle w WHERE w.run_id=?1",
         [run],|r|{
             let state:String=r.get(0)?;
@@ -247,7 +247,7 @@ fn operations_pending(db:&Connection,assignment:&str)->Result<bool> {
 /// concurrently is not part of that prefix and must not be completed/lost.
 /// With old clients, infer only a single unambiguous currently ACKed message.
 pub(super) fn finish_through(
-    db:&Connection,run:&str,a:&pool::Assignment,requested:Option<i64>,compatibility:bool,
+    db:&Connection,run:&str,a:&pool::Assignment,requested:Option<i64>,compatibility:bool,final_id:Option<i64>,
 )->Result<Option<i64>> {
     let Some((state,claimed,finished))=db.query_row(
         "SELECT state,claimed_through,coalesce(finished_through,0) FROM pool_worker_idle WHERE run_id=?1",
@@ -259,7 +259,7 @@ pub(super) fn finish_through(
         let Some(mid)=claimed.filter(|m|*m>finished) else{return Ok(None);};
         let count:i64=db.query_row(
             "SELECT count(*) FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-             JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
+             JOIN pool_message_origin o ON o.message_id=m.id AND o.source IN ('desktop','dot_delegated')
              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND m.id<=?3 AND r.acknowledged=1",
             params![a.chat_id,finished.max(a.after_id),mid],|r|r.get(0),
         ).map_err(err)?;
@@ -271,10 +271,10 @@ pub(super) fn finish_through(
     }
     let valid=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
+               JOIN pool_message_origin o ON o.message_id=m.id AND o.source IN ('desktop','dot_delegated')
                WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1)
            AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND coalesce(r.acknowledged,0)=0)",
+               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
         params![through,a.chat_id,finished.max(a.after_id)],|r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !valid {
@@ -296,9 +296,10 @@ pub(super) fn finish_through(
         params![a.chat_id,a.id,through]).map_err(err)?;
     pool_store::event(db,run,"task.finished","managed_mcp",Some(&a.chat_id),
         "Acknowledged task prefix finished; subsequent messages retained")?;
+    Store::finish_agent_pass(db,a,run,Some(through),final_id)?;
     let followup=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
-                        WHERE o.assignment_id=?1 AND o.source='desktop' AND m.role='user' AND m.id>?2)",
+                        WHERE o.assignment_id=?1 AND o.source IN ('desktop','dot_delegated') AND m.role='user' AND m.id>?2 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
         params![a.id,through], |r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !followup && !remains && !has_open_replacement(db,run)? && stop_id(db,run)?.is_none() {
@@ -376,9 +377,10 @@ impl Store {
             return Ok(true);
         }
         let a=pool_store::check_assignment(&tx,&runtime,assignment)?;
-        finish_through(&tx,run,&a,Some(through),false)?;
+        finish_through(&tx,run,&a,Some(through),false,None)?;
         let released=finished_task_lease(&tx,run,assignment)?==Some(through);
         tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
         self.clear_pool_activity(&runtime,Some(assignment));
         self.2.notify_waiters();
         Ok(released)
@@ -418,7 +420,7 @@ impl Store {
         let idle=idle_view(&tx,run,t)?;
         let unacknowledged=if let Some(a)=&current{
             tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0)",
+                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
                 params![a.chat_id,a.after_id],|r|r.get::<_,bool>(0)).map_err(err)?
         }else{false};
         if unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished)
@@ -438,6 +440,7 @@ impl Store {
             "Runtime voluntarily disconnected the local MCP session; host stop not reported")?;
         // Never translate this local receipt to a provider stop confirmation.
         tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
         self.clear_pool_activity(&runtime,assignment);
         self.2.notify_waiters();
         Ok(())
@@ -482,7 +485,7 @@ impl Store {
     }
 }
 
-fn paired(db: &Connection, token: &str) -> Result<()> {
+pub(super) fn paired(db: &Connection, token: &str) -> Result<()> {
     if token.len() > 128 {
         return Err("Invalid controller credential".into());
     }
@@ -904,6 +907,13 @@ impl Store {
         }
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        let id=Self::queue_pool_replacement_in(&tx,run,kind,None)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(id)
+    }
+
+    pub(super) fn queue_pool_replacement_in(tx:&Connection,run:&str,kind:&str,dot_chat:Option<&str>)->Result<String>{
         let (phase, seen, expires): (String, Option<i64>, Option<i64>) = tx
             .query_row(
                 "SELECT phase,last_seen,lease_expires_at FROM pool_runs WHERE id=?1",
@@ -932,6 +942,15 @@ impl Store {
                     .into(),
             );
         }
+        let target=if let Some(active)=pool_assignment(&tx,run)? {
+            Some((active.id,active.chat_id))
+        }else if phase=="reconcile"{
+            latest_change_assignment(&tx,run)?.map(|(assignment,chat,_)|(assignment,chat))
+        }else{None};
+        let chat=target.as_ref().map(|(_,chat)|chat.clone());
+        if let Some(expected)=dot_chat && target.as_ref().map(|(_,chat)|chat.as_str())!=Some(expected){
+            return Err("Restore cannot verify this inactive Worker's last assignment in the delegated chat".into());
+        }
         let existing:Option<(String,String)>=tx.query_row(
             "SELECT id,kind FROM pool_controls WHERE run_id=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted')",
             [run],|r|Ok((r.get(0)?,r.get(1)?)),
@@ -945,12 +964,6 @@ impl Store {
         if stop_id(&tx, run)?.is_some() {
             return Err("Resolve the pending stop request first".into());
         }
-        let target=if let Some(active)=pool_assignment(&tx,run)? {
-            Some((active.id,active.chat_id))
-        }else if phase=="reconcile"{
-            latest_change_assignment(&tx,run)?.map(|(assignment,chat,_)|(assignment,chat))
-        }else{None};
-        let chat=target.as_ref().map(|(_,chat)|chat.clone());
         let id = Uuid::new_v4().to_string();
         create(
             &tx,
@@ -958,7 +971,7 @@ impl Store {
             run,
             kind,
             chat.as_deref(),
-            "desktop_button",
+            if dot_chat.is_some(){"delegated_dot"}else{"desktop_button"},
             if kind == "restore" {
                 "Owner requested a fresh connection for an inactive agent"
             } else {
@@ -967,8 +980,6 @@ impl Store {
         )?;
         tx.execute("INSERT INTO pool_change_targets(request_id,assignment_id) VALUES(?1,?2)",
             params![id,target.as_ref().map(|(assignment,_)|assignment)]).map_err(err)?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(id)
     }
 
@@ -1056,6 +1067,9 @@ impl Store {
         db:&Connection,change:&ChangeRequest,target:Option<&str>,actor:&str,
     )->Result<String>{
         verify_change_target(db,change,target)?;
+        let permitted:bool=db.query_row("SELECT source<>'delegated_dot' OR EXISTS(
+             SELECT 1 FROM pool_dot_grants_live WHERE restore_id=?1) FROM pool_controls WHERE id=?1",[&change.id],|r|r.get(0)).map_err(err)?;
+        if !permitted{return Err("The owner delegation for this Restore request expired or was revoked".into());}
         if change.kind=="restore"&&change.phase=="connected"&&change.seen.is_some_and(|s|now()-s<=pool::HEARTBEAT_SECONDS)
             && change.lease.is_some_and(|t|t>now()) {
             return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());

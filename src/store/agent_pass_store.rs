@@ -1,0 +1,266 @@
+//! Public progress grouping; never an authorization, inference, or scheduling signal.
+use super::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AgentPass {
+    pub id:i64,
+    pub model:String,
+    pub role:String,
+    pub first_owner_message_id:i64,
+    pub through_owner_message_id:i64,
+    pub first_row_id:Option<i64>,
+    pub last_row_id:Option<i64>,
+    pub final_message_id:Option<i64>,
+    pub started_ms:i64,
+    pub ended_ms:Option<i64>,
+    pub outcome:&'static str,
+}
+
+fn stamp()->i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis().min(i64::MAX as u128) as i64
+}
+
+impl Store {
+    pub(crate) fn agent_pass_generation(&self)->u64 {
+        self.3.agent_pass_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn bump_agent_pass_generation(&self){
+        self.3.agent_pass_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(super) fn init_agent_passes(db:&Connection)->Result<()> {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS agent_passes(
+            id INTEGER PRIMARY KEY,
+            chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+            assignment TEXT NOT NULL,
+            run TEXT NOT NULL,
+            first_owner_message_id INTEGER NOT NULL,
+            through_owner_message_id INTEGER NOT NULL,
+            first_row_id INTEGER,
+            last_row_id INTEGER,
+            final_message_id INTEGER,
+            started_ms INTEGER NOT NULL,
+            observed_ms INTEGER NOT NULL,
+            ended_ms INTEGER,
+            outcome TEXT NOT NULL CHECK(outcome IN ('active','completed','disconnected')),
+            UNIQUE(assignment, first_owner_message_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS agent_passes_open ON agent_passes(assignment) WHERE ended_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS agent_passes_owner ON agent_passes(chat,first_owner_message_id);
+        CREATE TABLE IF NOT EXISTS agent_pass_members(
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            pass_id INTEGER NOT NULL REFERENCES agent_passes(id) ON DELETE CASCADE
+        );
+        UPDATE agent_passes SET ended_ms=max(started_ms,observed_ms),
+            outcome='disconnected' WHERE ended_ms IS NULL
+            AND EXISTS(SELECT 1 FROM pool_assignments a WHERE a.id=agent_passes.assignment AND a.ended_at IS NOT NULL);").map_err(err)
+    }
+
+    /// The caller has validated this exact inbox receipt and assignment.
+    pub(super) fn claim_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,mid:i64)->Result<()> {
+        if db.execute("UPDATE agent_passes SET through_owner_message_id=max(through_owner_message_id,?3),
+              observed_ms=CASE WHEN ?3>through_owner_message_id THEN max(observed_ms,?4) ELSE observed_ms END
+            WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",params![a.id,run,mid,stamp()]).map_err(err)?!=0 {
+            return Ok(());
+        }
+        // A redelivered ACK can never resurrect a closed pass or reset its clock.
+        db.execute("INSERT INTO agent_passes(chat,assignment,run,first_owner_message_id,through_owner_message_id,started_ms,observed_ms,outcome)
+            SELECT ?1,?2,?3,?4,?4,?5,?5,'active'
+            WHERE NOT EXISTS(SELECT 1 FROM agent_passes WHERE assignment=?2 AND through_owner_message_id>=?4)",
+            params![a.chat_id,a.id,run,mid,stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    pub(super) fn append_agent_pass_row(db:&Connection,a:&crate::pool::Assignment,run:&str,mid:i64)->Result<()> {
+        let current=||db.query_row("SELECT id FROM agent_passes WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",
+            params![a.id,run],|r|r.get::<_,i64>(0)).optional().map_err(err);
+        let mut id=current()?;
+        // Read-only tools may be allowed after delivery but before an ACK.
+        // A public output is evidence of activity only when an exact owner
+        // message was actually delivered on that assignment.
+        if id.is_none(){
+            let delivered=db.query_row("SELECT max(o.message_id) FROM pool_message_origin o
+                JOIN agent_receipts r ON r.message_id=o.message_id WHERE o.assignment_id=?1
+                AND o.run_id=?2 AND o.source IN ('desktop','dot_delegated')",
+                params![a.id,run],|r|r.get::<_,Option<i64>>(0)).map_err(err)?;
+            if let Some(owner)=delivered{
+                Self::claim_agent_pass(db,a,run,owner)?;
+                id=current()?;
+            }
+        }
+        let Some(id)=id else{return Ok(())};
+        db.execute("INSERT INTO agent_pass_members(message_id,pass_id) VALUES(?1,?2)",params![mid,id]).map_err(err)?;
+        db.execute("UPDATE agent_passes SET first_row_id=coalesce(first_row_id,?2),last_row_id=?2,observed_ms=max(observed_ms,?3) WHERE id=?1",params![id,mid,stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    pub(super) fn finish_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,through:Option<i64>,final_id:Option<i64>)->Result<()>{
+        let record=db.query_row("SELECT id,first_owner_message_id,through_owner_message_id FROM agent_passes
+            WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",params![a.id,run],
+            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional().map_err(err)?;
+        let Some((id,first,claimed))=record else{return Ok(())};
+        let through=through.unwrap_or(claimed);
+        if through<first{return Ok(());}
+        if let Some(mid)=final_id {Self::append_agent_pass_row(db,a,run,mid)?;}
+        db.execute("UPDATE agent_passes SET through_owner_message_id=?2, final_message_id=?3,
+            ended_ms=max(started_ms,?4),outcome='completed' WHERE id=?1",params![id,through,final_id,stamp()]).map_err(err)?;
+        // An explicitly settled older prefix can leave newer, already-ACKed work.
+        // Begin a fresh pass for the next exact acknowledged owner message.
+        if claimed>through {
+            let next=db.query_row("SELECT min(o.message_id) FROM pool_message_origin o
+                JOIN agent_receipts r ON r.message_id=o.message_id
+                WHERE o.assignment_id=?1 AND o.run_id=?2 AND o.source IN ('desktop','dot_delegated')
+                AND r.acknowledged=1 AND o.message_id>?3 AND o.message_id<=?4",
+                params![a.id,run,through,claimed],|r|r.get::<_,Option<i64>>(0)).map_err(err)?;
+            if let Some(next)=next{
+                Self::claim_agent_pass(db,a,run,next)?;
+                if claimed>next{Self::claim_agent_pass(db,a,run,claimed)?;}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn disconnect_agent_pass(db:&Connection,assignment:&str)->Result<()>{
+        db.execute("UPDATE agent_passes SET outcome='disconnected',ended_ms=max(started_ms,?2)
+            WHERE assignment=?1 AND ended_ms IS NULL",params![assignment,stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    pub(super) fn disconnect_all_agent_passes(db:&Connection)->Result<()>{
+        db.execute("UPDATE agent_passes SET outcome='disconnected',ended_ms=max(started_ms,?1)
+            WHERE ended_ms IS NULL",[stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn agent_passes_for_rows(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,AgentPass>>{
+        self.agent_passes_for_rows_impl(chat,ids,false)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn agent_passes_without_members(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,AgentPass>>{
+        self.agent_passes_for_rows_impl(chat,ids,true)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn agent_passes_for_rows_impl(&self,chat:&str,ids:&[i64],empty:bool)->Result<HashMap<i64,AgentPass>>{
+        if ids.is_empty(){return Ok(HashMap::new());}
+        let db=self.0.lock().unwrap();
+        let join=if empty{
+            "JOIN agent_passes p ON p.first_owner_message_id=j.value AND p.ended_ms IS NOT NULL AND p.first_row_id IS NULL"
+        }else{
+            "JOIN agent_pass_members m ON m.message_id=j.value JOIN agent_passes p ON p.id=m.pass_id"
+        };
+        let mut query=db.prepare(&format!("SELECT j.value,p.id,p.first_owner_message_id,p.through_owner_message_id,
+            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role
+            FROM json_each(?2) j {join} JOIN pool_runs r ON r.id=p.run WHERE p.chat=?1")).map_err(err)?;
+        let encoded=serde_json::to_string(ids).map_err(|e|e.to_string())?;
+        let rows=query.query_map(params![chat,encoded],|r|{
+            let outcome=match r.get::<_,String>(9)?.as_str(){
+                "active"=>"active","completed"=>"completed",_=>"disconnected",
+            };
+            Ok((r.get(0)?,AgentPass{id:r.get(1)?,first_owner_message_id:r.get(2)?,through_owner_message_id:r.get(3)?,
+                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?}))
+        }).map_err(err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::pool::Credentials as RuntimeCredentials;
+    fn worker(s:&Store,chat:&str)->RuntimeCredentials {
+        let run=Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,Some(chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        s.connect_pool_runtime_fixture(&run,invite).unwrap()
+    }
+    fn input(s:&Store,w:&RuntimeCredentials,text:&str)->i64 {
+        let a=w.assignment.as_ref().unwrap();
+        let mid=s.send_user_composed_to(&a.chat_id,Some(&a.id),text,&[],None).unwrap();
+        s.managed_inbox(&w.run_id,&w.runtime_token,&a.id).unwrap();
+        s.ack_managed_message(&w.run_id,&w.runtime_token,&a.id,mid).unwrap();
+        mid
+    }
+
+    #[test]
+    fn exact_pass_members_steering_final_and_pending_other_chat(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Pass fixture",true).unwrap();
+        let separate=s.create_pool_chat("Other fixture",false).unwrap();
+        let w=worker(&s,&chat);let other=worker(&s,&separate);
+        let a=w.assignment.as_ref().unwrap();
+        let another=other.assignment.as_ref().unwrap();
+        let m=input(&s,&w,"Initial task");
+        let p=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"Progress","progress","intermediate").unwrap();
+        let before=s.agent_passes_for_rows(&chat,&[m,p]).unwrap();
+        assert_eq!(before.len(),1);
+        assert!(before[&p].ended_ms.is_none());
+        let next=input(&s,&w,"Steer this pass");
+        let foreign=input(&s,&other,"Separate task");
+        let separate_progress=s.send_pool_message(&other.run_id,&other.runtime_token,&another.id,"Other progress","other","intermediate").unwrap();
+        let second=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"Second progress","progress2","intermediate").unwrap();
+        let (final_id,_)=s.send_pool_composed_bound(&w.run_id,&w.runtime_token,&a.id,"Real final","final","final",None,Some(next)).unwrap();
+        let after=s.agent_passes_for_rows(&chat,&[p,next,foreign,second,final_id,separate_progress]).unwrap();
+        assert_eq!(after.len(),3);
+        assert!(after.values().all(|v|v.id==before[&p].id && v.ended_ms.is_some() && v.outcome=="completed"));
+        assert_eq!(after[&p].first_row_id,Some(p));
+        assert_eq!(after[&p].through_owner_message_id,next);
+        assert_eq!(after[&p].final_message_id,Some(final_id));
+        assert_eq!(after[&p].last_row_id,Some(final_id));
+        assert!(s.agent_passes_for_rows(&separate,&[p,second,final_id]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_finish_without_visible_members_records_neutral_outcome(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Silent fixture",true).unwrap();
+        let w=worker(&s,&chat);
+        let a=w.assignment.as_ref().unwrap();
+        let mid=input(&s,&w,"Silent task");
+        assert!(s.agent_passes_without_members(&chat,&[mid]).unwrap().is_empty());
+        s.finish_pool_task(&w.run_id,&w.runtime_token,&a.id,mid).unwrap();
+        let record=&s.agent_passes_without_members(&chat,&[mid]).unwrap()[&mid];
+        assert_eq!(record.outcome,"completed");
+        assert!(record.final_message_id.is_none());
+        assert!(record.ended_ms.is_some_and(|end|end>=record.started_ms));
+    }
+
+    #[test]
+    fn agent_pass_reopen_retains_finished_duration_and_does_not_count_crash_downtime(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("public-pass-reopen-{}.sqlite3",Uuid::new_v4()));
+        let s=Store::open_with_desktop(&path,true).unwrap();
+        let done_chat=s.create_pool_chat("Finished",true).unwrap();
+        let lost_chat=s.create_pool_chat("Interrupted",false).unwrap();
+        let done=worker(&s,&done_chat);let lost=worker(&s,&lost_chat);
+        let done_a=done.assignment.as_ref().unwrap();
+        let lost_a=lost.assignment.as_ref().unwrap();
+        let task=input(&s,&done,"First fixture task");
+        let (answer,_)=s.send_pool_composed_bound(&done.run_id,&done.runtime_token,&done_a.id,"Verified final text","duration-final","final",None,Some(task)).unwrap();
+        let initial=s.agent_passes_for_rows(&done_chat,&[answer]).unwrap()[&answer].clone();
+        input(&s,&lost,"Second fixture task");
+        let update=s.send_pool_message(&lost.run_id,&lost.runtime_token,&lost_a.id,"Printed before exit","reopen-progress","intermediate").unwrap();
+        let record=s.agent_passes_for_rows(&lost_chat,&[update]).unwrap()[&update].clone();
+        {
+            let db=s.0.lock().unwrap();
+            db.execute("UPDATE agent_passes SET observed_ms=?2 WHERE id=?1",params![record.id,record.started_ms+4321]).unwrap();
+        }
+        drop(s);
+        let reopened=Store::open_with_desktop(&path,true).unwrap();
+        let stable=&reopened.agent_passes_for_rows(&done_chat,&[answer]).unwrap()[&answer];
+        assert_eq!(*stable,initial);
+        let disconnected=&reopened.agent_passes_for_rows(&lost_chat,&[update]).unwrap()[&update];
+        assert_eq!(disconnected.id,record.id);
+        assert_eq!(disconnected.outcome,"disconnected");
+        assert_eq!(disconnected.ended_ms,Some(record.started_ms+4321));
+        assert!(reopened.history(&lost_chat).unwrap().iter().any(|m|m.id==update));
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+}

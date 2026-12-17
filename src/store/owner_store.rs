@@ -160,6 +160,7 @@ impl Store {
         // On restart init invalidates previous credentials and pending approvals.
         let Ok(mut db)=self.0.try_lock() else{return Ok(());};
         let tx=db.transaction().map_err(err)?;
+        Self::disconnect_all_agent_passes(&tx)?;
         tx.execute("UPDATE agents SET session=NULL",[]).map_err(err)?;
         tx.execute("UPDATE owner_approvals SET status='unknown',proof=NULL,detail='Native window loop returned; external process exit not verified',updated=unixepoch() WHERE status='dispatched'",[]).map_err(err)?;
         tx.commit().map_err(err)?;Ok(())

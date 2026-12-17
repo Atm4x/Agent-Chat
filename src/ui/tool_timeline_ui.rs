@@ -110,7 +110,10 @@ fn group_header(group:&ToolGroup,s:&State)->El {
         .label(tr(match (expanded,singleton){(true,true)=>"Collapse output",(false,true)=>"Expand output",
             (true,false)=>"Collapse tool calls",(false,false)=>"Expand tool calls"}))
         .help(tr("Agent Chat tool calls. Expand to see their results."))
-        .on_press(move|s:&mut State|{
+        .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+            // An explicit fold is an inspection gesture, not a request to
+            // scroll to the transcript tail after the body makes it taller.
+            tx.keep_on_screen(format!("tool-group-header-{gid}"));
             s.history_motion.discard_intent();
             if s.expanded_tool_groups.remove(&gid) {
                 s.tool_viewport.retain(|surface|surface.group!=gid||surface.headline);
@@ -169,7 +172,12 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     let line=compact_line(entry,expanded,meta)
         .key(format!("tool-line-{mid}"))
         .label(tr(if expanded{"Collapse output"}else{"Expand output"}))
-        .on_press(move|s:&mut State|{s.history_motion.discard_intent();if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}else{s.tool_output_pages.remove(&mid);}s.refresh();});
+        .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+            tx.keep_on_screen(format!("tool-line-{mid}"));
+            s.history_motion.discard_intent();
+            if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}else{s.tool_output_pages.remove(&mid);}
+            s.refresh();
+        });
     let body=col().w_full().min_w(0.).gap(2.).child(line);
     let body=if entry.parent().is_some(){body.pl(9.).border_sides([0.,0.,0.,1.],c(EDGE))}else{body};
     if expanded{body.child(expanded_details(entry,s))}else{body}
@@ -339,4 +347,84 @@ fn expanded_details(entry:&ToolEntry,s:&State)->El {
         }
     }
     inner
+}
+
+
+#[cfg(test)]
+mod anchoring_tests {
+    use super::*;
+    use crate::{local_tool::{Call,Operation},store::Store};
+
+    #[test]
+    fn native_tool_folds_hold_clicked_pixel_when_history_was_following_tail() {
+        let settle=|rt:&mut rune::Runtime<State>| {for _ in 0..28 {rt.frame(0.016);}};
+        let rect=|rt:&rune::Runtime<State>, key:&str| {
+            rt.elements().into_iter()
+                .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect
+        };
+        let click=|rt:&mut rune::Runtime<State>, key:&str| {
+            let [x,y,w,h]=rect(rt,key);
+            let viewport=rect(rt,&rt.state.history_key());
+            assert!(y+h/2.>viewport[1]&&y+h/2.<viewport[1]+viewport[3],"not a visible click: {key}: {y} in {viewport:?}");
+            rt.pointer_down(x+w/2.,y+h/2.);
+            rt.pointer_up(x+w/2.,y+h/2.);
+        };
+        for virtual_rows in [false,true] {
+            let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+            let a=store.connect("anchor","Anchor fixture",None).unwrap();
+            for i in 0..16 {
+                store.send_agent("anchor",&a.session_token,&format!("Earlier line {i}"),&format!("earlier-{i}")).unwrap();
+            }
+            let call=Call {
+                operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,
+                stdout:(0..150).map(|i|format!("Fixture output {i}\n")).collect(),stderr:String::new(),
+                exit_code:Some(0), elapsed_ms:Some(10), output:None,cancel_requested:false,trace:None,diagnostics:vec![],
+            };
+            let ids=store.fixture_history_tool_run("anchor",&serde_json::to_string(&call).unwrap(),2);
+            store.send_agent("anchor",&a.session_token,"Tail message","tail").unwrap();
+            let mut s=State::new(store.clone(),"anchor-fixture".into());
+            s.virtual_history=virtual_rows;s.continuous_history=virtual_rows;s.focused=false;
+            let mut rt=rune::Runtime::new(s,super::super::view,(1000.,650.),rune::Env::new(true,1.));
+            settle(&mut rt);
+            let viewport=rt.state.history_key();
+            rt.update(|_,tx|tx.scroll_to_bottom_instant(viewport.clone()));settle(&mut rt);
+            assert_eq!(rt.scroll_pinned(&viewport),Some(true));
+            let group=format!("tool-group-header-{}",ids[0]);
+            let line=format!("tool-line-{}",ids[0]);
+            let y=rect(&rt,&group)[1];
+            let at_start=rt.scroll_offset_f64(&viewport).unwrap().1;
+            let limit=rt.scroll_max_f64(&viewport).unwrap().1;
+            click(&mut rt,&group);
+            for _ in 0..28{
+                rt.frame(0.016);
+                assert!((rect(&rt,&group)[1]-y).abs()<=0.75,"group jumped on opening, virtual={virtual_rows}");
+            }
+            assert!(rt.scroll_max_f64(&viewport).unwrap().1>limit+20.);
+            let after_offset=rt.scroll_offset_f64(&viewport).unwrap().1;
+            let after_max=rt.scroll_max_f64(&viewport).unwrap().1;
+            assert!(after_max-after_offset>15.,"opening should detach from the tail: {after_offset} / {after_max}, virtual={virtual_rows}");
+            println!("virtual={virtual_rows}: header y={y:.2}; scroll offset/max {at_start:.2}/{limit:.2} -> {after_offset:.2}/{after_max:.2}");
+            let line_y=rect(&rt,&line)[1];
+            let limit=rt.scroll_max_f64(&viewport).unwrap().1;
+            click(&mut rt,&line);
+            for _ in 0..28{
+                rt.frame(0.016);
+                assert!((rect(&rt,&line)[1]-line_y).abs()<=0.75,"tool jumped on opening, virtual={virtual_rows}");
+            }
+            assert!(rt.scroll_max_f64(&viewport).unwrap().1>limit+80.);
+            assert!(rt.scroll_max_f64(&format!("tool-stdout-{}",ids[0])).unwrap().1>0.);
+            click(&mut rt,&line);settle(&mut rt);
+            assert!((rect(&rt,&line)[1]-line_y).abs()<=0.75,"tool jumped on closing");
+            click(&mut rt,&group);settle(&mut rt);
+            assert!((rect(&rt,&group)[1]-y).abs()<=0.75,"group jumped on closing");
+            // Following genuine appends still works after returning to the tail.
+            rt.update(|_,tx|tx.scroll_to_bottom_instant(viewport.clone()));settle(&mut rt);
+            assert_eq!(rt.scroll_pinned(&viewport),Some(true));
+            store.send_agent("anchor",&a.session_token,"A real new row","new-tail").unwrap();
+            rt.update(|s,_|{s.refresh();});settle(&mut rt);
+            let max=rt.scroll_max_f64(&viewport).unwrap().1;
+            assert!(max>at_start+15.);
+            assert!((rt.scroll_offset_f64(&viewport).unwrap().1-max).abs()<=0.75);
+        }
+    }
 }

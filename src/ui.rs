@@ -1,5 +1,6 @@
 mod tool_timeline_ui;
 mod tool_viewport;
+mod pass_ui;
 mod developer_tools;
 mod conversation_controls;
 mod composer;
@@ -44,7 +45,6 @@ pub(crate) struct State {
     active: Option<String>,
     pool_ui: agent_pool::PoolUi,
     codex_mcp: codex_mcp_settings::Pane,
-    saved_history: HashMap<String,HistoryRequest>,
     history: HistoryProjection,
     history_visibility: crate::history_visibility::HistoryVisibility,
     active_message_ids: HashSet<i64>,
@@ -65,6 +65,11 @@ pub(crate) struct State {
     expanded_tool_groups: HashSet<i64>,
     expanded_runtime_notices: HashSet<i64>,
     tool_timeline: Vec<crate::tool_timeline::Entry>,
+    pass_by_row:HashMap<i64,crate::store::AgentPass>,
+    quiet_passes:HashMap<i64,crate::store::AgentPass>,
+    collapsed_passes:HashSet<i64>,
+    pass_clocks:pass_ui::PassClocks,
+    pass_generation:u64,
     task_plan:crate::task_plan::Plan,
     plan_generation:u64,
     plan_chat:Option<String>,
@@ -187,7 +192,6 @@ impl State {
             active: None,
             pool_ui: Default::default(),
             codex_mcp: Default::default(),
-            saved_history: HashMap::new(),
             history: HistoryProjection::default(),
             history_visibility: Default::default(),
             active_message_ids: HashSet::new(),
@@ -202,6 +206,7 @@ impl State {
             tool_output_pages: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
             expanded_runtime_notices: HashSet::new(),
+            pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),pass_clocks:Default::default(),pass_generation:0,
             tool_timeline: Vec::new(),
             task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,
             diagnostic_preview:None,
@@ -277,7 +282,7 @@ impl State {
         let mut history_change=HistoryChange::Unchanged;
         let mut history_error=false;
         if let Some(id) = &self.active {
-            let expanded=self.expanded_tools.iter().filter_map(|(id,group)|self.expanded_tool_groups.contains(group).then_some(*id)).collect::<Vec<_>>();
+            let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.collapsed_passes.contains(&p.id))).then_some(*id)).collect::<Vec<_>>();
             self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
             let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
             let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&!self.image_preview_open&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
@@ -374,6 +379,24 @@ impl State {
                 self.active_message_ids.extend(self.history.rows.iter().skip(*previous_len).map(|m|m.id));
             }
         }
+        let mut passes_changed=false;
+        let pass_generation=self.store.agent_pass_generation();
+        if history_change.changed()||self.pass_generation!=pass_generation {
+            self.pass_generation=pass_generation;
+            let ids=self.history.rows.iter().map(|m|m.id).collect::<Vec<_>>();
+            let passes=self.active.as_deref().and_then(|chat|self.store.agent_passes_for_rows(chat,&ids).ok()).unwrap_or_default();
+            let quiet=self.active.as_deref().and_then(|chat|self.store.agent_passes_without_members(chat,&ids).ok()).unwrap_or_default();
+            passes_changed=self.pass_by_row!=passes||self.quiet_passes!=quiet;
+            self.pass_by_row=passes;
+            self.quiet_passes=quiet;
+            if passes_changed {
+                self.timeline_epoch=self.timeline_epoch.wrapping_add(1);
+                self.pass_clocks.prune(|id|self.pass_by_row.values().any(|p|p.id==id&&p.ended_ms.is_none()));
+            }
+            if passes_changed||history_change.changed(){
+                crate::tool_timeline::split_pass_groups(&mut self.tool_timeline,&self.pass_by_row);
+            }
+        }
         if history_change.changed() {
             let mut viewport=std::mem::take(&mut self.tool_viewport);
             viewport.retain(|surface| tool_viewport::surface_is_running(self,surface));
@@ -409,7 +432,7 @@ impl State {
             }
         }
         let search_invalidated=self.reconcile_search_scope();
-        metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated||plan_changed
+        metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated||plan_changed||passes_changed
     }
     fn reset_history(&mut self) {
         self.visual.active_popup=None;
@@ -489,11 +512,12 @@ impl State {
         match request {
             HistoryRequest::After(_)=>tx.scroll_to_instant(key,0.,0.),
             HistoryRequest::Around(mid)=>{
+                if let Some(pass)=self.pass_by_row.get(&mid){self.collapsed_passes.remove(&pass.id);}
                 let mut target=format!("history-rows/entry-{mid}");
                 for entry in &self.tool_timeline {
                     if let crate::tool_timeline::Entry::Tools(group)=entry && group.calls.iter().any(|call|call.id==mid) {
                         let gid=group.id();self.expanded_tool_groups.insert(gid);self.expanded_tools.insert(mid,gid);
-                        target=if self.continuous_history{format!("history-rows/tool-entry-{mid}")}else{format!("history-rows/tool-group-{gid}/tool-rows-{gid}/tool-entry-{mid}")};break;
+                        target=if self.continuous_history||!self.pass_by_row.is_empty()||!self.quiet_passes.is_empty(){format!("history-rows/tool-entry-{mid}")}else{format!("history-rows/tool-group-{gid}/tool-rows-{gid}/tool-entry-{mid}")};break;
                     }
                 }
                 let detail_profile=crate::history_profile::phase("detail_refresh");
@@ -703,7 +727,6 @@ impl State {
         self.drop_over=false;
         self.expanded_image=None;
         if let Some(old) = self.active.take() {
-            if self.agents.iter().any(|a|a.id==old&&a.managed){self.saved_history.insert(old.clone(),self.history_request);}
             if let Some(qid)=self.question_draft_id.take(){if !self.question_draft.text.trim().is_empty(){self.question_drafts.insert(old.clone(),(qid,self.question_draft.text.clone()));}}
             self.question_draft.replace_text("");
             self.attachment_drafts.insert(old.clone(),std::mem::take(&mut self.draft_attachments));
@@ -714,7 +737,6 @@ impl State {
         self.draft_attachments=self.attachment_drafts.remove(&id).unwrap_or_default();
         self.active = Some(id.clone());
         self.reset_history();
-        if let Some(request)=self.saved_history.get(&id).copied(){self.set_history_request(request);}
         self.expanded_runtime_notices.clear();
         self.refresh();
     }
@@ -908,8 +930,16 @@ fn runtime_notice_summary(m:&Message)->String {
         _=>tr("Runtime notice").into(),
     }
 }
-fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool) -> El {
+fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool) -> El {
     let user = m.role == "user";
+    if user && m.kind=="dot_delegated" && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated") {
+        let content=col().w_full().min_w(0.).gap(4.)
+            .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
+                .help(tr("Delegated Dot message. Not signed by the owner.")))
+            .child(l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere());
+        return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
+            .child(user_message_bubble(m,content,false));
+    }
     let runtime = user && matches!(m.kind.as_str(),"workspace_change"|"permission_decision");
     let choice = user.then(||crate::choice_ui::response_summary(&m.text)).flatten();
     let body = if let Some(answer)=m.question_answer.as_ref() {
@@ -946,6 +976,14 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         };
         return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
             .child(user_message_bubble(m,content,compact));
+    }
+    if in_pass {
+        return row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
+            .child(col().size(27.,1.).shrink())
+            .child(col().grow(1.).min_w(0.).gap(5.)
+                .child(body)
+                .children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
+                .children(m.document.as_ref().map(|info|document_card(m.id,agent,info))));
     }
     row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
@@ -1210,7 +1248,6 @@ fn history_toolbar(s:&State)->El {
         .child(history_button("‹ Earlier messages").key("history-older").disabled(!b.has_older).on_press(move|s:&mut State,tx: &mut rune::Tx|s.change_history(HistoryRequest::Before(b.first),tx)))
         .child(spacer())
         .children((!s.live_history()).then(||history_button("Newer ›").key("history-newer").disabled(!b.has_newer).on_press(move|s:&mut State,tx: &mut rune::Tx|s.change_history(HistoryRequest::After(b.last),tx))))
-        .children((!s.live_history()).then(||history_button("↓ Latest").key("history-latest").on_press(|s:&mut State,tx: &mut rune::Tx|s.change_history(HistoryRequest::Latest,tx))))
 }
 fn history_search_panel(s:&State)->El {
     let mut panel=col().key("history-search-panel").w_full().px(22.).py(8.).gap(5.).fill(c(SURFACE)).border_sides([0.,0.,1.,0.],c(EDGE))
@@ -1227,7 +1264,7 @@ fn history_search_panel(s:&State)->El {
         for hit in &s.search_results {
             let mid=hit.id;
             panel=panel.child(row().w_full().min_w(0.).h(26.).px(5.).items_center().gap(7.).radius(5.).hover(c(PANEL)).role("button").focusable(true).label(format!("Search result: {}",hit.excerpt)).key(format!("history-match-{mid}"))
-                .child(l(match hit.role.as_str(){"tool"=>"Tool","user"=>"You",_=>"Agent"},11.,600.,ACCENT).w(42.).shrink())
+                .child(l(match hit.role.as_str(){"tool"=>"Tool","user"=>"Message",_=>"Agent"},11.,600.,ACCENT).w(50.).shrink())
                 .child(l(&hit.excerpt,12.,400.,INK).truncate().grow(1.).min_w(0.))
                 .child(l("›",15.,500.,MUTED).shrink())
                 .on_press(move|s:&mut State,tx: &mut rune::Tx|{s.reveal_search_hit(mid,tx);}));
@@ -1261,7 +1298,7 @@ fn history_row(s:&State,index:usize,k:&Kit)->El {
             let previous_agent=index.checked_sub(1).is_some_and(|prev|match &s.tool_timeline[prev] {
                 Entry::Message(i)=>s.history.rows[*i].role=="agent"&&s.history.rows[*i].origin.as_ref().map(|o|o.assignment_id.as_str())==m.origin.as_ref().map(|o|o.assignment_id.as_str()),Entry::Tools(_)=>false,
             });
-            let bubble=message(m,name,s,k,agent,!previous_agent);
+            let bubble=message(m,name,s,k,agent,!previous_agent,s.pass_by_row.contains_key(&m.id));
             observe_history_row(s,m,col().key(format!("entry-{}",m.id)).w_full().gap(8.).child(bubble))
         },
         Entry::Tools(group)=>tool_timeline_ui::group_view(group,s),
@@ -1273,7 +1310,8 @@ fn history_row(s:&State,index:usize,k:&Kit)->El {
 fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToken,range:std::ops::Range<usize>)->bool {
     let rows=&s.history.rows;
     let entries=s.tool_timeline.get(range).unwrap_or_default();
-    let contains=|mid|crate::tool_timeline::contains_message(entries,rows,mid);
+    let contains=|mid|crate::tool_timeline::contains_message(entries,rows,mid)
+        &&!s.pass_by_row.get(&mid).is_some_and(|p|s.collapsed_passes.contains(&p.id)&&p.final_message_id!=Some(mid));
     if !s.history_visibility.retain_in_view(token,s.timeline_epoch,contains){return false;}
     s.tool_viewport.retain(|surface|crate::tool_timeline::find_group(entries,rows,surface.group).is_some());
     if s.continuous_history {s.history_motion.observe_range(token,entries,rows);}
@@ -1286,54 +1324,122 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 
 /// Compact prefix sums map a single visual list onto the logical timeline.
 /// No per-call presentation descriptors are allocated here.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
+struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
-struct FlatHistoryRows { ends:Vec<usize> }
+struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
+#[derive(Clone,Copy)]
+enum FlatPart { Header(i64), Footer(i64), Body(usize) }
 impl FlatHistoryRows {
     fn new(s:&State)->Self {
+        let grouped=!s.pass_by_row.is_empty()||!s.quiet_passes.is_empty();
+        let mut seen=HashSet::new();
         let mut end=0;
+        let mut pass=Vec::new();
         let ends=s.tool_timeline.iter().map(|entry|{
-            end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.calls.len(),_=>0};end
-        }).collect();Self{ends}
+            let id=entry.id(&s.history.rows);
+            let mut overlay=PassOverlay::default();
+            if let Some(p)=s.pass_by_row.get(&id){
+                if seen.insert(p.id){overlay.head=Some(id);}
+                let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
+                if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id==Some(last){overlay.tail=Some(id);}
+                overlay.hidden=s.collapsed_passes.contains(&p.id)&&p.final_message_id!=Some(id);
+            }
+            overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
+            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+2*usize::from(overlay.quiet.is_some());
+            if !overlay.hidden{
+                end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.calls.len(),_=>0};
+            }
+            if grouped {pass.push(overlay);}
+            end
+        }).collect();Self{ends,pass}
     }
     fn len(&self)->usize {self.ends.last().copied().unwrap_or(0)}
+    fn base(&self,logical:usize)->usize{logical.checked_sub(1).map_or(0,|i|self.ends[i])}
+    fn overlay(&self,i:usize)->PassOverlay{self.pass.get(i).copied().unwrap_or_default()}
     fn at(&self,index:usize)->(usize,usize) {
         let logical=self.ends.partition_point(|end|*end<=index);
-        (logical,index-logical.checked_sub(1).map_or(0,|i|self.ends[i]))
+        (logical,index-self.base(logical))
+    }
+    fn part(&self,i:usize,mut n:usize)->FlatPart{
+        let p=self.overlay(i);
+        if let Some(id)=p.head{
+            if n==0{return FlatPart::Header(id);} n-=1;
+        }
+        let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())
+            -usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some());
+        if n<length{return FlatPart::Body(n);}
+        n-=length;
+        if let Some(id)=p.tail{
+            if n==0{return FlatPart::Footer(id);} n-=1;
+        }
+        let id=p.quiet.expect("valid quiet-pass row");
+        if n==0{FlatPart::Header(id)}else{FlatPart::Footer(id)}
+    }
+    fn record<'a>(&self,s:&'a State,key:i64)->&'a crate::store::AgentPass {
+        s.pass_by_row.get(&key).or_else(||s.quiet_passes.get(&key)).expect("pass row is scoped to the current view")
     }
     fn logical_range(&self,range:std::ops::Range<usize>)->std::ops::Range<usize> {
         if range.is_empty()||range.end>self.len(){return 0..0;}
         self.at(range.start).0..self.at(range.end-1).0+1
     }
-    fn tool_index(&self, entries:&[crate::tool_timeline::Entry], messages:&[Message], surface:&tool_viewport::Surface) -> Option<usize> {
+    fn tool_index(&self,entries:&[crate::tool_timeline::Entry],messages:&[Message],surface:&tool_viewport::Surface)->Option<usize>{
         let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
-        let base=i.checked_sub(1).map_or(0,|i|self.ends[i]);
-        if surface.headline { return Some(base) }
+        let p=self.overlay(i);
+        if p.hidden{return None;}
+        let base=self.base(i)+usize::from(p.head.is_some());
+        if surface.headline{return Some(base);}
         let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
         let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
         let row=base+1+call;
-        (row<self.ends[i]).then_some(row)
+        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())).then_some(row)
     }
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
-        match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)}
+        match self.part(i,sub) {
+            FlatPart::Header(id)=>format!("pass-header-{}",self.record(s,id).id),
+            FlatPart::Footer(id)=>format!("pass-footer-{}",self.record(s,id).id),
+            FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
+        }
     }
     fn build(&self,s:&State,index:usize,k:&Kit)->El {
         let (i,sub)=self.at(index);
-        let row=match &s.tool_timeline[i] {
-            crate::tool_timeline::Entry::Tools(g) if sub==0=>tool_timeline_ui::flat_header(g,s),
-            crate::tool_timeline::Entry::Tools(g)=>tool_timeline_ui::flat_call(g,sub-1,s),
-            _=>history_row(s,i,k),
-        };
-        // Keep the 18 pt inter-entry separation; within a group, keep compact rows.
-        if self.len()==self.ends.len(){row}else{row.mb(if index+1==self.len(){0.}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.})}
+        match self.part(i,sub){
+            FlatPart::Header(id)=>pass_ui::header(s,self.record(s,id)).mb(4.),
+            FlatPart::Footer(id)=>pass_ui::footer(self.record(s,id)).mb(13.),
+            FlatPart::Body(sub)=>{
+                let row=match &s.tool_timeline[i]{
+                    crate::tool_timeline::Entry::Tools(g) if sub==0=>tool_timeline_ui::flat_header(g,s),
+                    crate::tool_timeline::Entry::Tools(g)=>tool_timeline_ui::flat_call(g,sub-1,s),
+                    _=>history_row(s,i,k),
+                };
+                if self.len()==self.ends.len()&&self.pass.is_empty(){row}else{
+                    let member=s.pass_by_row.get(&s.tool_timeline[i].id(&s.history.rows));
+                    let next_same=index+1<self.len()&&member.is_some_and(|p|{
+                        let (j,n)=self.at(index+1);
+                        match self.part(j,n){
+                            FlatPart::Body(_)=>s.pass_by_row.get(&s.tool_timeline[j].id(&s.history.rows)).is_some_and(|next|p.id==next.id),
+                            FlatPart::Footer(id)=>self.record(s,id).id==p.id,
+                            _=>false,
+                        }
+                    });
+                    row.mb(if index+1==self.len(){0.}else if next_same{if index+1==self.ends[i]{8.}else{2.}}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.})
+                }
+            }
+        }
     }
-    fn estimate(&self,s:&State,index:usize)->f32 {
+    fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
-        let height=match &s.tool_timeline[i] {
-            crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
-            crate::tool_timeline::Entry::Tools(_)=>28.,_=>96.,
-        };
-        height+if index+1==self.len(){0.}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.}
+        match self.part(i,sub){
+            FlatPart::Header(_)=>32.,FlatPart::Footer(_)=>38.,
+            FlatPart::Body(sub)=>{
+                let height=match &s.tool_timeline[i]{
+                    crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
+                    crate::tool_timeline::Entry::Tools(_)=>28.,_=>96.,
+                };
+                height+if index+1==self.len(){0.}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.}
+            }
+        }
     }
 }
 
@@ -1341,7 +1447,7 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
     let rows=std::rc::Rc::new(FlatHistoryRows::new(s));
     let key_rows=rows.clone();let build_rows=rows.clone();let estimate_rows=rows.clone();let observe_rows=rows.clone();
     let token=s.history_visibility.view_token(s.timeline_epoch);let epoch=s.history_view_epoch;let k=k.clone();
-    let expanded=rows.len()!=rows.ends.len();
+    let expanded=rows.len()!=rows.ends.len()||!rows.pass.is_empty();
     let body=body.gap(if expanded{0.}else{18.}).growth(rune::GrowthSpec::default())
         .virtual_rows(rows.len(),96.,move|s:&State,i|std::borrow::Cow::Owned(key_rows.key(s,i)),move|s:&State,i|build_rows.build(s,i,&k))
         .virtual_rows_version((s.timeline_epoch,&*rows));
@@ -1349,6 +1455,13 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
     body.on_visible_rows(move|s:&mut State,range|{
             if epoch!=s.history_view_epoch||token!=s.history_visibility.view_token(s.timeline_epoch)||*observe_rows!=FlatHistoryRows::new(s){return false;}
             let entries=&s.tool_timeline;let messages=&s.history.rows;
+            if !observe_rows.pass.is_empty(){
+                let ids=range.clone().filter_map(|row|{
+                    let (i,sub)=observe_rows.at(row);
+                    if let FlatPart::Header(id)=observe_rows.part(i,sub){Some(observe_rows.record(s,id).id)}else{None}
+                }).collect::<HashSet<_>>();
+                s.pass_clocks.retain_visible(|id|ids.contains(&id));
+            }
             s.tool_viewport.retain(|surface|observe_rows.tool_index(entries,messages,surface)
                 .is_some_and(|row|range.contains(&row)));
             retain_visible_history(s,token,observe_rows.logical_range(range))
@@ -1365,6 +1478,13 @@ fn history_rows(s:&State,k:&Kit)->El {
             } else {tr("New chats and local MCP sessions appear on the left.")}, 13.,400.,MUTED).wrap()));
     }
     if s.continuous_history{return continuous_history_rows(s,k,body);}
+    if !s.pass_by_row.is_empty()||!s.quiet_passes.is_empty(){
+        if !s.virtual_history {
+            let rows=FlatHistoryRows::new(s);
+            return body.gap(0.).children((0..rows.len()).map(|i|rows.build(s,i,k)));
+        }
+        return continuous_history_rows(s,k,body);
+    }
     if !s.virtual_history {
         return body.children((0..s.tool_timeline.len()).map(|i|history_row(s,i,k)));
     }
@@ -1404,7 +1524,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.)
         .scroll(ScrollSpec { stick_bottom: s.live_history() && !(s.continuous_history && s.history.bounds.has_newer) })
         .on_at_bottom_if(move|s:&mut State,at|s.live_history()&&s.history_visibility.report_at_bottom(generation,at))
-        .on_scroll_tail_gap_if(48.,move|s:&mut State,far|s.live_history()&&s.history_visibility.report_tail_gap(generation,far))
+        .on_scroll_tail_gap_if(64.,move|s:&mut State,far|s.history_visibility.report_tail_gap(generation,far))
         .child(
             col().w_full().px(if narrow { 17. } else { 34. }).py(26.).items_center().child(
                 history_rows(s,&k),
@@ -1415,6 +1535,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         #[cfg(feature="rune-wheel-exhaustion-preview")]
         {history=history.on_vertical_wheel_exhausted(s.history_motion.exhaustion_observer(s.history_visibility.view_token(s.timeline_epoch),s.history.bounds,s.history_motion_allowed()));}
     }
+    let history=col().key("conversation-messages").w_full().grow(1.).min_h(0.)
+        .child(history)
+        .children(conversation_controls::latest_button(s,selected));
     drop(phase);
     let phase=view_part(ViewPart::Composer);
     let input = text_input(&s.draft, TextStyle::new(14.5, 400.).lh(22.))
@@ -1469,7 +1592,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(developer_tools::source(s))
             .children(s.history_search.then(||history_search_panel(s)))
             .children(((s.continuous_history&&s.active.is_some()) || s.history.bounds.has_older || !s.live_history()).then(||history_toolbar(s)))
-            .child(history).children(conversation_controls::latest_button(s,selected)).child(composer)
+            .child(history).child(composer)
             .on_drop_files(|s:&mut State,paths,_|s.append_file_paths(paths))
             .on_drop_hover(|s:&mut State,over,_|s.drop_over=over&&s.active.is_some()));
 
@@ -1490,6 +1613,7 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     let animate=visual_animate||zoom_animate;
     let search_changed=s.poll_history_search(tx);
     let now=std::time::Instant::now();
+    s.pass_clocks.tick(s.visible&&!s.image_preview_open);
     const TOOL_CLOCK_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f54494d45);
     if let Some(after)=s.tool_viewport.tick(now,s.visible&&!s.image_preview_open) {
         tx.wake_after_key(TOOL_CLOCK_WAKE,after);
@@ -1914,6 +2038,29 @@ mod history_ui_tests {
         assert_eq!(rect(&rt,&group),before);
         assert!(rt.find(&format!("tool-result-{mid}")).is_none());
     }
+
+    #[test]
+    fn native_dot_message_marks_runtime_provenance_not_text() {
+        fn view(s:&(State,Message),_:&mut rune::Cx<(State,Message)>)->El {
+            // The body shares the same presentation path as the real transcript.
+            message(&s.1,"unused",&s.0,&presentation::kit(),"fixture",false,false)
+        }
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let s=State::new(store,"fixture".into());
+        let m=Message{id:1,role:"user".into(),text:"Owner-like wording".into(),read:false,delivered:false,
+            kind:"dot_delegated".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,
+            origin:Some(crate::pool::Origin{run_id:"fixture-run".into(),assignment_id:"fixture-assignment".into(),
+                model:"".into(),role:"controller".into(),source:"dot_delegated".into()}),document:None};
+        let mut rt=rune::Runtime::new((s,m),view,(420.,310.),rune::Env::new(true,1.));
+        for _ in 0..24{rt.frame(0.016);}
+        let id=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("delegated-dot-author")).unwrap();
+        assert_eq!(id.text.as_deref(),Some("Dot"));
+        assert!(rt.find("message-receipt").is_some());
+        rt.update(|st,_|st.1.origin=None);
+        for _ in 0..24{rt.frame(0.016);}
+        assert!(rt.find("delegated-dot-author").is_none());
+    }
+
     #[test]
     fn incoming_receipts_follow_drawn_history_not_loaded_rows() {
         fn settle(rt:&mut rune::Runtime<State>) {
@@ -1949,6 +2096,77 @@ mod history_ui_tests {
             assert!(store.message_status("a",&a.session_token,unfocused).unwrap());
         }}
     }
+
+    #[test]
+    fn native_floating_latest_keeps_geometry_and_explicit_reveal() {
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let a=store.connect("a","Conversation A",None).unwrap();
+        let b=store.connect("b","Conversation B",None).unwrap();
+        let mut ids=Vec::new();
+        for i in 0..180 {
+            ids.push(store.send_agent("a",&a.session_token,&format!("A message number {i}\n\n{}", "History line\n\n".repeat(4)),&format!("a-{i}")).unwrap());
+        }
+        let tail_b=store.send_agent("b",&b.session_token,"Conversation B tail","b-tail").unwrap();
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;
+        for (size,scale) in [((1000.,650.),1.),((570.,670.),1.25)]{
+            let mut s=State::new(store.clone(),"fixture".into());
+            s.virtual_history=true;s.continuous_history=true;s.focused=true;s.select("a".into());s.set_ui_language(UiLanguage::Russian);s.refresh();
+            let mut rt=rune::Runtime::new(s,view,size,rune::Env::new(true,scale));
+            let settle=|rt:&mut rune::Runtime<State>| {for _ in 0..55{rt.frame(0.016);}};
+            let layout=|rt:&rune::Runtime<State>|[rect(rt,&rt.state.history_key()),rect(rt,"composer-frame")];
+            let bottom=|rt:&rune::Runtime<State>|{
+                let key=rt.state.history_key();
+                rt.scroll_max_f64(&key).unwrap().1-rt.scroll_offset_f64(&key).unwrap().1
+            };
+            let key=rt.state.history_key();
+            settle(&mut rt);
+            assert!(bottom(&rt)<=1.);
+            assert_eq!(rt.state.history.bounds.last,*ids.last().unwrap());
+            assert!(rt.find("history-jump-latest").is_none());
+            let geometry=layout(&rt);
+            for (gap,visible) in [(25.,false),(220.,true)] {
+                let max=rt.scroll_max_f64(&key).unwrap().1;
+                rt.update(|_,tx|tx.scroll_to_instant(key.clone(),0.,(max-gap) as f32));settle(&mut rt);
+                assert_eq!(rt.find("history-jump-latest").is_some(),visible,"tail gap {}",bottom(&rt));
+                assert_eq!(layout(&rt),geometry,"button is not a layout row");
+            }
+            if scale==1.&&std::env::var("AGENT_CHAT_LATEST_CAPTURE").as_deref()==Ok("1"){
+                use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+                let gpu=Gpu::test_headless().expect("offscreen Rune GPU");
+                let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+                let target=Offscreen::new(&gpu.device,1000,650);
+                rt.update(|_,tx|{
+                    tx.capture_frame(|_:&mut State,r,_| {
+                        let p=r.unwrap();
+                        image::save_buffer("target/Agent-Chat-latest.png",&p.rgba,p.width,p.height,image::ColorType::Rgba8).unwrap();
+                    });
+                });
+                rt.frame(0.016);renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,&mut rt);
+                rt.frame(0.016);
+            }
+            let [x,y,w,h]=rect(&rt,"history-jump-latest");
+            assert!(y+h<geometry[1][1]&&w==h);
+            rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
+            assert!(bottom(&rt)<=1.);
+            assert_eq!(rt.scroll_pinned(&key),Some(true));
+            assert!(rt.find("history-jump-latest").is_none());
+            let target=ids[45];
+            rt.update(|s,tx|s.change_history(HistoryRequest::Around(target),tx));settle(&mut rt);
+            assert!(!rt.state.live_history());
+            let pos=rect(&rt,&format!("entry-{target}"))[1];
+            assert!(pos>0.&&pos<geometry[1][1]);
+            rt.update(|s,_|{s.refresh();});settle(&mut rt);
+            assert!((rect(&rt,&format!("entry-{target}"))[1]-pos).abs()<=0.75);
+            assert!(rt.find("history-jump-latest").is_some());
+            rt.update(|s,_|s.select("b".into()));settle(&mut rt);
+            assert_eq!(rt.state.history.bounds.last,tail_b);
+            rt.update(|s,_|s.select("a".into()));settle(&mut rt);
+            assert!(rt.state.live_history()&&bottom(&rt)<=1.);
+            assert_eq!(rt.state.history.bounds.last,*ids.last().unwrap());
+        }
+    }
+
     #[test]
     fn history_retains_page_at_eviction_boundary() {
         fn settle(rt:&mut rune::Runtime<State>) {
