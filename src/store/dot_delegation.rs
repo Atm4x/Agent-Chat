@@ -70,6 +70,13 @@ impl Store {
         self.require_pool_owner()?;self.require_app_running()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        Self::grant_dot_in(&tx,chat,run,false)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn grant_dot_in(tx:&Connection,chat:&str,run:&str,preserve_exact:bool)->Result<String>{
         let ok=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs r WHERE r.id=?1 AND r.role='worker'
           AND r.phase IN ('connected','reconcile','pending','accepted')
           AND NOT EXISTS(SELECT 1 FROM pool_assignments a WHERE a.run_id=r.id AND a.ended_at IS NULL AND a.chat_id<>?2)
@@ -81,18 +88,28 @@ impl Store {
         let (hash,expires):(String,i64)=tx.query_row("SELECT token_hash,token_expires FROM pool_dot_controller_credentials
           WHERE token_hash IS NOT NULL ORDER BY priority DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?)))
           .optional().map_err(err)?.ok_or("Pair the controlling Dot first")?;
+        if preserve_exact {
+            if let Some((id,current))=tx.query_row("SELECT id,run FROM pool_dot_grants_live WHERE chat=?1",
+                [chat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(err)?{
+                if current!=run{return Err("Revoke the existing grant before choosing a different Worker".into());}
+                return Ok(id);
+            }
+        }
         tx.execute("UPDATE pool_dot_grants SET revoked_at=unixepoch() WHERE chat=?1 AND revoked_at IS NULL",[chat]).map_err(err)?;
+        let grant=Uuid::new_v4().to_string();
         tx.execute("INSERT INTO pool_dot_grants(id,chat,run,pair_hash,granted_at,expires_at)
           VALUES(?1,?2,?3,?4,unixepoch(),min(?5,unixepoch()+?6))",
-          params![Uuid::new_v4().to_string(),chat,run,hash,expires,TTL]).map_err(err)?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
-        Ok(())
+          params![grant,chat,run,hash,expires,TTL]).map_err(err)?;
+        Ok(grant)
     }
     pub(crate) fn desktop_revoke_dot(&self,chat:&str)->Result<()> {
         self.require_pool_owner()?;self.require_app_running()?;
-        self.0.lock().unwrap().execute("UPDATE pool_dot_grants SET revoked_at=unixepoch()
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        tx.execute("UPDATE pool_dot_grants SET revoked_at=unixepoch()
           WHERE chat=?1 AND revoked_at IS NULL",[chat]).map_err(err)?;
+        Self::reclaim_unissued_dot_lifecycle(&tx)?;
+        tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
     }
@@ -110,9 +127,10 @@ impl Store {
             WHERE chat=?1 AND run=?2 AND pair_hash=?3",
             params![chat,run,control::hash(controller_token)],|r|Ok((r.get(0)?,r.get(1)?)))
             .optional().map_err(err)?.ok_or("No active owner delegation for this exact chat and Worker")?;
-        let effective:String=tx.query_row("SELECT coalesce((SELECT replacement FROM pool_controls
+        let lifecycle=Self::dot_lifecycle_effective(&tx,&grant)?;
+        let effective:String=if let Some(current)=lifecycle.as_ref(){current.clone()}else{tx.query_row("SELECT coalesce((SELECT replacement FROM pool_controls
           WHERE id=?2 AND state='confirmed' AND owner_cancelled=0 AND kind='restore' AND chat_id=?3),?1)",
-          params![run,restore,chat],|r|r.get(0)).map_err(err)?;
+          params![run,restore,chat],|r|r.get(0)).map_err(err)?};
         let live_assignment=pool_assignment(&tx,&effective)?;
         let elsewhere=live_assignment.as_ref().is_some_and(|a|a.chat_id!=chat);
         let fresh=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='connected' AND role='worker'
@@ -127,6 +145,7 @@ impl Store {
                     "restore_request_id":restore,"message":state})
             }
             "request_restore"=>{
+                if lifecycle.is_some(){return Err("Use managed_dot_lifecycle for this explicitly approved Worker lifecycle".into());}
                 if text.is_some()||request_id.is_some(){return Err("Restore does not accept message input".into());}
                 let restore_id=if let Some(id)=restore {id}else{
                     let id=Self::queue_pool_replacement_in(&tx,run,"restore",Some(chat))?;
@@ -204,8 +223,10 @@ impl Store {
     // established the exact replacement relation. Errors leave the queue intact.
     pub(super) fn flush_dot_on_connect(db:&Connection,run:&str)->Result<()> {
         let grants=db.prepare("SELECT g.id,g.chat FROM pool_dot_grants_live g WHERE
-          (g.run=?1 OR EXISTS(SELECT 1 FROM pool_controls c WHERE c.id=g.restore_id AND c.replacement=?1
-              AND c.state='confirmed' AND c.kind='restore' AND c.owner_cancelled=0 AND c.chat_id=g.chat))
+          (EXISTS(SELECT 1 FROM pool_dot_lifecycle l WHERE l.grant_id=g.id AND l.current_run=?1)
+           OR (NOT EXISTS(SELECT 1 FROM pool_dot_lifecycle l WHERE l.grant_id=g.id) AND
+             (g.run=?1 OR EXISTS(SELECT 1 FROM pool_controls c WHERE c.id=g.restore_id AND c.replacement=?1
+              AND c.state='confirmed' AND c.kind='restore' AND c.owner_cancelled=0 AND c.chat_id=g.chat))))
           AND EXISTS(SELECT 1 FROM pool_dot_queue q WHERE q.grant_id=g.id AND q.message_id IS NULL)
           ORDER BY g.granted_at,g.id LIMIT 1").map_err(err)?
           .query_map([run],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?

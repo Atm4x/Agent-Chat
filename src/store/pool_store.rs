@@ -444,6 +444,13 @@ impl Store {
         }
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        Self::queue_pool_launch_in(&tx,request_id,chat,slot_hint,model,role,minutes)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(request_id.into())
+    }
+
+    pub(super) fn queue_pool_launch_in(tx:&Connection,request_id:&str,chat:Option<&str>,slot_hint:Option<i64>,model:&str,role:&str,minutes:i64)->Result<String>{
         let prior = tx
             .query_row(
                 "SELECT model,role,minutes,requested_chat,slot FROM pool_runs WHERE id=?1",
@@ -506,8 +513,6 @@ impl Store {
             "desktop_button",
             "Owner queued a worker launch",
         )?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(request_id.into())
     }
 
@@ -528,6 +533,7 @@ impl Store {
         if phase != "pending" {
             return Err("Only a pending request can issue an invitation".into());
         }
+        Self::prevent_duplicate_lifecycle_launch(&tx,id)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE replacement=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
             return Err("Use the existing session-change request to refresh this replacement connection.".into());
         }
@@ -664,6 +670,7 @@ impl Store {
         // Exact run/slot/role and current, unexpired single-use secret are
         // checked again at the atomic state change. No intermediate accepted
         // state, and no new capability is issued for any other run or slot.
+        Self::require_dot_lifecycle_invitation(&tx,id)?;
         let changed=tx.execute(
             "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,invitation_expires_at=NULL,
                 runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3

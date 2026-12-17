@@ -145,6 +145,7 @@ impl Store {
         Self::init_pool(&db)?;
         Self::init_agent_passes(&db)?;
         Self::init_dot_delegation(&db)?;
+        Self::init_dot_lifecycle(&db)?;
         Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
         Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
@@ -621,6 +622,7 @@ pub(crate) use agent_pass_store::AgentPass;
 mod pool_store;
 mod pool_control;
 mod dot_delegation;
+mod dot_lifecycle;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;
 pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};

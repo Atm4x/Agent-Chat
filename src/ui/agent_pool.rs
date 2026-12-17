@@ -18,6 +18,7 @@ pub(super) struct PoolUi {
     handoff_run: Option<String>,
     private_handoff: Option<PrivateHandoff>,
     dot_setup_copied:Option<String>,
+    dot_route_copied:Option<(String,String)>,
     held_change_handoff:Option<(String,rune::SecretCopy)>,
     pub modal: Option<Form>,
     launch_draft: Option<LaunchDraft>,
@@ -125,6 +126,7 @@ impl Default for PoolUi {
             handoff_run: None,
             private_handoff: None,
             dot_setup_copied:None,
+            dot_route_copied:None,
             held_change_handoff:None,
             modal: None,
             launch_draft: None,
@@ -1886,13 +1888,24 @@ fn global_device_settings(s: &State) -> El {
     section
 }
 
+fn dot_lifecycle_opt_in(chat:String,run:String)->El {
+    col().w_full().gap(6.)
+        .child(note("Lifecycle management is a separate choice. Launch is limited to the approved reservation; stop and Restore require the exact verified host."))
+        .child(btn("Allow Dot to manage this Worker",false).press_on_return().key("dot-lifecycle-grant")
+            .on_press(move|s:&mut State|{
+                if s.active.as_deref()!=Some(chat.as_str()){return;}
+                match s.store.desktop_grant_dot_lifecycle(&chat,&run){Ok(())=>s.error.clear(),Err(e)=>s.error=tr(&e).into()}
+                s.refresh();
+            }))
+}
+
 // Owner-only access panel. Do not select by model label or transfer a grant on slot reuse.
 fn delegated_dot_access(s:&State,chat:&Agent)->El {
     let chat_id=&chat.id;
     let mut section=col().key("dot-delegation").w_full().gap(6.).padding(8.).radius(6.).fill(c(PANEL))
         .child(heading("Dot delegation"))
         .child(note("Dot messages are marked separately. They do not carry your Windows Hello signature or grant extra tool access."))
-        .child(note("Dot can request Restore for this Worker, but cannot start or stop it here. Queued instructions are delivered only while delegation is active."));
+        .child(note("Queued instructions are delivered only while delegation is active."));
     match s.store.desktop_dot_grant(chat_id) {
         Ok(Some((run,expires_at)))=>{
             let minutes=expires_at.saturating_sub(crate::approval::now() as i64).max(0).saturating_add(59).div_euclid(60);
@@ -1901,8 +1914,32 @@ fn delegated_dot_access(s:&State,chat:&Agent)->El {
             section=if let Some(slot)=worker{
                 section.child(note(format!("{} #{} \u{00b7} {} \u{00b7} {}",tr("Worker slot"),slot.slot,pool::model_label(&slot.model),tr(slot.status()))))
             }else{
-                section.child(note("The delegated Worker is currently unavailable."))
+                section.child(note("The original Worker reservation is no longer listed. Dot must verify the exact current session."))
             };
+            let lifecycle=match s.store.desktop_dot_lifecycle(chat_id){
+                Ok(Some((target,_)))=>target==run,
+                Ok(None)=>false,
+                Err(e)=>return section.child(note(e)),
+            };
+            section=section.child(if lifecycle{
+                note("Lifecycle management enabled. Dot can request launch, stop, or Restore for this Worker through its host controls.").key("dot-lifecycle-enabled")
+            }else{
+                note("Messaging only. Dot can request Restore, but cannot launch or stop a host.").key("dot-lifecycle-off")
+            });
+            section=section
+                .children((!lifecycle&&!chat.archived&&worker.is_some()).then(||dot_lifecycle_opt_in(chat_id.clone(),run.clone())))
+                .child(note("Revoking delegation does not stop a running host."));
+            let id=chat_id.clone();
+            let route_run=run.clone();
+            section=section
+                .child(btn("Copy route for Dot",false).press_on_return().key("dot-lifecycle-copy-route")
+                    .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                        if s.active.as_deref()!=Some(id.as_str()) || !matches!(s.store.desktop_dot_grant(&id),Ok(Some((ref r,_))) if *r==route_run){return;}
+                        tx.copy(serde_json::json!({"endpoint":s.endpoint,"chat_id":id,"run_id":route_run}).to_string());
+                        s.pool_ui.dot_route_copied=Some((id.clone(),route_run.clone()));
+                    }))
+                .children(s.pool_ui.dot_route_copied.as_ref().is_some_and(|(chat,r)|chat==chat_id&&*r==run)
+                    .then(||note("Dot route copied. Not sent.").key("dot-lifecycle-route-copied")));
             let id=chat_id.clone();
             return section.child(btn("Revoke Dot delegation",false).press_on_return().key("dot-delegation-revoke")
                 .on_press(move|s:&mut State|{
@@ -1943,19 +1980,44 @@ fn delegated_dot_access(s:&State,chat:&Agent)->El {
         let first=candidates.next();
         if candidates.next().is_some(){None}else{first}
     };
-    let Some(slot)=candidate else {
-        return section.child(note("Choose a Worker in this chat first.").key("dot-delegation-worker-needed"));
-    };
-    let id=chat_id.clone();
-    let run=slot.run_id.clone();
-    section.child(note(format!("{} #{} \u{00b7} {}",tr("Worker slot"),slot.slot,pool::model_label(&slot.model))))
-        .child(note("Only this chat and this Worker, for up to one hour. You can revoke it at any time."))
-        .child(btn("Allow Dot to message this Worker",false).press_on_return().key("dot-delegation-grant")
-            .on_press(move|s:&mut State|{
-                if s.active.as_deref()!=Some(id.as_str()){return;}
-                match s.store.desktop_grant_dot(&id,&run){Ok(())=>s.error.clear(),Err(e)=>s.error=tr(&e).into()}
-                s.refresh();
-            }))
+    if let Some(slot)=candidate {
+        let id=chat_id.clone();
+        let run=slot.run_id.clone();
+        section=section
+            .child(note(format!("{} #{} \u{00b7} {}",tr("Worker slot"),slot.slot,pool::model_label(&slot.model))))
+            .child(note("Only this chat and this Worker, for up to one hour. You can revoke it at any time."))
+            .child(btn("Allow Dot to message this Worker",false).press_on_return().key("dot-delegation-grant")
+                .on_press(move|s:&mut State|{
+                    if s.active.as_deref()!=Some(id.as_str()){return;}
+                    match s.store.desktop_grant_dot(&id,&run){Ok(())=>s.error.clear(),Err(e)=>s.error=tr(&e).into()}
+                    s.refresh();
+                }));
+        section=section.child(dot_lifecycle_opt_in(chat_id.clone(),slot.run_id.clone()));
+    }else{
+        section=section.child(note("Choose a Worker in this chat first.").key("dot-delegation-worker-needed"));
+    }
+
+    if s.pool_slot_for_chat(chat_id).is_none() && s.pool_launch_for_chat(chat_id).is_none()
+        && has_worker_room(&s.pool_ui.snapshot) {
+        section=section.child(heading("Reserve a Worker for Dot"))
+            .child(note("Reserves one slot in this chat and allows Dot to manage that Worker for up to one hour. The reservation does not launch anything."));
+        for &(model,label) in pool::MODELS{
+            let id=chat_id.clone();
+            section=section.child(btn(format!("{} {label}",tr("Reserve")),false).press_on_return().key(format!("dot-lifecycle-reserve-{model}"))
+                .on_press(move|s:&mut State|{
+                    if s.active.as_deref()!=Some(id.as_str()){return;}
+                    match s.store.desktop_reserve_dot_lifecycle(&id,model){
+                        Ok(run)=>{
+                            s.pool_ui.preferred_worker.insert(id.clone(),run);
+                            s.error.clear();
+                        }
+                        Err(e)=>s.error=tr(&e).into(),
+                    }
+                    s.refresh();
+                }))
+        }
+    }
+    section
 }
 
 pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
@@ -2447,7 +2509,10 @@ mod tests {
         assert!(rt.find("dot-delegation-pair").is_none(),"No silent rotation for a paired Dot");
         click(&mut rt,"dot-delegation-grant");
         assert!(rt.find("dot-delegation-revoke").is_some());
-        assert_eq!(store.desktop_dot_grant(&a).unwrap().unwrap().0,run);
+        let grant=store.desktop_dot_grant(&a).unwrap().unwrap();
+        assert_eq!(grant.0,run);
+        assert!(store.desktop_dot_lifecycle(&a).unwrap().is_none());
+        assert!(rt.find("dot-lifecycle-off").is_some());
         assert!(store.desktop_dot_grant(&b).unwrap().is_none());
         let reply=store.dot_dispatch(token,&a,&run,"send",Some("fixture-native-dot"),Some("Continue the test.")).unwrap();
         assert_eq!(reply["author"],"Dot");
@@ -2455,13 +2520,32 @@ mod tests {
         assert!(store.history(&a).unwrap().iter().any(|m|m.kind=="dot_delegated"
             && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated"&&o.run_id==run)));
 
+        click(&mut rt,"dot-lifecycle-grant");
+        assert_eq!(store.desktop_dot_lifecycle(&a).unwrap().unwrap(),grant,"explicit upgrade retains the exact original run and expiry");
+        assert!(rt.find("dot-lifecycle-enabled").is_some());
         rt.update(|s,_|{s.select(b.clone());});settle(&mut rt);
         assert!(rt.find("dot-delegation-revoke").is_none());
         assert!(rt.find("dot-delegation-worker-needed").is_some());
         rt.update(|s,_|{s.select(a.clone());});settle(&mut rt);
         click(&mut rt,"dot-delegation-revoke");
         assert!(store.desktop_dot_grant(&a).unwrap().is_none());
+        assert!(store.desktop_dot_lifecycle(&a).unwrap().is_none());
         assert!(rt.find("dot-delegation-grant").is_some());
+        rt.update(|s,_|{s.select(b.clone());});settle(&mut rt);
+        click(&mut rt,"dot-lifecycle-reserve-gpt-6.3-astra");
+        let (reserved,_)=store.desktop_dot_lifecycle(&b).unwrap().unwrap();
+        assert_ne!(reserved,run);
+        let snapshot=store.pool_snapshot().unwrap();
+        let slot=snapshot.slots.iter().find(|slot|slot.run_id==reserved).unwrap();
+        assert_eq!(slot.model,"gpt-6.3-astra");
+        assert_eq!(slot.requested_chat.as_deref(),Some(b.as_str()));
+        assert_eq!(slot.phase,"pending");
+        assert!(slot.connected_at.is_none(),"owner reservation is not a host launch");
+        assert!(rt.find("dot-lifecycle-enabled").is_some());
+        click(&mut rt,"dot-lifecycle-copy-route");
+        assert!(rt.find("dot-lifecycle-route-copied").is_some());
+        let route:serde_json::Value=serde_json::from_str(&clipboard.text().unwrap()).unwrap();
+        assert_eq!(route,serde_json::json!({"endpoint":"http://127.0.0.1:8765/mcp","chat_id":b,"run_id":reserved}));
     }
 
     fn native_type_draft(rt:&mut rune::Runtime<State>,chat:&str,text:&str){

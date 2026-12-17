@@ -187,6 +187,12 @@ const DEFS: &[Definition] = &[
         optional:&["request_id","text"],
     },
     Definition {
+        name:"managed_dot_lifecycle",
+        description:"Manage only the owner-approved lifecycle for the exact anchored Worker and chat. Actions: list, status, launch_handoff, record_host_launch, request_stop, confirm_host_stop, request_restore, restore_handoff. List accepts only action and controller_token; all other actions require the exact chat_id and anchored run_id. Requires a private paired Dot credential and applicable owner grant. Local requests and invitations are not host actions. Report host launch or termination only after independently checking the exact host agent; reports are distinct from verified local MCP connection.",
+        required:&["controller_token","action"],
+        optional:&["chat_id","run_id","request_id","host_ref","host_state","expected_run_id"],
+    },
+    Definition {
         name: "managed_finish_task",
         description: "Finish an acknowledged, settled Worker task prefix through the exact user message. A newer queued message is not completed. Prefer a final managed_send_message with reply_to_message_id.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
@@ -390,6 +396,7 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "markdown":{"type":"string","maxLength":65536}
                                 }
                             }),
+                            "action" if d.name=="managed_dot_lifecycle" => json!({"type":"string","enum":["list","status","launch_handoff","record_host_launch","request_stop","confirm_host_stop","request_restore","restore_handoff"]}),
                             "action" if d.name=="managed_dot_dispatch" => json!({"type":"string","enum":["status","send","request_restore"]}),
                             "text" if d.name=="managed_dot_dispatch" => json!({"type":"string","minLength":1,"maxLength":16000}),
                             "outcome" => json!({"enum":["accepted","refused","error","confirmed"]}),
@@ -468,6 +475,18 @@ pub(super) async fn dispatch(
         v["revision"].as_i64().filter(|n|*n>0).ok_or("Invalid session-change revision".into())
     };
     match name {
+        "managed_dot_lifecycle"=>{
+            s.require_app_running()?;
+            let action=string(&v,"action")?;
+            if action=="list"{
+                if fields.keys().any(|k|!matches!(k.as_str(),"controller_token"|"action")){
+                    return Err("List accepts only action and paired controller credential".into());
+                }
+                return s.list_dot_lifecycles(ctrl()?);
+            }
+            return s.dot_lifecycle(ctrl()?,string(&v,"chat_id")?,string(&v,"run_id")?,action,
+                optional_string("request_id")?,optional_string("host_ref")?,optional_string("host_state")?,optional_string("expected_run_id")?);
+        }
         "managed_dot_dispatch"=>{
             s.require_app_running()?;
             let action=string(&v,"action")?;
@@ -863,6 +882,12 @@ async fn managed_inbox_poll(
             }
         }
         let idle=s.managed_idle_view(run,token)?;
+        if messages.is_empty() && idle.as_ref().is_some_and(|v|!v.unfinished&&v.state!="working")
+            && s.dot_graceful_stop_requested(run,token,assignment)? {
+            return Ok(json!({"assignment_id":assignment,"time_out":false,"messages":[],
+                "server_event":{"kind":"delegated_graceful_stop_requested","host_stopped":false},
+                "next_action":"managed_disconnect","disconnect_reason":"host_ending"}));
+        }
         let expired=messages.is_empty()&&idle.as_ref().is_some_and(|v|v.expired);
         if !messages.is_empty() || expired || tokio::time::Instant::now()>=deadline {
             return Ok(json!({"assignment_id":assignment,"time_out":messages.is_empty()&&!expired&&ms>0,

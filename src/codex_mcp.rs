@@ -15,7 +15,7 @@ use std::{
 pub(crate) const NAME: &str = "agent_chat";
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 43] = [
+pub(crate) const TOOLS: [&str; 44] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -61,6 +61,7 @@ pub(crate) const TOOLS: [&str; 43] = [
     "managed_complete_session_change",
     "managed_dot_dispatch",
     "managed_pair_controller",
+    "managed_dot_lifecycle",
 ];
 const KEY: &str = "mcp_servers.agent_chat";
 
@@ -134,7 +135,7 @@ impl Snapshot {
         match (local.config.entry(), self.config.entry()) {
             (None, None) => Status::NotConnected,
             (Some(l), Some(e)) if exact_tools(l, false,&TOOLS) && exact_tools(e, true,&TOOLS) => Status::Configured,
-            (Some(l),Some(e)) if [19,25,34,38,41,42].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
+            (Some(l),Some(e)) if [19,25,34,38,41,42,43].into_iter().any(|n|exact_tools(l,false,&TOOLS[..n]) && exact_tools(e,true,&TOOLS[..n])) => Status::UpgradeAvailable,
             _ => Status::Conflict,
         }
     }
@@ -212,6 +213,15 @@ impl McpStatus {
             && dot_dispatch_schema(row)
             && scope_schema(row,"managed_pair_controller",&["setup_invitation"],&[]).is_some_and(|schema|
                 schema["properties"]["setup_invitation"]["type"]=="string")
+            && scope_schema(row,"managed_dot_lifecycle",&["controller_token","action"],&["chat_id","run_id","request_id","host_ref","host_state","expected_run_id"])
+                .is_some_and(|schema|{
+                    let fields=&schema["properties"];
+                    let actions=["list","status","launch_handoff","record_host_launch","request_stop","confirm_host_stop","request_restore","restore_handoff"];
+                    ["controller_token","chat_id","run_id","action","request_id","host_ref","host_state","expected_run_id"].iter()
+                        .all(|field|fields[*field]["type"]=="string")
+                        && fields["action"]["enum"].as_array().is_some_and(|items|
+                            items.len()==actions.len() && actions.iter().all(|action|items.iter().any(|item|item.as_str()==Some(*action))))
+                })
     }
 }
 
@@ -420,7 +430,7 @@ mod tests {
         effective["tool_timeout_sec"]=Value::Null;
         assert_eq!(snapshot(None,None,false).classify(),Status::NotConnected);
         assert_eq!(snapshot(Some(own.clone()),Some(effective),false).classify(),Status::Configured);
-        for n in [19,25,34,38,41,42] {
+        for n in [19,25,34,38,41,42,43] {
             let mut previous=own.clone();
             previous["enabled_tools"]=json!(&TOOLS[..n]);
             assert_eq!(snapshot(Some(previous.clone()),Some(previous),false).classify(),Status::UpgradeAvailable);
@@ -497,7 +507,7 @@ mod tests {
             "managed_session_change_feedback",
             "managed_complete_session_change",
         ]);
-        assert_eq!(&TOOLS[41..],&["managed_dot_dispatch","managed_pair_controller"]);
+        assert_eq!(&TOOLS[41..],&["managed_dot_dispatch","managed_pair_controller","managed_dot_lifecycle"]);
         for admin in ["managed_control_events","managed_control_feedback",
             "managed_control_handoff","managed_choose_leader","managed_prepare_replacement","managed_ack_launch"]{
             assert!(!TOOLS.contains(&admin),"{admin} must not be exposed");
@@ -533,7 +543,16 @@ mod tests {
             json!(["status","send","request_restore"]);
         assert!(!verify(&wire),"missing exact one-time owner setup schema");
         wire["data"][0]["tools"]["managed_pair_controller"]=schema_fixture(&["setup_invitation"],&[]);
+        assert!(!verify(&wire),"missing exact lifecycle action scope");
+        wire["data"][0]["tools"]["managed_dot_lifecycle"]=schema_fixture(
+            &["controller_token","action"],&["chat_id","run_id","request_id","host_ref","host_state","expected_run_id"]);
+        wire["data"][0]["tools"]["managed_dot_lifecycle"]["inputSchema"]["properties"]["action"]["enum"]=
+            json!(["list","status","launch_handoff","record_host_launch","request_stop","confirm_host_stop","request_restore","restore_handoff"]);
         assert!(verify(&wire));
+        let mut wrong_lifecycle=wire.clone();
+        wrong_lifecycle["data"][0]["tools"]["managed_dot_lifecycle"]["inputSchema"]["properties"]["action"]["enum"]
+            .as_array_mut().unwrap().push(json!("choose_any_worker"));
+        assert!(!verify(&wrong_lifecycle));
         let mut wrong_setup=wire.clone();
         wrong_setup["data"][0]["tools"]["managed_pair_controller"]["inputSchema"]["properties"]["controller_token"]=
             json!({"type":"string"});
@@ -576,7 +595,7 @@ mod tests {
         assert_eq!(outcome(&mut api, Action::Inspect,true),Report::new(Status::NotConnected,Detail::None));
         assert_eq!(std::fs::read_to_string(&config).unwrap(),retained);
         let mut previous=desired();
-        previous["enabled_tools"]=json!(&TOOLS[..42]);
+        previous["enabled_tools"]=json!(&TOOLS[..43]);
         api.write(initial.user_version().unwrap(),previous).unwrap();
         assert_eq!(outcome(&mut api,Action::Inspect,true),Report::new(Status::UpgradeAvailable,Detail::None));
         assert_eq!(outcome(&mut api,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
@@ -665,7 +684,7 @@ mod tests {
         api.write(latest.user_version().unwrap(),updated).unwrap();
         let _:Value=api.call("config/mcpServer/reload",Value::Null).unwrap();
         let after:McpStatus=api.call("mcpServerStatus/list",discovery).unwrap();
-        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 43-tool catalog and scoped inputs");
+        assert!(after.verifies_agent_chat_catalog(),"same thread must expose exactly the 44-tool catalog and scoped inputs");
         let mut call=|name:&str,arguments:Value|->Result<Value>{
             api.call("mcpServer/tool/call",json!({"threadId":thread,"server":NAME,"tool":name,"arguments":arguments}))
         };
@@ -737,7 +756,152 @@ mod tests {
         rejected(call("managed_complete_session_change",complete));
         assert_eq!(store.pool_snapshot().unwrap().slots.len(),3,"one synthetic replacement, the unrelated reserved run, and the delegated Worker");
         task.abort();
-        println!("Same installed Codex app-server thread: 41 -> reload -> 43; exact owner pairing, scoped Dot delivery and Restore checked; no inference or host launch.");
+        println!("Same installed Codex app-server thread: 41 -> reload -> 44; exact owner pairing, scoped Dot delivery and Restore checked; no inference or host launch.");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="opt-in Windows integration: uses installed Codex app-server, an isolated profile, no real host actions or model turn"]
+    fn installed_codex_dot_lifecycle_pair_launch_stop_restore_exact_anchor() {
+        use std::net::Ipv4Addr;
+        let cli=installed_cli().expect("registered Codex app-server");
+        let rt=tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let listener=rt.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0))).unwrap();
+        let endpoint=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Dot lifecycle integration fixture",false).unwrap();
+        let other=store.create_pool_chat("Outside authorized scope",false).unwrap();
+        let offer=store.dot_controller_invitation().unwrap();
+        let task=rt.spawn(crate::mcp::serve(store.clone(),listener));
+        let home=PathBuf::from("target").canonicalize().unwrap().join("codex-mcp-isolated").join(uuid::Uuid::new_v4().to_string());
+        let workspace=home.join("test-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(home.join("config.toml"),"# isolated lifecycle test; not a normal Codex profile\n").unwrap();
+        let mut api=Rpc::open(&cli,Some(&home)).unwrap();
+        api.deadline=Instant::now()+Duration::from_secs(50);
+        let mut previous=desired();
+        previous["url"]=json!(endpoint);
+        previous["enabled_tools"]=json!(&TOOLS[..43]);
+        let initial=api.read().unwrap();
+        api.write(initial.user_version().unwrap(),previous).unwrap();
+        let start:Value=api.call("thread/start",json!({"ephemeral":true,"cwd":workspace})).unwrap();
+        let thread=start["thread"]["id"].as_str().expect("isolated thread");
+        let discovery=json!({"threadId":thread,"serverName":NAME,"detail":"toolsAndAuthOnly","limit":1});
+        let before:McpStatus=api.call("mcpServerStatus/list",discovery.clone()).unwrap();
+        assert_eq!(before.data[0].tools.len(),43);
+        assert!(!before.data[0].tools.contains_key("managed_dot_lifecycle"));
+        let mut next=desired();
+        next["url"]=json!(endpoint);
+        let current=api.read().unwrap();
+        api.write(current.user_version().unwrap(),next).unwrap();
+        let _:Value=api.call("config/mcpServer/reload",Value::Null).unwrap();
+        let after:McpStatus=api.call("mcpServerStatus/list",discovery).unwrap();
+        assert!(after.verifies_agent_chat_catalog());
+        let mut call=|name:&str,arguments:Value|->Result<Value>{
+            api.call("mcpServer/tool/call",json!({"threadId":thread,"server":NAME,"tool":name,"arguments":arguments}))
+        };
+        let success=|result:Result<Value>|->Value{
+            let wire=result.expect("isolated MCP tool RPC returns");
+            assert_ne!(wire["isError"],true,"the scoped tool must succeed through Codex");
+            wire["structuredContent"].clone()
+        };
+        let rejected=|result:Result<Value>|{
+            assert!(result.is_err()||result.is_ok_and(|wire|wire["isError"]==true));
+        };
+        let credential=success(call("managed_pair_controller",json!({"setup_invitation":offer["setup_invitation"]})));
+        let list=json!({"controller_token":credential["controller_token"],"action":"list"});
+        assert_eq!(success(call("managed_dot_lifecycle",list.clone()))["routes"],json!([]));
+        let anchor=store.desktop_reserve_dot_lifecycle(&chat,"gpt-6.2-sol").unwrap();
+        let scoped=success(call("managed_dot_lifecycle",list));
+        assert_eq!(scoped["routes"].as_array().unwrap().len(),1);
+        assert_eq!(scoped["routes"][0]["run_id"],anchor);
+        assert_eq!(scoped["routes"][0]["chat_id"],chat);
+        let args=|action:&str,expected:Option<&str>,request:Option<&str>,reference:Option<&str>,state:Option<&str>|{
+            let mut b=json!({"controller_token":credential["controller_token"],"chat_id":chat,"run_id":anchor,"action":action});
+            for (k,v) in [("expected_run_id",expected),("request_id",request),("host_ref",reference),("host_state",state)]{
+                if let Some(value)=v {b[k]=json!(value);}
+            }
+            b
+        };
+        let status=success(call("managed_dot_lifecycle",args("status",None,None,None,None)));
+        assert_eq!(status["local_mcp_connected"],false);
+        assert_eq!(status["host_report_independently_verified"],false);
+        let mut cross=args("status",None,None,None,None);
+        cross["chat_id"]=json!(other);
+        rejected(call("managed_dot_lifecycle",cross));
+        rejected(call("managed_dot_lifecycle",args("launch_handoff",Some("wrong-generation"),Some("wrong-generation"),None,None)));
+        let handed=success(call("managed_dot_lifecycle",args("launch_handoff",Some(&anchor),Some("fixture-launch"),None,None)));
+        assert_eq!(handed["host_started"],false);
+        assert_eq!(handed["launch"]["run_id"],anchor);
+        let replay=success(call("managed_dot_lifecycle",args("launch_handoff",Some(&anchor),Some("fixture-launch"),None,None)));
+        assert_eq!(replay["may_launch_again"],false);
+        assert!(replay["launch"]["invitation"].is_null());
+        rejected(call("managed_dot_lifecycle",args("launch_handoff",Some(&anchor),Some("second-attempt"),None,None)));
+        let launch_id=handed["launch"]["invitation_id"].as_str().unwrap();
+        let worker=success(call("managed_connect",json!({
+            "run_id":anchor,"invitation":handed["launch"]["invitation"],"accept_role":"worker"
+        })));
+        assert_eq!(worker["run_id"],anchor);
+        assert!(worker["assignment"].is_null());
+        // The integration deliberately simulates only the external host
+        // observations, never launches a model or invokes native host controls.
+        let host="fixture-host/exact-old-instance";
+        success(call("managed_dot_lifecycle",args("record_host_launch",Some(&anchor),Some(launch_id),Some(host),None)));
+        let running=success(call("managed_dot_lifecycle",args("status",None,None,None,None)));
+        assert_eq!(running["local_mcp_connected"],true);
+        assert_eq!(running["host_report_independently_verified"],false);
+        let dispatch=|id:&str, text:&str|json!({"controller_token":credential["controller_token"],"chat_id":chat,
+            "run_id":anchor,"action":"send","request_id":id,"text":text});
+        let first=success(call("managed_dot_dispatch",dispatch("text-before-stop","Inspect the synthetic task.")));
+        assert_eq!(first["state"],"queued");
+        let auth=json!({"run_id":anchor,"runtime_token":worker["runtime_token"]});
+        let binding=success(call("managed_read_inbox",auth.clone()));
+        let mut assigned=auth.clone();
+        assigned["assignment_id"]=binding["assignment"]["id"].clone();
+        let reply=success(call("managed_read_inbox",assigned.clone()));
+        assert_eq!(reply["messages"][0]["id"],first["message_id"]);
+        let mut ack=assigned.clone();ack["message_id"]=first["message_id"].clone();
+        success(call("managed_ack_message",ack));
+        let mut finish=assigned;finish["message_id"]=first["message_id"].clone();
+        success(call("managed_finish_task",finish));
+        rejected(call("managed_dot_lifecycle",args("request_stop",Some(&anchor),Some("wrong-stop"),Some("fixture-host/other"),None)));
+        success(call("managed_dot_lifecycle",args("request_stop",Some(&anchor),Some("fixture-stop"),Some(host),None)));
+        rejected(call("managed_dot_lifecycle",args("confirm_host_stop",Some(&anchor),Some("fixture-unknown"),Some(host),Some("unknown"))));
+        rejected(call("managed_dot_lifecycle",args("confirm_host_stop",Some(&anchor),Some("fixture-premature"),Some(host),Some("completed"))));
+        let event=success(call("managed_read_inbox",auth.clone()));
+        assert_eq!(event["server_event"]["kind"],"delegated_graceful_stop_requested");
+        assert_eq!(event["server_event"]["host_stopped"],false);
+        let disconnected=success(call("managed_disconnect",json!({
+            "run_id":anchor,"runtime_token":worker["runtime_token"],"disconnect_reason":"host_ending"
+        })));
+        assert_eq!(disconnected["host_stopped"],false);
+        let confirmed=success(call("managed_dot_lifecycle",args("confirm_host_stop",Some(&anchor),Some("fixture-report-complete"),Some(host),Some("completed"))));
+        assert_eq!(confirmed["host_state"],"completed");
+        let stopped=success(call("managed_dot_lifecycle",args("status",None,None,None,None)));
+        assert_eq!(stopped["local_mcp_connected"],false);
+        assert_eq!(stopped["host_report_independently_verified"],false);
+        let queued=success(call("managed_dot_dispatch",dispatch("deferred-for-restore","Read the next synthetic task.")));
+        assert_eq!(queued["state"],"queued");
+        assert!(queued["message_id"].is_null());
+        success(call("managed_dot_lifecycle",args("request_restore",Some(&anchor),Some("fixture-restore-request"),Some(host),None)));
+        let next=success(call("managed_dot_lifecycle",args("restore_handoff",Some(&anchor),Some("fixture-restore-handoff"),Some(host),None)));
+        assert_eq!(next["host_started"],false);
+        let replacement=next["launch"]["run_id"].as_str().unwrap();
+        assert_ne!(replacement,anchor);
+        let live=success(call("managed_connect",json!({
+            "run_id":replacement,"invitation":next["launch"]["invitation"],"accept_role":"worker"
+        })));
+        assert_eq!(live["run_id"],replacement);
+        let same_host=success(call("managed_dot_lifecycle",args("record_host_launch",Some(replacement),
+            next["launch"]["invitation_id"].as_str(),Some(host),None)));
+        assert_eq!(same_host["run_id"],replacement);
+        assert_eq!(same_host["host_report_independently_verified"],false);
+        let replacement_assigned=json!({"run_id":replacement,"runtime_token":live["runtime_token"],"assignment_id":live["assignment"]["id"]});
+        let delivered=success(call("managed_read_inbox",replacement_assigned));
+        assert_eq!(delivered["messages"][0]["text"],"Read the next synthetic task.");
+        rejected(call("managed_dot_lifecycle",args("request_stop",Some(&anchor),Some("stale-stop"),Some(host),None)));
+        task.abort();
+        println!("Isolated installed Codex 43 -> 44: paired, exact local launch and replacement connected, scoped host reports and stale-route denials; no real inference or host actions.");
     }
 
 }

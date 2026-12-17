@@ -468,7 +468,7 @@ impl Store {
             query.query_map([t-pool::IDLE_DISCONNECT_GRACE_SECONDS],|r|r.get::<_,String>(0))
                 .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
-        let mut n=0;
+        let mut n=Self::reclaim_unissued_dot_lifecycle(&tx)?;
         for run in runs {
             if let Some(a)=pool_assignment(&tx,&run)? {
                 if operations_pending(&tx,&a.id)? {continue;}

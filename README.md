@@ -47,6 +47,8 @@ You can use Workers without an orchestrator. An optional **Leader** can listen f
 - **Keep it local.** Agent Chat listens on loopback. Do not expose it directly on a network or commit your SQLite history, invitations or runtime tokens. Send one-time handoffs only to their intended recipient. A page, receipt or key supplied by the MCP server cannot establish its own verification trust.
 - **Local capacity and host limits are separate.** The app tracks up to 33 local sessions, including an optional Leader. The provider sets its own limits. An offline host cannot be woken by an inbox poll, and Agent Chat cannot observe tool calls run outside its bridge.
 
+See [Dot lifecycle](DOT_LIFECYCLE.md) for owner opt-in, exact host routing, and the difference between requests and verified results.
+
 ## Older conversations
 
 Existing fixed-chat transcripts and their saved content are still available locally, but the retired fixed-chat MCP route can no longer connect or send. Start new agent work in a managed conversation; old threads are not automatically converted or routed to a Worker.
