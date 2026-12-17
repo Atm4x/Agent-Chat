@@ -1,16 +1,23 @@
 use super::*;
-use crate::store::Result as StoreResult;
+use crate::store::{ManagedProcessView, Result as StoreResult};
 use crate::{
     coding::Tool as Coding,
     local_tool::{Call, Operation},
 };
 use tokio::time::{Instant, sleep_until};
+pub(super) const MAX_OUTPUT_CURSOR:u64=9_007_199_254_740_991;
 
 struct Route<'a> {
     store: &'a Store,
     run: &'a str,
     token: &'a str,
     assignment: &'a str,
+}
+struct Snapshot {
+    call: Call,
+    shell: Option<ManagedProcessView>,
+    notice: Option<Value>,
+    reason: &'static str,
 }
 impl Route<'_> {
     fn steering(&self) -> StoreResult<Option<Value>> {
@@ -26,22 +33,35 @@ impl Route<'_> {
         }
         Ok(call)
     }
-    async fn wait(&self, mid: i64, ms: u64, ctx: &RequestContext<RoleServer>) -> StoreResult<(Call,Option<Value>)> {
+    async fn wait(&self, mid: i64, ms: u64, cursor:Option<[u64;2]>, limit:usize,
+        ctx: &RequestContext<RoleServer>) -> StoreResult<Snapshot> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let notifier = self.store.notifier();
         loop {
             let wake = notifier.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
-            let call = self.get(mid)?;
+            // Register both notifications before looking at state. The global
+            // signal covers steering/reservation/settlement. Live raw bytes
+            // wake only waiters for this process and are never consumed here.
+            let process_signal=cursor.and_then(|_|self.store.process_changes(mid));
+            let mut process_wake=process_signal.as_ref().map(|notify|Box::pin(notify.notified()));
+            if let Some(wake)=&mut process_wake {wake.as_mut().enable();}
+            let (call,shell)=self.store.managed_coding_snapshot(
+                self.run,self.token,self.assignment,mid,cursor,limit)?;
             let notice=self.steering()?;
-            if !call.in_flight() || Instant::now() >= deadline || notice.is_some() {
-                return Ok((call,notice));
-            }
+            let reason=if notice.is_some(){Some("steering")}
+                else if !call.in_flight(){Some("finished")}
+                else if shell.as_ref().is_some_and(ManagedProcessView::available){Some("output")}
+                else if ms==0 {Some("snapshot")}
+                else if Instant::now()>=deadline {Some("deadline")}
+                else{None};
+            if let Some(reason)=reason {return Ok(Snapshot{call,shell,notice,reason});}
             tokio::select! {
                 _=ctx.ct.cancelled()=>return Err(format!("Wait cancelled; check operation {mid} before retrying")),
                 _=sleep_until(deadline)=>{},
-                _=&mut wake=>{}
+                _=&mut wake=>{},
+                _=async {if let Some(wake)=process_wake {wake.await}else{std::future::pending().await}}=>{}
             }
         }
     }
@@ -122,6 +142,7 @@ pub(super) async fn dispatch(
             // Another request may concurrently ACK an already-observed event.
             // Retain the newest signal we saw, even if it is now acknowledged.
             let latest=after?.or_else(||value.as_object_mut().and_then(|v|v.remove("steering")).filter(|v|!v.is_null())).or(before);
+            if latest.is_some() && value.get("wait_reason").is_some(){value["wait_reason"]=json!("steering");}
             value["steering"]=latest.unwrap_or(Value::Null);
             Ok(value)
         }
@@ -139,6 +160,7 @@ async fn execute(
     ctx: &RequestContext<RoleServer>,
     pending: bool,
 ) -> StoreResult<Value> {
+    let started=Instant::now();
     let polling = name == "managed_write_stdin";
     let ms = number(
         v,
@@ -148,6 +170,18 @@ async fn execute(
         60000,
     )?;
     let budget = number(v, "max_output_tokens", 65536, 1, 1_000_000)? as usize;
+    let cursor = if let Some(value) = v.get("output_cursor") {
+        let fields=value.as_object().ok_or("Invalid output_cursor")?;
+        if fields.len()!=2||!fields.contains_key("stdout")||!fields.contains_key("stderr"){
+            return Err("output_cursor requires exactly stdout and stderr offsets".into());
+        }
+        let offset=|key|number(value,key,0,0,MAX_OUTPUT_CURSOR);
+        Some([offset("stdout")?,offset("stderr")?])
+    }else{None};
+    if !polling && cursor.is_some_and(|offsets|offsets!=[0,0]) {
+        return Err("An initial output_cursor must start at zero. Poll the exact session_id to continue.".into());
+    }
+    let limit=number(v,"output_window_bytes",(budget*4).min(32768) as u64,1,32768)? as usize;
     let mid = if polling {
         let id = number(v, "session_id", 0, 1, i64::MAX as u64)? as i64;
         if !matches!(route.get(id)?.operation,Operation::Coding{tool:Coding::ExecCommand{..}}) {
@@ -157,6 +191,11 @@ async fn execute(
         if !chars.is_empty() {
             if pending {
                 return Err("STEERING_REQUIRED: input not sent".into());
+            }
+            if cursor.is_some(){
+                // Refuse an invalid cursor before a non-idempotent input write.
+                // The exact route and effect policy are checked again by coding_input.
+                route.store.managed_coding_snapshot(route.run,route.token,route.assignment,id,cursor,0)?;
             }
             let (s, r, t, a, input) = (
                 route.store.clone(),
@@ -199,7 +238,7 @@ async fn execute(
             .0
     };
     crate::code_mode::record_operation(mid);
-    let (call,notice)=route.wait(mid,ms,ctx).await?;
+    let Snapshot{call,shell,notice,reason}=route.wait(mid,if pending{0}else{ms},cursor,limit,ctx).await?;
     let in_flight=call.in_flight();
     let process=call.operation.captures_process_output();
     let pty=matches!(call.operation,Operation::Coding{tool:Coding::ExecCommand{terminal_size:Some(_),..}});
@@ -209,7 +248,7 @@ async fn execute(
     }));
     let mut result=json!({"operation_id":mid,"status":call.status,"exit_code":call.process_exit_code(),
         "finished":!in_flight,"error":error,"steering":notice,
-        "wait_reason":if notice.is_some(){"steering"}else if !in_flight{"finished"}else if ms==0{"snapshot"}else{"deadline"},
+        "wait_reason":reason,
         "wall_time_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
             "output_mode":if pty{"terminal_combined"}else if process{"separate_pipes"}else{"result"},
         "diagnostics":call.diagnostics});
@@ -258,7 +297,7 @@ async fn execute(
         .map_err(|e| e.to_string())??;
         result["preview"] = preview;
         result["_image_data"] = Value::String(data);
-    } else {
+    } else if cursor.is_none() {
         let (stdout,cut_out)=bounded(&call.stdout,budget*4);
         let (stderr,cut_err)=bounded(&call.stderr,budget*4);
         let output=if stderr.is_empty(){stdout.to_owned()}
@@ -269,6 +308,11 @@ async fn execute(
         result["stdout"]=json!(stdout);
         result["stderr"]=json!(stderr);
         result["truncated"]=json!(cut_out||cut_err||cut_combined||output.contains("[output truncated;"));
+    }
+    if let Some(shell)=shell {
+        result["poll_wall_time_seconds"]=json!(started.elapsed().as_secs_f64());
+        result["wall_time_seconds"]=result["poll_wall_time_seconds"].clone();
+        shell.append(&mut result);
     }
     Ok(result)
 }

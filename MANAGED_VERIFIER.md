@@ -17,9 +17,12 @@ The controlling Dot supplies the verifier to the intended agent through a
 trusted file/host channel (or pins the binary's SHA-256 from the reviewed build
 through that channel before use). A verifier, path or hash returned by the
 MCP instance being verified is not a trusted copy. Separately, the owner
-provides the **public Windows Hello fingerprint** to Dot; Dot relays it out of
-band to the intended agent. Neither the binary nor the receipt establishes
-that independent pin. Do not send PINs, keys, or MCP invitations here.
+provides the **public Windows Hello fingerprint** to Dot. Dot relays already-confirmed
+public material privately at launch or restore, without a new owner request,
+when it is still valid for the same owner, device and registration. See the
+[managed trust-anchor rules](skill_sections/managed_pool.md#owner-identity-and-signed-messages).
+Neither the binary nor the receipt establishes that independent pin. Keep
+private keys, PINs, runtime tokens and MCP invitations out of this proof flow.
 
 ## Verify the exact inbox message
 

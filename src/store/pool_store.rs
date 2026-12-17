@@ -66,10 +66,85 @@ pub(super) fn event(
     )
 }
 
+const LEGACY_SLOT_COUNT: i64 = 6;
+const POOL_SLOT_TABLES: [&str; 2] = ["pool_runs", "pool_legacy_slots"];
+
+/// SQLite cannot alter an embedded CHECK. Replace just the two parent tables,
+/// keeping their names, rows and explicit indexes/triggers. Referencing tables
+/// are neither renamed nor rewritten. This runs before startup reconciliation.
+fn migrate_pool_slot_capacity(db: &Connection) -> Result<()> {
+    let old_check = format!("slot BETWEEN 1 AND {LEGACY_SLOT_COUNT})");
+    let old: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pool_runs','pool_legacy_slots')
+                       AND type='table' AND instr(sql,?1)>0)",
+        [&old_check],
+        |r| r.get(0),
+    ).map_err(err)?;
+    if !old {
+        return Ok(());
+    }
+
+    // Use SQLite's table rebuild procedure. Cascades must not run while the
+    // old parent is dropped. Verify all refs before commit; restore the pragma
+    // even on rollback. A new Store connection is private during init.
+    let foreign_keys: bool = db.pragma_query_value(None, "foreign_keys", |r| r.get(0)).map_err(err)?;
+    db.pragma_update(None, "foreign_keys", false).map_err(err)?;
+    let result = (|| {
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        for table in POOL_SLOT_TABLES {
+            rebuild_slot_table(&tx, table, LEGACY_SLOT_COUNT, pool::SLOT_COUNT)?;
+        }
+        let violation: Option<(String, String)> = tx.query_row("PRAGMA foreign_key_check", [], |r| {
+            Ok((r.get(0)?, r.get(2)?))
+        }).optional().map_err(err)?;
+        if let Some((child, parent)) = violation {
+            return Err(format!("Pool slot migration would break foreign keys: {child} -> {parent}"));
+        }
+        tx.commit().map_err(err)
+    })();
+    let restore = db.pragma_update(None, "foreign_keys", foreign_keys).map_err(err);
+    result.and(restore)
+}
+
+fn rebuild_slot_table(db: &Connection, table: &str, from: i64, to: i64) -> Result<()> {
+    debug_assert!(POOL_SLOT_TABLES.contains(&table));
+    let old: Option<String> = db.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    ).optional().map_err(err)?;
+    let Some(sql) = old else { return Ok(()) };
+    let old_check = format!("slot BETWEEN 1 AND {from})");
+    if !sql.contains(&old_check) {
+        return Ok(());
+    }
+    let body = sql.find('(').ok_or("Malformed pool slot table definition")?;
+    let shadow = format!("{table}_slot_capacity_new");
+    let body = sql[body..].replacen(&old_check, &format!("slot BETWEEN 1 AND {to})"), 1);
+    let attached = {
+        let mut stmt = db.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name=?1
+             AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name").map_err(err)?;
+        stmt.query_map([table], |r| r.get::<_, String>(0)).map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+    };
+    db.execute_batch(&format!(
+        "CREATE TABLE {shadow}{body};
+         INSERT INTO {shadow} SELECT * FROM {table};
+         DROP TABLE {table};
+         ALTER TABLE {shadow} RENAME TO {table};"
+    )).map_err(err)?;
+    for ddl in attached {
+        db.execute_batch(&ddl).map_err(err)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub(super) fn init_pool(db: &Connection) -> Result<()> {
+        migrate_pool_slot_capacity(db)?;
         let tx = db.unchecked_transaction().map_err(err)?;
-        tx.execute_batch("
+        let slot_count = pool::SLOT_COUNT;
+        tx.execute_batch(&format!("
             CREATE TABLE IF NOT EXISTS pool_chats(
                 id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
                 is_main INTEGER NOT NULL DEFAULT 0 CHECK(is_main IN (0,1)),
@@ -78,7 +153,7 @@ impl Store {
             CREATE UNIQUE INDEX IF NOT EXISTS pool_main_chat ON pool_chats(is_main) WHERE is_main=1;
             CREATE TABLE IF NOT EXISTS pool_legacy_slots(
                 agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
-                slot INTEGER NOT NULL UNIQUE CHECK(slot BETWEEN 1 AND 6)
+                slot INTEGER NOT NULL UNIQUE CHECK(slot BETWEEN 1 AND {slot_count})
             );
             CREATE TABLE IF NOT EXISTS pool_orchestrator(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -86,7 +161,7 @@ impl Store {
             );
             CREATE TABLE IF NOT EXISTS pool_runs(
                 id TEXT PRIMARY KEY,
-                slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 6),
+                slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND {slot_count}),
                 model TEXT NOT NULL,
                 role TEXT NOT NULL,
                 minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440),
@@ -168,7 +243,7 @@ impl Store {
             DELETE FROM pool_project_access;
             DELETE FROM pool_device_lease;
             DELETE FROM pool_legacy_slots;
-        ").map_err(err)?;
+        ")).map_err(err)?;
         // Older builds let an owner uncheck orchestration while a Leader still held a slot.
         // Preserve that session/request and reconcile the setting to the visible occupied seat.
         tx.execute(
@@ -1264,13 +1339,15 @@ impl Store {
                 "initial_managed_cwd":".","workspace_display":if project{name}else{Some("~/.chatagent/workspace")},
                 "requires_signed_task_for_writes":true,"managed_shell":Self::has_managed_host_access(&db,&a.chat_id,&a.id,&workspace)?,
                 "managed_shell_profile":Self::managed_host_profile_status(&db,&a.chat_id,Some(&workspace))?,
+                "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
                 "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false,
                 "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
         Ok(serde_json::json!({"project_selected":false,"workspace_available":false,"workspace_source":"none",
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
-            "managed_shell_profile":"workspace_unavailable","managed_shell_grant_scope":"current_chat",
+            "managed_shell_profile":"workspace_unavailable","managed_shell_schedule":null,
+            "managed_shell_grant_scope":"current_chat",
             "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false}))
     }
 
@@ -2182,9 +2259,18 @@ impl Store {
         assignment: &str,
         mid: i64,
     ) -> Result<crate::local_tool::Call> {
-        let db = self.0.lock().unwrap();
-        let r = check_runtime(&db, run, token)?;
-        let a = check_assignment(&db, &r, assignment)?;
+        Self::pool_read_result_db(&self.0.lock().unwrap(), run, token, assignment, mid)
+    }
+
+    pub(super) fn pool_read_result_db(
+        db: &Connection,
+        run: &str,
+        token: &str,
+        assignment: &str,
+        mid: i64,
+    ) -> Result<crate::local_tool::Call> {
+        let r = check_runtime(db, run, token)?;
+        let a = check_assignment(db, &r, assignment)?;
         let text:String = db.query_row(
             "SELECT m.text FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
              WHERE m.id=?1 AND m.agent=?2 AND o.assignment_id=?3 AND o.run_id=?4 AND o.source='managed_proxy'",
@@ -2192,8 +2278,8 @@ impl Store {
         ).optional().map_err(err)?.ok_or("No such operation within this assignment")?;
         let call: crate::local_tool::Call = from_json(&text)?;
         if matches!(call.operation,crate::local_tool::Operation::Coding{..}){
-            if coding_workspace(&db,&a.id,&a.chat_id,false)?.root!=call.root{return Err("Working directory changed".into())}
-        }else{check_pool_read(&db, &a.id, &a.chat_id, &call.root)?;}
+            if coding_workspace(db,&a.id,&a.chat_id,false)?.root!=call.root{return Err("Working directory changed".into())}
+        }else{check_pool_read(db, &a.id, &a.chat_id, &call.root)?;}
         Ok(call)
     }
 }
@@ -2239,6 +2325,153 @@ mod tests {
         let invite = handoff["invitation"].as_str().unwrap();
         assert_eq!(s.ack_pool_launch(&run, invite, true).unwrap(), "accepted");
         s.connect_pool_runtime_fixture(&run, invite).unwrap()
+    }
+
+    #[test]
+    fn six_slot_database_reopens_at_scaled_capacity_without_losing_refs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target")
+            .join(format!("pool-upgrade-fixture-{}.sqlite3", Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (chat, run, assignment, mid, stop);
+        {
+            let s = Store::open_with_desktop(&path, true).unwrap();
+            chat = s.create_pool_chat("Pool upgrade fixture", false).unwrap();
+            let legacy = s.connect("upgrade-legacy", "Legacy fixture", None).unwrap();
+            assert!(s.check_session(&legacy.agent_id, &legacy.session_token).is_ok());
+            run = Uuid::new_v4().to_string();
+            s.queue_pool_launch(&run, Some(&chat), Some(6), "gpt-6.2-sol", "worker", 30).unwrap();
+            let handoff = s.pool_handoff(&run).unwrap();
+            let invite = handoff["invitation"].as_str().unwrap();
+            s.ack_pool_launch(&run, invite, true).unwrap();
+            let runtime = s.connect_pool_runtime_fixture(&run, invite).unwrap();
+            assignment = runtime.assignment.unwrap().id;
+            mid = s.send_pool_message(&run, &runtime.runtime_token, &assignment,
+                "Preserved message", "upgrade-message", "final").unwrap();
+            s.queue_pool_stop(&run).unwrap();
+            let db = s.0.lock().unwrap();
+            stop = db.query_row("SELECT phase FROM pool_stop_requests WHERE run_id=?1", [&run], |r| r.get::<_,String>(0)).unwrap();
+            // Recreate the historical on-disk six-seat DDL with real rows and
+            // dependent references before using the public reopen path.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            for table in POOL_SLOT_TABLES {
+                rebuild_slot_table(&tx, table, pool::SLOT_COUNT, LEGACY_SLOT_COUNT).unwrap();
+            }
+            tx.commit().unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            assert!(db.execute("UPDATE pool_runs SET slot=7 WHERE id=?1", [&run]).is_err());
+            assert!(db.execute("UPDATE pool_legacy_slots SET slot=7 WHERE agent=?1", [&legacy.agent_id]).is_err());
+        }
+        {
+            let s = Store::open_with_desktop(&path, true).unwrap();
+            let snap = s.pool_snapshot().unwrap();
+            let seat = snap.slots.iter().find(|r| r.run_id == run).unwrap();
+            assert_eq!(seat.slot, 6);
+            assert_eq!(seat.phase, "reconcile");
+            assert_eq!(s.history(&chat).unwrap()[0].id, mid);
+            let db = s.0.lock().unwrap();
+            assert!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_,bool>(0)).unwrap());
+            assert!(!db.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+            assert_eq!(db.query_row("SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NOT NULL", [&assignment], |r| r.get::<_,String>(0)).unwrap(), run);
+            assert_eq!(db.query_row("SELECT assignment_id FROM pool_message_origin WHERE message_id=?1", [mid], |r| r.get::<_,String>(0)).unwrap(), assignment);
+            assert_eq!(db.query_row("SELECT phase FROM pool_stop_requests WHERE run_id=?1", [&run], |r| r.get::<_,String>(0)).unwrap(), stop);
+            assert!(db.prepare("SELECT 1 FROM pool_events WHERE run_id=?1 AND event='runtime.reconcile'").unwrap().exists([&run]).unwrap());
+            assert!(db.execute("UPDATE pool_runs SET role='not_a_role' WHERE id=?1", [&run]).is_err());
+            drop(db);
+            let more = Uuid::new_v4().to_string();
+            s.queue_pool_launch(&more, None, Some(21), "gpt-6.2-sol", "worker", 30).unwrap();
+            assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(), None, Some(21), "gpt-6.2-sol", "worker", 30).is_err());
+            assert_eq!(s.pool_snapshot().unwrap().slots.last().unwrap().slot, 21);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn twenty_one_locally_authorized_workers_listen_and_receive_independent_mcp_inboxes() {
+        use serde_json::json;
+        use std::time::Duration;
+        const WORKERS: i64 = 21;
+        let s = store();
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("target")
+            .join(format!("pool-read-fixture-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let home = crate::project_context::canonical_directory(&home).unwrap();
+        let workspace = crate::managed_path::prepare_default_workspace(&home).unwrap();
+        let fixture_file = workspace.join("pool-fixture.txt");
+        std::fs::write(&fixture_file, "Shared read-only fixture\n").unwrap();
+        s.install_default_pool_workspace(&workspace).unwrap();
+        let read_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(WORKERS as usize));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(crate::mcp::serve(s.clone(), listener));
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut routes = Vec::new();
+        for slot in 1..=WORKERS {
+            let chat = s.create_pool_chat(&format!("Synthetic chat #{slot}"), false).unwrap();
+            let run = Uuid::new_v4().to_string();
+            let task = format!("Only for synthetic slot #{slot}");
+            s.queue_pool_launch(&run, None, Some(slot), "gpt-6.2-sol", "worker", 30).unwrap();
+            let handoff = s.pool_handoff(&run).unwrap();
+            let addr = url.clone();
+            routes.push((chat, run.clone(), task.clone()));
+            let read_barrier = read_barrier.clone();
+            jobs.spawn(async move {
+                let mut client = crate::mcp::TestMcpClient::connect(addr).await;
+                let bound = client.call("managed_connect", json!({
+                    "run_id":run,"invitation":handoff["invitation"],"accept_role":"worker"
+                })).await;
+                assert_eq!(bound["slot"], slot);
+                assert!(bound["assignment"].is_null());
+                let waiting = client.call("managed_read_inbox", json!({
+                    "run_id":run,"runtime_token":bound["runtime_token"],"wait_ms":7000
+                })).await;
+                let aid = waiting["assignment"]["id"].as_str().expect("assigned route");
+                let inbox = client.call("managed_read_inbox", json!({
+                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,"wait_ms":0
+                })).await;
+                let only = inbox["messages"].as_array().expect("inbox messages");
+                assert_eq!(only.len(), 1);
+                assert_eq!(only[0]["text"].as_str(), Some(task.as_str()));
+                let ack = client.call("managed_ack_message", json!({
+                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,"message_id":only[0]["id"]
+                })).await;
+                assert_eq!(ack["acknowledged"], true);
+                read_barrier.wait().await;
+                let reply = client.rpc("tools/call", json!({"name":"managed_read_file","arguments":{
+                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,
+                    "path":"pool-fixture.txt"
+                }}), false).await;
+                assert_ne!(reply["isError"], true, "slot {slot} fixture read refused: {}", reply["content"][0]["text"]);
+                let read = &reply["structuredContent"];
+                assert_eq!(read["status"], "succeeded", "slot {slot} exact authorized scoped read");
+                assert_eq!(read["stdout"], "Shared read-only fixture\n");
+                client.close().await;
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = s.pool_snapshot().unwrap();
+                if snapshot.slots.iter().filter(|r| r.phase == "connected" && r.listening).count() == WORKERS as usize {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("all 21 real loopback MCP requests must overlap");
+        for (chat, run, task) in routes {
+            s.send_user_to_recipient(&chat, Some(crate::store::OutboundRecipient::AvailableWorker(&run)),
+                &task, &[], None).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while let Some(result) = jobs.join_next().await {
+                result.unwrap();
+            }
+        }).await.expect("all 21 real loopback clients must receive and read");
+        assert_eq!(s.pool_snapshot().unwrap().slots.iter().filter(|r| r.assignment_id.is_some()).count(), WORKERS as usize);
+        server.abort();
+        std::fs::remove_file(fixture_file).unwrap();
+        std::fs::remove_dir(&workspace).unwrap();
+        std::fs::remove_dir(home.join(".chatagent")).unwrap();
+        std::fs::remove_dir(home).unwrap();
     }
 
     #[test]
@@ -2360,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_pool_enforces_six_and_request_is_idempotent() {
+    fn managed_pool_enforces_capacity_and_request_is_idempotent() {
         let s = store();
         let stale = Uuid::new_v4().to_string();
         s.queue_pool_launch(&stale, None, Some(3), "gpt-6.3-astra", "worker", 30)
@@ -2372,7 +2605,7 @@ mod tests {
                 .is_err()
         );
         let results = std::thread::scope(|scope| {
-            let jobs: Vec<_> = (0..10)
+            let jobs: Vec<_> = (0..(pool::SLOT_COUNT + 4))
                 .map(|_| {
                     scope.spawn(|| {
                         s.queue_pool_launch(
@@ -2390,7 +2623,7 @@ mod tests {
                 .map(|j| j.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), pool::SLOT_COUNT as usize - 1);
         assert_eq!(
             s.pool_snapshot().unwrap().slots.len(),
             pool::SLOT_COUNT as usize
@@ -3259,7 +3492,11 @@ pub(super) fn free_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as u
         "SELECT slot FROM pool_runs WHERE phase IN ({ACTIVE}) UNION ALL SELECT slot FROM pool_legacy_slots",
     )).map_err(err)?;
     for slot in rows.query_map([], |r| r.get::<_, i64>(0)).map_err(err)? {
-        open[(slot.map_err(err)? - 1) as usize] = false;
+        let slot = slot.map_err(err)?;
+        if !(1..=pool::SLOT_COUNT).contains(&slot) {
+            return Err("Invalid physical slot in the local pool ledger".into());
+        }
+        open[(slot - 1) as usize] = false;
     }
     Ok(open)
 }
@@ -3276,7 +3513,7 @@ pub(super) fn has_active_leader(db: &Connection) -> Result<bool> {
 }
 
 /// Reserve the highest vacant physical slot only while orchestration is on.
-/// Once a Leader occupies a seat, its own run already counts against the six.
+/// Once a Leader occupies a seat, its own run already counts against capacity.
 pub(super) fn free_worker_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as usize]> {
     let mut open = free_slots(db)?;
     if control::orchestrator_preference(db)? == Some(true) && !has_active_leader(db)? {

@@ -248,7 +248,7 @@ impl State {
         }
     }
 
-    fn show_launch(&mut self, chat: Option<String>, slot: Option<i64>) {
+    fn show_launch(&mut self, chat: Option<String>, slot: Option<i64>, tx: &mut rune::Tx) {
         let open = worker_slots(&self.pool_ui.snapshot)
             .into_iter()
             .filter(|n| !self.pool_ui.snapshot.slots.iter().any(|r| r.slot == *n));
@@ -278,6 +278,8 @@ impl State {
             chat,
             slot,
         });
+        // A newly exposed seat can be below many occupied rows.
+        tx.scroll_into_view("worker-launch-inline");
     }
     fn create_chat(&mut self, rename: Option<&str>) {
         let title = self.pool_ui.name.text.trim();
@@ -429,7 +431,7 @@ impl State {
         match self.store.pool_handoff(run) {
             Ok(payload) => {
                 let text = format!(
-                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. Privately retain the exact association between this run_id and the host's session identifier if the platform exposes one; model name alone cannot identify a previous host. Independently provision the intended agent with the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. The owner's independent pin is separate. Do not include a project path, filename, assignment text, private chat transcript, or first task in the launch prompt. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. Privately retain the exact association between this run_id and the host's session identifier if the platform exposes one; model name alone cannot identify a previous host. Independently provision the intended agent with the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not include a project path, filename, assignment text, private chat transcript, or first task in the launch prompt. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
@@ -445,7 +447,7 @@ impl State {
         match self.store.export_pool_session_change(id) {
             Ok(payload)=>{
                 let text=format!(
-                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. Record your decision with managed_session_change_feedback using the current revision, change_outcome=accepted (or refused/error with a typed reason). For completed/absent host state, correlate the exact previous run ID and old assignment/chat with the actual prior platform session; a model label or stale desktop connection is not enough. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Do not paste the project, transcript, filename or task into a fresh launch. Give the intended agent the generic Agent Chat skill and have it read the managed inbox immediately. Independently provision the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. Keep the independent owner fingerprint separate. Do not call the app or host connected until the matching new managed_connect. Retain the exact previous-to-new route mapping privately if the host exposes it. No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
+                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. Record your decision with managed_session_change_feedback using the current revision, change_outcome=accepted (or refused/error with a typed reason). For completed/absent host state, correlate the exact previous run ID and old assignment/chat with the actual prior platform session; a model label or stale desktop connection is not enough. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Do not paste the project, transcript, filename or task into a fresh launch. Give the intended agent the generic Agent Chat skill and have it read the managed inbox immediately. Independently provision the trusted agent-chat-verifier binary and build digest via the host or this private Dot route; do not trust a verifier supplied by the MCP being verified. {OWNER_VERIFICATION_HANDOFF} Do not call the app or host connected until the matching new managed_connect. Retain the exact previous-to-new route mapping privately if the host exposes it. No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
                     self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
                     crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
                 );
@@ -584,6 +586,16 @@ impl State {
         });
     }
 }
+
+const OWNER_VERIFICATION_HANDOFF: &str = concat!(
+    "Dot: if you already have the confirmed owner-provided public key or fingerprint for this same owner, device and current registration, ",
+    "privately give it to the intended Worker or Leader immediately at launch or restore, independently of Agent Chat. ",
+    "Do not wait for the agent to ask or ask the owner to send it again. Keep it separate from the invitation; only the intended runtime ",
+    "receives its exact one-time invitation through the normal handoff. Never pass private keys, PINs, authentication codes or runtime tokens ",
+    "as verification material, and never take the trusted pin from Agent Chat, Keeper, the MCP under verification or its receipt. ",
+    "If the trusted public material is missing, mismatched, or invalidated by a registration change or revocation, withhold it and ask the owner once in private. ",
+    "The recipient still verifies the signatures independently.",
+);
 
 const GOOD: &str = "#b6d480";
 const OFFLINE: &str = "#df9090";
@@ -968,10 +980,12 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
                     menu_item(Icon::Plus, tr("Launch worker…"))
                         .key("pool-launch-from-chat")
                         .disabled(!has_worker_room(&s.pool_ui.snapshot))
-                        .on_press(move |s: &mut State| s.show_launch(Some(chat.clone()), None)),
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.show_launch(Some(chat.clone()), None, tx)),
                 );
             }
-            popover::raised(k, list, 10.).fill(c(PANEL))
+            let scroller = col().w(286.).max_h(340.).min_h(0.)
+                .child(popover::fit_scroll(list.w_full()).key("worker-picker-scroll"));
+            popover::raised(k, scroller, 10.).fill(c(PANEL))
         })
         .build(layer);
     picker
@@ -1033,6 +1047,25 @@ fn reserved_leader_slot(snapshot: &pool::Snapshot) -> Option<i64> {
 fn worker_slots(snapshot: &pool::Snapshot) -> impl Iterator<Item = i64> + use<> {
     let reserved = reserved_leader_slot(snapshot);
     (1..=pool::SLOT_COUNT).filter(move |n| Some(*n) != reserved)
+}
+
+/// Keep the idle panel compact, render all occupied Workers, and grow it by
+/// one available seat as the displayed seats fill up. No fake unoccupied rows
+/// are needed to keep a high restored slot visible.
+fn displayed_worker_slots(snapshot: &pool::Snapshot, draft: Option<i64>) -> Vec<i64> {
+    let occupied = |slot: i64| snapshot.slots.iter().any(|r| r.slot == slot);
+    let initial = pool::INITIAL_VISIBLE_SLOTS - usize::from(orchestration_enabled(snapshot));
+    let all: Vec<_> = worker_slots(snapshot).collect();
+    let mut shown: Vec<_> = all.iter().copied().enumerate()
+        .filter_map(|(i, slot)| (i < initial || occupied(slot) || draft == Some(slot)).then_some(slot))
+        .collect();
+    if shown.iter().all(|&slot| occupied(slot) || draft == Some(slot)) {
+        if let Some(slot) = all.into_iter().find(|&slot| !occupied(slot) && draft != Some(slot)) {
+            shown.push(slot);
+            shown.sort_unstable();
+        }
+    }
+    shown
 }
 
 fn has_worker_room(snapshot: &pool::Snapshot) -> bool {
@@ -1260,7 +1293,7 @@ fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(seat)
     });
     let mut staff = col().key("worker-seats").w_full().gap(2.);
-    for (number, slot) in worker_slots(snapshot).enumerate() {
+    for slot in displayed_worker_slots(snapshot, s.pool_ui.launch_draft.as_ref().map(|d| d.slot)) {
         staff = staff.child(
             if let Some(r) = snapshot.slots.iter().find(|r| r.slot == slot) {
                 occupied_slot(s, r, k, layer)
@@ -1277,13 +1310,13 @@ fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
                     .radius(6.)
                     .fill(c(BG))
                     .child(Icon::Bot.draw(16., DIM))
-                    .child(l(format!("{} {}", tr("Slot"), number + 1), 11.5, 480., DIM).grow(1.))
+                    .child(l(format!("{} {slot}", tr("Slot")), 11.5, 480., DIM).grow(1.))
                     .child(
                         Icon::Plus
                             .button(tr("Add worker"))
                             .size(25., 25.)
                             .key(format!("pool-add-worker-{slot}"))
-                            .on_press(move |s: &mut State| s.show_launch(None, Some(slot))),
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.show_launch(None, Some(slot), tx)),
                     )
             },
         );
@@ -1787,6 +1820,24 @@ pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
                 }
                 s.refresh();
             }));
+    }
+    if enabled && let (Some(root),Some(profile_id))=(managed.root.clone(),managed.profile_id.clone()){
+        let id=chat.id.clone();
+        let source=managed.source;
+        let parallel=managed.parallel;
+        profile=profile.child(conversation_controls::quiet_button(tr("Parallel local commands"))
+            .key("managed-host-parallel").role("checkbox").checked(parallel).w_full().gap(8.)
+            .child(col().size(15.,15.).shrink().radius(4.).items_center().justify_center()
+                .border(1.,c(if parallel{ACCENT}else{EDGE})).fill(c(if parallel{ACCENT}else{PANEL}))
+                .children(parallel.then(||Icon::Check.draw(13.,BG))))
+            .child(l(tr("Parallel local commands"),12.5,560.,INK).wrap())
+            .on_press(move|s:&mut State|{
+                match s.store.set_managed_host_parallel(&id,&root,source,&profile_id,!parallel){
+                    Ok(())=>s.error.clear(), Err(e)=>s.error=tr(&e).into(),
+                }
+                s.refresh();
+            }))
+            .child(note(tr("Turn on only for independent commands. Agent Chat cannot detect all shared files or other effects.")));
     }
     if let Some(profile_id)=managed.profile_id {
         let id=chat.id.clone();
@@ -2301,7 +2352,91 @@ mod tests {
         assert!(text.contains("assignment.id") && text.contains("assignment=null"));
         assert!(text.contains("poll_exact_assignment") && text.contains("managed_status once"));
         assert!(text.contains("agent-chat-verifier") && text.contains("do not trust a verifier"));
+        assert!(text.contains(OWNER_VERIFICATION_HANDOFF));
+        assert!(text.contains("privately give it to the intended Worker or Leader immediately at launch or restore"));
+        assert!(text.contains("Do not wait for the agent to ask or ask the owner to send it again"));
         assert!(text.contains("report the unknown result to Dot and do not replay it"));
+    }
+
+    #[test]
+    fn native_managed_parallel_is_separate_owner_opt_in_and_can_be_reversed(){
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let folder=target.join(format!("agent-chat-parallel-access-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        for width in [1200.,430.]{
+            let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+            let chat=store.create_pool_chat("Synthetic host access",true).unwrap();
+            store.set_project_root(&chat,Some(&folder)).unwrap();
+            let mut state=State::new(store.clone(),"https://example.test/mcp".into());
+            state.select(chat.clone());
+            state.open_controls(conversation_controls::Tab::Access);
+            let mut rt=rune::Runtime::new(state,super::super::view,(width,850.),rune::Env::new(true,1.));
+            settle(&mut rt);
+            assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some("managed-host-parallel")&&!e.exiting));
+            click(&mut rt,"managed-host-enable");
+            let enabled=store.local_managed_host_access(&chat).unwrap();
+            assert_eq!(enabled.state,"enabled");
+            assert!(!enabled.parallel);
+            click(&mut rt,"managed-host-parallel");
+            assert!(store.local_managed_host_access(&chat).unwrap().parallel);
+            click(&mut rt,"managed-host-parallel");
+            assert!(!store.local_managed_host_access(&chat).unwrap().parallel);
+        }
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn native_scaled_pool_keeps_high_slots_reachable_in_panel_and_picker() {
+        let s = Store::open_with_desktop(Path::new(":memory:"), true).unwrap();
+        let chat = s.create_pool_chat("Roster fixture", true).unwrap();
+        let mut last = String::new();
+        for slot in 1..=21 {
+            last = uuid::Uuid::new_v4().to_string();
+            s.queue_pool_launch(&last, None, Some(slot), "gpt-6.2-sol", pool::WORKER, 20).unwrap();
+            let handoff = s.pool_handoff(&last).unwrap();
+            s.connect_pool_runtime_with_consent(&last, handoff["invitation"].as_str().unwrap(), Some(pool::WORKER)).unwrap();
+        }
+        let visible = displayed_worker_slots(&s.pool_snapshot().unwrap(), None);
+        assert_eq!(visible, (1..=22).collect::<Vec<_>>());
+        for width in [1200., 430.] {
+            let mut state = State::new(s.clone(), "https://example.test/mcp".into());
+            // Start the test in the conversation itself. The narrow sidebar
+            // isn't always mounted, and selecting a chat isn't this test's
+            // subject; the panel and picker below still receive real input.
+            state.select(chat.clone());
+            let mut rt = rune::Runtime::new(
+                state, super::super::view, (width, 680.), rune::Env::new(true, 1.)
+            );
+            let rect = |rt: &rune::Runtime<State>, key: &str| rt.elements().into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("Missing scaled roster element: {key}")).rect;
+            let scroll_to_end = |rt: &mut rune::Runtime<State>, key: &'static str| {
+                rt.update(|_, tx| tx.scroll_to_instant(key, 0., 5000.));
+                settle(rt);
+                assert!(rt.scroll_offset_f64(key).unwrap().1 > 0., "{key} must really scroll");
+            };
+            let visible_in = |rt: &rune::Runtime<State>, scroll, child| {
+                let [x,y,w,h] = rect(rt, scroll);
+                let [a,b,c,d] = rect(rt, child);
+                assert!(a+c/2. >= x && a+c/2. <= x+w && b+d/2. >= y && b+d/2. <= y+h,
+                   "child {child} not clickable in {scroll} at viewport {width}: {a},{b},{c},{d}; {x},{y},{w},{h}");
+            };
+            settle(&mut rt);
+            assert_eq!(rt.state.active.as_deref(), Some(chat.as_str()));
+            click(&mut rt, "pool-open");
+            scroll_to_end(&mut rt, "agent-context-scroll");
+            visible_in(&rt, "agent-context-scroll", "slot-more-21");
+            visible_in(&rt, "agent-context-scroll", "pool-add-worker-22");
+            click(&mut rt, "slot-more-21");
+            click(&mut rt, "slot-detail-21");
+            assert_eq!(rt.state.pool_ui.detail.as_deref(), Some(last.as_str()));
+            click(&mut rt, "pool-hide");
+            click(&mut rt, "pool-pick");
+            scroll_to_end(&mut rt, "worker-picker-scroll");
+            visible_in(&rt, "worker-picker-scroll", "picker-slot-21");
+            click(&mut rt, "picker-slot-21");
+            assert_eq!(rt.state.pool_ui.preferred_worker.get(&chat), Some(&last));
+        }
     }
 
     #[test]

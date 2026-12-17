@@ -610,6 +610,7 @@ pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, L
 #[cfg(feature="rune-wheel-exhaustion-preview")]
 pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
+mod proxy_admission;
 mod plan_store;
 mod pool_store;
 mod pool_control;
@@ -621,6 +622,8 @@ mod managed_host_access;
 #[cfg(feature="desktop")]
 pub(crate) use execution_access::PermissionRequest;
 mod output_store;
+mod process_observation;
+pub(crate) use process_observation::ManagedProcessView;
 mod checkpoint_store;
 mod observation_store;
 pub use observation_store::Observation;

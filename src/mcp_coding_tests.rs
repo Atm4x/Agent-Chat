@@ -108,6 +108,17 @@ async fn coding_roundtrip_and_steering() {
         &base,
         json!({"session_id":sid,"chars":"","yield_time_ms":5000}),
     );
+    // This scenario covers a wait on an *already launched* process. A
+    // scheduler reservation is not that proof; under CPU load PowerShell can
+    // still be launching after the hardcoded steering delay below.
+    tokio::time::timeout(Duration::from_secs(8),async{
+        loop {
+            let view=client.call("managed_project_operation_result",with(&base,json!({"operation_id":sid}))).await;
+            if view["execution_phase"]=="running"{break;}
+            assert_ne!(view["finished"],true,"process ended before the steering fixture was ready");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.expect("process did not actually launch before the steering test");
     let steering = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         s.send_user_composed_to(&chat, Some(&id), "change course", &[], None)
@@ -193,6 +204,227 @@ async fn coding_fixture() -> (
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(super::super::super::serve(s.clone(), listener));
     (s, Client::connect(url).await, base, chat, server)
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn managed_process_proves_launch_quiet_byte_cursor_retry_and_durable_copy() {
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-output-cursor-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("probe.py"),r#"import sys
+sys.stdin.readline()
+sys.stdout.buffer.write(b'first|extra')
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'\xffE')
+sys.stderr.buffer.flush()
+sys.stdin.readline()
+sys.stdout.buffer.write(b'SECOND')
+sys.stdout.buffer.flush()
+sys.exit(7)
+"#).unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();
+    s.fixture_grant_managed_host(&chat,"host").unwrap();
+    s.authorize_synthetic_owner_for_acceptance();
+    let aid=base["assignment_id"].as_str().unwrap();
+    let signed=s.send_user_composed_to(&chat,Some(aid),"signed output observation fixture",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":signed}))).await;
+    let mut writer=Client::connect(client.url.clone()).await;
+    let gate=s.fixture_gate_next_proxy();
+    let zero=json!({"stdout":0,"stderr":0});
+    let request=with(&base,json!({"cmd":"python -u probe.py","owner_message_id":signed,
+        "request_id":"fixture-output-cursor","pipe_input":true,"timeout_ms":20000,
+        "yield_time_ms":0,"output_cursor":zero}));
+    let bad_start=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":
+        with(&request,json!({"output_cursor":{"stdout":1,"stderr":0}}))}),false).await;
+    assert_eq!(bad_start["isError"],true,"A future initial cursor must not dispatch the command");
+    let launching=client.call("managed_exec_command",request).await;
+    assert_eq!(launching["status"],"launching","{launching}");
+    assert_eq!(launching["execution_phase"],"launching");
+    assert!(launching["process_elapsed_seconds"].is_null()&&launching["last_output_age_seconds"].is_null());
+    #[cfg(feature="desktop")]
+    {
+        let profile=s.local_managed_host_access(&chat).unwrap();
+        let mode=s.set_managed_host_parallel(&chat,&profile.root.unwrap(),profile.source,&profile.profile_id.unwrap(),true);
+        assert_eq!(mode.unwrap_err(),"Wait for active local commands before changing parallel scheduling");
+    }
+    let mid=launching["session_id"].as_i64().unwrap();
+    let poll=with(&base,json!({"session_id":mid,"chars":"","output_cursor":zero,"output_window_bytes":5,"yield_time_ms":75}));
+    let held=client.call("managed_write_stdin",poll.clone()).await;
+    assert_eq!(held["wait_reason"],"deadline","{held}");
+    assert_eq!(held["next_output_cursor"],zero);
+    assert!(held["poll_wall_time_seconds"].as_f64().unwrap()>=0.05);
+    assert!(gate.entered());
+    gate.release();
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(8);
+    loop {
+        let quiet=client.call("managed_write_stdin",poll.clone()).await;
+        if quiet["execution_phase"]=="running" {
+            assert_eq!(quiet["wait_reason"],"deadline","{quiet}");
+            assert!(quiet["process_elapsed_seconds"].is_number()&&quiet["last_output_age_seconds"].is_null());
+            break;
+        }
+        assert!(tokio::time::Instant::now()<deadline&&quiet["finished"]==false,"{quiet}");
+    }
+    let bad_input=writer.rpc("tools/call",json!({"name":"managed_write_stdin","arguments":
+        with(&poll,json!({"chars":"wrong\n","output_cursor":{"stdout":2,"stderr":0}}))}),false).await;
+    assert_eq!(bad_input["isError"],true);
+    let still_quiet=client.call("managed_write_stdin",poll.clone()).await;
+    assert_eq!(still_quiet["wait_reason"],"deadline","An invalid cursor must not deliver stdin");
+    let wait=with(&poll,json!({"yield_time_ms":5000}));
+    let send=async{
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        writer.call("managed_write_stdin",with(&poll,json!({"chars":"show\n","yield_time_ms":0}))).await
+    };
+    let (first,_)=tokio::join!(client.call("managed_write_stdin",wait),send);
+    assert_eq!(first["wait_reason"],"output","{first}");
+    assert!(first["poll_wall_time_seconds"].as_f64().unwrap()<4.0);
+    // Either underlying pipe can wake the first request. Consume/retry stdout starting
+    // from a known cursor; we prove data is not stolen between client pumps.
+    let stdout_only=with(&poll,json!({"yield_time_ms":2000,"output_cursor":{"stdout":0,"stderr":2}}));
+    let stdout_only=if first["output_delta"]["stderr"]["available_bytes"].as_u64().unwrap()>=2{
+        stdout_only
+    }else{
+        poll.clone()
+    };
+    let first_stdout=if first["stdout"]=="first"{first.clone()}else{
+        client.call("managed_write_stdin",stdout_only.clone()).await
+    };
+    assert_eq!(first_stdout["stdout"],"first","{first_stdout}");
+    assert_eq!(first_stdout["next_output_cursor"]["stdout"],5);
+    let replay=writer.call("managed_write_stdin",stdout_only).await;
+    assert_eq!(replay["stdout"],"first","Retrying an uncommitted range must not consume output");
+    let window=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":{"stdout":5,"stderr":0},
+        "output_window_bytes":32768,"yield_time_ms":150}))).await;
+    assert_eq!(window["stdout"],"|extra","{window}");
+    let mut cursor=window["next_output_cursor"].clone();
+    let binary=if window["output_delta"]["stderr"]["data"]!=""{window}else{
+        let next=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":cursor,"yield_time_ms":300}))).await;
+        cursor=next["next_output_cursor"].clone();next
+    };
+    assert_eq!(binary["output_delta"]["stderr"]["encoding"],"base64","{binary}");
+    assert_eq!(binary["output_delta"]["stderr"]["data"],"/0U=");
+    let quiet=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":cursor,"yield_time_ms":150}))).await;
+    assert_eq!(quiet["wait_reason"],"deadline","{quiet}");
+    assert_eq!(quiet["output"],"","Previously committed output must not repeat");
+    assert_eq!(quiet["next_output_cursor"],cursor);
+    assert!(quiet["last_output_age_seconds"].as_f64().unwrap()>=0.10);
+    // Sending input is a distinct effect. The terminal poll can still page the
+    // saved original bytes even if another client observed its last chunk.
+    writer.call("managed_write_stdin",with(&poll,json!({"output_cursor":cursor,"chars":"exit\n","yield_time_ms":0}))).await;
+    let done=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":cursor,"output_window_bytes":32768,
+        "yield_time_ms":4000}))).await;
+    let done=if done["finished"]==true {done}else{
+        let stop=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":done["next_output_cursor"],
+            "yield_time_ms":4000}))).await;
+        assert_eq!(done["stdout"],"SECOND","{done}");stop
+    };
+    assert_eq!(done["execution_phase"],"terminal","{done}");
+    assert_eq!(done["exit_code"],7,"{done}");
+    let copy:Value=serde_json::from_str(&s.local_copy_tool_result(&chat,mid).unwrap()).unwrap();
+    assert_eq!(copy["stdout"]["data"],"first|extraSECOND");
+    assert_eq!(copy["stderr"]["data"],"/0U=");
+    let again=writer.call("managed_write_stdin",with(&poll,json!({"output_cursor":zero,"output_window_bytes":32768}))).await;
+    assert_eq!(again["stdout"],"first|extraSECOND");
+    assert_eq!(again["status"],"failed");
+    fs::write(root.join("long.py"),"import sys\nsys.stdout.buffer.write(b'x'*(3*1024*1024)+b'FINAL')\nsys.stdout.buffer.flush()\n").unwrap();
+    let long=client.call("managed_exec_command",with(&base,json!({"cmd":"python -u long.py",
+        "owner_message_id":signed,"yield_time_ms":5000,"max_output_tokens":16}))).await;
+    assert_eq!(long["status"],"succeeded","{long}");
+    let cap=crate::local_tool::MAX_STREAM_BYTES;
+    let overflow=client.call("managed_write_stdin",with(&base,json!({"session_id":long["operation_id"],
+        "chars":"","yield_time_ms":0,"output_cursor":{"stdout":cap,"stderr":0},"output_window_bytes":16}))).await;
+    let page=&overflow["output_delta"]["stdout"];
+    assert_eq!(page["limitation"],"output_overrun","{page}");
+    assert!(page["dropped_bytes"].as_u64().unwrap()>0);
+    assert_eq!(page["data"].as_str().unwrap().len(),16);
+    let final_offset=page["observed_bytes"].as_u64().unwrap()-5;
+    let tail=client.call("managed_write_stdin",with(&base,json!({"session_id":long["operation_id"],
+        "chars":"","yield_time_ms":0,"output_cursor":{"stdout":final_offset,"stderr":0}}))).await;
+    assert_eq!(tail["stdout"],"FINAL");
+    assert_eq!(tail["has_more_output"],false);
+    let copy:Value=serde_json::from_str(&s.local_copy_tool_result(&chat,long["operation_id"].as_i64().unwrap()).unwrap()).unwrap();
+    assert!(copy["stdout"]["omitted_bytes"].as_u64().unwrap()>0);
+    assert!(copy["stdout"]["tail"]["data"].as_str().unwrap().ends_with("FINAL"));
+    fs::remove_file(root.join("probe.py")).unwrap();
+    fs::remove_file(root.join("long.py")).unwrap();
+    fs::remove_dir(&root).unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=6)]
+async fn twenty_distinct_signed_workers_hold_real_parallel_shells_and_an_exclusive_waits() {
+    let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-twenty-shells-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("hold.py"),"import sys\nprint('READY',flush=True)\nsys.stdin.readline()\nprint('DONE',flush=True)\n").unwrap();
+    s.authorize_synthetic_owner_for_acceptance();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+    let server=tokio::spawn(super::super::super::serve(s.clone(),listener));
+    let routes=(0..=20).map(|i|{
+        let chat=s.create_pool_chat(&format!("Synthetic {i}"),false).unwrap();
+        s.set_project_root(&chat,Some(&root)).unwrap();
+        s.fixture_grant_managed_host(&chat,if i==20{"host"}else{"host_parallel"}).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let token=handoff["invitation"].as_str().unwrap();
+        // This fixture stands in for a consenting model; no actual model is started.
+        s.ack_pool_launch(&run,token,true).unwrap();
+        let runtime=s.connect_pool_runtime_fixture(&run,token).unwrap();
+        let assignment=runtime.assignment.as_ref().unwrap();
+        let signed=s.send_user_composed_to(&chat,Some(&assignment.id),"signed benign process fixture",&[],None).unwrap();
+        (json!({"run_id":run,"runtime_token":runtime.runtime_token,"assignment_id":assignment.id}),signed)
+    }).collect::<Vec<_>>();
+    let mut jobs=tokio::task::JoinSet::new();
+    let start_process=|url:String,(base,signed):(Value,i64)|async move{
+        let mut client=Client::connect(url).await;
+        client.call("managed_read_inbox",base.clone()).await;
+        client.call("managed_ack_message",with(&base,json!({"message_id":signed}))).await;
+        let start=client.call("managed_exec_command",with(&base,json!({"cmd":"python -u hold.py","owner_message_id":signed,
+            "pipe_input":true,"timeout_ms":60000,"yield_time_ms":0,"output_cursor":{"stdout":0,"stderr":0}}))).await;
+        (client,base,start)
+    };
+    for pair in routes[..20].iter().cloned() {
+        let begin=start_process(url.clone(),pair);
+        jobs.spawn(async move{
+            let (mut client,base,start)=begin.await;
+            let mid=start["session_id"].as_i64().expect("process receipt");
+            let poll=with(&base,json!({"session_id":mid,"chars":"","output_cursor":{"stdout":0,"stderr":0},"yield_time_ms":5000}));
+            let ready=if start["stdout"].as_str().is_some_and(|s|s.contains("READY")){start}else{
+                client.call("managed_write_stdin",poll.clone()).await
+            };
+            assert_eq!(ready["execution_phase"],"running","{ready}");
+            assert!(ready["stdout"].as_str().unwrap().contains("READY"),"{ready}");
+            (client,poll,ready["next_output_cursor"].clone())
+        });
+    }
+    let mut living=Vec::new();
+    while let Some(join)=jobs.join_next().await{living.push(join.unwrap());}
+    assert_eq!(living.len(),20,"all 20 real processes reached their simultaneous wait barrier");
+    let (mut owner,base,queued)=start_process(url.clone(),routes[20].clone()).await;
+    assert_eq!(queued["status"],"queued","{queued}");
+    assert_eq!(queued["queue_reason"],"conflicting_operation_active","{queued}");
+    let cancel=owner.call("managed_cancel_operation",with(&base,json!({"operation_id":queued["operation_id"]}))).await;
+    assert_eq!(cancel["status"],"cancelled","{cancel}");
+    let mut jobs=tokio::task::JoinSet::new();
+    for (mut client,poll,cursor) in living{
+        jobs.spawn(async move{
+            let done=client.call("managed_write_stdin",with(&poll,json!({"chars":"release\n","output_cursor":cursor}))).await;
+            assert!(done["stdout"].as_str().unwrap().contains("DONE"),"{done}");
+            if done["finished"]!=true{
+                let final_state=client.call("managed_write_stdin",with(&poll,json!({"output_cursor":done["next_output_cursor"]}))).await;
+                assert_eq!(final_state["exit_code"],0,"{final_state}");
+            }else{assert_eq!(done["exit_code"],0,"{done}");}
+        });
+    }
+    while let Some(join)=jobs.join_next().await{join.unwrap();}
+    fs::remove_file(root.join("hold.py")).unwrap();
+    fs::remove_dir(&root).unwrap();
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

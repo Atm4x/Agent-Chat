@@ -95,8 +95,18 @@ same signed and bounded route as `patch`. An invitation is not a shell grant.
 Optional `exec_command` needs the explicit **Local commands** chat profile
 and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
-is not an OS sandbox; selecting ConPTY does not change permissions. Poll a process
-by its exact session_id with write_stdin and empty chars. Do not retry
+is not an OS sandbox; selecting ConPTY does not change permissions. Start with
+`"output_cursor":{"stdout":0,"stderr":0}`. Poll the returned session_id using
+`write_stdin`, empty `chars`, and the last processed `next_output_cursor`.
+Cursor windows are independent lossless UTF-8/base64 streams. Poll retries
+use the last committed cursor; there is no server-side consumption.
+`has_more_output` can remain true after settlement. For a stream exceeding the
+2 MiB archive prefix plus its rolling 256 KiB suffix, `start_offset` and
+`dropped_bytes` identify skipped bytes. `capture_limited` and `limitation`
+describe gaps or retention failures. Poll time,
+queue delay, actual process age and age of last output are separate fields.
+Use `yield_time_ms:0` for a snapshot, not a spin loop. Omit the cursor only
+to interoperate with older clients using cumulative previews. Do not retry
 nonempty input. Shell operations default to separate pipes; set pipe_input
 for stdin without changing that. Explicit tty:true starts a Windows ConPTY
 only when supported and separately authorized; output becomes a combined VT
@@ -104,6 +114,11 @@ stream. Windows managed commands use private Job containment for default pipes
 and ConPTY. Use resize or cancel only on the exact tracked operation. Separately,
 get_plan and update_plan are conversation metadata, not automation.
 Cargo JSON mode can return structured diagnostics while retaining raw streams.
+
+The owner may opt into **Parallel local commands** in the already-enabled
+chat's Access panel. `managed_shell_schedule` shows `host` or `host_parallel`.
+This does not add permissions or isolate workspaces. Only schedule unrelated
+commands there; shell text cannot prove absence of file or other conflicts.
 
 Check **steering** after every response. A wait can return early without
 canceling admitted work. Where possible, keep a separate authenticated inbox

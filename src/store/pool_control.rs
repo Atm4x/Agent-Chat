@@ -449,7 +449,7 @@ impl Store {
                    AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=r.id AND s.phase IN ('pending','accepted'))
                    AND NOT EXISTS(SELECT 1 FROM pool_controls c WHERE c.run_id=r.id
                        AND c.kind IN ('restore','reset') AND c.state IN ('pending','accepted'))
-                 ORDER BY w.deadline LIMIT 6",
+                 ORDER BY w.deadline,r.slot",
             ).map_err(err)?;
             query.query_map([t-pool::IDLE_DISCONNECT_GRACE_SECONDS],|r|r.get::<_,String>(0))
                 .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
@@ -1473,6 +1473,21 @@ mod tests {
     }
 
     #[test]
+    fn idle_reconciliation_visits_every_scaled_worker_after_the_deadline() {
+        let s = s();
+        for _ in 0..21 {
+            worker(&s,None);
+        }
+        let max_deadline: i64 = s.0.lock().unwrap().query_row(
+            "SELECT max(deadline) FROM pool_worker_idle", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(s.tick_pool_idle_at(max_deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS+1).unwrap(),21);
+        let snap=s.pool_snapshot().unwrap();
+        assert_eq!(snap.slots.len(),21);
+        assert!(snap.slots.iter().all(|slot|slot.phase=="reconcile"));
+    }
+
+    #[test]
     fn owner_toggle_racing_with_last_worker_cannot_leave_enabled_full_of_workers() {
         let s = s();
         s.set_pool_orchestrator(false).unwrap();
@@ -1504,7 +1519,7 @@ mod tests {
         assert_ne!(toggle.is_ok(), last_worker.is_ok());
         let snap = s.pool_snapshot().unwrap();
         assert_eq!(snap.orchestrator_preference, Some(toggle.is_ok()));
-        assert_eq!(snap.slots.len(), 5 + usize::from(last_worker.is_ok()));
+        assert_eq!(snap.slots.len(), pool::WORKERS_WITH_ORCHESTRATOR + usize::from(last_worker.is_ok()));
     }
 
     #[test]
@@ -1750,7 +1765,12 @@ mod tests {
         let s=s();
         s.set_pool_orchestrator(false).unwrap();
         let chat=s.create_pool_chat("Restore fixture",false).unwrap();
-        let old=worker(&s,Some(&chat));
+        let old_id=Uuid::new_v4().to_string();
+        s.queue_pool_launch(&old_id,Some(&chat),Some(21),"gpt-6.3-astra",pool::WORKER,20).unwrap();
+        let handoff=s.pool_handoff(&old_id).unwrap();
+        let secret=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&old_id,secret,true).unwrap();
+        let old=s.connect_pool_runtime_fixture(&old_id,secret).unwrap();
         let assignment=old.assignment.as_ref().unwrap();
         let mid=s.send_pool_message(&old.run_id,&old.runtime_token,&assignment.id,"Keep fixture history","seed","final").unwrap();
         s.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[&old.run_id]).unwrap();
@@ -1786,6 +1806,7 @@ mod tests {
         assert_eq!(row(&s,&old.run_id).phase,"reconcile");
         assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(),Some(&chat),None,"gpt-6.2-sol","worker",20).is_err());
         let old_slot=row(&s,&old.run_id).slot;
+        assert_eq!(old_slot,21);
         assert!(s.queue_pool_launch(&Uuid::new_v4().to_string(),None,Some(old_slot),"gpt-6.2-sol","worker",20).is_err());
 
         let call=||complete(2,"completed",&old.run_id,Some(&assignment.id),Some(&chat));

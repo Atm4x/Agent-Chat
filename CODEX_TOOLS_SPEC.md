@@ -22,7 +22,7 @@
 | Инструмент | Что делает | Существенные отличия |
 |---|---|---|
 | `managed_exec_command` | Запускает локальную команду, поддерживает рабочую папку, оболочку, тайм-аут и ранний возврат | Команда исполняется с правами пользователя ОС. При продолжении возвращается `session_id` |
-| `managed_write_stdin` | С пустой строкой опрашивает операцию, с непустой передаёт ввод в открытый канал | Накопительный вывод. `tty=true` явно включает Windows ConPTY с общим VT-выводом; pipe_input=true включает stdin без эмуляции PTY. Непустой ввод нельзя автоматически повторять |
+| `managed_write_stdin` | С пустой строкой опрашивает операцию, с непустой передаёт ввод в открытый канал | С `output_cursor` отдаёт новые байтовые страницы, без него оставляет совместимый накопительный preview. `tty=true` включает Windows ConPTY с общим VT-выводом; `pipe_input=true` включает stdin без PTY. Непустой ввод нельзя автоматически повторять |
 | `managed_apply_patch` | Изменяет файлы по документу Codex, включая добавление, перенос и удаление | Парсер и сопоставление строк взяты из Codex. Запись и попытка отката реализованы в AgentChat. Откат не гарантирует транзакционность файловой системы |
 | `managed_view_image` | Возвращает изображение с диска в ответе MCP | Поддерживаемые форматы и размеры определяет модуль изображений AgentChat |
 | `managed_read_file` | Читает текст с заданной строки | Смещение с 1, результат ограничен по объёму. Собственное дополнение AgentChat |
@@ -96,7 +96,7 @@ return rows;
 
 - `text(value)`, `notify(value)` и `console.log(...)` добавляют записи вывода. `return` возвращает итоговую запись. Для ранней отдачи управления вызывается `await yield_control()`. Это не барьер ожидания следующего `managed_wait`.
 - `await sleep(ms)` приостанавливает сценарий. `store(key,value)` и `load(key)` работают с JSON в памяти текущего назначения. Не хранить секреты. При смене назначения другой Worker не получает эти данные.
-- Ожидать все Promise. Для команды со статусом `running` или `queued` и идентификатором `session_id` дочитывать `tools.write_stdin({session_id, chars:""})`. Для сценария использовать `cell_id` и `managed_wait`. Это независимые идентификаторы.
+- Ожидать все Promise. Начинать shell с `output_cursor:{stdout:0,stderr:0}`, дочитывать `tools.write_stdin({session_id, chars:"", output_cursor:next_output_cursor})`. Повторять пустой запрос с последним обработанным курсором, не повторять stdin при неопределённом исходе. Проверять `has_more_output` и `output_delta.*.dropped_bytes` даже после завершения. Для JavaScript использовать собственные `cell_id`, `cursor` и `managed_wait`.
 - При новой инструкции или смене контекста AgentChat завершает сценарий со статусом `interrupted`. После чтения и подтверждения сообщения Worker строит новый сценарий. `terminate=true` завершает JavaScript. Уже отправленные внешние операции, патчи и запущенные процессы могут иметь последствия. Сверить `operation_ids` с журналом.
 - Ограничения на один запуск — 256 КиБ исходного кода, пять минут, до 32 одновременных и 256 суммарных вызовов, 1 МиБ вывода и 4096 записей. Одновременно разрешены четыре сценария на назначение. Результат хранится в памяти десять минут после окончания с очисткой при следующем запуске. Память `store` ограничена 256 КиБ на назначение, неактивные записи очищаются при последующих запусках после часа простоя.
 - Node.js исполняет сценарий в самостоятельном процессе. Вызовы настоящих дочерних операций связываются с Code Mode по `operation_id` родителя и порядковому номеру вызова. Сценарий не выдаёт больше разрешений, чем прямой вызов. Журнал обновляет существующую карточку по мере вывода, завершения и ошибки; нативные вызовы Dot/Codex за пределами Agent Chat в журнал не попадают.
@@ -203,8 +203,8 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 
 | Имя | Поля запроса |
 |---|---|
-| `managed_exec_command` | `run_id`, `runtime_token`, `assignment_id`, `owner_message_id`, `cmd`, `workdir?`, `shell?`, `login?`, `tty?`, `yield_time_ms?`, `timeout_ms?`, `max_output_tokens?`, `request_id?` |
-| `managed_write_stdin` | `run_id`, `runtime_token`, `assignment_id`, `session_id`, `chars`, `yield_time_ms?`, `max_output_tokens?` |
+| `managed_exec_command` | `run_id`, `runtime_token`, `assignment_id`, `owner_message_id`, `cmd`, `workdir?`, `shell?`, `login?`, `tty?`, `pipe_input?`, `cols?`, `rows?`, `yield_time_ms?`, `timeout_ms?`, `max_output_tokens?`, `request_id?`, `output_cursor?`, `output_window_bytes?` |
+| `managed_write_stdin` | `run_id`, `runtime_token`, `assignment_id`, `session_id`, `chars`, `yield_time_ms?`, `max_output_tokens?`, `output_cursor?`, `output_window_bytes?` |
 | `managed_apply_patch` | `run_id`, `runtime_token`, `assignment_id`, `patch`, `owner_message_id`, `yield_time_ms?`, `request_id?` |
 | `managed_read_file` | `run_id`, `runtime_token`, `assignment_id`, `path`, `offset?`, `limit?`, `request_id?` |
 | `managed_list_dir` | `run_id`, `runtime_token`, `assignment_id`, `path?`, `offset?`, `limit?`, `request_id?` |

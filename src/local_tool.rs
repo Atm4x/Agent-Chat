@@ -1,5 +1,20 @@
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::{Path, PathBuf, Component}, process::{Command, Stdio}, time::{Duration, Instant}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+use std::{collections::VecDeque, io::Read, path::{Path, PathBuf, Component}, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
+
+pub(crate) fn unix_ms() -> i64 {
+    i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(i64::MAX)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessMark {
+    pub(crate) mono: Instant,
+    pub(crate) unix_ms: i64,
+}
+impl ProcessMark {
+    fn now() -> Self {
+        Self { mono: Instant::now(), unix_ms: unix_ms() }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
@@ -89,6 +104,7 @@ fn git(root:&Path,op:&Operation,progress:&mut impl FnMut(Progress),runtime:&Proc
 // A command has one execution record, a bounded live preview and immutable raw
 // output at settlement. Live byte pages borrow the same bounded buffers.
 pub const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const LIVE_TAIL_BYTES:usize=256*1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSummary {
     pub observed_bytes: u64,
@@ -101,7 +117,7 @@ pub struct StreamSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSummary { pub stdout: StreamSummary, pub stderr: StreamSummary }
 #[derive(Default)]
-struct Captured { bytes: Vec<u8>, observed: u64, done: bool, read_error: bool, frozen: bool }
+struct Captured { bytes: Vec<u8>, tail:VecDeque<u8>, observed: u64, done: bool, read_error: bool, frozen: bool, last_byte: Option<ProcessMark> }
 impl Captured {
     fn text(&self, finished:bool, preview_limit:usize)->String {
         let prefix=&self.bytes[..self.bytes.len().min(preview_limit)];
@@ -162,6 +178,8 @@ impl PtySize {
 #[derive(Default)]
 pub(crate) struct ProcessRuntime {
     pub(crate) started: Option<Instant>,
+    phase: Mutex<(Option<ProcessMark>, Option<ProcessMark>)>,
+    pub(crate) changed: Arc<tokio::sync::Notify>,
     pub(crate) cancel: AtomicBool,
     pub(crate) stdin: Mutex<Option<Box<dyn std::io::Write+Send>>>,
     interactive: AtomicBool,
@@ -176,6 +194,27 @@ pub(crate) struct ProcessRuntime {
 impl ProcessRuntime {
     pub(crate) fn new(cancelled:bool)->Self {
         Self{started:Some(Instant::now()),cancel:AtomicBool::new(cancelled),..Self::default()}
+    }
+    // Called only after CreateProcess/ResumeThread or std::process::spawn
+    // actually succeeds, before any capture thread publishes bytes.
+    fn spawned(&self) -> Instant {
+        let stamp=ProcessMark::now();
+        self.phase.lock().unwrap().0 = Some(stamp);
+        self.changed.notify_waiters();
+        stamp.mono
+    }
+    fn reaping(&self) {
+        self.phase.lock().unwrap().1 = Some(ProcessMark::now());
+        self.changed.notify_waiters();
+    }
+    pub(crate) fn observe(&self) -> ProcessObservation {
+        let (spawned, reaping) = *self.phase.lock().unwrap();
+        ProcessObservation {
+            spawned,
+            reaping,
+            stdout: self.stdout.lock().unwrap().last_byte,
+            stderr: self.stderr.lock().unwrap().last_byte,
+        }
     }
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn copy_snapshot(&self) -> CapturedOutput {
@@ -197,21 +236,85 @@ impl ProcessRuntime {
         let limitation=if g.read_error{Some("pipe_read_error")}else if g.observed>g.bytes.len() as u64{Some("capture_limit")}else if g.frozen&&!g.done{Some("pipe_still_open")}else{Some("capture_in_progress")};
         Ok((g.bytes[offset..end].to_vec(),g.bytes.len(),g.observed,limitation))
     }
+
+    fn stream(&self,stream:&str)->Result<&Mutex<Captured>,String>{
+        match stream {"stdout"=>Ok(&self.stdout),"stderr"=>Ok(&self.stderr),_=>Err("Invalid output stream".into())}
+    }
+
+    pub(crate) fn managed_page(&self,stream:&str,offset:u64,limit:usize)->Result<ProcessOutputPage,String>{
+        let g=self.stream(stream)?.lock().unwrap();
+        if offset>g.observed{return Err("Output offset exceeds observed bytes".into());}
+        let prefix=g.bytes.len() as u64;
+        let tail_start=g.observed-g.tail.len() as u64;
+        let (start,bytes)=if offset<prefix {
+            let end=(offset as usize+limit).min(g.bytes.len());
+            (offset,g.bytes[offset as usize..end].to_vec())
+        }else if !g.tail.is_empty(){
+            let start=offset.max(tail_start);
+            let head=(start-tail_start) as usize;
+            (start,g.tail.range(head..(head+limit).min(g.tail.len())).copied().collect())
+        }else{(offset,vec![])};
+        let gap=tail_start>prefix&&!g.tail.is_empty();
+        let limitation=if g.read_error{Some("pipe_read_error")}
+            else if gap{Some("output_overrun")}
+            else if g.frozen&&!g.done{Some("pipe_still_open")}else{None};
+        Ok(ProcessOutputPage{start,bytes,available_prefix:prefix,
+            tail_start:(!g.tail.is_empty()).then_some(tail_start),observed:g.observed,
+            limitation:limitation.map(str::to_owned)})
+    }
+
+    pub(crate) fn saved_tail(&self,stream:&str)->Result<Option<(u64,Vec<u8>)>,String>{
+        let g=self.stream(stream)?.lock().unwrap();
+        Ok((!g.tail.is_empty()).then(||(g.observed-g.tail.len() as u64,g.tail.iter().copied().collect())))
+    }
 }
-fn capture_into(mut reader:impl Read+Send+'static,limit:usize,target:Arc<Mutex<Captured>>){
+pub(crate) struct ProcessOutputPage {
+    pub(crate) start:u64,
+    pub(crate) bytes:Vec<u8>,
+    pub(crate) available_prefix:u64,
+    pub(crate) tail_start:Option<u64>,
+    pub(crate) observed:u64,
+    pub(crate) limitation:Option<String>,
+}
+#[derive(Default)]
+pub(crate) struct ProcessObservation {
+    pub(crate) spawned: Option<ProcessMark>,
+    pub(crate) reaping: Option<ProcessMark>,
+    pub(crate) stdout: Option<ProcessMark>,
+    pub(crate) stderr: Option<ProcessMark>,
+}
+
+fn capture_into(mut reader:impl Read+Send+'static,limit:usize,target:Arc<Mutex<Captured>>, changed:Option<Arc<tokio::sync::Notify>>){
     // A detached descendant may keep a pipe open after settlement. Continue
     // draining as before, but do not retain or extend a finalized capture.
     let target=Arc::downgrade(&target);
     std::thread::spawn(move||{let mut buf=[0;4096];loop{match reader.read(&mut buf){
         Ok(0)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.done=true;}}break;},
-        Ok(n)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.observed=out.observed.saturating_add(n as u64);let keep=n.min(limit.saturating_sub(out.bytes.len()));out.bytes.extend_from_slice(&buf[..keep]);}}},
+        Ok(n)=>{if let Some(target)=target.upgrade(){
+            let added = {
+                let mut out=target.lock().unwrap();
+                if out.frozen { false } else {
+                    out.last_byte=Some(ProcessMark::now());
+                    out.observed=out.observed.saturating_add(n as u64);
+                    let keep=n.min(limit.saturating_sub(out.bytes.len()));
+                    out.bytes.extend_from_slice(&buf[..keep]);
+                    if keep<n {
+                        let overflow=(out.tail.len()+n-keep).saturating_sub(LIVE_TAIL_BYTES);
+                        out.tail.drain(..overflow);
+                        out.tail.extend(&buf[keep..n]);
+                    }
+                    true
+                }
+            };
+            if added { if let Some(changed)=&changed { changed.notify_waiters(); } }
+        }},
         Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
         Err(_)=>{if let Some(target)=target.upgrade(){let mut out=target.lock().unwrap();if !out.frozen{out.done=true;out.read_error=true;}}break;}
     }}});
 }
 #[cfg(test)]
 fn capture(reader:impl Read+Send+'static,limit:usize)->Arc<Mutex<Captured>>{
-    let buffer=Arc::new(Mutex::new(Captured::default()));capture_into(reader,limit,buffer.clone());buffer
+    let buffer=Arc::new(Mutex::new(Captured::default()));capture_into(reader,limit,buffer.clone(),None);buffer
 }
 struct RunOutput {code:Option<i32>,stdout:String,stderr:String,unknown:bool,cancelled:bool, captured:Option<CapturedOutput>}
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +422,7 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
     let out=&runtime.stdout;let err=&runtime.stderr;
     let size=*runtime.pty_size.lock().unwrap();
     #[cfg(windows)]
-    let managed=(||->Result<Option<Running>,String>{
+    let managed=(||->Result<Option<(Running,Instant)>,String>{
         if size.is_none()&&!runtime.require_native_job.load(Ordering::Acquire){return Ok(None);}
         let start=||{
             if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
@@ -327,38 +430,41 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
             if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
             Ok(())
         };
-        let child=if let Some(size)=size{
+        let (child,started)=if let Some(size)=size{
             let (child,endpoint,input,output)=crate::windows_pty::spawn(&cmd,size,start)?;
             *runtime.stdin.lock().unwrap()=Some(Box::new(input));
             *runtime.pty.lock().unwrap()=Some(endpoint);
-            capture_into(output,MAX_STREAM_BYTES,out.clone());
+            let started=runtime.spawned();
+            capture_into(output,MAX_STREAM_BYTES,out.clone(),Some(runtime.changed.clone()));
             err.lock().unwrap().done=true;
-            child
+            (child,started)
         }else{
             let (child,input,stdout,stderr)=crate::windows_pty::spawn_pipes(&cmd,start)?;
             if runtime.interactive.load(Ordering::Acquire){
                 *runtime.stdin.lock().unwrap()=Some(Box::new(input));
             }else{drop(input);}
-            capture_into(stdout,MAX_STREAM_BYTES,out.clone());
-            capture_into(stderr,MAX_STREAM_BYTES,err.clone());
-            child
+            let started=runtime.spawned();
+            capture_into(stdout,MAX_STREAM_BYTES,out.clone(),Some(runtime.changed.clone()));
+            capture_into(stderr,MAX_STREAM_BYTES,err.clone(),Some(runtime.changed.clone()));
+            (child,started)
         };
-        Ok(Some(Running::WindowsManaged(child)))
+        Ok(Some((Running::WindowsManaged(child),started)))
     })()?;
     #[cfg(not(windows))]
     let managed=if size.is_some(){
         return Err("PTY is not supported on this OS; use the default separate pipes".into());
     }else{None};
-    let mut child=if let Some(managed)=managed{managed}else{
+    let (mut child,started)=if let Some(managed)=managed{managed}else{
         let (mut child,control)=ProcessControl::spawn(cmd,native_windows,cancel,admit)?;
         if runtime.interactive.load(Ordering::Acquire) {
             *runtime.stdin.lock().unwrap()=child.stdin.take().map(|w|Box::new(w) as Box<dyn std::io::Write+Send>);
         }else{drop(child.stdin.take());}
-        capture_into(child.stdout.take().ok_or("Missing stdout pipe")?,MAX_STREAM_BYTES,out.clone());
-        capture_into(child.stderr.take().ok_or("Missing stderr pipe")?,MAX_STREAM_BYTES,err.clone());
-        Running::Pipes(child,control)
+        let started=runtime.spawned();
+        capture_into(child.stdout.take().ok_or("Missing stdout pipe")?,MAX_STREAM_BYTES,out.clone(),Some(runtime.changed.clone()));
+        capture_into(child.stderr.take().ok_or("Missing stderr pipe")?,MAX_STREAM_BYTES,err.clone(),Some(runtime.changed.clone()));
+        (Running::Pipes(child,control),started)
     };
-    let started=Instant::now();let deadline=started+Duration::from_secs(timeout_seconds);
+    let deadline=started+Duration::from_secs(timeout_seconds);
     let mut last_publish=started;let mut previous=(String::new(),String::new());
     let (code,detail,mut cancelled,mut unknown)=loop{
         if cancel.load(Ordering::Acquire){
@@ -384,6 +490,7 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
         Ok(None)=>{let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
         Err(e)=>{break(None,Some(format!("Process status unavailable; effects may be unknown: {e}")),false,true);}
     }};
+    runtime.reaping();
     // A native Windows job owns descendants for the entire call lifetime.
     // Closing it kills remaining members before pipe drainage.
     // Do not wait on a possibly blocked stdin writer while shutting down.
@@ -529,7 +636,7 @@ fn live_byte_pages_are_exact_and_share_the_settled_prefix(){
 fn frozen_capture_does_not_expose_late_bytes(){
     use std::{io::Write,os::unix::net::UnixStream};
     let (reader,mut writer)=UnixStream::pair().unwrap();let target=Arc::new(Mutex::new(Captured::default()));
-    capture_into(reader,1024,target.clone());writer.write_all(b"prefix").unwrap();
+    capture_into(reader,1024,target.clone(),None);writer.write_all(b"prefix").unwrap();
     let start=Instant::now();let snapshot=loop{let mut g=target.lock().unwrap();if g.bytes==b"prefix"{break g.snapshot();}drop(g);assert!(start.elapsed()<Duration::from_secs(3));std::thread::sleep(Duration::from_millis(5));};
     assert_eq!(snapshot.limitation,Some("pipe_still_open"));writer.write_all(b"late").unwrap();drop(writer);
     std::thread::sleep(Duration::from_millis(50));let g=target.lock().unwrap();assert_eq!(g.bytes,b"prefix");assert_eq!(g.observed,6);

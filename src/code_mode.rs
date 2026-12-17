@@ -158,6 +158,7 @@ impl Cell {
         if s.end.is_none() && !force && !s.yielded && !(stream && start<s.lines.len()) {
             return Ok(None);
         }
+        let voluntarily_yielded=s.yielded;
         s.yielded = false;
         let mut size = 0;
         let mut end = start;
@@ -168,8 +169,11 @@ impl Cell {
             size += line.len();
             end += 1;
         }
+        let elapsed=s.end.as_ref().map_or_else(||self.started.elapsed(),|e|e.0.saturating_duration_since(self.started));
         let mut result = json!({"cell_id":id,"status":s.end.as_ref().map_or("running",|e|e.1),"operation_id":self.message_id,"cursor":start,"next_cursor":end,
-            "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations});
+            "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations,
+            "cell_elapsed_seconds":elapsed.as_secs_f64(),
+            "wait_reason":if s.end.is_some(){"finished"}else if voluntarily_yielded{"yield"}else if end>start{"output"}else{"deadline"}});
         if let Some((_, _, Some(e))) = &s.end {
             result["error"] = json!(e)
         }
@@ -253,6 +257,7 @@ fn number(v: &Value, key: &str, default: usize, max: usize) -> Result<usize> {
     })
 }
 pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) -> Result<Value> {
+    let started=tokio::time::Instant::now();
     let field = |key: &str| {
         v[key]
             .as_str()
@@ -396,7 +401,10 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
             notice.is_some() || tokio::time::Instant::now() >= deadline,
             wait,
         )? {
+            if notice.is_some(){page["wait_reason"]=json!("steering");}
+            else if ms==0&&page["wait_reason"]=="deadline"{page["wait_reason"]=json!("snapshot");}
             page["steering"] = notice.unwrap_or(Value::Null);
+            page["poll_wall_time_seconds"]=json!(started.elapsed().as_secs_f64());
             return Ok(page);
         }
         tokio::select! {

@@ -4,16 +4,17 @@ use super::*;
 use crate::local_tool::{Call, CapturedOutput, OutputSummary, StreamSummary};
 use serde_json::{Value,json};
 use base64::Engine;
-const CHAT_BYTES: i64 = 64 * 1024 * 1024;
+pub(super) const CHAT_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_PAGE: usize = 32768;
 
 impl Store {
     pub(super) fn init_output(db:&Connection)->Result<()> {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_output(message_id INTEGER NOT NULL REFERENCES proxy_calls(message_id) ON DELETE CASCADE, stream TEXT NOT NULL CHECK(stream IN ('stdout','stderr')), bytes BLOB NOT NULL CHECK(length(bytes)<=2097152), PRIMARY KEY(message_id,stream));").map_err(err)
+        db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_output(message_id INTEGER NOT NULL REFERENCES proxy_calls(message_id) ON DELETE CASCADE, stream TEXT NOT NULL CHECK(stream IN ('stdout','stderr')), bytes BLOB NOT NULL CHECK(length(bytes)<=2097152), PRIMARY KEY(message_id,stream));").map_err(err)?;
+        Self::init_process_observation(db)
     }
     pub(super) fn persist_output(db:&Connection,mid:i64,output:&CapturedOutput)->Result<OutputSummary> {
         let agent:String=db.query_row("SELECT agent FROM messages WHERE id=?1",[mid],|r|r.get(0)).map_err(err)?;
-        let used:i64=db.query_row("SELECT coalesce(sum(length(o.bytes)),0) FROM proxy_output o JOIN messages m ON m.id=o.message_id WHERE m.agent=?1",[&agent],|r|r.get(0)).map_err(err)?;
+        let used=Self::stored_output_bytes(db,&agent)?;
         let total=output.stdout.bytes.len()+output.stderr.bytes.len();
         let fits=used.saturating_add(total as i64)<=CHAT_BYTES;
         if fits {
@@ -24,6 +25,12 @@ impl Store {
         let summary=OutputSummary{stdout:output.stdout.summary(fits),stderr:output.stderr.summary(fits)};
         Self::audit(db,&agent,if fits{"output.stored"}else{"output.quota_exceeded"},Some(mid),None,"")?;
         Ok(summary)
+    }
+    pub(super) fn stored_output_bytes(db:&Connection,chat:&str)->Result<i64>{
+        db.query_row("SELECT (SELECT coalesce(sum(length(o.bytes)),0) FROM proxy_output o
+                   JOIN messages m ON m.id=o.message_id WHERE m.agent=?1)
+               + (SELECT coalesce(sum(length(t.bytes)),0) FROM proxy_process_tail t
+                   JOIN messages m ON m.id=t.message_id WHERE m.agent=?1)",[chat],|r|r.get(0)).map_err(err)
     }
     fn stream_summary<'a>(call:&'a Call,stream:&str)->Result<&'a StreamSummary> {
         let output=call.output.as_ref().ok_or("No settled raw command output; only the recorded preview is available")?;
@@ -76,8 +83,8 @@ impl Store {
             let runtime=self.3.active_processes.lock().unwrap().get(&mid).cloned();
             if let Some(runtime)=runtime{
                 let live=runtime.copy_snapshot();
-                let stdout=encode_copy_bytes(live.stdout.bytes,false,live.stdout.observed);
-                let stderr=encode_copy_bytes(live.stderr.bytes,false,live.stderr.observed);
+                let stdout=encode_copy_with_tail(live.stdout.bytes,false,live.stdout.observed,runtime.saved_tail("stdout")?);
+                let stderr=encode_copy_with_tail(live.stderr.bytes,false,live.stderr.observed,runtime.saved_tail("stderr")?);
                 return serde_json::to_string_pretty(&json!({"stdout":stdout,"stderr":stderr,
                     "exit_code":null,"source":"live_capture"})).map_err(|e|e.to_string());
             }
@@ -87,9 +94,16 @@ impl Store {
         let a=raw("stdout")?;
         let b=raw("stderr")?;
         if let (Some(a),Some(b),Some(summary))=(a,b,&call.output){
-            let stdout=encode_copy_bytes(a,summary.stdout.complete,summary.stdout.observed_bytes);
-            let stderr=encode_copy_bytes(b,summary.stderr.complete,summary.stderr.observed_bytes);
-            if summary.stdout.complete&&summary.stderr.complete{
+            let tail=|name:&str|db.query_row("SELECT start_offset,bytes FROM proxy_process_tail WHERE message_id=?1 AND stream=?2",
+                params![mid,name],|r|Ok((r.get::<_,i64>(0)? as u64,r.get::<_,Vec<u8>>(1)?))).optional().map_err(err);
+            let out_tail=tail("stdout")?;
+            let err_tail=tail("stderr")?;
+            let complete=|prefix:usize,s:&StreamSummary,tail:&Option<(u64,Vec<u8>)>|s.complete||
+                (s.limitation.as_deref()==Some("capture_limit") && tail.as_ref().is_some_and(|(start,data)|
+                    *start==prefix as u64 && *start+data.len() as u64==s.observed_bytes));
+            let stdout=encode_copy_with_tail(a,complete(summary.stdout.stored_bytes,&summary.stdout,&out_tail),summary.stdout.observed_bytes,out_tail);
+            let stderr=encode_copy_with_tail(b,complete(summary.stderr.stored_bytes,&summary.stderr,&err_tail),summary.stderr.observed_bytes,err_tail);
+            if stdout["complete"]==true&&stderr["complete"]==true{
                 if stdout["encoding"]=="utf-8"&&stderr["data"]==""{
                     let data=stdout["data"].as_str().unwrap_or("").to_owned();
                     if !data.is_empty(){return Ok(data);}
@@ -139,6 +153,27 @@ fn encode_copy_bytes(bytes:Vec<u8>,complete:bool,observed:u64)->Value {
         Err(e)=>("base64",base64::engine::general_purpose::STANDARD.encode(e.as_bytes())),
     };
     json!({"encoding":encoding,"data":data,"complete":complete,"observed_bytes":observed})
+}
+#[cfg(any(feature="desktop",test))]
+fn encode_copy_with_tail(mut prefix:Vec<u8>,complete:bool,mut observed:u64,tail:Option<(u64,Vec<u8>)>)->Value{
+    let tail=tail.map(|(start,bytes)|{
+        observed=observed.max(start+bytes.len() as u64);
+        (start,bytes)
+    });
+    match tail{
+        Some((start,bytes)) if start==prefix.len() as u64=>{
+            prefix.extend(bytes);encode_copy_bytes(prefix,complete,observed)
+        },
+        Some((start,bytes)) if start>prefix.len() as u64=>{
+            let omitted=start-prefix.len() as u64;
+            let mut out=encode_copy_bytes(prefix,false,observed);
+            out["omitted_bytes"]=json!(omitted);
+            out["retained_tail_start"]=json!(start);
+            out["tail"]=encode_copy_bytes(bytes,false,observed);
+            out
+        },
+        _=>encode_copy_bytes(prefix,complete,observed),
+    }
 }
 
 fn output_page(mid:i64,stream:&str,offset:usize,mut bytes:Vec<u8>,available:usize,capture:Value,status:&str,live:bool)->Value {

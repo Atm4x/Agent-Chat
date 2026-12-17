@@ -66,9 +66,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec_command",
-        description: "Run a native command for the exact live Worker assignment only when its chat's saved Local commands profile is enabled (managed_shell=true), with the latest signed owner_message_id and required platform approval. If off, ask once: chat folder menu > Access > Enable local commands. The profile persists across tasks; no task-by-task approval toggle. The working folder is not a sandbox, and no read-only shell is provided. Default separate stdout/stderr. Windows tty=true elects ConPTY (combined VT); pipe_input=true enables stdin without a PTY. Neither can change permissions. Poll the exact session_id via managed_write_stdin. Check steering on every response.",
+        description: "Run a native command only for the exact live Worker assignment, with its owner-enabled Local commands profile, latest signed owner_message_id and required platform approval. Scope is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Default separate streams; Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
         required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
-        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id"],
+        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes"],
     },
     Definition {
         name: "managed_get_plan",
@@ -92,9 +92,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_write_stdin",
-        description: "Poll an AgentChat session with empty chars or send UTF-8 input to a tty=true or pipe_input=true command. Results are cumulative snapshots. Never repeat nonempty input automatically.",
+        description: "Poll the same Agent Chat process with chars=\"\", passing next_output_cursor from its last processed result (or {stdout:0,stderr:0}). New raw bytes, EOF/settlement or steering can wake the poll early. output_delta has independent byte windows; read has_more_output even after finished. Reuse an uncommitted cursor to retry an empty poll; never automatically resend nonempty input. Without a cursor, the response is a compatibility cumulative snapshot. For tty=true or pipe_input=true, nonempty chars write UTF-8 stdin.",
         required: &["run_id", "runtime_token", "assignment_id", "session_id", "chars"],
-        optional: &["yield_time_ms", "max_output_tokens"],
+        optional: &["yield_time_ms", "max_output_tokens","output_cursor","output_window_bytes"],
     },
     Definition {
         name: "managed_apply_patch",
@@ -363,6 +363,12 @@ pub(super) fn tools() -> Vec<Tool> {
                             "before_id" => json!({"type":"integer","minimum":1}),
                             "arguments" => json!({"type":"object","additionalProperties":true}),
                             "cursor" => json!({"type":"integer","minimum":0}),
+                            "output_cursor" => json!({"type":"object","additionalProperties":false,
+                                "required":["stdout","stderr"],"properties":{
+                                    "stdout":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR},
+                                    "stderr":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR}
+                                }}),
+                            "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
                             "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
@@ -793,7 +799,10 @@ pub(super) async fn dispatch(
         }
         "managed_project_operation_result" | "managed_project_read_result" => {
             let mid = positive("operation_id")?;
-            Ok(json!({"operation_id":mid,"call":s.pool_read_result(run,token,assignment,mid)?}))
+            let (call,observed)=s.managed_coding_snapshot(run,token,assignment,mid,None,0)?;
+            let mut answer=json!({"operation_id":mid,"status":call.status,"finished":!call.in_flight(),"call":call});
+            if let Some(view)=observed{view.append(&mut answer);}
+            Ok(answer)
         }
         _ => Err("Unknown managed tool".into()),
     }
@@ -916,6 +925,26 @@ pub(super) mod lifecycle_http_tests {
         let mut v=base.clone();
         v.as_object_mut().unwrap().extend(extras.as_object().unwrap().clone());
         v
+    }
+
+    #[tokio::test]
+    async fn managed_skill_returns_the_private_owner_pin_launch_reminder(){
+        let store=Store::open(Path::new(":memory:")).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(store,listener));
+        let mut client=Client::connect(url).await;
+        let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
+        let skill=managed["skill"].as_str().unwrap();
+        assert!(skill.contains("same owner, device and current registration"));
+        assert!(skill.contains("privately relay it to the intended Worker or Leader immediately at launch or restore"));
+        assert!(skill.contains("Do not wait for the agent to ask or ask the owner to send it again"));
+        assert!(skill.contains("Dot asks the owner once in private"));
+        assert!(skill.contains("the MCP under verification")&&skill.contains("does not replace checking the signatures"));
+        let leader=client.call("read_chat_skill",json!({"section":"leader"})).await;
+        assert!(leader["skill"].as_str().unwrap().contains("to the intended Leader at launch or restore"));
+        client.close().await;
+        server.abort();
     }
 
     /// Spawned as a private child of tests/managed_latency_probe.py. The

@@ -1,7 +1,10 @@
 //! Public, token-free projections for the managed agent pool.
 use serde::{Deserialize, Serialize};
 
-pub const SLOT_COUNT: i64 = 6;
+/// Application ledger capacity, not a platform or model concurrency limit.
+pub const SLOT_COUNT: i64 = 33;
+pub const INITIAL_VISIBLE_SLOTS: usize = 6;
+#[cfg(test)]
 pub const WORKERS_WITH_ORCHESTRATOR: usize = SLOT_COUNT as usize - 1;
 pub const ORCHESTRATOR_NEEDS_OPEN_SLOT: &str =
     "Free one worker slot before enabling the orchestrator.";

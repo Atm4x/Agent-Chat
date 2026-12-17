@@ -18,6 +18,7 @@ pub(crate) struct ManagedHostView {
     pub source:&'static str,
     pub profile_id:Option<String>,
     pub state:&'static str,
+    pub parallel:bool,
 }
 
 impl Store {
@@ -115,16 +116,22 @@ impl Store {
         let available=workspace.as_ref().is_some_and(|w|Self::validate_host_workspace(w).is_ok());
         let state=Self::managed_host_state(&db,profile.as_ref(),workspace.as_ref().filter(|_|available))?;
         let (root,source)=workspace.map_or((None,"none"),|w|(Some(w.root),w.source));
-        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state})
+        let parallel=state=="enabled"&&profile.as_ref().is_some_and(|p|p.mode=="host_parallel");
+        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel})
     }
 
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn enable_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>)->Result<()> {
-        self.set_managed_host_profile(chat,root,source,expected,"host")
+        self.set_managed_host_profile(chat,root,source,expected,"host",false)
+    }
+
+    #[cfg(feature="desktop")]
+    pub(crate) fn set_managed_host_parallel(&self,chat:&str,root:&str,source:&str,expected:&str,parallel:bool)->Result<()> {
+        self.set_managed_host_profile(chat,root,source,Some(expected),if parallel{"host_parallel"}else{"host"},true)
     }
 
     #[cfg(any(feature="desktop",test))]
-    fn set_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>,mode:&str)->Result<()> {
+    fn set_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>,mode:&str,change_only:bool)->Result<()> {
         self.require_pool_owner()?;
         self.require_app_running()?;
         let mut connection=self.0.lock().unwrap();
@@ -138,8 +145,20 @@ impl Store {
         let (blocked,project_epoch)=Self::managed_workspace_write_policy(&db,&workspace)?;
         if blocked {return Err("Project writes are forbidden by the owner".into())}
         Self::validate_host_workspace(&workspace)?;
-        if prior.as_ref().is_some_and(|p|p.mode==mode) &&
-            Self::managed_host_state(&db,prior.as_ref(),Some(&workspace))?=="enabled" {return Ok(())}
+        let enabled=Self::managed_host_state(&db,prior.as_ref(),Some(&workspace))?=="enabled";
+        if change_only && !enabled {return Err("Enable local commands for this working folder first".into())}
+        if enabled && prior.as_ref().is_some_and(|p|p.mode==mode) {return Ok(())}
+        if enabled {
+            let reserved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls p
+              JOIN proxy_process_observation o ON o.message_id=p.message_id
+              JOIN messages m ON m.id=p.message_id
+              WHERE m.agent=?1 AND p.status='running')",[chat],|r|r.get(0)).map_err(err)?;
+            if reserved{return Err("Wait for active local commands before changing parallel scheduling".into());}
+            // Changing the scheduling promise never silently converts an old
+            // queued operation into a parallel operation. The same scheduler
+            // transaction protects reserved-but-not-started processes too.
+            Self::expire_queued_managed_host_operations(&db,chat,"Local command scheduling changed; resubmit only after inspecting the old operation")?;
+        }
         // No authority changes on assignment, and no new Hello prompt. A
         // first opt-in can enable the already-current, correctly signed task.
         // Explicit revocation and directory changes still fence older receipts.
@@ -147,7 +166,8 @@ impl Store {
             ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id,root=excluded.root,source=excluded.source,
             mode=excluded.mode,project_write_epoch=excluded.project_write_epoch",
             params![chat,Uuid::new_v4().to_string(),root,source,mode,project_epoch]).map_err(err)?;
-        Self::audit(&db,chat,"managed_host.profile_enabled",None,None,source)?;
+        Self::audit(&db,chat,if change_only{"managed_host.schedule_changed"}else{"managed_host.profile_enabled"},None,None,
+            if change_only{mode}else{source})?;
         db.commit().map_err(err)?;
         drop(connection);
         self.2.notify_waiters();
@@ -178,7 +198,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fixture_grant_managed_host(&self,chat:&str,mode:&str)->Result<()> {
         let v=self.local_managed_host_access(chat)?;
-        self.set_managed_host_profile(chat,&v.root.ok_or("No fixture working folder")?,v.source,v.profile_id.as_deref(),mode)
+        self.set_managed_host_profile(chat,&v.root.ok_or("No fixture working folder")?,v.source,v.profile_id.as_deref(),mode,false)
     }
 }
 

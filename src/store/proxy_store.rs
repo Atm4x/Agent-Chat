@@ -1,11 +1,18 @@
 use super::*;
+use super::proxy_admission::{self,Effect,EffectAdmissions};
 use crate::local_tool::{Call,Operation};
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 #[derive(Default)]
+struct FixtureGateState {
+    entered:usize,
+    passes:usize,
+    open:bool,
+}
+#[cfg(test)]
 struct FixtureGate {
-    // (worker reached admission, test allows it to continue)
-    state:std::sync::Mutex<(bool,bool)>,
+    target:usize,
+    state:std::sync::Mutex<FixtureGateState>,
     changed:std::sync::Condvar,
 }
 #[cfg(test)]
@@ -16,11 +23,15 @@ fn fixture_gates()->&'static std::sync::Mutex<std::collections::HashMap<String,A
 }
 #[cfg(test)]
 fn fixture_gate_checkpoint(instance:&str){
-    let gate=fixture_gates().lock().unwrap().remove(instance);
-    if let Some(gate)=gate {
+    let mut gates=fixture_gates().lock().unwrap();
+    if let Some(gate)=gates.get(instance).cloned() {
         let mut state=gate.state.lock().unwrap();
-        state.0=true;
-        let _guard=gate.changed.wait_timeout_while(state,std::time::Duration::from_secs(8),|s|!s.1).unwrap();
+        state.entered+=1;
+        if state.entered==gate.target{gates.remove(instance);}
+        drop(gates);
+        let (mut state,_)=gate.changed.wait_timeout_while(state,std::time::Duration::from_secs(12),
+            |s|!s.open&&s.passes==0).unwrap();
+        if !state.open&&state.passes>0{state.passes-=1;}
     }
 }
 #[cfg(test)]
@@ -30,10 +41,14 @@ pub(crate) struct ProxyFixtureGate {
 }
 #[cfg(test)]
 impl ProxyFixtureGate {
-    pub(crate) fn entered(&self)->bool { self.gate.state.lock().unwrap().0 }
+    pub(crate) fn entered(&self)->bool { self.gate.state.lock().unwrap().entered>0 }
     pub(crate) fn release(&self) {
-        self.gate.state.lock().unwrap().1=true;
+        self.gate.state.lock().unwrap().open=true;
         self.gate.changed.notify_all();
+    }
+    fn release_one(&self){
+        self.gate.state.lock().unwrap().passes+=1;
+        self.gate.changed.notify_one();
     }
 }
 #[cfg(test)]
@@ -46,9 +61,13 @@ impl Drop for ProxyFixtureGate{
 impl Store {
     #[cfg(test)]
     pub(crate) fn fixture_gate_next_proxy(&self)->ProxyFixtureGate{
+        self.fixture_hold_proxy_workers(1)
+    }
+    #[cfg(test)]
+    fn fixture_hold_proxy_workers(&self,target:usize)->ProxyFixtureGate{
         assert_eq!(self.0.lock().unwrap().path(),Some(""));
         let instance=self.instance_id().to_owned();
-        let gate=Arc::new(FixtureGate::default());
+        let gate=Arc::new(FixtureGate{target,state:Default::default(),changed:Default::default()});
         assert!(fixture_gates().lock().unwrap().insert(instance.clone(),gate.clone()).is_none());
         ProxyFixtureGate{instance,gate}
     }
@@ -139,9 +158,16 @@ impl Store {
             let Operation::ApplyPatch{patch}= &operation else {unreachable!()};
             Some(crate::patch::managed_plan_hash(&crate::patch::patch_plan(Path::new(&root),patch)?)?)
         }else{None};
-        let n:i64=db.query_row("SELECT count(*) FROM proxy_calls p JOIN messages m ON m.id=p.message_id WHERE m.agent=?1 AND p.status IN ('pending','queued') AND p.expires>?2",params![id,approval::now() as i64],|r|r.get(0)).map_err(err)?;if n>=32{return Err("Local operation queue is full".into());}
+        let (all,chat):(i64,i64)=db.query_row("SELECT count(*),coalesce(sum(m.agent=?1),0)
+            FROM proxy_calls p JOIN messages m ON m.id=p.message_id
+            WHERE p.status IN ('pending','queued') AND p.expires>?2",
+            params![id,approval::now() as i64],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        if all>=proxy_admission::MAX_QUEUED_ALL{return Err("LOCAL_QUEUE_FULL: app backlog full; wait for an existing operation".into());}
+        if chat>=proxy_admission::MAX_QUEUED_CHAT{return Err("LOCAL_QUEUE_FULL: this chat's backlog full; wait for an existing operation".into());}
         let call=Call{operation,root,status:if fixture{"pending"}else{"queued"}.into(),expires_at:approval::now()+600,stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:None,output:None,cancel_requested:false,trace:crate::code_mode::invocation_trace(),diagnostics:vec![]};
-        let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
+        let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;
+        if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}){Self::record_process_request(&db,mid)?;}
+        db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
             db.execute("INSERT INTO pool_proxy_owner_tasks(operation_id,owner_message_id) VALUES(?1,?2)",params![mid,task]).map_err(err)?;
             Self::audit(&db,id,"tool.signed_task",Some(mid),Some(revision),&format!("owner message #{task}"))?;
         }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
@@ -193,6 +219,7 @@ impl Store {
         // is authoritative; the runtime handle is only the live cancellation and capture mechanism.
         let token={let db=self.0.lock().unwrap();let requested=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get::<_,String>(0)).ok().and_then(|raw|from_json::<Call>(&raw).ok()).map_or(true,|c|c.cancel_requested);
             let token=Arc::new(crate::local_tool::ProcessRuntime::new(requested));self.3.active_processes.lock().unwrap().insert(mid,token.clone());token};
+        self.2.notify_waiters();
         std::thread::spawn(move||{
             #[cfg(test)]
             fixture_gate_checkpoint(store.instance_id());
@@ -220,23 +247,59 @@ impl Store {
             let mut q=db.prepare("SELECT m.id,m.agent,m.text,p.session_id,a.session FROM proxy_calls p JOIN messages m ON m.id=p.message_id JOIN agents a ON a.id=m.agent WHERE p.status=?1 ORDER BY m.id").map_err(err)?;
             q.query_map([status],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
         };
-        let parallel_shell=|op:&Operation,agent:&str|->Result<bool>{
-            if !matches!(op,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}|Operation::Terminal{..}) {return Ok(false)}
-            if Self::is_pool_chat(&db,agent)? {
-                let Ok(workspace)=Self::coding_cwd(&db,agent) else{return Ok(false)};
-                return Ok(Self::managed_host_schedule_mode(&db,agent,&workspace)?==Some("host_parallel"));
+        let effect=|call:&Call,chat:&str,prior:Option<i64>|->Result<Effect>{
+            match call.operation {
+                Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}|Operation::Terminal{..}=>{
+                    let parallel=if Self::is_pool_chat(&db,chat)? {
+                        Self::coding_cwd(&db,chat).ok().filter(|w|w.root==call.root)
+                            .map(|w|Self::managed_host_schedule_mode(&db,chat,&w))
+                            .transpose()?.flatten()==Some("host_parallel")
+                    }else{Self::execution_access_db(&db,chat)?.mode=="host_parallel"};
+                    let was_parallel=prior.map(|mid|Self::reserved_as_parallel(&db,mid)).transpose()?.unwrap_or(true);
+                    Ok(if parallel&&was_parallel{Effect::ParallelShell}else{Effect::Exclusive})
+                }
+                Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..} if Path::new(&call.root).is_absolute() =>
+                    Ok(Effect::Workspace(call.root.clone())),
+                _=>Ok(Effect::Exclusive),
             }
-            Ok(Self::execution_access_db(&db,agent)?.mode=="host_parallel")
         };
-        let mut reads=0;let mut writers=0;let mut parallel_only=true;let mut blocked_writer=false;let mut per_chat=HashMap::<String,usize>::new();
-        for (_,agent,raw,_,_) in rows("running")?{let call:Call=from_json(&raw)?;if matches!(call.operation,Operation::CodeMode{..}){continue;}if call.operation.read_only(){reads+=1;*per_chat.entry(agent).or_default()+=1;}else{writers+=1;parallel_only &= parallel_shell(&call.operation,&agent)?;}}
-        let mut starts=Vec::new();
+        let mut reads=0;let mut effects=Vec::new();let mut per_chat=HashMap::<String,usize>::new();
+        for (mid,agent,raw,_,_) in rows("running")?{let call:Call=from_json(&raw)?;if matches!(call.operation,Operation::CodeMode{..}){continue;}if call.operation.read_only(){reads+=1;*per_chat.entry(agent).or_default()+=1;}else{effects.push(effect(&call,&agent,Some(mid))?);}}
+        let mut effects=EffectAdmissions::new(effects);
+        let mut read_queue=Vec::new();let mut starts=Vec::new();
+        let mut start=|mid:i64,agent:&str,mut call:Call|->Result<()>{
+            call.status="running".into();
+            Self::set_proxy(&db,mid,&call)?;
+            Self::audit(&db,agent,"tool.reserved",Some(mid),Some(Self::inbox_state(&db,agent)?.inbox_revision),"")?;
+            starts.push((mid,call));Ok(())
+        };
         for (mid,agent,raw,session,token) in rows("queued")? {
             let mut call:Call=from_json(&raw)?;
             let invalid=if token.as_ref().is_none_or(|t|approval::session_id(t)!=session){Some("Session changed".into())}else if Self::proxy_current_root(&db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){Some("Authorized working directory changed".into())}else if let Err(e)=Self::proxy_operation_epoch(&db,&agent,&call.root,&call.operation).and_then(|epoch|Self::check_proxy_epoch(&db,mid,epoch)).and_then(|_|self.check_managed_proxy_worker(&db,mid,&agent,&call.root,&call.operation)){Some(e)}else if (!call.operation.read_only()||call.trace.is_some())&&!Self::proxy_revision_valid(&db,mid,&agent)?{Some("STEERING_REQUIRED: queued operation is stale".into())}else{None};
             if let Some(reason)=invalid {call.status="expired".into();call.stderr=reason;Self::set_proxy(&db,mid,&call)?;Self::finish_managed_proxy(&db,mid,&call.status)?;continue;}
-            if call.operation.read_only(){let n=per_chat.entry(agent.clone()).or_default();if reads>=8||*n>=4{continue;}reads+=1;*n+=1;}else{let parallel=parallel_shell(&call.operation,&agent)?;if blocked_writer||(writers>0&&(!parallel||!parallel_only||writers>=4)){blocked_writer=true;continue;}writers+=1;parallel_only&=parallel;}
-            call.status="running".into();Self::set_proxy(&db,mid,&call)?;Self::audit(&db,&agent,"tool.reserved",Some(mid),Some(Self::inbox_state(&db,&agent)?.inbox_revision),"")?;starts.push((mid,call));
+            if call.operation.read_only(){read_queue.push((mid,agent,call));}
+            else{
+                let effect=effect(&call,&agent,None)?;
+                let parallel=matches!(effect,Effect::ParallelShell);
+                match effects.reserve(effect){
+                    Ok(())=>{
+                        if parallel{Self::record_parallel_reservation(&db,mid)?;}
+                        start(mid,&agent,call)?;
+                    },
+                    Err(reason) if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}})=>
+                        Self::record_process_queue_reason(&db,mid,reason)?,
+                    Err(_)=>{},
+                }
+            }
+        }
+        let capacity=proxy_admission::read_capacity();
+        while reads<capacity {
+            let Some(i)=proxy_admission::fair_read_index(
+                read_queue.iter().enumerate().map(|(i,(mid,agent,_))|(i,agent.as_str(),*mid)),&per_chat
+            ) else {break};
+            let (mid,agent,call)=read_queue.swap_remove(i);
+            reads+=1;*per_chat.entry(agent.clone()).or_default()+=1;
+            start(mid,&agent,call)?;
         }
         db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();for (mid,call) in starts {self.spawn_proxy(mid,call);}Ok(())
     }
@@ -312,6 +375,14 @@ impl Store {
     fn finish_local_tool(&self,mid:i64,call:&mut Call,output:Option<&crate::local_tool::CapturedOutput>)->Result<()>{let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;let current:Option<String>=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get(0)).optional().map_err(err)?;if let Some(raw)=current{call.cancel_requested=from_json::<Call>(&raw)?.cancel_requested;if let Some(output)=output {
         call.diagnostics=crate::compiler_diagnostics::parse(&output.stdout.bytes);
         call.output=Some(Self::persist_output(&db,mid,output)?);
+    }if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}){
+        if let Some(runtime)=self.3.active_processes.lock().unwrap().get(&mid).cloned(){
+            Self::record_process_settlement(&db,mid,runtime.observe())?;
+            if output.is_some(){
+                let chat:String=db.query_row("SELECT agent FROM messages WHERE id=?1",[mid],|r|r.get(0)).map_err(err)?;
+                Self::persist_process_tail(&db,mid,&chat,&runtime)?;
+            }
+        }
     }Self::set_proxy(&db,mid,call)?;Self::finish_managed_proxy(&db,mid,&call.status)?;Self::checkpoint_notice(&db,mid)?;}db.commit().map_err(err)?;self.2.notify_waiters();Ok(())}
     pub(super) fn invalidate_steered_mutations(db:&Connection,agent:&str)->Result<()> {
         let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON m.id=p.message_id WHERE p.status IN ('pending','queued') AND m.agent=?1").map_err(err)?;q.query_map([agent],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
@@ -344,6 +415,57 @@ impl Store {
     fn expire_proxy_rows(db:&Connection)->Result<()> {let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE p.status IN ('pending','queued') AND p.expires<=?1").map_err(err)?;q.query_map([approval::now() as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;call.status="expired".into();Self::set_proxy(db,id,&call)?;}Ok(())}
     pub(super) fn expire_proxy(db:&Connection)->Result<()> {let expired:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls WHERE status IN ('pending','queued') AND expires<=?1)",[approval::now() as i64],|r|r.get(0)).map_err(err)?;if expired{let tx=db.unchecked_transaction().map_err(err)?;Self::expire_proxy_rows(&tx)?;tx.commit().map_err(err)?;}Ok(())}
     pub(super) fn reset_proxy(db:&Connection)->Result<()>{db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_calls(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,session_id TEXT NOT NULL,status TEXT NOT NULL,expires INTEGER NOT NULL);").map_err(err)?;let tx=db.unchecked_transaction().map_err(err)?;let rows={let mut q=tx.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON m.id=p.message_id WHERE p.status IN ('pending','queued','running')").map_err(err)?;q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;call.status=if call.status=="running"{"unknown"}else{"expired"}.into();Self::set_proxy(&tx,id,&call)?;}tx.commit().map_err(err)?;Ok(())}
+}
+
+#[cfg(test)]
+#[test]
+fn production_read_admission_lends_all_lanes_then_services_another_chat_first(){
+    let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-fair-read-{}",Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("x"),b"fixture").unwrap();
+    let hot=s.connect("hot-fixture","Hot",None).unwrap();
+    let cold=s.connect("cold-fixture","Cold",None).unwrap();
+    for chat in [&hot,&cold]{
+        s.set_project_root(&chat.agent_id,Some(&root)).unwrap();
+        s.set_execution_access(&chat.agent_id,"read").unwrap();
+    }
+    let n=proxy_admission::read_capacity();
+    let gate=s.fixture_hold_proxy_workers(n);
+    let read=||Operation::ReadFile{path:"x".into()};
+    let hot_calls=(0..n+1).map(|i|s.request_local_tool(&hot.agent_id,&hot.session_token,
+        &format!("fair-hot-{i}"),read()).unwrap()).collect::<Vec<_>>();
+    assert!(n>4);
+    assert!(hot_calls[..n].iter().all(|(_,c)|c.status=="running"));
+    let overflow=hot_calls[n].0;
+    assert_eq!(hot_calls[n].1.status,"queued");
+    let (fresh,call)=s.request_local_tool(&cold.agent_id,&cold.session_token,"fair-cold",read()).unwrap();
+    assert_eq!(call.status,"queued");
+    gate.release_one();
+    let until=Instant::now()+std::time::Duration::from_secs(6);
+    loop{
+        let state=s.local_tool_result(&cold.agent_id,&cold.session_token,fresh).unwrap();
+        if !state.in_flight(){assert_eq!(state.stdout,"fixture","{state:?}");break;}
+        assert!(Instant::now()<until,"Underrepresented chat did not receive the released permit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The older hot backlog cannot claim the one slot before Cold. Cold has
+    // now settled, so Hot can immediately reuse that same loaned slot.
+    let db=s.0.lock().unwrap();
+    let reserved_order=|mid:i64|db.query_row("SELECT min(event_id) FROM steering_audit WHERE message_id=?1 AND event='tool.reserved'",
+        [mid],|r|r.get::<_,Option<i64>>(0)).unwrap();
+    let cold_reservation=reserved_order(fresh).unwrap();
+    assert!(reserved_order(overflow).is_none_or(|id|id>cold_reservation));
+    drop(db);
+    gate.release();
+    let until=Instant::now()+std::time::Duration::from_secs(6);
+    while hot_calls.iter().any(|(mid,_)|s.local_tool_result(&hot.agent_id,&hot.session_token,*mid).unwrap().in_flight()){
+        assert!(Instant::now()<until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_file(root.join("x")).unwrap();
+    std::fs::remove_dir(&root).unwrap();
 }
 
 #[cfg(test)]mod tests{use super::*;
