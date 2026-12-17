@@ -975,30 +975,42 @@ pub(super) mod lifecycle_http_tests {
 
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn runtime_skill_routes_separate_fixed_chat_and_remove_retired_policy_phrases(){
+    async fn retired_fixed_chat_mcp_rejects_old_tools_and_preserves_history(){
         let store=Store::open(Path::new(":memory:")).unwrap();
+        let historical=store.connect("historical-fixture","Historical fixture",None).unwrap();
+        let mid=store.send_user("historical-fixture","Keep this historical message.").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
-        let server=tokio::spawn(super::super::serve(store,listener));
+        let server=tokio::spawn(super::super::serve(store.clone(),listener));
         let mut client=Client::connect(url).await;
-        assert!(client.instructions.contains("For a fixed chat"));
-        for section in ["core","managed_pool","owner_identity","terminal","diff_review","images","graphics"]{
+        assert!(!client.instructions.contains("fixed chat"));
+        let listed=client.rpc("tools/list",json!({}),false).await;
+        let tools=listed["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t|t["name"]=="managed_connect"));
+        assert!(tools.iter().all(|t|t["name"]=="read_chat_skill"||t["name"].as_str().unwrap().starts_with("managed_")));
+        for name in ["connect_agent","read_inbox","send_message","request_terminal","prepare_diff_review",
+            "send_image","read_message_image","request_owner_message_signing","get_owner_message_receipt"]{
+            let reply=client.rpc("tools/call",json!({"name":name,"arguments":{
+                "agent_id":"historical-fixture","name":"Must not reconnect","session_token":historical.session_token}}),false).await;
+            assert_eq!(reply["isError"],true,"{name}");
+            assert!(reply.to_string().contains("Unknown tool"),"{name}");
+        }
+        let skills=tools.iter().find(|t|t["name"]=="read_chat_skill").unwrap()["inputSchema"]["properties"]["section"]["enum"].as_array().unwrap();
+        assert_eq!(skills.len(),8);
+        for section in ["owner_identity","terminal"] {
+            let removed=client.rpc("tools/call",json!({"name":"read_chat_skill","arguments":{"section":section}}),false).await;
+            assert_eq!(removed["isError"],true);
+        }
+        for section in skills {
             let reply=client.call("read_chat_skill",json!({"section":section})).await;
             let text=reply["skill"].as_str().unwrap();
-            for forbidden in ["Do not send sensitive images", "**Current access:**", "Signing v2 binds",
-                "it does not create permissions or override", "All sections preserve the core routing and permission rules",
-                "after obtaining the required permission", "All existing chat transport and owner-verification restrictions still apply",
-                "only within the assigned task", "Do not approve or replay an operation based on an older message"] {
+            for forbidden in ["connect_agent","request_terminal","prepare_diff_review","read_message_image",
+                "request_owner_message_signing","60 minutes"]{
                 assert!(!text.contains(forbidden),"{section}: {forbidden}");
             }
-            if matches!(section,"core"|"managed_pool"){
-                assert!(!text.contains("request_operation_permission")&&!text.contains("60 minutes"));
-            }
-            if section=="terminal"{assert!(text.contains("Fixed-chat connection and tools")&&text.contains("request_operation_permission"));}
-            if section=="owner_identity"{assert!(text.contains("Fixed-chat signing session only")&&text.contains("60 minutes"));}
         }
-        let fixed=client.call("connect_agent",json!({"agent_id":"fixed-doc-route-test","name":"Fixed protocol fixture"})).await;
-        assert!(fixed["session_token"].is_string()&&fixed["workspace"].is_object());
+        assert_eq!(store.history("historical-fixture").unwrap()[0].id,mid);
+        assert!(store.agents().unwrap().iter().any(|a|a.id=="historical-fixture"&&!a.managed));
         client.close().await;
         server.abort();
     }
@@ -1289,7 +1301,7 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_graceful_close_wakes_worker_leader_and_legacy_without_host_stop() {
+    async fn lifecycle_graceful_close_wakes_managed_worker_and_leader_without_host_stop() {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         s.set_pool_orchestrator(true).unwrap();
         let wanted=s.pool_controller_invitation().unwrap();
@@ -1305,12 +1317,10 @@ pub(super) mod lifecycle_http_tests {
         for (run,handoff) in [(&worker,&work),(&leader_id,&lead)] {
             s.ack_pool_launch(run,handoff["invitation"].as_str().unwrap(),true).unwrap();
         }
-        let legacy=s.connect("legacy-close","Legacy fixture",None).unwrap();
-        let legacy_auth=json!({"agent_id":"legacy-close","session_token":legacy.session_token});
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
-        let(mut w,mut l,mut old)=tokio::join!(Client::connect(url.clone()),Client::connect(url.clone()),Client::connect(url));
+        let(mut w,mut l)=tokio::join!(Client::connect(url.clone()),Client::connect(url));
         let wc=w.call("managed_connect",json!({"run_id":worker,"invitation":work["invitation"]})).await;
         let lc=l.call("managed_connect",json!({"run_id":leader_id,"invitation":lead["invitation"]})).await;
         assert!(wc["assignment"].is_null());
@@ -1318,33 +1328,31 @@ pub(super) mod lifecycle_http_tests {
             let base=json!({"run_id":c["run_id"],"runtime_token":c["runtime_token"],"wait_ms":4_000});
             if let Some(a)=c["assignment"]["id"].as_str() {with(&base,json!({"assignment_id":a}))}else{base}
         };
-        let timed=old.call("read_inbox",with(&legacy_auth,json!({"wait_ms":15}))).await;
-        assert_eq!(timed["timed_out"],true);
+        let timed=w.call("managed_read_inbox",with(&route(&wc),json!({"wait_ms":15}))).await;
         assert!(timed["server_event"].is_null(),"ordinary expiry is not a shutdown");
         let seq=s.pool_control_page(Some(controller),None,0).unwrap().last().map_or(0,|e|e.seq);
-        let (w_close,l_close,legacy_close,close_at)=tokio::join!(
+        let (w_close,l_close,close_at)=tokio::join!(
             w.call("managed_read_inbox",route(&wc)),
             l.call("managed_wait_leader",with(&route(&lc),json!({"after_seq":seq}))),
-            old.call("read_inbox",with(&legacy_auth,json!({"wait_ms":4_000}))),
             async {
                 tokio::time::timeout(Duration::from_secs(3),async {
                     loop {
                         let slots=s.pool_snapshot().unwrap().slots;
                         if slots.iter().find(|p|p.run_id==worker).is_some_and(|p|p.listening)
                             && slots.iter().find(|p|p.run_id==leader_id).is_some_and(|p|p.listening)
-                            && s.presence("legacy-close",&legacy.session_token).unwrap() {
+                            {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(12)).await;
                     }
-                }).await.expect("all three clients had a real open poll");
+                }).await.expect("both managed clients had a real open poll");
                 let t=tokio::time::Instant::now();
                 s.begin_app_shutdown();
                 t
             }
         );
         assert!(close_at.elapsed()<Duration::from_secs(2),"pollers must not wait their full timeout");
-        for page in [w_close,l_close,legacy_close] {
+        for page in [w_close,l_close] {
             assert_eq!(page["server_event"]["kind"],"app_closing");
             assert_eq!(page["server_event"]["source"],"local_lifecycle");
             assert_eq!(page["server_event"]["app_instance_id"],s.instance_id());
@@ -1361,7 +1369,6 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(s.app_shutdown_signal().unwrap()["server_event"]["remaining_ms"],0);
         assert!(close_at.elapsed()<Duration::from_secs(2),"shutdown drain bound");
         s.finish_exit().unwrap();
-        assert!(s.check_session("legacy-close",&legacy.session_token).is_err());
         server.abort();
     }
 

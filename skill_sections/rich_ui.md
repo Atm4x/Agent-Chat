@@ -22,9 +22,7 @@ status update should stay Markdown when text already does the job.
 2. Add a top-level fenced block labeled exactly `agent-ui`. Close it and keep it
    outside lists, quotes, and other fences. Prefer the JSX-style syntax.
 3. Send the **whole Markdown message** through `managed_send_message` on a
-   managed route; it checks the visual blocks before storing the reply. A legacy
-   chat can dry-run the same Markdown with `validate_message` before
-   `send_message`. If a widget is rejected, fix the diagnostic or send useful
+   managed route; it checks the visual blocks before storing the reply. If a widget is rejected, fix the diagnostic or send useful
    Markdown; do not make a broken widget the only report.
 
 ### A compact threshold comparison
@@ -376,7 +374,7 @@ appropriate `section`; no repository or filesystem access is needed:
 | --- | --- |
 | `graphics` | Plot, Heatmap and Parametric; vector/scene groups, accessible targets, spatial layouts, timeline and bounded local simulation. |
 | `scientific` | Technical report layout, scientific labels, typography, segment bars, and native icons. |
-| `diff_review` | File trees, inline diffs, benchmarks, and the supported legacy snapshot workflow. |
+| `diff_review` | File trees, inline diffs, benchmarks, and the inline review format. |
 | `images` | Inline images, immutable attachments and same-chat comparison where supported. |
 | `managed_pool` | Managed assignment, replies and attachments; source identity and permissions. |
 

@@ -38,6 +38,8 @@ pub(super) fn tr(text: &str) -> &str {
     }
     match text {
         "Typed file tools stay inside the workspace. Optional host commands run as your OS user and require separate authorization." => "Файловые инструменты работают внутри рабочей папки. Для команд с правами пользователя ОС требуется отдельный допуск.",
+        "History only" => "Только история",
+        "This conversation uses a retired connection; its history is still available." => "Подключение для этой беседы больше не поддерживается, история сохранена.",
         "Task plan" => "План работы",
         "Newer instruction" => "Есть новое указание",
         "Task finished" => "Задание завершено",

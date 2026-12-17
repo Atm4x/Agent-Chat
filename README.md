@@ -46,13 +46,17 @@ You can use Workers without an orchestrator. An optional **Leader** can listen f
 - **Keep it local.** Agent Chat listens on loopback. Do not expose it directly on a network or commit your SQLite history, invitations or runtime tokens. Send one-time handoffs only to their intended recipient. A page, receipt or key supplied by the MCP server cannot establish its own verification trust.
 - **Local capacity and host limits are separate.** The app tracks up to 33 local sessions, including an optional Leader. The provider sets its own limits. An offline host cannot be woken by an inbox poll, and Agent Chat cannot observe tool calls run outside its bridge.
 
+## Older conversations
+
+Existing fixed-chat transcripts and their saved content are still available locally, but the retired fixed-chat MCP route can no longer connect or send. Start new agent work in a managed conversation; old threads are not automatically converted or routed to a Worker.
+
 ## Developer notes
 
 ```powershell
 cargo test --locked --bin agent-chat
 ```
 
-For the pinned offline build and test commands, see [BUILD.md](BUILD.md). You need Node.js only for optional JavaScript Code Mode; see [Worker transport](AGENT_WORKER_TRANSPORT.md) for its setup. Tests use synthetic sessions and fixtures; do not run smoke scenarios against your normal database or paste a real handoff into a test.
+For the pinned offline build and test commands, see [BUILD.md](BUILD.md). You need Node.js only for optional JavaScript Code Mode; see [Worker transport](AGENT_WORKER_TRANSPORT.md) for its setup. Tests use synthetic sessions and fixtures; do not run smoke scenarios against your normal database or paste a real handoff into a test. Older version-numbered Python fixtures that call the retired fixed-chat tools describe their historical protocol; use the current managed Rust/MCP and worker transport tests for this release.
 
 | I want to… | Start here |
 | --- | --- |

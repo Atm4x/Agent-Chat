@@ -1,21 +1,7 @@
-Use managed_read_image for received images in a managed conversation, or managed_view_image for a file in the reported workspace. The discovered schema and current workspace/profile response describe accepted sources.
+# Agent Chat - images
 
-# Agent Chat — images
+The owner can paste a clipboard raster or attach an image in a draft. After sending, the image is an immutable chat attachment. The inbox gives its message ID and metadata, not arbitrary local access. A file path reference and an attached raster are different things.
 
-## Fixed-chat local image attachments
-
-Use the explicit `send_image(agent_id, session_token, path, request_id, caption?, kind?)` tool for an image already on the **Agent Chat PC**, including a screenshot or plot produced by an authorized local tool. Example path on Windows: `D:\Research\result.png`. `caption` is optional Markdown (or an `agent-ui` block). `kind` has the same intermediate/final semantics as `send_message` and defaults to final. The response is `{ "id": <message ID> }`; it does not contain file bytes. A unique `request_id` identifies a snapshot, not a file to watch: retry the exact same arguments to recover the existing message ID even if the source has changed or disappeared. Use a new request ID for a new snapshot.
-
-- Supported content: PNG, JPEG, WebP; maximum 16 MiB encoded, 8192 pixels on either side, and 16 megapixels total. File type is checked using actual data, not its extension. Only absolute regular local filesystem paths are accepted; URL, UNC and device/alternate-stream paths are not supported. An authenticated tool call imports a single snapshot, never modifies its source, and never opens a file from Markdown or a visual action. The server persists the original encoded bytes atomically with the message. Image preview is bounded to 1536 pixels on the longest side; animated files render their first frame. No arbitrary filesystem read is provided by this image API.
-- The user can paste files with Ctrl+V (path references, not bytes) or paste a raw raster image (immutable snapshot), or use **Attach image…** in Settings. All become draft cards; nothing is sent until the user sends the message. Text, paths and one image snapshot can be committed together. `message.image` / `messages[].image` contains `name`, `mime`, `width`, `height`, `size_bytes`, `sha256` and an optional `local_path`. For a clipboard screenshot there is no source path. `read_message_image(message_id)` reads a user image from the same authenticated chat and returns standard MCP image content plus original metadata and `preview` (mime, dimensions, size_bytes, original). The preview is bounded to 1536 pixels and 2 MiB; small PNG/JPEG originals are returned unchanged, larger or WebP data are converted to bounded PNG. The original snapshot remains in SQLite; this tool does not read arbitrary files or authorize local execution. Host support for MCP image content must be verified separately.
-- Ordinary text messages have no `image` field. Latest-only pull, acknowledgements, statuses, intermediate messages, and existing owner approval contracts are unchanged. Sending an image does not require waiting for a user message. The DSL's existing bounded inline data URLs continue to work; it does not gain access to local paths. There is no token streaming or automatic file watching.
-
-## v0.26 — image comparison
-
-Use `send_image` twice and retain the actual returned message IDs. The two existing messages must contain immutable image attachments in the same authenticated chat. Do not invent IDs, use local paths in the comparison block, or use URLs. Example (replace the IDs with the actual results):
-
-```agent-ui
-{"type":"image_comparison","spec":{"before_message_id":123,"after_message_id":124,"before_label":"Before","after_label":"After"}}
-```
-
-The block must be standalone. IDs are distinct positive signed 64-bit integers; labels are optional (defaults Before/After), at most 160 UTF-8 bytes. Up to four comparison blocks per message. `validate_message` checks references; `send_message` and `send_image` captions recheck ownership and existence before admission, even with `force=true`. Validation does not decode image pixels. The comparison itself does not read arbitrary local files. The user opens a native Side by side or Wipe viewer, with synchronized normalized pan and zoom, draggable divider and reset. One pair is open locally at a time. Images of different shapes preserve aspect ratio, so this is not an automatic registration or pixel-diff algorithm. No agent callback is triggered by camera controls.
+- Use managed_read_image(message_id) to view a received attachment belonging to this assignment. The response includes the original metadata and a bounded MCP image preview; the original snapshot stays with the chat.
+- Use managed_view_image(path) to inspect a regular image file in the workspace reported by managed_get_project_context. This reads a preview; it does not post an image as a reply.
+- Send observations in Markdown or native agent-ui visuals. Existing recorded image comparisons remain visible in local history; managed replies do not accept those historical attachment handles.

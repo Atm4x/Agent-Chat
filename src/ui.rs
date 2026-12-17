@@ -95,6 +95,8 @@ pub(crate) struct State {
     image_preview_open:bool,
     image_zoom:rune_kit::ImageZoom,
     pub(crate) visual: VisualState,
+    #[cfg(test)]
+    pub(crate) visual_submission_attempts: Vec<String>,
     math: math::Client,
     controls: Option<ControlTab>,
     drop_over: bool,
@@ -222,6 +224,8 @@ impl State {
             image_drafts:HashMap::new(),
             image_preview_open:false,image_zoom:rune_kit::ImageZoom::new(),
             visual: VisualState::default(),
+            #[cfg(test)]
+            visual_submission_attempts: Vec::new(),
             math: math::Client::default(),
             controls:None, drop_over:false, permission_requests:vec![], project_draft:TextEdit::new(""), project_pick_open:false,
             pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,managed_sign_request:None,managed_write_forbidden:None,hello_job:crate::owner_worker::Worker::new(),
@@ -790,26 +794,22 @@ impl State {
         }
     }
     fn answer_question(&mut self,agent:&str,qid:&str,option:Option<usize>){
-        if self.active.as_deref()!=Some(agent)||self.question_draft_id.as_deref()!=Some(qid){return;}
+        if self.active.as_deref()!=Some(agent)||self.question_draft_id.as_deref()!=Some(qid)
+            ||!self.agents.iter().any(|a|a.id==agent&&a.managed){return;}
         match self.store.answer_question(agent,qid,option,&self.question_draft.text){Ok(_)=>{self.question_draft.replace_text("");self.error.clear();self.set_history_request(HistoryRequest::Latest);self.refresh();},Err(e)=>self.error=e}
     }
     pub(crate) fn visual_error(&mut self,error:String){self.error=error;}
-    pub(crate) fn send_visual(&mut self, id: &str, message: &str) {
+    pub(crate) fn send_visual(&mut self, id: &str, _message: &str) {
         if self.active.as_deref() != Some(id) {
             return;
         }
-        let result=if self.agents.iter().any(|a|a.id==id&&a.managed){
-            // Old rich controls may be visible after a handoff, so do not re-route them.
-            Err("Use the composer to send to the current managed recipient.".into())
-        }else{self.store.send_user(id,message)};
-        match result {
-            Ok(_) => {
-                self.error.clear();
-                self.set_history_request(HistoryRequest::Latest);
-                self.refresh();
-            }
-            Err(e) => self.error = e,
-        }
+        // A stored visual action must not become a new send route. Current
+        // managed replies go through the exact recipient in the composer.
+        #[cfg(test)]
+        self.visual_submission_attempts.push(_message.to_owned());
+        self.error=if self.agents.iter().any(|a|a.id==id&&a.managed){
+            tr("Use the composer to send to the current managed recipient.").into()
+        }else{tr("This conversation uses a retired connection; its history is still available.").into()};
     }
 }
 fn transcript_agent_icon(name: &str, leader: bool) -> El {
@@ -1743,21 +1743,34 @@ mod owner_card_tests {
     }
     #[test]
     fn paste_routes_file_paths_and_image_without_sending_or_replacing_text(){
-        let store=Store::open(std::path::Path::new(":memory:")).unwrap();let a=store.connect("a","A",None).unwrap();let b=store.connect("b","B",None).unwrap();
-        let mut s=State::new(store.clone(),"fixture".into());s.select("a".into());s.draft.replace_text("draft");
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let a=store.create_pool_chat("A",true).unwrap();
+        let b=store.create_pool_chat("B",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        store.queue_pool_launch(&run,Some(&a),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();
+        let invitation=handoff["invitation"].as_str().unwrap();
+        store.ack_pool_launch(&run,invitation,true).unwrap();
+        let worker=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
+        let assignment=worker.assignment.as_ref().unwrap().id.as_str();
+        let mut s=State::new(store.clone(),"fixture".into());s.select(a.clone());s.draft.replace_text("draft");
         let fixture=crate::attachments::fixture();let path=std::env::temp_dir().join("copied image.png");
         let photo=rune::clipboard::ClipboardImage::from_png(fixture.bytes.clone()).unwrap();
         assert!(!s.paste_attachment(&rune::ClipboardContent::new("ordinary text")));
         assert!(s.paste_attachment(&rune::ClipboardContent::new("file manager text").with_files([path.clone()]).with_image(photo.clone())));
         assert_eq!(s.draft.text,"draft");assert_eq!(s.draft_attachments,vec![path.to_str().unwrap()]);assert!(s.image_draft().is_none());
         assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo.clone())));
-        s.select("b".into());assert!(!s.preparing_image());
+        s.select(b.clone());assert!(!s.preparing_image());
         let deadline=std::time::Instant::now()+Duration::from_secs(5);while !s.poll_image(){assert!(std::time::Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
-        assert!(s.image_draft().is_none());assert!(store.history("a").unwrap().is_empty());
-        s.select("a".into());assert_eq!(s.draft.text,"draft");assert_eq!(s.image_draft().unwrap().attachment.bytes,fixture.bytes);
+        assert!(s.image_draft().is_none());assert!(store.history(&a).unwrap().is_empty());
+        s.select(a.clone());assert_eq!(s.draft.text,"draft");assert_eq!(s.image_draft().unwrap().attachment.bytes,fixture.bytes);
         assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));assert!(s.image_job.is_none());
         s.send();assert!(s.image_draft().is_none());assert!(s.draft_attachments.is_empty());
-        let msg=store.pull("a",&a.session_token,0).unwrap().unwrap();assert_eq!(msg.text,"draft");assert_eq!(msg.attachments,vec![path.to_str().unwrap()]);assert!(msg.image.unwrap().local_path.is_none());assert!(store.pull("b",&b.session_token,0).unwrap().is_none());
+        let page=store.managed_inbox(&run,&worker.runtime_token,assignment).unwrap();
+        let msg=&page[0];assert_eq!(msg.text,"draft");
+        assert_eq!(msg.attachments,vec![path.to_str().unwrap()]);
+        assert!(msg.image.as_ref().is_some_and(|image|image.local_path.is_none()));
+        assert!(store.history(&b).unwrap().is_empty());
     }
     #[test]
     fn harness_clipboard_routes_exact_image_through_ctrl_v_and_selected_item_button() {

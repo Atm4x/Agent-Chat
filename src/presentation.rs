@@ -1569,8 +1569,9 @@ mod tests {
         click(&mut rt,"Toggle Serving");verify(&rt,"Serving",Some(true));
         click(&mut rt,"Remove Serving");verify(&rt,"Serving",None);verify(&rt,"Formation",Some(false));
         click(&mut rt,"Submit batch");
-        let messages=store.history("test").unwrap();let outgoing=messages.iter().filter(|m|m.role=="user").collect::<Vec<_>>();assert_eq!(outgoing.len(),1);
-        let payload:serde_json::Value=serde_json::from_str(outgoing[0].text.split_once('\n').unwrap().1).unwrap();assert_eq!(payload,serde_json::json!({"form":"Review batch","values":{"reviews":[{"id":"a","label":"Formation","note":"reviewed","active":true}]}}));
+        let outgoing=&rt.state.visual_submission_attempts;assert_eq!(outgoing.len(),1);
+        assert_eq!(store.history("test").unwrap().len(),1,"a historical form cannot append a user message");
+        let payload:serde_json::Value=serde_json::from_str(outgoing[0].split_once('\n').unwrap().1).unwrap();assert_eq!(payload,serde_json::json!({"form":"Review batch","values":{"reviews":[{"id":"a","label":"Formation","note":"reviewed","active":true}]}}));
     }
 
     #[test]
@@ -1624,7 +1625,7 @@ mod tests {
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..8{rt.frame(0.016);}rt.settle_all();rt.frame(0.016);};
         let find=|rt:&rune::Runtime<State>,outer:&str,part:&str|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref().is_some_and(|k|k.contains(&format!("-item-{}",crate::collection::row_key(outer)))&&k.contains(part))).unwrap_or_else(||panic!("Missing {outer}/{part}"));
         let click=|rt:&mut rune::Runtime<State>,rect:[f32;4]|{let [x,y,w,h]=rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);};
-        let user_messages=||store.history("test").unwrap().into_iter().filter(|m|m.role=="user").map(|m|m.text).collect::<Vec<_>>();
+        let user_messages=|rt:&rune::Runtime<State>|rt.state.visual_submission_attempts.clone();
         settle(&mut rt);
         for (outer,inner) in [("a","62"),("b","61")] {
             let row=find(&rt,outer,&format!("-row-{inner}")).rect;click(&mut rt,row);
@@ -1632,16 +1633,16 @@ mod tests {
             let checkbox=rt.elements().into_iter().find(|e|!e.exiting&&e.role=="checkbox"&&e.rect[1]>=block[1]&&e.rect[1]<block[1]+block[3]).expect("scoped confirmation checkbox");
             click(&mut rt,checkbox.rect);
         }
-        assert!(user_messages().is_empty());
+        assert!(user_messages(&rt).is_empty());
         let old=find(&rt,"a","-submit-");let [x,y,w,h]=old.rect;rt.pointer_down(x+w/2.,y+h/2.);rt.frame(0.016);
         let note_key=rt.state.visual.overrides[&scope].keys().find(|k|k.starts_with("@runs/61/")&&k.ends_with("/__cmp_review_confirmed")).expect("actual instance binding").replace("/__cmp_review_confirmed","/__cmp_review_note");
         rt.update(|s,_|apply_visual_value(s,scope,note_key.clone(),RuntimeValue::Text("updated note".into())));settle(&mut rt);
         let changed=find(&rt,"a","-submit-");assert_ne!(changed.key,old.key,"a different preview must have a different press identity");
-        rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(user_messages().is_empty(),"held press sent a changed preview");
+        rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(user_messages(&rt).is_empty(),"held press sent a changed preview");
         let elements=rt.elements();assert!(elements.iter().any(|e|e.text.as_deref()==Some("Normalized score · score")));assert!(elements.iter().any(|e|e.text.as_deref()==Some("1.3333333333333333")));
-        let button=find(&rt,"a","-submit-").rect;click(&mut rt,button);let messages=user_messages();assert_eq!(messages.len(),1);
+        let button=find(&rt,"a","-submit-").rect;click(&mut rt,button);let messages=user_messages(&rt);assert_eq!(messages.len(),1);
         let payload:serde_json::Value=serde_json::from_str(messages[0].split_once('\n').unwrap().1).unwrap();assert_eq!(payload,serde_json::json!({"form":"Review Formation","values":{"run_id":"a","selected_id":"b","note":"updated note","confirmed":true,"score":4./3.}}));
-        let button=find(&rt,"b","-submit-").rect;click(&mut rt,button);let messages=user_messages();assert_eq!(messages.len(),2);
+        let button=find(&rt,"b","-submit-").rect;click(&mut rt,button);let messages=user_messages(&rt);assert_eq!(messages.len(),2);
         let payload:serde_json::Value=serde_json::from_str(messages[1].split_once('\n').unwrap().1).unwrap();assert_eq!(payload,serde_json::json!({"form":"Review Serving","values":{"run_id":"b","selected_id":"a","note":"review","confirmed":true,"score":7./3.}}));
     }
     #[test]
@@ -1656,22 +1657,22 @@ mod tests {
         let click=|rt:&mut rune::Runtime<State>,rect:[f32;4]|{let [x,y,w,h]=rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);};
         let button=|rt:&rune::Runtime<State>,caption:&str|rt.elements().into_iter().find(|e|!e.exiting&&e.role=="button"&&e.label.as_deref()==Some(caption)).unwrap_or_else(||panic!("Missing button {caption}")).rect;
         let has=|rt:&rune::Runtime<State>,s:&str|rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some(s)&&!e.text_cut);
-        let messages=||store.history("test").unwrap().into_iter().filter(|m|m.role=="user").map(|m|m.text).collect::<Vec<_>>();
+        let messages=|rt:&rune::Runtime<State>|rt.state.visual_submission_attempts.clone();
         settle(&mut rt);
         for text in ["3 of 3 fields need attention","Available workers: 4","Change note is required","Review confirmation must be selected"]{assert!(has(&rt,text),"Missing {text}");}
         assert!(find_key(&rt,"-preview").scroll_axes[1]);
-        let disabled=find_key(&rt,"-submit-invalid").rect;click(&mut rt,disabled);assert!(messages().is_empty());
+        let disabled=find_key(&rt,"-submit-invalid").rect;click(&mut rt,disabled);assert!(messages(&rt).is_empty());
         let choose=button(&rt,"Use four workers");click(&mut rt,choose);assert!(has(&rt,"2 of 3 fields need attention"));assert!(!has(&rt,"Available workers: 4"));
         let tab=find_key(&rt,"-tab-1").rect;click(&mut rt,tab);let preset=button(&rt,"Use suggested note");click(&mut rt,preset);assert!(has(&rt,"1 of 3 fields need attention"));
         let checkbox=rt.elements().into_iter().find(|e|!e.exiting&&e.role=="checkbox").expect("confirmation");click(&mut rt,checkbox.rect);
-        assert!(has(&rt,"Submission preview"));assert!(!has(&rt,"Field validation"));assert!(messages().is_empty());
+        assert!(has(&rt,"Submission preview"));assert!(!has(&rt,"Field validation"));assert!(messages(&rt).is_empty());
         let ready=find_key(&rt,"-submit-");assert!(!ready.key.as_deref().unwrap().ends_with("invalid"));
         let [x,y,w,h]=ready.rect;rt.pointer_down(x+w/2.,y+h/2.);rt.frame(0.016);
         rt.update(|s,_|s.visual.commit_mutation(scope,Vars::new(),&datasets,&[("pools".into(),ResolvedEdit::Update{id:"east".into(),values:BTreeMap::from([("free".into(),RuntimeValue::Num(1.))])})]).unwrap());settle(&mut rt);
-        assert!(has(&rt,"Available workers: 3"));assert!(find_key(&rt,"-submit-invalid").rect[3]>0.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages().is_empty());
+        assert!(has(&rt,"Available workers: 3"));assert!(find_key(&rt,"-submit-invalid").rect[3]>0.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages(&rt).is_empty());
         let restore=button(&rt,"Restore pool capacity");click(&mut rt,restore);assert!(has(&rt,"Submission preview"));
         let restored=find_key(&rt,"-submit-");assert_eq!(restored.key,ready.key,"only a check dependency changed, not the ready projection");click(&mut rt,restored.rect);
-        let sent=messages();assert_eq!(sent.len(),1);assert_eq!(serde_json::from_str::<serde_json::Value>(sent[0].split_once('\n').unwrap().1).unwrap(),serde_json::json!({"form":"Deployment request","values":{"workers":4.,"note":"Routine deployment","confirmed":true}}));
+        let sent=messages(&rt);assert_eq!(sent.len(),1);assert_eq!(serde_json::from_str::<serde_json::Value>(sent[0].split_once('\n').unwrap().1).unwrap(),serde_json::json!({"form":"Deployment request","values":{"workers":4.,"note":"Routine deployment","confirmed":true}}));
         let snapshot=rt.state.visual.snapshot(mid).unwrap();let saved:serde_json::Value=serde_json::from_str(&snapshot).unwrap();assert_eq!(saved[0]["vars"]["step"],"review");assert_eq!(saved[0]["vars"].as_object().unwrap().len(),4);assert!(saved[0].get("validation").is_none());
     }
     #[test]
@@ -1690,28 +1691,28 @@ mod tests {
             rt.elements().into_iter().find(|e|!e.exiting&&e.role=="button"&&e.label.as_deref()==Some(caption)&&e.rect[1]>=row[1]&&e.rect[1]<row[1]+row[3]).unwrap_or_else(||panic!("Missing row {id}/{caption}")).rect
         };
         let has=|rt:&rune::Runtime<State>,s:&str|rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some(s));
-        let messages=||store.history("test").unwrap().into_iter().filter(|m|m.role=="user").map(|m|m.text).collect::<Vec<_>>();
+        let messages=|rt:&rune::Runtime<State>|rt.state.visual_submission_attempts.clone();
         settle(&mut rt);
         assert!(has(&rt,"Allocations below one unit: 1"));assert!(has(&rt,"Requires one unit"));assert!(!has(&rt,"Advanced reason · note"));assert!(find_key(&rt,"-submit-invalid").rect[3]>0.);
         let checkbox=control(&rt,"checkbox","Include allocations");click(&mut rt,checkbox);assert!(has(&rt,"Submission preview"));assert!(!has(&rt,"Selected allocations · allocations"));assert!(!has(&rt,"Requires one unit"));
         let ready=find_key(&rt,"-submit-");let [x,y,w,h]=ready.rect;rt.pointer_down(x+w/2.,y+h/2.);rt.frame(0.016);
         rt.update(|s,_|apply_visual_value(s,scope,"advanced".into(),RuntimeValue::Bool(true)));settle(&mut rt);
-        assert!(has(&rt,"Advanced reason is required"));rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages().is_empty());
+        assert!(has(&rt,"Advanced reason is required"));rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages(&rt).is_empty());
         let preset=control(&rt,"button","Use reviewed reason");click(&mut rt,preset);assert!(has(&rt,"Submission preview"));let checkbox=control(&rt,"checkbox","Include allocations");click(&mut rt,checkbox);assert!(has(&rt,"Allocations below one unit: 1"));
         let repair=row_button(&rt,"west","Add unit");click(&mut rt,repair);assert!(has(&rt,"Submission preview"));assert!(!has(&rt,"Requires one unit"));
         let exclude=row_button(&rt,"east","Exclude");click(&mut rt,exclude);let include=row_button(&rt,"north","Include");click(&mut rt,include);
         let ready=find_key(&rt,"-submit-");let [x,y,w,h]=ready.rect;rt.pointer_down(x+w/2.,y+h/2.);rt.frame(0.016);
-        rt.update(|s,_|apply_visual_value(s,scope,"include_rows".into(),RuntimeValue::Bool(false)));settle(&mut rt);let changed=find_key(&rt,"-submit-");assert_ne!(changed.key,ready.key,"different included fields must change press identity");assert!(has(&rt,"Submission preview"));rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages().is_empty());
+        rt.update(|s,_|apply_visual_value(s,scope,"include_rows".into(),RuntimeValue::Bool(false)));settle(&mut rt);let changed=find_key(&rt,"-submit-");assert_ne!(changed.key,ready.key,"different included fields must change press identity");assert!(has(&rt,"Submission preview"));rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);assert!(messages(&rt).is_empty());
         let checkbox=control(&rt,"checkbox","Include allocations");click(&mut rt,checkbox);
-        let button=find_key(&rt,"-submit-").rect;click(&mut rt,button);let sent=messages();assert_eq!(sent.len(),1);
+        let button=find_key(&rt,"-submit-").rect;click(&mut rt,button);let sent=messages(&rt);assert_eq!(sent.len(),1);
         assert_eq!(serde_json::from_str::<serde_json::Value>(sent[0].split_once('\n').unwrap().1).unwrap(),serde_json::json!({"form":"Allocation request","values":{"mode":"advanced","note":"Approved exception","allocations":[{"id":"west","units":1.},{"id":"north","units":3.}]}}));
         // Clear all enabled rows; the same required check rejects the typed empty array.
         rt.update(|s,_|s.visual.commit_mutation(scope,Vars::new(),&datasets,&[("pools".into(),ResolvedEdit::Update{id:"west".into(),values:BTreeMap::from([("enabled".into(),RuntimeValue::Bool(false))])}),("pools".into(),ResolvedEdit::Update{id:"north".into(),values:BTreeMap::from([("enabled".into(),RuntimeValue::Bool(false))])})]).unwrap());settle(&mut rt);
-        assert!(has(&rt,"Selected allocations is required"));assert!(find_key(&rt,"-submit-invalid").rect[3]>0.);assert_eq!(messages().len(),1);
+        assert!(has(&rt,"Selected allocations is required"));assert!(find_key(&rt,"-submit-invalid").rect[3]>0.);assert_eq!(messages(&rt).len(),1);
         let old_row=crate::collection::row_key("east");
         rt.update(|s,_|s.visual.commit_mutation(scope,Vars::new(),&datasets,&[("pools".into(),ResolvedEdit::Remove{id:"east".into()}),("pools".into(),ResolvedEdit::Insert{id:"south".into(),values:Vars::from([("region".into(),RuntimeValue::Text("South".into())),("units".into(),RuntimeValue::Num(2.)),("enabled".into(),RuntimeValue::Bool(true))])})]).unwrap());settle(&mut rt);
         assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref().is_some_and(|k|k.contains(&format!("-item-{old_row}")))));
-        assert!(has(&rt,"South"));assert!(has(&rt,"Submission preview"));let button=find_key(&rt,"-submit-").rect;click(&mut rt,button);let sent=messages();assert_eq!(sent.len(),2);
+        assert!(has(&rt,"South"));assert!(has(&rt,"Submission preview"));let button=find_key(&rt,"-submit-").rect;click(&mut rt,button);let sent=messages(&rt);assert_eq!(sent.len(),2);
         assert_eq!(serde_json::from_str::<serde_json::Value>(sent[1].split_once('\n').unwrap().1).unwrap(),serde_json::json!({"form":"Allocation request","values":{"mode":"advanced","note":"Approved exception","allocations":[{"id":"south","units":2.}]}}));
     }
     #[test]

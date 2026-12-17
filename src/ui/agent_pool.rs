@@ -227,7 +227,7 @@ impl State {
     }
 
     pub(super) fn can_send_chat(&self, chat: &Agent) -> bool {
-        !chat.archived && (!chat.managed || self.outbound_recipient(&chat.id).is_some())
+        !chat.archived && chat.managed && self.outbound_recipient(&chat.id).is_some()
     }
     pub(super) fn open_pool_form(&mut self, form: Form) {
         if self.pool_ui.panel
@@ -891,8 +891,8 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         return l(tr("Archived"), 12., 540., MUTED).help(tr("History is still searchable."));
     }
     if !a.managed {
-        return l(tr("Legacy MCP"), 12., 540., MUTED)
-            .help(tr("This conversation has a fixed legacy connection."));
+        return l(tr("History only"), 12., 540., MUTED)
+            .help(tr("This conversation uses a retired connection; its history is still available."));
     }
     let assigned = s.pool_slot_for_chat(&chat);
     if s.is_leader_chat(&chat) {
@@ -2551,6 +2551,25 @@ mod tests {
         );
         assert_eq!(r.requested_chat.as_deref(), Some(b.as_str()));
         assert!(r.assignment_id.is_none());
+    }
+
+    #[test]
+    fn native_retired_chat_is_read_only_without_losing_history(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let historical=store.connect("historical-rune","Historical native chat",None).unwrap();
+        let mid=store.send_user(&historical.agent_id,"Keep native history.").unwrap();
+        store.disconnect(&historical.agent_id,&historical.session_token).unwrap();
+        let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
+        state.active=Some(historical.agent_id.clone());
+        state.refresh();
+        let row=state.agents.iter().find(|row| row.id==historical.agent_id).unwrap();
+        assert!(!state.can_send_chat(row));
+        state.draft.replace_text("Not a new message");
+        state.send();
+        state.send_visual(&historical.agent_id,"Not a new action");
+        let history=store.history(&historical.agent_id).unwrap();
+        assert_eq!(history.len(),1);
+        assert_eq!(history[0].id,mid);
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

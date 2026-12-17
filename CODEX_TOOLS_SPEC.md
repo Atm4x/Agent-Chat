@@ -243,56 +243,9 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | `managed_propose_allocation` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `proposal_kind`, `detail` |
 | `managed_read_leader_advice` | `controller_token`, `after_seq?` |
 
-### Другие методы общего каталога · 46 имён
+### Публичная поверхность MCP
 
-Эти методы не добавляются в профиль Worker. У них собственные контракты подключения и прав. Не использовать их для обхода политики текущего назначения.
-
-- `ask_question`
-- `request_operation_permission`
-- `list_operation_permissions`
-- `read_file`
-- `get_file_checkpoint`
-- `restore_file_checkpoint`
-- `apply_patch`
-- `inbox_status`
-- `read_inbox`
-- `ack_inbox`
-- `prepare_diff_review`
-- `get_project_context`
-- `get_terminal_environment`
-- `request_terminal`
-- `request_local_tool`
-- `read_local_tool_output`
-- `cancel_local_tool`
-- `get_local_tool_result`
-- `wait_local_tool_result`
-- `connect_agent`
-- `pull_messages`
-- `send_message`
-- `validate_message`
-- `read_message_image`
-- `send_image`
-- `set_agent_activity`
-- `wait_message`
-- `agent_status`
-- `ack_message`
-- `message_status`
-- `disconnect_agent`
-- `owner_capabilities`
-- `request_owner_registration`
-- `request_owner_message_confirmation`
-- `request_owner_action_confirmation`
-- `execute_signed_agent_chat_close`
-- `request_owner_proposal_confirmation`
-- `request_owner_message_signing`
-- `get_owner_message_signing_grant`
-- `get_owner_message_receipt`
-- `get_owner_identity_status`
-- `wait_owner_identity`
-- `request_approval`
-- `wait_approval`
-- `get_approval_status`
-- `execute_approved_close`
+Публичный Agent Chat MCP предоставляет managed-инструменты и read_chat_skill. Старая fixed-chat поверхность снята, сохранённая история не удаляется. Текущий список берите из MCP tools/list; Configure дополнительно ограничивает профиль Codex.
 
 ## 9. Где сверять реализацию
 
