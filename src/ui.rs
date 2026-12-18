@@ -164,6 +164,7 @@ impl State {
         self.controls=Some(tab);
     }
     fn close_controls(&mut self) {
+        self.pool_ui.access_picker=false;
         self.controls=None;
     }
     fn save_project(&mut self,clear:bool) {

@@ -1803,7 +1803,7 @@ fn global_device_settings(s: &State) -> El {
     section
 }
 
-pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
+pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El>) -> El {
     if s.is_leader_chat(&chat.id) {
         return note(tr("The Leader conversation does not grant project access."));
     }
@@ -1857,73 +1857,62 @@ pub(super) fn managed_access(s: &State, chat: &Agent) -> El {
                 s.refresh();
             }));
     }
-    if from_enrollment {
-        return body.child(note(tr("Approved folder uses scoped file tools only. Local commands are off.")));
-    }
-    let enabled=managed.state=="enabled";
-    let (label,icon)=if enabled&&managed.restricted{("Restricted",Icon::Shield)}
-        else if enabled&&managed.owner_full{("Full Access",Icon::ShieldVerified)}
-        else if enabled{("Existing access",Icon::Shield)}
-        else{("Off",Icon::Shield)};
+    let full=managed.owner_full;
+    let (label,icon)=if full{("Full Access",Icon::ShieldVerified)}else{("Restricted",Icon::Shield)};
     let picker=row().items_center().gap(6.).px(10.).py(7.).radius(7.).fill(c(ACTION_TILE))
         .hover(c(HOVER)).press(c(EDGE)).role("combobox").label(tr("Access level"))
         .focusable(true).press_on_return().key("managed-access-picker")
         .child(icon.draw(15.,INK)).child(l(tr(label),12.,650.,INK)).child(Icon::Down.draw(13.,MUTED))
         .on_press(|s:&mut State|s.pool_ui.access_picker=!s.pool_ui.access_picker);
-    let mut profile=col().key("managed-host-section").w_full().gap(5.)
-        .child(row().w_full().items_center().gap(8.)
-            .child(l(tr("Access level"),12.,650.,INK).grow(1.)).child(picker));
-    if s.pool_ui.access_picker {
-        let option=|name:&str,description:&str,icon:Icon|row().w_full().gap(9.).items_center()
-            .padding(8.).radius(6.).fill(c(PANEL)).hover(c(HOVER)).press(c(ACTION_TILE))
-            .role("option").focusable(true).press_on_return().label(tr(name))
+    let picker=Popover::new("managed-profile-picker").trigger(picker).open(s.pool_ui.access_picker)
+        .role("listbox").has_popup(Some(rune::HasPopup::Listbox))
+        .placement(Placement::TopEnd).gap(6.).label(tr("Access level"))
+        .on_close(|s:&mut State|s.pool_ui.access_picker=false)
+        .content_with(|| {
+        let mut list=col().w(310.).padding(6.).gap(3.);
+        let option=|name:&str,description:&str,icon:Icon,selected:bool|row().w_full().gap(9.).items_center()
+            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).hover(c(HOVER)).press(c(ACTION_TILE))
+            .role("option").checked(selected).focusable(true).press_on_return().label(tr(name))
             .child(icon.draw(16.,INK))
             .child(col().grow(1.).min_w(0.).gap(2.)
-                .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()));
+                .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()))
+            .child(row().w(17.).children(selected.then(||Icon::Check.draw(15.,INK))));
         let id=chat.id.clone();
         let previous=managed.profile_id.clone();
-        profile=profile.child(option("Off","No command execution.",Icon::Close)
-            .key("managed-host-revoke").disabled(previous.is_none())
+        list=list.child(option("Restricted","Default. Commands stay in the app workspace.",Icon::Shield,!full)
+            .key("managed-host-enable-restricted").disabled(previous.is_none()||managed.restricted)
             .on_press(move|s:&mut State|{
                 if let Some(p)=previous.as_deref(){match s.store.revoke_managed_host_profile(&id,p){
                     Ok(())=>{s.error.clear();s.pool_ui.access_picker=false;},Err(e)=>s.error=tr(&e).into(),
                 }}
                 s.refresh();
             }));
-        #[cfg(windows)]
-        if managed.source=="default_workspace" && let Some(root)=managed.root.clone(){
-            let id=chat.id.clone();
-            let previous=managed.profile_id.clone();
-            let choice=managed.restricted;
-            let restricted_root=root.clone();
-            profile=profile.child(option("Restricted","App folder only. Windows AppContainer.",Icon::Shield)
-                .key("managed-host-enable-restricted").disabled(choice)
-                .on_press(move|s:&mut State|{
-                    let result=(|| {
-                        if let Some(p)=previous.as_deref(){
-                            if std::fs::read_dir(&restricted_root).map_err(|e|e.to_string())?.next().is_some(){
-                                return Err("Restricted workspace provisioning requires an empty app-owned workspace".into());
-                            }
-                            s.store.revoke_managed_host_profile(&id,p)?;
-                        }
-                        s.store.enable_restricted_default_commands(&id,None)
-                    })();
-                    match result{Ok(())=>{s.error.clear();s.pool_ui.access_picker=false;},Err(e)=>s.error=tr(&e).into()}
-                    s.refresh();
-                }));
-            let id=chat.id.clone();
-            let previous=managed.profile_id.clone();
-            profile=profile.child(option("Full Access","Windows account rights. Owner signature required.",Icon::ShieldVerified)
-                .key("managed-host-enable-owner-full").disabled(managed.owner_full)
-                .on_press(move|s:&mut State|{
+        let scoped_default=managed.source=="default_workspace" && !from_enrollment;
+        let root=managed.root.clone().filter(|_|scoped_default);
+        let id=chat.id.clone();
+        let previous=managed.profile_id.clone();
+        list=list.child(option("Full Access","Windows account rights. Owner signature required.",Icon::ShieldVerified,full)
+            .key("managed-host-enable-owner-full").disabled(full||!cfg!(windows)||root.is_none())
+            .on_press(move|s:&mut State|{
+                #[cfg(windows)]
+                if let Some(root)=root.as_deref(){
                     let result=(|| {
                         if let Some(p)=previous.as_deref(){s.store.revoke_managed_host_profile(&id,p)?;}
-                        s.store.enable_owner_full_default_commands(&id,&root,None)
+                        s.store.enable_owner_full_default_commands(&id,root,None)
                     })();
                     match result{Ok(())=>{s.error.clear();s.pool_ui.access_picker=false;},Err(e)=>s.error=tr(&e).into()}
                     s.refresh();
-                }));
-        }
+                }
+            }));
+            popover::raised(k,list,9.).fill(c(PANEL))
+        }).build(overlays);
+    let mut profile=col().key("managed-host-section").w_full().gap(5.)
+        .child(row().w_full().items_center().gap(8.)
+            .child(l(tr("Access level"),12.,650.,INK).grow(1.)).child(picker));
+    if from_project||from_enrollment{
+        profile=profile.child(note(tr("Scoped file tools are available here. Restricted commands run only in the app workspace.")));
+    }else if managed.root.is_none(){
+        profile=profile.child(note(tr("The app workspace is unavailable. Check the local Agent Chat setup.")));
     }
     body.child(profile)
 }
@@ -2672,6 +2661,8 @@ mod tests {
         let cwd=base.join("cwd");std::fs::create_dir(&cwd).unwrap();
         old.set_project_root(&legacy.agent_id,Some(&cwd)).unwrap();
         old.set_execution_access(&legacy.agent_id,"host").unwrap();
+        let sample=old.connect("migration-capture","Старый чат · тест миграции",None).unwrap();
+        let sample_mid=old.send_user(&sample.agent_id,"Это сообщение было написано до обновления.").unwrap();
         let former_managed=old.create_pool_chat("Former managed",false).unwrap();
         old.enable_managed_host_profile(&former_managed,root.to_str().unwrap(),"default_workspace",None).unwrap();
         drop(old);
@@ -2692,11 +2683,28 @@ mod tests {
         state.select(legacy.agent_id.clone());state.open_controls(conversation_controls::Tab::Access);
         let mut rt=rune::Runtime::new(state,super::super::view,(650.,760.),rune::Env::new(true,1.));
         settle(&mut rt);
-        for chat in [legacy.agent_id,new]{
+        for chat in [legacy.agent_id,new,sample.agent_id.clone()]{
             rt.update(|s,_|{s.select(chat.clone());s.open_controls(conversation_controls::Tab::Access);});
             settle(&mut rt);
             assert!(reopened.local_managed_host_access(&chat).unwrap().profile_id.is_none());
             assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("managed-access-picker")&&!e.exiting));
+        }
+        assert_eq!(reopened.history(&sample.agent_id).unwrap()[0].id,sample_mid);
+        assert_eq!(reopened.local_managed_host_access(&sample.agent_id).unwrap().state,"isolation_pending");
+        rt.update(|s,_|s.language=UiLanguage::Russian);
+        settle(&mut rt);
+        let mut pictures=make_fixture_renderer();
+        if let Some((gpu,renderer,_))=pictures.as_mut(){
+            let target=rune::render::Offscreen::new(&gpu.device,650,760);
+            capture_fixture_frame(&mut rt,gpu,renderer,&target,"access-overlay-closed-ru.png");
+        }
+        click(&mut rt,"managed-access-picker");
+        let options=rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|matches!(*k,
+            "managed-host-enable-restricted"|"managed-host-enable-owner-full")).count();
+        assert_eq!(options,2);
+        if let Some((gpu,renderer,_))=pictures.as_mut(){
+            let target=rune::render::Offscreen::new(&gpu.device,650,760);
+            capture_fixture_frame(&mut rt,gpu,renderer,&target,"access-overlay-open-ru.png");
         }
     }
 
@@ -2710,15 +2718,42 @@ mod tests {
         let chat=store.create_pool_chat("Synthetic access",true).unwrap();
         let mut state=State::new(store,"https://example.test/mcp".into());
         state.language=UiLanguage::Russian;
-        state.select(chat);
+        state.select(chat.clone());
         state.open_controls(conversation_controls::Tab::Access);
-        let mut rt=rune::Runtime::new(state,super::super::view,(430.,850.),rune::Env::new(true,1.));
+        let mut rt=rune::Runtime::new(state,super::super::view,(430.,490.),rune::Env::new(true,1.));
         settle(&mut rt);
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
+            .find(|e|e.key.as_deref()==Some(key)&&!e.exiting).map(|e|e.rect);
+        let parent=rect(&rt,"chat-controls-content").unwrap();
+        let tab=rect(&rt,"controls-access").unwrap();
+        let trigger=rect(&rt,"managed-access-picker").unwrap();
         click(&mut rt,"managed-access-picker");
-        if let Some((gpu,mut renderer,_))=make_fixture_renderer(){let target=rune::render::Offscreen::new(&gpu.device,430,850);capture_fixture_frame(&mut rt,&gpu,&mut renderer,&target,"access-profiles.png");}
-        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("managed-host-revoke")&&!e.exiting));
-        for key in ["managed-host-enable-restricted","managed-host-enable-owner-full"]{assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(key)&&!e.exiting));}
-        assert!(!rt.elements().iter().any(|e|matches!(e.key.as_deref(),Some("managed-host-enable"|"managed-host-parallel"))&&!e.exiting));
+        let menu=rect(&rt,"managed-profile-picker-content").unwrap();
+        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        assert_eq!(rect(&rt,"controls-access"),Some(tab));
+        assert_eq!(rect(&rt,"managed-access-picker"),Some(trigger));
+        assert!(menu[1]+menu[3]<=trigger[1]+1. && (menu[0]+menu[2]-trigger[0]-trigger[2]).abs()<16.,"not anchored: {menu:?}, {trigger:?}");
+        assert!(menu[0]>=0.&&menu[1]>=0.&&menu[0]+menu[2]<=430.&&menu[1]+menu[3]<=490.,"menu outside window: {menu:?}");
+        for key in ["managed-host-enable-restricted","managed-host-enable-owner-full"]{assert!(rect(&rt,key).is_some(),"{key}");}
+        assert!(rect(&rt,"managed-host-revoke").is_none());
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));settle(&mut rt);
+        assert!(rect(&rt,"managed-profile-picker-content").is_none());
+        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        click(&mut rt,"managed-access-picker");
+        rt.pointer_down(3.,3.);rt.pointer_up(3.,3.);settle(&mut rt);
+        assert!(rect(&rt,"managed-profile-picker-content").is_none());
+        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        #[cfg(windows)]{
+            click(&mut rt,"managed-access-picker");
+            click(&mut rt,"managed-host-enable-owner-full");
+            assert!(rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
+            assert!(rect(&rt,"managed-profile-picker-content").is_none());
+            assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+            click(&mut rt,"managed-access-picker");
+            click(&mut rt,"managed-host-enable-restricted");
+            assert!(!rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
+            assert!(rect(&rt,"managed-profile-picker-content").is_none());
+        }
     }
 
     #[test]

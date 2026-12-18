@@ -41,6 +41,7 @@ impl Store {
                 sid TEXT NOT NULL,
                 provisioned_name TEXT
             );
+            CREATE TABLE IF NOT EXISTS pool_default_windows_isolation(root TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, sid TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS pool_owner_full_host(
                 chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
                 profile_id TEXT NOT NULL
@@ -77,7 +78,7 @@ impl Store {
         for chat in old{
             tx.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[&chat]).map_err(err)?;
             Self::advance_managed_execution_epoch(&tx,&chat)?;
-            Self::expire_queued_managed_host_operations(&tx,&chat,"Legacy command profile reset to Off")?;
+            Self::expire_queued_managed_host_operations(&tx,&chat,"Legacy command profile replaced by Restricted")?;
             Self::audit(&tx,&chat,"managed_host.legacy_profile_retired",None,None,"default_off")?;
         }
         tx.commit().map_err(err)
@@ -94,7 +95,8 @@ impl Store {
         let (blocked,policy_epoch)=Self::managed_workspace_write_policy(db,workspace)?;
         if blocked {return Ok("project_write_blocked")}
         match profile {
-            None=>Ok("off"),
+            None if workspace.source=="default_workspace"=>Ok("isolation_pending"),
+            None=>Ok("isolation_scope_unavailable"),
             Some(p) if p.root==workspace.root && p.source==workspace.source && p.project_write_epoch==policy_epoch=>Ok("enabled"),
             Some(_)=>Ok("scope_reapproval_required"),
         }
@@ -111,11 +113,11 @@ impl Store {
             WHEN EXISTS(SELECT 1 FROM pool_host_appcontainer a WHERE a.chat=h.chat AND a.profile_id=h.profile_id AND a.root=h.root) THEN 'restricted'
             ELSE 'legacy' END FROM pool_host_profiles h WHERE h.chat=?1",
             [chat],|r|match r.get::<_,String>(0)?.as_str(){"full"=>Ok("full"),"restricted"=>Ok("restricted"),_=>Ok("legacy")})
-            .optional().map_err(err)?.unwrap_or("off"))
+            .optional().map_err(err)?.unwrap_or("restricted"))
     }
 
     pub(super) fn requires_owner_only_shell(db:&Connection,chat:&str)->Result<bool>{
-        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_owner_full_host WHERE chat=?1)",[chat],|r|r.get(0)).map_err(err)
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_owner_full_host f JOIN pool_host_profiles h ON h.chat=f.chat AND h.profile_id=f.profile_id WHERE f.chat=?1)",[chat],|r|r.get(0)).map_err(err)
     }
 
     // Scheduler may inspect the existing profile, but only the authenticated
@@ -179,48 +181,52 @@ impl Store {
         Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel,restricted,owner_full})
     }
 
+    /// Initial default binding happens only inside the authenticated command
+    /// admission transaction, after current signed-task and workspace checks.
     #[cfg(all(windows,feature="desktop"))]
-    pub(crate) fn enable_restricted_default_commands(&self,chat:&str,expected:Option<&str>)->Result<()>{
-        self.require_pool_owner()?;
-        self.require_app_running()?;
-        let root={
-            let db=self.0.lock().unwrap();
-            Self::require_managed_host_chat(&db,chat)?;
-            Self::owner_host_workspace(&db,chat)?.filter(|w|w.source=="default_workspace")
-                .ok_or("Restricted commands require the app-owned default workspace")?.root
+    pub(super) fn bind_default_windows_isolation(db:&Connection,chat:&str,work:&ManagedWorkspace)
+        ->Result<Option<crate::windows_pty::ProvisionedWorkspace>>{
+        if Self::managed_host_profile(db,chat)?.is_some(){return Ok(None);}
+        if work.source!="default_workspace"{return Err("Restricted commands require the app-owned workspace, not a selected project or another approved folder. Use that project's scoped file tools, or choose No project to run in the app workspace.".into());}
+        let path=Path::new(&work.root);
+        crate::managed_path::validate_default_workspace(path)?;
+        let registered:Option<(String,String)>=db.query_row(
+            "SELECT name,sid FROM pool_default_windows_isolation WHERE root=?1",[&work.root],
+            |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+        let mut prepared=None;
+        let (name,sid)=if let Some(pair)=registered{pair}else{
+            if std::fs::read_dir(path).map_err(|e|format!("Cannot inspect the restricted workspace: {e}"))?.next().is_some(){
+                return Err("Restricted isolation is not initialized: the app workspace already contains files. Move its contents to a safe location, then retry; Agent Chat will not change permissions on existing files.".into());
+            }
+            let profile=crate::windows_pty::ProvisionedWorkspace::create(path)?;
+            let pair=(profile.name.clone(),profile.sid.clone());
+            db.execute("INSERT INTO pool_default_windows_isolation(root,name,sid) VALUES(?1,?2,?3)",
+                params![work.root,pair.0,pair.1]).map_err(err)?;
+            prepared=Some(profile);pair
         };
-        let path=Path::new(&root);
-        // Do not propagate a new inherited ACE through existing user files.
-        if std::fs::read_dir(path).map_err(|e|e.to_string())?.next().is_some(){
-            return Err("Restricted workspace provisioning requires an empty app-owned workspace".into());
-        }
-        let prepared=crate::windows_pty::ProvisionedWorkspace::create(path)?;
-        let mut db=self.0.lock().unwrap();
-        let tx=db.transaction().map_err(err)?;
-        Self::require_managed_host_chat(&tx,chat)?;
-        let workspace=Self::owner_host_workspace(&tx,chat)?
-            .filter(|w|w.source=="default_workspace"&&w.root==root).ok_or("Working directory changed")?;
-        let prior=Self::managed_host_profile(&tx,chat)?;
-        if prior.as_ref().map(|p|p.id.as_str())!=expected{return Err("Local command profile changed".into());}
-        if Self::requires_owner_only_shell(&tx,chat)? {return Err("Turn off the explicit owner-only profile before changing modes".into());}
-        let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
-        if exists{return Err("Revoke the existing restricted profile before provisioning another".into());}
-        let (blocked,epoch)=Self::managed_workspace_write_policy(&tx,&workspace)?;
+        let id=Uuid::new_v4().to_string();
+        let (blocked,epoch)=Self::managed_workspace_write_policy(db,work)?;
         if blocked{return Err("Project writes are forbidden by the owner".into());}
-        let profile_id=Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch)
-            VALUES(?1,?2,?3,'default_workspace','host',?4) ON CONFLICT(chat) DO UPDATE
-            SET profile_id=excluded.profile_id,root=excluded.root,source=excluded.source,mode=excluded.mode,project_write_epoch=excluded.project_write_epoch",
-            params![chat,profile_id,root,epoch]).map_err(err)?;
-        tx.execute("INSERT INTO pool_host_appcontainer(chat,profile_id,root,sid,provisioned_name) VALUES(?1,?2,?3,?4,?5)",
-            params![chat,profile_id,root,prepared.sid,prepared.name]).map_err(err)?;
-        Self::advance_managed_execution_epoch(&tx,chat)?;
-        Self::expire_queued_managed_host_operations(&tx,chat,"Owner switched to restricted Windows commands")?;
-        Self::audit(&tx,chat,"managed_host.restricted_profile_bound",None,None,"default_workspace")?;
-        tx.commit().map_err(err)?;
-        prepared.retain();
-        self.2.notify_waiters();
-        Ok(())
+        db.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch)
+            VALUES(?1,?2,?3,'default_workspace','host',?4)",params![chat,id,work.root,epoch]).map_err(err)?;
+        // Identity lives in the workspace registry; removing a chat profile
+        // must not delete the isolated workspace or break other chats.
+        db.execute("INSERT INTO pool_host_appcontainer(chat,profile_id,root,sid,provisioned_name)
+            VALUES(?1,?2,?3,?4,NULL)",params![chat,id,work.root,sid]).map_err(err)?;
+        Self::audit(db,chat,"managed_host.default_isolation_bound",None,None,"default_workspace")?;
+        let _=name;
+        Ok(prepared)
+    }
+
+    #[cfg(all(windows,feature="desktop",test))]
+    pub(crate) fn fixture_remove_default_windows_isolation(&self,root:&Path){
+        let db=self.0.lock().unwrap();
+        let identity=db.query_row("SELECT name,sid FROM pool_default_windows_isolation WHERE root=?1",
+            [root.to_str().unwrap()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().unwrap();
+        if let Some((name,sid))=identity {
+            crate::windows_pty::ProvisionedWorkspace::remove(&name,&sid,root).unwrap();
+            db.execute("DELETE FROM pool_default_windows_isolation WHERE root=?1",[root.to_str().unwrap()]).unwrap();
+        }
     }
 
     #[cfg(all(test,feature="desktop"))]
@@ -314,11 +320,12 @@ impl Store {
         if db.execute("DELETE FROM pool_host_profiles WHERE chat=?1 AND profile_id=?2",params![chat,profile_id]).map_err(err)?!=1 {
             return Err("Chat profile changed; reopen Access".into());
         }
+        db.execute("DELETE FROM pool_host_appcontainer WHERE chat=?1 AND profile_id=?2 AND provisioned_name IS NULL",params![chat,profile_id]).map_err(err)?;
         // Fence queued host operations and pre-effect admissions. No claim
         // that this terminated or undid an already launched host process.
         db.execute("DELETE FROM pool_owner_full_host WHERE chat=?1 AND profile_id=?2",params![chat,profile_id]).map_err(err)?;
         Self::advance_managed_execution_epoch(&db,chat)?;
-        Self::expire_queued_managed_host_operations(&db,chat,"Local commands were turned off in this chat")?;
+        Self::expire_queued_managed_host_operations(&db,chat,"Command profile changed; queued command cancelled")?;
         Self::audit(&db,chat,"managed_host.profile_revoked",None,None,"current_chat")?;
         db.commit().map_err(err)?;
         drop(connection);
@@ -369,11 +376,11 @@ mod tests {
         drop(s);
         let s=Store::open_with_desktop(&db_path,true).unwrap();
         let initial=s.local_managed_host_access(&chat).unwrap();
-        assert_eq!(initial.state,"off");
+        assert_eq!(initial.state,"isolation_scope_unavailable");
         assert!(initial.profile_id.is_none());
         let snapshot=Store::execution_access_db(&s.0.lock().unwrap(),&chat).unwrap();
         assert_eq!(snapshot.epoch,24);assert!(!snapshot.native_shell);
-        assert!(Store::execution_access_db(&s.0.lock().unwrap(),&legacy.agent_id).unwrap().native_shell);
+        assert!(!Store::execution_access_db(&s.0.lock().unwrap(),&legacy.agent_id).unwrap().native_shell);
         assert!(s.enable_managed_host_profile(&chat,first,"default_workspace",None).is_err());
         s.enable_managed_host_profile(&chat,first,"selected_project",None).unwrap();
         let stable=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
@@ -389,10 +396,10 @@ mod tests {
         assert!(s.revoke_managed_host_profile(&chat,&stable).is_err(),"an old UI action cannot revoke the replacement profile");
 
         s.set_project_root(&chat,Some(&two)).unwrap();
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off");
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_scope_unavailable");
         assert!(s.enable_managed_host_profile(&chat,first,"selected_project",None).is_err());
         s.set_project_root(&chat,Some(&one)).unwrap();
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off","returning to an old folder cannot silently revive a profile");
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_scope_unavailable","returning to an old folder cannot silently revive a profile");
         drop(s);
         for name in ["migration.sqlite3","migration.sqlite3-wal","migration.sqlite3-shm"]{
             let path=sandbox.join(name);if path.is_file(){fs::remove_file(path).unwrap();}

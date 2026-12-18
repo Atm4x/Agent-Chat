@@ -149,6 +149,19 @@ impl Store {
             self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root,
                 matches!(&operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}))?;
         }
+        #[cfg(all(windows,feature="desktop"))]
+        let configured_isolation=if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::ExecCommand{terminal_size,..}})=(&managed_origin,&operation){
+            if Self::managed_host_profile_status(&db,id,Some(work))?=="isolation_pending" {
+                if terminal_size.is_some(){return Err("Restricted Windows commands use pipes; omit tty or use pipe_input for stdin.".into());}
+                Self::bind_default_windows_isolation(&db,id,work)?
+            }else{None}
+        }else{None};
+        #[cfg(not(all(windows,feature="desktop")))]
+        if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}})=(&managed_origin,&operation) {
+            if Self::managed_host_profile_status(&db,id,Some(work))?=="isolation_pending" {
+                return Err("Restricted command execution requires Agent Chat Desktop on Windows with AppContainer support.".into());
+            }
+        }
         let epoch=if !fixture {Some(Self::proxy_operation_epoch(&db,id,&root,&operation)?)}else{None};
         if let Operation::RestoreCheckpoint{checkpoint_id}=operation {Self::validate_restore(&db,id,checkpoint_id,Path::new(&root))?;}
         let session=approval::session_id(t);
@@ -171,7 +184,10 @@ impl Store {
         db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
             db.execute("INSERT INTO pool_proxy_owner_tasks(operation_id,owner_message_id) VALUES(?1,?2)",params![mid,task]).map_err(err)?;
             Self::audit(&db,id,"tool.signed_task",Some(mid),Some(revision),&format!("owner message #{task}"))?;
-        }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
+        }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;
+        #[cfg(all(windows,feature="desktop"))]
+        if let Some(identity)=configured_isolation {identity.retain();}
+drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
     }
     fn proxy_current_root(db:&Connection,chat:&str)->Result<std::path::PathBuf>{
         if Self::is_pool_chat(db,chat)? {

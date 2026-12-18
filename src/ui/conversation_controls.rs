@@ -713,18 +713,21 @@ pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<
                 s.open_controls(Tab::Project);
             }
         });
-    Popover::new("chat-controls")
+    let mut children=Vec::new();
+    let trigger=Popover::new("chat-controls")
         .trigger(trigger)
         .open(s.controls.is_some())
         .placement(Placement::TopStart)
         .gap(7.)
         .label(tr("Project and access"))
         .on_close(|s: &mut State| s.close_controls())
-        .content_with(|| panel(s, Some(a), k))
-        .build(overlays)
+        .content_with(||panel(s,Some(a),k,&mut children))
+        .build(overlays);
+    overlays.extend(children);
+    trigger
 }
 
-fn panel(s: &State, selected: Option<&Agent>, k: &Kit) -> El {
+fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) -> El {
     let current = s.controls.unwrap_or(Tab::Project);
     let mut tabs = row()
         .w_full()
@@ -766,7 +769,7 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit) -> El {
     }
     let content = match current {
         Tab::Project => project(s, selected),
-        Tab::Access => access(s, selected),
+        Tab::Access => access(s, selected,k,overlays),
         Tab::Activity => activity(s, selected),
         Tab::Settings => settings(s),
     };
@@ -836,11 +839,11 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
             .disabled(selected.is_none()).on_press(|s:&mut State|s.save_project(true)))
 
 }
-fn access(s: &State, selected: Option<&Agent>) -> El {
+fn access(s: &State, selected: Option<&Agent>, k:&Kit, overlays:&mut Vec<El>) -> El {
     let Some(a) = selected else {
         return note(tr("No conversation selected."));
     };
-    agent_pool::managed_access(s,a)
+    agent_pool::managed_access(s,a,k,overlays)
 }
 
 fn info(label: &str, value: impl Into<String>) -> El {

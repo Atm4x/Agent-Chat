@@ -249,7 +249,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_project_context",
-        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_profile). Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: No project / folder icon > Access > Access level. No project selection is required; typed paths remain workspace-relative.",
+        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_mode, managed_shell_profile). Restricted is the default and starts isolation on the first authorized command when the profile is isolation_pending. Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: No project / folder icon > Access > Access level. No project selection is required; typed paths remain workspace-relative.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -1114,7 +1114,7 @@ pub(super) mod lifecycle_http_tests {
         let skill=managed["skill"].as_str().unwrap();
         assert!(skill.contains("Before the first workspace action") && skill.contains("managed_shell_mode"));
         assert!(skill.contains("Без проекта / значок папки → Доступ → Уровень доступа"));
-        assert!(skill.contains("Off is the default for commands, not a blanket ban"));
+        assert!(skill.contains("Restricted is the default"));
         assert!(skill.contains("same owner, device and current registration"));
         assert!(skill.contains("to the intended Worker or Leader immediately at launch or restore"));
         assert!(skill.contains("Dot privately relays the already-confirmed owner public pin"));

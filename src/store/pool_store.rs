@@ -1898,11 +1898,17 @@ impl Store {
     pub(super) fn coding_cwd(db:&Connection,chat:&str)->Result<ManagedWorkspace>{
         Self::managed_workspace_db(db,chat,None)?.ok_or(NO_MANAGED_WORKSPACE.into())
     }
-    fn check_coding_tool_admission(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace,tool:&crate::coding::Tool)->Result<()> {
+    fn check_coding_tool_admission(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace,tool:&crate::coding::Tool,pending_allowed:bool)->Result<()> {
         use crate::coding::Tool;
         match tool {
-            Tool::ExecCommand{..}|Tool::Mcp{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
-                Err("ACCESS_DENIED: Local commands are not enabled for this chat and working folder. Ask the owner once to open this chat’s folder menu > Access > Enable local commands. The profile persists across tasks; do not ask again when enabled. Setting it does not require the project picker or a fresh Windows Hello prompt. Do not retry until enabled.".into()),
+            Tool::ExecCommand{..} if pending_allowed && Self::managed_host_profile_status(db,chat,Some(workspace))?=="isolation_pending"=>Ok(()),
+            Tool::ExecCommand{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
+                Err(match Self::managed_host_profile_status(db,chat,Some(workspace))? {
+                    "isolation_scope_unavailable"=>"ACCESS_DENIED: Restricted commands use the app workspace, not a selected project or another folder. Use scoped file tools in this folder, or choose No project to run in the app workspace.".into(),
+                    state=>format!("ACCESS_DENIED: Command isolation is not ready ({state}). Check No project / folder icon > Access > Access level."),
+                }),
+            Tool::Mcp{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?||Self::managed_host_profile_kind(db,chat)?=="restricted"=>
+                Err("ACCESS_DENIED: External MCP effects are not part of the AppContainer command profile.".into()),
             Tool::ApplyPatch{..}=>Err("ACCESS_DENIED: use the signed managed patch route".into()),
             _=>Ok(()),
         }
@@ -2314,7 +2320,7 @@ impl Store {
         }
         let workspace=if let crate::local_tool::Operation::Coding{tool}=op {
             let workspace=coding_workspace(db,&a.id,chat,!op.read_only())?;
-            Self::check_coding_tool_admission(db,chat,&a.id,&workspace,tool)?;
+            Self::check_coding_tool_admission(db,chat,&a.id,&workspace,tool,true)?;
             workspace
         }else{
             // The original file/patch route retains its original signed-task
@@ -2348,7 +2354,7 @@ impl Store {
         if let crate::local_tool::Operation::Coding{tool}=op {
             let workspace=coding_workspace(db,&a,chat,!tool.read_only())?;
             if workspace.root!=root{return Err("Working directory changed".into())}
-            Self::check_coding_tool_admission(db,chat,&a,&workspace,tool)?;
+            Self::check_coding_tool_admission(db,chat,&a,&workspace,tool,false)?;
             if tool.requires_signed_owner_task(){
                 let mid=task.ok_or("A current signed owner task is required for this host operation")?;
                 self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root,matches!(tool,crate::coding::Tool::ExecCommand{..}))?;
