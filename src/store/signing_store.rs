@@ -64,6 +64,20 @@ impl Store {
     pub(crate) fn managed_owner_message_authentication(
         &self, run: &str, token: &str, assignment: &str, mid: i64,
     ) -> Result<Value> {
+        self.managed_owner_message_proof(run,token,assignment,mid,None)
+    }
+
+    pub(crate) fn managed_owner_message_relay(
+        &self, run: &str, token: &str, assignment: &str, mid: i64,
+        after_mid: i64, after_revision: i64,
+    ) -> Result<Value> {
+        self.managed_owner_message_proof(run,token,assignment,mid,Some((after_mid,after_revision)))
+    }
+
+    fn managed_owner_message_proof(
+        &self, run: &str, token: &str, assignment: &str, mid: i64,
+        relay_after: Option<(i64,i64)>,
+    ) -> Result<Value> {
         let db=self.0.lock().unwrap();
         let r=check_runtime(&db,run,token)?;
         let a=check_assignment(&db,&r,assignment)?;
@@ -71,6 +85,7 @@ impl Store {
             .filter(|s|s.assignment_id==assignment&&s.run_id==run)
             .ok_or("Unknown owner message for this assignment")?;
         let Some((epoch,_))=current_device_lease(&db)? else{
+            if relay_after.is_some() { return Err("No active owner message authorization".into()); }
             return Ok(json!({"verification":"no_active_authorization","current_owner_message":false,"delegation":null,"receipt":null}));
         };
         let signer=self.3.signing.lock().unwrap();
@@ -80,10 +95,42 @@ impl Store {
             x.body.scope==scope)
             && Self::latest_managed_owner_message(&db,assignment)?==Some(mid)
             && Self::inbox_state(&db,&a.chat_id)?.inbox_revision==scope.revision;
-        Ok(json!({"verification":if receipt.is_some(){"signed"}else{"receipt_unavailable"},
+        let proof= json!({"verification":if receipt.is_some(){"signed"}else{"receipt_unavailable"},
             "current_owner_message":receipt_is_current,
             "delegation":receipt.and_then(|_|signer.device_proof(&epoch,now)),
-            "receipt":receipt}))
+            "receipt":receipt});
+        let Some((after_mid,after_revision))=relay_after else { return Ok(proof); };
+        if !receipt_is_current || scope.recipient_role!="worker" {
+            return Err("Receipt relay requires the current signed Worker message".into());
+        }
+        if after_mid<0 || after_revision<0 || after_mid>=mid || after_revision>=scope.revision {
+            return Err("Invalid receipt relay replay cursor".into());
+        }
+        let acknowledged=db.query_row("SELECT EXISTS(SELECT 1 FROM agent_receipts WHERE message_id=?1 AND acknowledged=1)",
+            [mid],|row|row.get::<_,bool>(0)).map_err(err)?;
+        if !acknowledged {
+            return Err("Receipt relay requires the exact delivered and acknowledged message".into());
+        }
+        let (text,paths,answer,image):(String,String,Option<String>,Option<String>)=db.query_row(
+            "SELECT m.text,coalesce(c.attachments,'[]'),c.question_answer,i.info FROM messages m
+              LEFT JOIN message_composer c ON c.message_id=m.id
+              LEFT JOIN message_images i ON i.message_id=m.id WHERE m.id=?1",
+            [mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).map_err(err)?;
+        let paths:Vec<String>=from_json(&paths)?;
+        let answer:Option<QuestionAnswer>=answer.as_deref().map(from_json).transpose()?;
+        let image:Option<crate::attachments::ImageInfo>=image.as_deref().map(from_json).transpose()?;
+        let payload=crate::message_signing::MessagePayload {
+            text:&text,attachments:&paths,question_answer:answer.as_ref(),image:image.as_ref(),
+        };
+        Ok(json!({
+            "route":{"device_id":self.device_id(),"app_instance_id":self.instance_id(),
+                "chat_id":scope.chat_id,"run_id":scope.run_id,"assignment_id":scope.assignment_id,
+                "recipient_role":scope.recipient_role},
+            "message_id":mid,"revision":scope.revision,
+            "replay_after":{"message_id":after_mid,"revision":after_revision},
+            "payload":payload,"proof":proof,
+        }))
     }
 
     pub(super) fn record_live_dot_task_scope(db:&Connection,e:&crate::dot_signature::Envelope,assignment:&str,mid:i64,application_route:bool)->Result<()>{

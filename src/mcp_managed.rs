@@ -2,6 +2,8 @@
 use super::*;
 #[path="mcp_coding.rs"]
 mod coding;
+#[path="owner_receipt_pipe.rs"]
+mod owner_receipt_pipe;
 
 struct Definition {
     name: &'static str,
@@ -264,9 +266,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_verify_owner_message", effects: ToolEffects::A("Retrieves proof for the exact route with live runtime validation."),
-        description: "Fetch detached origin receipt and its public Windows Hello delegation for one owner message in this exact assignment. Pin the owner key independently; verification does not create any tool capability or override approvals.",
+        description: "Fetch detached origin receipt and its public Windows Hello delegation for one owner message in this exact assignment. Optional Windows one-shot local pipe mode hands off only the current signed message to an independently started same-user verifier, and returns transport status only. Pin the owner key independently; verification does not create any tool capability or override approvals.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
-        optional: &[],
+        optional: &["relay_nonce", "relay_after_message_id", "relay_after_revision"],
     },
     Definition {
         name: "managed_ack_message", effects: ToolEffects::A("Marks the exact delivered receipt read and advances the local task/pass frontier; does not change author proof, policy or chat content."),
@@ -395,7 +397,8 @@ pub(super) fn tools() -> Vec<Tool> {
                             "message_id" | "owner_message_id" | "reply_to_message_id" | "operation_id" | "revision" => {
                                 json!({"type":"integer","minimum":1})
                             }
-                            "after_seq" => json!({"type":"integer","minimum":0}),
+                            "after_seq" | "relay_after_message_id" | "relay_after_revision" => json!({"type":"integer","minimum":0}),
+                            "relay_nonce" => json!({"type":"string","pattern":"^[0-9a-f]{32}$","minLength":32,"maxLength":32}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
                             "steps" | "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
@@ -765,7 +768,18 @@ pub(super) async fn dispatch(
             s.request_managed_owner_authorization(run,token,assignment,string(&v,"request_id")?,positive("message_id")?)
         }
         "managed_verify_owner_message" => {
-            s.managed_owner_message_authentication(run, token, assignment, positive("message_id")?)
+            let mid = positive("message_id")?;
+            if !["relay_nonce", "relay_after_message_id", "relay_after_revision"].iter().any(|k| fields.contains_key(*k)) {
+                return s.managed_owner_message_authentication(run, token, assignment, mid);
+            }
+            let nonce = string(&v, "relay_nonce")?;
+            owner_receipt_pipe::validate_nonce(nonce)?;
+            let cursor = |key| v[key].as_i64().filter(|n| *n >= 0).ok_or("Invalid relay replay cursor");
+            let envelope = s.managed_owner_message_relay(
+                run, token, assignment, mid, cursor("relay_after_message_id")?, cursor("relay_after_revision")?,
+            )?;
+            owner_receipt_pipe::send(nonce, &envelope).await?;
+            Ok(json!({"receipt_relayed":true}))
         }
         "managed_read_prior_history" => {
             let before=fields.get("before_id").map(|v|v.as_i64().filter(|x|*x>0).ok_or("Invalid before_id")).transpose()?;

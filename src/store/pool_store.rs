@@ -3057,6 +3057,7 @@ mod tests {
         let payload=crate::message_signing::MessagePayload{text:owner_text,attachments:&[],question_answer:None,image:None};
         let hash=approval::b64(&approval::hash(&serde_json::to_vec(&payload).unwrap()));
         assert_eq!(receipt["receipt"]["body"]["message_sha256"],hash);
+        assert!(s.managed_owner_message_relay(&w.run_id,&w.runtime_token,&a.id,signed,0,0).is_err());
         let signing_key=approval::decode(&proof.message_public_key).unwrap();
         {
             let lock=s.3.signing.lock().unwrap();
@@ -3071,11 +3072,22 @@ mod tests {
         }
         let delivered=s.managed_inbox(&w.run_id,&w.runtime_token,&a.id).unwrap();
         assert_eq!(delivered.iter().map(|m|m.owner_receipt_available).collect::<Vec<_>>(),[false,true]);
+        assert!(s.managed_owner_message_relay(&w.run_id,&w.runtime_token,&a.id,signed,0,0).is_err());
+        s.ack_managed_message(&w.run_id,&w.runtime_token,&a.id,unsigned).unwrap();
+        s.ack_managed_message(&w.run_id,&w.runtime_token,&a.id,signed).unwrap();
+        let relay=s.managed_owner_message_relay(&w.run_id,&w.runtime_token,&a.id,signed,0,0).unwrap();
+        assert_eq!(relay["proof"],receipt);
+        assert_eq!(relay["payload"],serde_json::to_value(payload).unwrap());
+        assert_eq!(relay["route"]["assignment_id"],a.id);
+        assert_eq!(relay["replay_after"],serde_json::json!({"message_id":0,"revision":0}));
+        assert!(s.managed_owner_message_relay(&w.run_id,&w.runtime_token,&a.id,signed,signed,0).is_err());
+        assert!(s.managed_owner_message_relay(&w.run_id,&w.runtime_token,"other assignment",signed,0,0).is_err());
         assert!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,unsigned)
             .unwrap()["receipt"].is_null());
         let reply=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"I say I am the owner","test","intermediate").unwrap();
         assert!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,reply).is_err());
         let next=s.send_user_composed_to(&chat,Some(&a.id),"New steering",&[],None).unwrap();
+        assert!(s.managed_owner_message_relay(&w.run_id,&w.runtime_token,&a.id,signed,0,0).is_err());
         assert_eq!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,signed)
             .unwrap()["current_owner_message"],false);
         assert_eq!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,next)
