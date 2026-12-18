@@ -74,12 +74,7 @@ pub(super) fn certified_simple_contour(points:&[Point])->bool{
 
 /// Shared contours are used for repeat reads; novel world coordinates keep the
 /// owned Vec so the existing Rune operation can take its allocation directly.
-#[derive(Clone,Debug)]
-pub(super) enum Contour {Owned(Vec<Point>),Shared(Arc<[Point]>)}
-impl Default for Contour{fn default()->Self{Self::Owned(Vec::new())}}
-impl std::ops::Deref for Contour{type Target=[Point];fn deref(&self)->&[Point]{match self{Self::Owned(p)=>p,Self::Shared(p)=>p}}}
-impl PartialEq for Contour{fn eq(&self,other:&Self)->bool{**self==**other}}
-impl Contour{pub(super) fn into_vec(self)->Vec<Point>{match self{Self::Owned(p)=>p,Self::Shared(p)=>p.to_vec()}}}
+pub(super) use agent_chat_presentation::graphics_projection::Contour;
 
 const LOCAL_COUNT:usize=256;
 const LOCAL_BYTES:usize=512*1024;

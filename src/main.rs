@@ -15,27 +15,23 @@ mod file_read;
 mod patch;
 #[cfg(any(feature="desktop",test))]
 mod tool_timeline;
-mod workspace_model;
+use agent_chat_presentation::workspace_model;
 mod github_diff;
 #[cfg(feature="desktop")]
 mod workspace_ui;
 #[cfg(any(feature="desktop",test))]
 mod review_jobs;
-mod layout_model;
-mod design_tokens;
+use agent_chat_presentation::layout_model;
 #[cfg(feature="desktop")]
 mod layout_ui;
 #[cfg(feature="desktop")]
-mod visual_style;
-mod semantic;
-mod navigation;
-mod message_format;
-mod graphics_model;
-mod scene_authoring;
-mod scene_layout;
-mod spatial_model;
+use agent_chat_presentation::visual_style;
+use agent_chat_presentation::navigation;
+use agent_chat_presentation::message_format;
+use agent_chat_presentation::graphics_model;
+use agent_chat_presentation::spatial_model;
 mod attachments;
-mod image_comparison;
+use agent_chat_presentation::image_comparison;
 #[cfg(feature="desktop")]
 mod image_comparison_ui;
 mod approval;
@@ -45,26 +41,19 @@ mod message_signing;
 mod owner_platform;
 #[cfg(any(feature="desktop",test))]
 mod owner_worker;
-mod components;
-mod dsl;
-mod visual_items;
-mod numeric_prop;
-mod number_vector;
-mod runtime_value;
-mod environment;
-mod cache_budget;
-mod expression_memo;
-mod higher_order;
-mod ui_jsx;
-mod ui_json;
-mod ui_source;
-mod collection;
+use agent_chat_presentation::dsl;
+use agent_chat_presentation::visual_items;
+use agent_chat_presentation::numeric_prop;
+use agent_chat_presentation::environment;
+use agent_chat_presentation::cache_budget;
+use agent_chat_presentation::collection;
 #[cfg(test)]
+#[path = "../crates/agent-chat-presentation/src/test_alloc.rs"]
 mod test_alloc;
-mod data_ui;
-mod choice_ui;
+use agent_chat_presentation::data_ui;
+use agent_chat_presentation::choice_ui;
 #[cfg(feature = "desktop")]
-mod inline_image;
+use agent_chat_presentation::inline_image;
 #[cfg(feature = "desktop")]
 mod math_worker;
 mod mcp;
@@ -82,9 +71,9 @@ mod spatial_ui;
 mod plot;
 #[cfg(feature = "desktop")]
 mod graphics;
-mod simulation;
+use agent_chat_presentation::simulation;
 #[cfg(feature = "desktop")]
-mod render_plan;
+use agent_chat_presentation::render_plan;
 #[cfg(feature = "desktop")]
 mod presentation;
 mod store;

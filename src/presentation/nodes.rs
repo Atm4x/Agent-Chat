@@ -82,10 +82,7 @@ impl Render<'_, '_> {
         let Node::Document { children, .. } = n else {
             unreachable!("node dispatch")
         };
-        Ok(col()
-            .w_full()
-            .gap(12.)
-            .children(self.children(children, path)))
+        Ok(agent_chat_presentation::visual_core::document(self.children(children,path)))
     }
 
     #[inline(never)]
@@ -724,16 +721,7 @@ impl Render<'_, '_> {
         else {
             unreachable!("node dispatch")
         };
-        let out = {
-            let description = self.prop(description)?;
-            col()
-                .w_full()
-                .gap(9.)
-                .child(label(self.prop(title)?, 16., 650., INK))
-                .children((!description.is_empty()).then(|| label(description, 13., 400., MUTED)))
-                .children(self.children(children, path))
-        };
-        Ok(out)
+        Ok(agent_chat_presentation::visual_core::section(self.prop(title)?,self.prop(description)?,self.children(children,path)))
     }
 
     #[inline(never)]
@@ -1337,23 +1325,7 @@ impl Render<'_, '_> {
         let Node::Metrics { items } = n else {
             unreachable!("node dispatch")
         };
-        let out = {
-            let items = crate::visual_items::metrics(items, self.vars)?;
-            let mut root = col().w_full().auto_fit_columns(112.).gap(12.);
-            if items.is_empty() {
-                return Ok(col().w_full().child(label(
-                    "No data for this selection",
-                    12.,
-                    400.,
-                    MUTED,
-                )));
-            }
-            for m in items {
-                root = root.child(self.metric(&m.label, &m.value, &m.unit, m.tone).min_w(0.));
-            }
-            root
-        };
-        Ok(out)
+        agent_chat_presentation::visual_core::metrics(items,self.vars)
     }
 
     #[inline(never)]
@@ -1361,54 +1333,21 @@ impl Render<'_, '_> {
         let Node::Bars { title, items } = n else {
             unreachable!("node dispatch")
         };
-        let out = {
-            let mut chart = BarChart::new(&key)
-                .label(self.prop(title)?)
-                .stacked_labels()
-                .color(crate::visual_style::chart_color(0));
-            let items = crate::visual_items::bars(items, self.vars, 32)?;
-            if items.is_empty() {
-                return Ok(self
-                    .panel()
-                    .child(label(self.prop(title)?, 14., 600., INK))
-                    .child(label("No data for this selection", 12., 400., MUTED)));
-            }
-            let revision = Some(crate::visual_items::bar_revision(&items));
-            for item in items {
-                let ink = item.ink(crate::visual_style::chart_color(0));
-                chart = chart.bar_colored(item.name, item.value as f32, ink);
-            }
-            let sk = self.scope;
-            let p = path.to_owned();
-            let hovered = self
-                .state
-                .visual
-                .hover
-                .get(&(sk, p.clone()))
-                .and_then(|sample| sample.index_for(revision));
-            self.panel()
-                .child(label(self.prop(title)?, 14., 600., INK))
-                .child(
-                    chart
-                        .hovered(hovered)
-                        .on_hover(move |s: &mut State, i| {
-                            let k = (sk, p.clone());
-                            if let Some(i) = i {
-                                s.visual.hover.insert(
-                                    k,
-                                    crate::visual_items::HoverSample {
-                                        projection: revision,
-                                        index: i,
-                                    },
-                                );
-                            } else {
-                                s.visual.hover.remove(&k);
-                            }
-                        })
-                        .build(self.k),
-                )
-        };
-        Ok(out)
+        let sk=self.scope;
+        let p=path.to_owned();
+        let event_path=p.clone();
+        agent_chat_presentation::visual_core::bars(
+            key,self.prop(title)?,items,self.vars,self.k,
+            |revision| self.state.visual.hover.get(&(sk,p)).and_then(|sample|sample.index_for(Some(revision))),
+            move |state:&mut State,index,revision|{
+                let k=(sk,event_path.clone());
+                if let Some(index)=index {
+                    state.visual.hover.insert(k,crate::visual_items::HoverSample{projection:Some(revision),index});
+                } else {
+                    state.visual.hover.remove(&k);
+                }
+            },
+        )
     }
 
     #[inline(never)]

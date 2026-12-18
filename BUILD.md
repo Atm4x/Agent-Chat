@@ -22,3 +22,24 @@ Use the separately obtained NeuroMita dependency bundle for revision 6c20454b51d
 The verified local build used these pinned vendor bytes. A clean online build on a fresh machine was not independently performed. Historical experiments and proof scripts requiring omitted screenshots, generated artifacts, or candidate Rune patches are not part of this source-only release. The application and Rust pool tests do not require those artifacts. Web/WASM targets are not part of this desktop distribution.
 
 Do not package the database or paste copied launch/stop invitations into shared chats or issues.
+
+## Shared message rendering
+
+`crates/agent-chat-presentation` owns the message framing, the Agent Chat
+JSX/JSON grammar and validation, render plans and the shared Rune report
+builders. Agent Chat supplies its own effects and resource access. The
+standalone report preview uses only the library and a local preview host.
+
+```powershell
+cargo test --locked -p agent-chat -p agent-chat-presentation --lib --bins
+Get-Content -Raw path-to-message.md | cargo run --locked -p agent-chat-presentation --example report_preview -- 720
+```
+
+The example accepts a complete message from stdin and returns measured Rune
+label geometry; it opens no window or database. It previews Markdown and
+grouped code, and the portable JSX report nodes `Document`, `Section`,
+`Text`, `Markdown`, `Metrics`, and `Bars`. It explicitly refuses other rich
+nodes, derived state and datasets for now. Agent Chat still renders those
+through its existing specialized adapters; this is not a second renderer or
+an implicit conversion of unsupported blocks. The tests compare the same
+report in the desktop presentation and the standalone host at two widths.

@@ -996,7 +996,10 @@ fn reply_copy_button(m:&Message,language:UiLanguage)->Option<El>{
         .radius(5.).hover(c(PANEL)).role("button").focusable(true).press_on_return()
         .label(tr("Copy reply"))
         .child(Icon::Copy.draw(13.,MUTED)).child(l(if language==UiLanguage::Russian{"Скопировать"}else{"Copy"},11.5,500.,MUTED))
-        .on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(original.clone())))
+        .on_press(move|_:&mut State,tx:&mut rune::Tx|{
+            let content=crate::message_format::jsx_flow_copy_text(&original).unwrap_or_else(||original.clone());
+            if !content.is_empty(){tx.copy(content);}
+        }))
 }
 fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool) -> El {
     let user = m.role == "user";
@@ -1776,6 +1779,24 @@ mod tool_render_regression {
     fn visible_text(rt:&rune::Runtime<State>,text:&str)->bool{
         rt.elements().iter().any(|e|!e.exiting&&e.text.as_ref().is_some_and(|t|t.contains(text)))
     }
+    #[test]
+    fn native_rune_final_jsx_flow_copies_readable_text() {
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let credential=store.connect("flow-fixture","Reply",None).unwrap();
+        let raw="ui; <Document><Section title='Comparison'><Markdown text='**Candidate passes.**'/></Section></Document>";
+        let framed=crate::message_format::frame_jsx_flow(raw).unwrap();
+        let mid=store.send_agent("flow-fixture",&credential.session_token,&framed,"flow-final").unwrap();
+        let state=State::new(store,"render fixture".into());
+        let mut rt=rune::Runtime::new(state,counted_view,(1120.,900.),rune::Env::new(true,1.));
+        let board=rune::clipboard::memory();rt.use_clipboard(&board);
+        settle(&mut rt);
+        assert!(visible_text(&rt,"Candidate passes."));
+        let key=format!("copy-reply-{mid}");
+        let [x,y,w,h]=rt.elements().iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);rt.frame(0.016);
+        assert_eq!(board.text().as_deref().map(String::as_str),Some("Comparison\n\nCandidate passes."));
+    }
+
     #[test]
     fn native_rune_new_plain_reply_reveals_once_and_leaves_markdown_intact(){
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();

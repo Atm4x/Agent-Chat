@@ -10,7 +10,7 @@ Agent Chat carries tasks, steering, tool execution and results. Use the managed 
 
 ## Native presentation
 
-Use Intelligent UI on your own when a visual makes key figures or percentages, a threshold or range, data patterns, architecture, relationships, or a local what-if easier to grasp. Add the smallest useful visual beside the relevant Markdown; keep a readable conclusion and avoid decorative or duplicated blocks. Use plain Markdown for answers that are already clear as text and label illustrative data. Fetch `read_chat_skill({"section":"rich_ui"})` for native charts, metrics, vector diagrams, simulations and controls. Send one top-level `agent-ui` fence per bounded JSX-style or JSON document. The shared renderer does not execute arbitrary code or read files or the network. A visual selection is not identity or action authority; use the route-specific send/validation instructions.
+Use Intelligent UI when layout makes a substantial answer easier to understand. Author one flat JSX Document with prose, headings, and useful visuals in reading order, not a Card around the whole reply. Send raw JSX in the managed reply tool’s `jsx` field; simple answers stay in `text` (Markdown). Fetch `read_chat_skill({"section":"rich_ui"})` for the format and examples. The renderer does not execute arbitrary code or read files or the network; a visual selection is not identity or action authority.
 
 User attachments may be path references or immutable image snapshots. Use managed_read_image for received snapshots; local links are opened only by the reader. Use managed_status for the observed runtime and assignment.
 

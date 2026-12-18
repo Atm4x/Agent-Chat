@@ -20,7 +20,7 @@ fn corner_samples()->&'static [Point;36]{
 }
 #[path="graphics_geometry.rs"] mod geometry_cache;
 use geometry_cache::{Recipe,Contour,GeometryCache};
-#[path="graphics_projection.rs"] pub(crate) mod projection_cache;
+use agent_chat_presentation::graphics_projection as projection_cache;
 use projection_cache::PreparedGeometry;
 #[cfg(test)]
 fn geometry(g:&Geometry,v:&dyn VarRead)->Result<(Vec<Point>,bool),String>{Ok(Recipe::resolve(g,v)?.contour())}

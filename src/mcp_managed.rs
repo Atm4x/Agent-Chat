@@ -276,15 +276,14 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_send_message", effects: ToolEffects::A("Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply."),
-        description: "Respond in the exact assignment. A final Worker reply may specify reply_to_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying, then re-enter the inbox.",
+        description: "Respond in the exact assignment. Use text for ordinary Markdown, or jsx for one raw JSX Document. Supply exactly one. A final Worker reply may specify reply_to_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying, then re-enter the inbox.",
         required: &[
             "run_id",
             "runtime_token",
             "assignment_id",
-            "text",
             "request_id",
         ],
-        optional: &["kind","document","reply_to_message_id"],
+        optional: &["text","jsx","kind","document","reply_to_message_id"],
     },
     Definition {
         name: "managed_read_prior_history", effects: ToolEffects::A("Pages eligible prior messages after authenticated assignment and can refresh heartbeat."),
@@ -422,6 +421,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "limit" if matches!(d.name,"managed_read_file"|"managed_list_dir") => json!({"type":"integer","minimum":1,"maximum":10000}),
                             "limit" => json!({"type":"integer","minimum":1,"maximum":16}),
                             "proposal_kind" => json!({"enum":["budget","task_distribution"]}),
+                            "jsx" => json!({"type":"string","minLength":1,"maxLength":32768,"description":"Raw Agent Chat JSX rooted at Document. No Markdown fence. Use in place of text. Markdown attachments still use document."}),
                             "document" => json!({"type":"object","additionalProperties":false,
                                 "required":["name","markdown"],"properties":{
                                     "name":{"type":"string","maxLength":128},
@@ -468,6 +468,9 @@ pub(super) fn tools() -> Vec<Tool> {
                 })
                 .collect();
             let mut input=schema(Value::Object(properties), d.required);
+            if d.name=="managed_send_message" {
+                Arc::make_mut(&mut input).insert("oneOf".into(),json!([{"required":["text"]},{"required":["jsx"]}]));
+            }
             if d.name=="managed_update_plan" {
                 Arc::make_mut(&mut input).insert("oneOf".into(),json!([{"required":["plan"]},{"required":["steps"]}]));
             }
@@ -850,14 +853,23 @@ pub(super) async fn dispatch(
             Ok(json!({"acknowledged":true}))
         }
         "managed_send_message" => {
-            let msg = string(&v, "text")?;
-            if msg.len() > 65536 {
-                return Err("Message too large".into());
-            }
-            let validation = crate::message_format::validate(msg);
-            if !validation.valid {
-                return Err(serde_json::to_string(&validation).map_err(|e| e.to_string())?);
-            }
+            let framed;
+            let msg = match (fields.contains_key("text"),fields.contains_key("jsx")) {
+                (true,false) => {
+                    let msg=string(&v,"text")?;
+                    if msg.len()>65536 {return Err("Message too large".into());}
+                    let validation=crate::message_format::validate(msg);
+                    if !validation.valid {
+                        return Err(serde_json::to_string(&validation).map_err(|e|e.to_string())?);
+                    }
+                    msg
+                }
+                (false,true) => {
+                    framed=crate::message_format::frame_jsx_flow(string(&v,"jsx")?)?;
+                    &framed
+                }
+                _ => return Err("Supply exactly one of text (Markdown) or jsx (raw JSX Document)".into()),
+            };
             let kind = if fields.contains_key("kind") {
                 string(&v, "kind")?
             } else {
@@ -1200,7 +1212,7 @@ pub(super) mod lifecycle_http_tests {
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(store,listener));
         let mut client=Client::connect(url).await;
-        assert!(client.instructions.contains("Use Intelligent UI on your own"));
+        assert!(client.instructions.contains("managed_send_message.jsx"));
         assert!(client.instructions.contains("read_chat_skill(section=rich_ui)"));
         let catalog=client.rpc("tools/list",json!({}),false).await;
         let tool=catalog["tools"].as_array().unwrap().iter()
@@ -1214,14 +1226,14 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(core["skill"],include_str!("../SKILL.md"));
         assert_eq!(core,client.call("read_chat_skill",json!({"section":"core"})).await);
         let core_text=core["skill"].as_str().unwrap();
-        assert!(core_text.contains("Use Intelligent UI on your own") && core_text.contains("rich_ui"));
+        assert!(core_text.contains("one flat JSX Document") && core_text.contains("rich_ui"));
         assert!(!core_text.contains("A compact threshold comparison"));
         let selected=client.call("read_chat_skill",json!({"section":"rich_ui"})).await;
         assert_eq!(selected["section"],"rich_ui");
         assert_eq!(selected["skill"],include_str!("../skill_sections/rich_ui.md"));
         let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
         let managed_text=managed["skill"].as_str().unwrap();
-        assert!(managed_text.contains("use Intelligent UI on your own") && managed_text.contains("architecture"));
+        assert!(managed_text.contains("managed_send_message.jsx") && managed_text.contains("one flat JSX"));
         assert!(managed_text.contains(r#"read_chat_skill({"section":"rich_ui"})"#));
         client.close().await;
         server.abort();
@@ -2645,8 +2657,12 @@ pub(super) mod lifecycle_http_tests {
         let route=with(&auth,json!({"assignment_id":assignment.id}));
         let denied=client.rpc("tools/call",json!({"name":"managed_get_project_context","arguments":route}),false).await;
         assert_eq!(denied["isError"],true);
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        let tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_send_message").unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["jsx"]["type"],"string");
+        assert_eq!(tool["inputSchema"]["oneOf"],json!([{"required":["text"]},{"required":["jsx"]}]));
         let exercise=[
-            ("First fixture request","First answer","first"),
+            ("First fixture request","**First answer**","first"),
             ("Unrelated follow-up question","Second answer","second"),
         ];
         for (request,response,key) in exercise {
@@ -2683,8 +2699,35 @@ pub(super) mod lifecycle_http_tests {
             let intermediate_returned=std::time::Instant::now();
             assert!(progress["message_id"].is_number()&&progress["finished_through_message_id"].is_null());
             let final_started=std::time::Instant::now();
-            let result=client.call("managed_send_message",with(&route,json!({"text":response,
-                "kind":"final","request_id":key,"reply_to_message_id":mid}))).await;
+            let mut answer=json!({"kind":"final","request_id":key,"reply_to_message_id":mid});
+            if key=="second" {
+                for invalid_body in [
+                    json!({"jsx":"ui; <Text>Not a Document</Text>"}),
+                    json!({"jsx":"ui; <Document><Invalid /></Document>"}),
+                    json!({"jsx":"ui; <Document><Text>Valid</Text></Document>","text":"ambiguous"}),
+                    json!({}),
+                ] {
+                    let denied=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,with(&answer,invalid_body))}),false).await;
+                    assert_eq!(denied["isError"],true,"{denied:?}");
+                }
+                answer["jsx"]=json!("ui; <Document><Section title='Comparison'><Markdown text='**Second answer**'/><Bars title='Elapsed' items={[{label:'Measured',value:8}]}/></Section></Document>");
+                answer["document"]=json!({"name":"Evidence.md","markdown":"Separate attachment."});
+            } else {
+                answer["text"]=json!(response);
+            }
+            let reply=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,answer)}),false).await;
+            assert_ne!(reply["isError"],true,"fixture reply refused: {reply}");
+            let result=reply["structuredContent"].clone();
+            let stored=s.history(&chat).unwrap().into_iter().find(|m|m.id==result["message_id"].as_i64().unwrap()).unwrap();
+            assert_eq!(stored.kind,"final");
+            if key=="second" {
+                let (_,bytes)=s.desktop_pool_document(&chat,stored.id).unwrap();
+                assert_eq!(bytes,b"Separate attachment.");
+                assert_eq!(crate::message_format::jsx_flow_copy_text(&stored.text).as_deref(),Some("Comparison\n\nSecond answer\n\nElapsed\n\nMeasured: 8"));
+            } else {
+                assert_eq!(stored.text,response);
+                assert!(crate::message_format::jsx_flow_copy_text(&stored.text).is_none());
+            }
             eprintln!("isolated local_http send_call_us={} commit_return_to_inbox_result_us={} ack_http_us={} intermediate_http_us={} final_http_us={}",
                 (commit_returned-send_started).as_micros(),(page_returned-commit_returned).as_micros(),
                 (ack_returned-ack_started).as_micros(),(intermediate_returned-intermediate_started).as_micros(),final_started.elapsed().as_micros());
