@@ -1,0 +1,36 @@
+name: Windows package
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Set up dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.100.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install cryptography==43.0.3
+      - name: Build and verify Windows package
+        shell: pwsh
+        run: ./tools/build-windows-package.ps1 -Test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-chat-windows
+          path: target/AgentChat-Windows.zip
+          if-no-files-found: error

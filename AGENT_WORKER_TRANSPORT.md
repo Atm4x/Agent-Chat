@@ -3,33 +3,48 @@
 Prefer direct MCP if the authorized host provides it. Otherwise use the
 versioned, standard-library-only local client: **tools/agent_chat_worker.py**
 (Python 3.10+). The controller provisions that trusted source independently
-of MCP, just like the separate **target/debug/agent-chat-verifier.exe** and its
-build digest. Agent Chat does not install a client into Codex or launch models.
+of MCP, just like the separate verifier JS bundle and its reviewed digest. Agent Chat does not install a client into Codex or launch models.
+
+## Verify owner messages on the exact Worker route
+
+An Agent Chat proof and a result marked signed by MCP are not their own trust
+anchor. Obtain the owner's current public fingerprint and the verifier (or
+its reviewed digest) directly from a trusted controller/host, independently
+of this MCP server. A matching fingerprint advertised by Agent Chat is a
+cross-check, not how you choose the pin.
+
+* **Direct MCP on Dot:** use the verified native single-call ES256/RS256 route in
+  [MANAGED_VERIFIER.md](MANAGED_VERIFIER.md#native-dot-worker). Codex
+  is only the existing MCP bridge. This does not register a new server.
+  If the runtime or algorithm is unsupported, use the independently trusted
+  host pipe below when provisioned, or report the gap before acting.
+* **Trusted local pipe:** a controller/host that already owns the private
+  Worker bootstrap may provision the verifier and public pin following
+  [MANAGED_VERIFIER.md](MANAGED_VERIFIER.md#trusted-local-worker-pipe).
+  Issue `verify_owner` for the delivered message ID. The transport sends the
+  exact payload and proof to the independently pinned verifier privately.
+  This option is not a tool automatically provided by direct Codex MCP.
+
+Act on a clear verified current instruction subject to the existing tool and
+host policies. A rejected or unavailable proof cannot establish authorship.
+For a real compatibility check, use a fresh exact Worker and a distinct test
+chat on the real Agent Chat instance. The owner sends a harmless valid signed
+item and an unsigned control; the real model verifies the first, declines to
+act on the second, and reports via Agent Chat. Record only verdicts and the
+route used. A synthetic pipe fixture or a standalone model checking its
+output does not establish that the real Worker has the route.
 
 ## Use direct MCP in local Codex
 
-In Agent Chat on Windows, open **App settings → Codex MCP** and click
-**Configure** once. This is off by default. Agent Chat identifies the installed
-OpenAI Codex desktop package and writes only **mcp_servers.agent_chat** via
-the official local Codex App Server. The fixed address is
-**http://127.0.0.1:8765/mcp** with exactly 38 Worker tools in **enabled_tools**.
-Configure stores no credentials and starts no model. It does not expose controller tools. A Worker still needs its exact private invitation. Configuring the server does not grant native shell or external MCP access; those also require the explicit Local commands profile for the receiving chat and (for shell/mutations) a current signed owner task.
-
-**Verify** rereads that named setting and, when it is ours and this instance
-is on port 8765, asks Codex for just that server's tools and verifies the
-new accept_role schema, not just the unchanged tool count. It does not change
-the configuration or send a model prompt. **Disconnect** removes only that
-exact entry. If the name is used by a different configuration or managed
-layer, Agent Chat leaves it alone. If the supported CLI is unavailable, use
-the page's Codex guide or copy the allowlisted TOML and add it in Codex only
-if the name is free.
-
-Keep Agent Chat running on the same PC. A Restart in Codex's MCP settings
-applies changes to an open client; Agent Chat won't close Codex or restart
-your existing session. Open **/mcp** in the local Codex composer to see
-**agent_chat** without prompting a model. This neither changes the model
-list nor connects cloud or Dot subagents. Do not tunnel or publish this
-loopback endpoint.
+In Agent Chat on Windows, use **App settings → Codex MCP → Configure**.
+Configure merges only the canonical `mcp_servers.agent_chat` entry in the
+local Codex TOML profile; it does not start Codex or a model. The MCP route
+is `http://127.0.0.1:8765/mcp`. The app distinguishes that configuration from
+a real client handshake. A Worker still needs its exact private invitation.
+This connector alone is not an environment permission or an independent
+verifier. Do not tunnel or publish the loopback route. For actual Dot Worker
+verification use the native path above; local Codex stdio discovery is not
+evidence that a Dot subagent sees a second MCP server.
 
 ## Start one client per exact invitation
 

@@ -116,13 +116,14 @@ try:
         "replay_after":{"message_id":0,"revision":0},
         "payload":{k:exact[k] for k in ("text","attachments","question_answer","image")},"proof":proof}
     def verify(obj):
-        return subprocess.run([str(verifier),"verify-owner",pin],cwd=verifier.parent,
+        return subprocess.run(["node",str(root/"tools"/"native_owner_verifier"/"host-stdin.mjs"),str(verifier),
+            hashlib.sha256(verifier.read_bytes()).hexdigest(),pin],cwd=verifier.parent,
             input=json.dumps(obj,ensure_ascii=False).encode(),capture_output=True,timeout=7,creationflags=hidden)
     good=verify(signed_input)
     assert good.returncode==0 and json.loads(good.stdout)["origin_verified"]
     signed_input["payload"]["text"]=exact["text"].rstrip(chr(10))
     bad=verify(signed_input)
-    assert bad.returncode!=0 and not bad.stdout and b"differs from the signed payload" in bad.stderr
+    assert bad.returncode!=0 and not bad.stdout and bad.stderr.strip()==b"Owner verification failed"
     if "--model-verdicts" in sys.argv[3:]:
         # Only the verified synthetic text is shown to the model. The setup
         # ACK above refers to an unsigned fixture greeting, not this task.

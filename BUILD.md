@@ -2,13 +2,13 @@
 
 Agent Chat is a native Rust/Rune desktop application. The checked-in source is the desktop application, local Rune Kit and RaTeX adaptations, and textual tests. Local databases, runtime credentials, discarded candidate patches, offline dependency dumps and screenshot evidence are not tracked.
 
-Use a current Rust MSVC toolchain and the MSVC C++ Build Tools (the verified toolchain is Rust 1.100.0 on Windows). Install Python 3.12+ if using the offline helper.
+Use a current Rust MSVC toolchain and the MSVC C++ Build Tools (the verified toolchain is Rust 1.100.0 on Windows). Install Node 22+ and Python 3.12+ (with `cryptography`) to build and verify the full ZIP; the first npm install requires registry access unless the cache is ready.
 
 ## From the pinned upstream sources
 
 The repository does not replace Cargo's sources by default. Cargo.lock pins crates.io dependencies and the Rune Git revision. With access to these sources:
 
-    cargo build --locked
+    pwsh -NoProfile -File tools/build-windows-package.ps1
     cargo test --locked --bin agent-chat pool
 
 ## With the verified offline export

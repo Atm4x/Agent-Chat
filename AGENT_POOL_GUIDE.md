@@ -99,7 +99,7 @@ read of the edited file; its fixture deliberately disallows native commands.
 
 Choose a project only to set the managed file working directory. Without a project, normal desktop Agent Chat uses a dedicated `~/.chatagent/workspace` (Windows: `%USERPROFILE%\.chatagent\workspace`), not the app cwd. The main database, credentials and verifier stay outside that directory. Its managed relative file tools become available to an assigned Worker after the first actual owner message is delivered. A current signed task is still required for writes, and changing project invalidates previous scope. For an explicit path elsewhere, use only a separately permitted native platform workspace; a message or the presence of a path is not a filesystem grant. No workspace is needed to chat or to check a signed message.
 
-Run `cargo build --locked --offline -j2 --bins` to build Agent Chat and its sibling `target/debug/agent-chat-verifier.exe`. Dot sends the intended agent a verifier from a trusted build (or its independent digest) and the separate public owner fingerprint from the owner. See [Independent verifier](MANAGED_VERIFIER.md).
+Run `pwsh -NoProfile -File tools/build-windows-package.ps1` for the application and independently provisioned verifier JS bundle. Dot sends the intended agent a verifier from a trusted build (or its independent digest) and the separate public owner fingerprint from the owner. See [Independent verifier](MANAGED_VERIFIER.md).
 
 On graceful close, active authenticated MCP polls receive a structured `app_closing` server event during a short drain. It is not a user message or proof of a host stop. Nonpolling or unreachable clients are not guaranteed to see it; they should treat a missing signal as an uncertain transport disconnect.
 

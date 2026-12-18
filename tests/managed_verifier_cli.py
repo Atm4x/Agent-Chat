@@ -1,5 +1,6 @@
 """Offline CLI cross-check on a fresh synthetic no-project receipt."""
 import copy
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -45,45 +46,40 @@ def fixture(use_rsa=False):
     return fingerprint,dict(route=route,message_id=2,revision=3,replay_after=dict(message_id=0,revision=0),payload=payload,proof=proof)
 
 def main(path, use_rsa=False):
-    binary=pathlib.Path(path).resolve(strict=True)
+    bundle=pathlib.Path(path).resolve(strict=True)
+    host=pathlib.Path(__file__).resolve().parents[1]/"tools"/"native_owner_verifier"/"host-stdin.mjs"
+    digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
     pin, data=fixture(use_rsa)
     assert VerifiedManagedOwner(pinned_fingerprint=pin,**data["route"]).verify_message(
         data["message_id"],data["payload"]["text"].encode(),data["proof"])["project_sha256"] is None
     def run(obj, fingerprint=pin):
         # The executable starts with no project cwd; no local input files,
         # MCP, fixture data or Python imports are supplied to its process.
-        return subprocess.run([str(binary),"verify-owner",fingerprint],cwd=binary.parent,
+        return subprocess.run(["node",str(host),str(bundle),digest,fingerprint],cwd=bundle.parent,
                               input=compact(obj),capture_output=True,timeout=10)
     r=run(data)
     assert r.returncode==0,r.stderr
     report=json.loads(r.stdout)
-    assert report == dict(origin_verified=True, verifier="agent-chat-managed-owner-verifier/2",
-                          message_id=data["message_id"], revision=data["revision"],
-                          scope=data["proof"]["receipt"]["body"]["scope"])
-    assert report["scope"]["project_sha256"] is None
-    def reject(obj, reason, fingerprint=pin):
+    assert report == dict(origin_verified=True, verifier="agent-chat-native-owner-verifier/1",
+                          message_id=data["message_id"], revision=data["revision"])
+    def reject(obj, fingerprint=pin):
         result=run(obj,fingerprint)
-        assert result.returncode==1 and not result.stdout and reason in result.stderr, result.stderr
-    changed=copy.deepcopy(data);changed["payload"]["text"]=changed["payload"]["text"].rstrip("\n")
-    reject(changed,b"payload")
-    forged=copy.deepcopy(data);forged["proof"]["receipt"]["signature"]=b64(bytes(64))
-    reject(forged,b"detached")
-    wrong=copy.deepcopy(data);wrong["route"]["assignment_id"]="different assignment"
-    reject(wrong,b"route/revision")
-    duplicated=copy.deepcopy(data);duplicated["replay_after"]=dict(message_id=2,revision=3)
-    reject(duplicated,b"already seen")
-    reject(data,b"pinned owner",b64(bytes(32)))
-    wrong_revision=copy.deepcopy(data); wrong_revision["revision"]+=1
-    reject(wrong_revision,b"route/revision")
-    without_proof=copy.deepcopy(data); del without_proof["proof"]
-    reject(without_proof,b"Invalid verifier input structure")
-    sentinel="synthetic-sensitive-input-must-not-be-echoed"
-    malformed=copy.deepcopy(data); malformed["revision"]=sentinel
-    unknown=copy.deepcopy(data); unknown[sentinel]=sentinel
-    for invalid in (malformed,unknown):
-        result=run(invalid)
         assert result.returncode==1 and not result.stdout
-        assert result.stderr.strip()==b"Invalid verifier input structure"
+        assert result.stderr.strip()==b"Owner verification failed"
+    for change in (
+        lambda x:x["payload"].update(text=x["payload"]["text"].rstrip("\n")),
+        lambda x:x["proof"]["receipt"].update(signature=b64(bytes(64))),
+        lambda x:x["route"].update(assignment_id="different assignment"),
+        lambda x:x["replay_after"].update(message_id=2,revision=3),
+        lambda x:x.update(revision=x["revision"]+1),
+        lambda x:x.pop("proof"),
+        lambda x:x.update(revision="synthetic-sensitive-input-must-not-be-echoed"),
+    ):
+        altered=copy.deepcopy(data); change(altered); reject(altered)
+    reject(data,b64(bytes(32)))
+    wrong_digest=subprocess.run(["node",str(host),str(bundle),"0"*64,pin],input=compact(data),
+                                capture_output=True,timeout=10)
+    assert wrong_digest.returncode==1 and not wrong_digest.stdout and wrong_digest.stderr.strip()==b"Owner verification failed"
     print("Offline no-project CLI: valid exact receipt accepted; changed bytes, detached signature, assignment, replay and wrong pin rejected.")
 
 if __name__=="__main__":

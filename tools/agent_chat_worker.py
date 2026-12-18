@@ -380,6 +380,8 @@ class OwnerVerifier:
         if hashlib.sha256(self.path.read_bytes()).hexdigest() != digest.lower():
             raise ValueError("Trusted verifier hash mismatch")
         self.pin = pin
+        self.digest = digest
+        self.host_runner = Path(__file__).resolve().with_name('native_owner_verifier') / 'host-stdin.mjs'
         self.messages = {}
         self.frontiers = {}
 
@@ -409,7 +411,7 @@ class OwnerVerifier:
                         replay_after=self.frontiers.get(aid, dict(message_id=0,revision=0)),
                         payload=payload, proof=proof)
         try:
-            result = subprocess.run([str(self.path), "verify-owner", self.pin],
+            result = subprocess.run(["node", str(self.host_runner), str(self.path), self.digest, self.pin],
                                 cwd=self.path.parent, capture_output=True, timeout=10,
                                 input=json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         except subprocess.TimeoutExpired:
@@ -494,7 +496,7 @@ def cli():
     source.add_argument("--handoff-pipe",type=int,help="exclusive inherited credential pipe handle/descriptor")
     parser.add_argument("--trace-status",action="store_true",help="emit bounded credential-free managed_status timing records on stderr")
     parser.add_argument("--owner-verifier", nargs=3, metavar=("HOST_PATH","TRUSTED_SHA256","OWNER_PUBLIC_PIN"),
-                        help="independently provisioned verifier and public trust anchor")
+                        help="independently provisioned verifier JS bundle and public trust anchor")
     opts = parser.parse_args()
     try:
         verifier = OwnerVerifier(*opts.owner_verifier) if opts.owner_verifier else None
