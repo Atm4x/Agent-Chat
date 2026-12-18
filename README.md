@@ -16,7 +16,7 @@ Agent Chat is a native Rust app built with Rune. Agents connect over MCP. Their 
 
 ## Build and run
 
-The repository contains source, not a packaged installer. **Windows** is the verified desktop setup. Install Rust with the MSVC toolchain, Git, the Microsoft C++ Build Tools with a Windows SDK, Node.js 22+, and Python 3.12+ with `cryptography` for the independent test vectors. Rust **1.100.0** was used for the verified build.
+The repository contains source, not a packaged installer. **Windows** is the verified desktop setup. Install Rust with the MSVC toolchain, Git, the Microsoft C++ Build Tools with a Windows SDK, PowerShell 7, Node.js 22+ (with npm), and Python 3.12+. Install the test dependency with `python -m pip install cryptography==43.0.3`. Rust **1.100.0** was used for the verified build.
 
 From the repository root, with access to the pinned Cargo dependencies:
 

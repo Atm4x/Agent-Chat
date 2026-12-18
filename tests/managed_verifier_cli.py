@@ -12,10 +12,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa, padding
 from verify_external_identity import b64, compact, ORIGIN, RP, sha
 from verify_owner_messages import DEVICE_DOMAIN, MANAGED_DOMAIN, VerifiedManagedOwner
 
-def fixture(use_rsa=False):
+def fixture(use_rsa=False, device_id=None):
     identifier=lambda: str(uuid.uuid4())
     now=int(time.time())
     device, instance, run, chat, assignment=[identifier() for _ in range(5)]
+    if device_id is not None:
+        device=device_id
     authorization_id=b64(bytes(range(32)))
     hello=rsa.generate_private_key(public_exponent=65537,key_size=2048) if use_rsa else ec.generate_private_key(ec.SECP256R1())
     ephemeral=ed25519.Ed25519PrivateKey.generate()

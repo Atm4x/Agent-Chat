@@ -8,9 +8,9 @@ const ctx = vm.createContext({});
 assert.equal(vm.runInContext('typeof crypto + "," + typeof TextEncoder', ctx), 'undefined,undefined');
 vm.runInContext(readFileSync(bundle, 'utf8'), ctx);
 const verifyOwner = vm.runInContext('Verifier.verifyOwner', ctx);
-const fixture = rsa => JSON.parse(execFileSync(python, ['-B','-c',
-    'import sys,json,time;sys.path.insert(0,"tests");from managed_verifier_cli import fixture;p,i=fixture(sys.argv[1]=="rsa");print(json.dumps([p,i,int(time.time())]))',
-    rsa?'rsa':'es256'], {encoding:'utf8'}));
+const fixture = (rsa, device = '') => JSON.parse(execFileSync(python, ['-B','-c',
+    'import sys,json,time;sys.path.insert(0,"tests");from managed_verifier_cli import fixture;p,i=fixture(sys.argv[1]=="rsa",sys.argv[2] or None);print(json.dumps([p,i,int(time.time())]))',
+    rsa?'rsa':'es256', device], {encoding:'utf8'}));
 const [pin, original, now] = fixture(false);
 assert.equal(verifyOwner(pin, original, now), true);
 for (const modify of [
@@ -30,6 +30,12 @@ for (const modify of [
 }
 assert.equal(verifyOwner('A'.repeat(43), original, now), false);
 assert.equal(verifyOwner(pin, original, now + 3600), false);
+// Fresh signatures and matching fingerprints are not enough when the owner
+// credential carries a noncanonical device ID.
+for (const malformed of ['ABCDEFAB-1234-4567-8123-ABCDEF012345','not-a-device-uuid']) {
+    const [badPin, badInput, badNow] = fixture(false, malformed);
+    assert.equal(verifyOwner(badPin,badInput,badNow),false);
+}
 const [rsaPin, rsaInput, rsaNow] = fixture(true);
 assert.equal(verifyOwner(rsaPin, rsaInput, rsaNow), true);
 for(const mutate of [

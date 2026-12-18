@@ -57,7 +57,7 @@ export function verifyOwner(pin,i,now) {
     if(i.proof.verification!=='signed'||!['worker','leader'].includes(r.recipient_role)||decode(pin).length!==32) return false;
     const k=ordered(d.pin,['device_id','credential_id','public_key']);
     const credential=decode(k.credential_id);
-    if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(k.device_id)||
+    if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(k.device_id)||
        credential.length===0||credential.length>1024) return false;
     const a=ordered(d.authorization,['device_id','instance_id','fingerprint','message_public_key','challenge_nonce','expires_at','lease_expires_at']);
     if(hash(json(k))!==pin||a.fingerprint!==pin||k.device_id!==r.device_id||a.device_id!==r.device_id||a.instance_id!==r.app_instance_id||decode(a.challenge_nonce).length!==32) return false;
