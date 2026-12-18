@@ -2,6 +2,10 @@
 use crate::ui_source::{Record as Map, Source as Value};
 use std::collections::{BTreeMap, BTreeSet};
 type Result<T> = std::result::Result<T, String>;
+
+// Dense literal point arrays consume several parser steps per coordinate.
+// This is separate from the byte, nesting, and scene geometry limits.
+const MAX_MARKUP_STEPS: usize = 50_000;
 pub fn recognizes(source: &str) -> bool {
     let source = source.trim_start();
     source.starts_with('<')
@@ -111,7 +115,7 @@ impl<'a> Parser<'a> {
     }
     fn step(&mut self, depth: usize) -> Result<()> {
         self.steps += 1;
-        if depth > 40 || self.steps > 12000 {
+        if depth > 40 || self.steps > MAX_MARKUP_STEPS {
             self.fail("Markup complexity limit")
         } else {
             Ok(())
@@ -1571,6 +1575,39 @@ fn snake(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_jsx_accepts_dense_motherboard_scene_without_raising_other_limits() {
+        use std::fmt::Write as _;
+        let mut scene = String::from("ui; <Document><Graphics width={880} height={535}>");
+        for shape in 0..61 {
+            scene.push_str("<ScenePolygon fill='#668499' points={[");
+            // 61 shapes, 2,640 points, 5,280 coordinates, like the reported scene.
+            for point in 0..43 + usize::from(shape < 17) {
+                if point != 0 { scene.push(','); }
+                write!(scene, "[{}, {}]", 110 + (shape * 11 + point * 7) % 650,
+                       100 + (shape * 13 + point * point) % 400).unwrap();
+            }
+            scene.push_str("]}/>");
+        }
+        scene.push_str("</Graphics></Document>");
+        assert!((29_000..32_768).contains(&scene.len()), "{}", scene.len());
+        let started = std::time::Instant::now();
+        let framed = crate::message_format::frame_jsx_flow(&scene).unwrap();
+        eprintln!("Dense native JSX: {} bytes, {:?} for framing and compilation",scene.len(),started.elapsed());
+        let parts = crate::parse(&framed);
+        let [crate::Part::Visual { source, .. }] = parts.as_slice() else {
+            panic!("expected exactly one visual document");
+        };
+        let crate::dsl::Node::Document { children, .. } = crate::dsl::parse(source).unwrap() else { panic!("expected Document"); };
+        let [crate::dsl::Node::Graphics { spec }] = children.as_slice() else { panic!("expected Graphics"); };
+        assert_eq!(spec.all_shapes().count(), 61);
+
+        let deep = format!("ui; {}<Text>leaf</Text>{}", "<Column>".repeat(48), "</Column>".repeat(48));
+        assert!(lower(&deep).unwrap_err().contains("Markup complexity limit"));
+        let large = format!("ui; <Document><Text>{}</Text></Document>", "x".repeat(32_768));
+        assert!(crate::message_format::frame_jsx_flow(&large).unwrap_err().contains("32768 bytes"));
+    }
+
     #[test]
     fn independent_program_nested_parity() {
         let program = include_str!("../../../tests/fixtures/v47_nested.jsx");

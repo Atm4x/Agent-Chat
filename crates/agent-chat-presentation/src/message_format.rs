@@ -134,7 +134,19 @@ fn rich_ui_guide_examples_pass_message_admission() {
     // Test the user-copyable examples in the actual embedded Markdown, not separate replicas.
     let guide = include_str!("../../../skill_sections/rich_ui.md");
     let report = validate(guide);
-    assert_eq!(report.visual_blocks, 8, "Expected every guide example to be an interactive top-level fence");
+    assert_eq!(report.visual_blocks, 7, "Expected the legacy interactive examples");
+    let mut native = 0;
+    for part in parse(guide) {
+        let Part::Code(files) = part else { continue; };
+        for file in files.iter().filter(|file| file.language == "json") {
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&file.source) else { continue; };
+            let Some(source) = payload["jsx"].as_str() else { continue; };
+            let framed = frame_jsx_flow(source).expect("Guide's raw JSX payload must pass tool admission");
+            assert!(validate(&framed).valid);
+            native += 1;
+        }
+    }
+    assert_eq!(native, 1, "Expected one copyable native JSX tool payload");
     assert!(report.valid, "Guide example rejected: {:?}", report.diagnostics);
 }
 
