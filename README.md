@@ -16,18 +16,19 @@ Agent Chat is a native Rust app built with Rune. Agents connect over MCP. Their 
 
 ## Build and run
 
-The repository contains source, not a packaged installer. **Windows** is the verified desktop setup. Install Rust with the MSVC toolchain, Git, and the Microsoft C++ Build Tools with a Windows SDK. Rust **1.100.0** was used for the verified build.
+The repository contains source, not a packaged installer. **Windows** is the verified desktop setup. Install Rust with the MSVC toolchain, Git, the Microsoft C++ Build Tools with a Windows SDK, PowerShell 7, Node.js 22+ (with npm), and Python 3.12+. Install the test dependency with `python -m pip install cryptography==43.0.3`. Rust **1.100.0** was used for the verified build.
 
 From the repository root, with access to the pinned Cargo dependencies:
 
 ```powershell
-cargo build --locked --bins
-.\target\debug\agent-chat.exe
+pwsh -NoProfile -File tools/build-windows-package.ps1
 ```
+
+The command produces `target/AgentChat-Windows.zip` with Agent Chat, the independent ES256/RS256 verifier bundle, support scripts and SHA-256 manifest. Extract it and run `agent-chat.exe`. The [verifier guide](MANAGED_VERIFIER.md) explains how to provision trust independently. PR and manual [Windows package workflow](.github/workflows/windows-package.yml) runs upload that same ZIP as a build artifact, not a release.
 
 Building offline? Follow [BUILD.md](BUILD.md) for the separate, verified dependency export. The export is not included in this repository. A fresh online build was not independently checked; the verified build used the pinned offline dependencies.
 
-**Want to look around without connecting an agent?** Run `.\target\debug\agent-chat.exe --pool-demo` from a debug build on Windows. The demo uses an in-memory conversation and starts no models. If the normal TCP port is already in use, set `AGENT_CHAT_PORT=0` in a separate terminal before running the demo.
+**Want to look around without connecting an agent?** Run `.\agent-chat.exe --pool-demo` from the extracted Windows package. The demo uses an in-memory conversation and starts no models. If the normal TCP port is already in use, set `AGENT_CHAT_PORT=0` in a separate terminal before running the demo.
 
 > Интерфейс доступен на русском и английском: **Настройки приложения → Язык**.
 

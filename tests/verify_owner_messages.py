@@ -4,7 +4,7 @@ Keep one instance per challenge; do not reconstruct it to reset the replay curso
 """
 import time
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from verify_external_identity import ordered, compact, decode, b64, sha, require, verify
+from verify_external_identity import ordered, compact, decode, b64, sha, require, verify, verify_hello_signature
 
 GRANT_SECONDS = 3600
 BODY_V1 = ('version','delegation_id','agent','session','device','app_instance','audience','role','message_id','text_sha256','sequence','signed_at','expires_at')
@@ -113,8 +113,7 @@ class VerifiedManagedOwner:
         signed = decode(assertion['authenticator_data'],37)
         require(signed[:32] == sha(RP.encode()) and signed[32] & 5 == 5 and not signed[32] & 0xd8,
                 'Wrong RP/UP/UV/flags')
-        key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(),decode(pin['public_key'],65))
-        key.verify(decode(assertion['signature']), signed + sha(client), ec.ECDSA(hashes.SHA256()))
+        verify_hello_signature(pin['public_key'], decode(assertion['signature']), signed + sha(client))
 
         receipt = ordered(response['receipt'], ('body','signature'))
         body = ordered(receipt['body'], DEVICE_BODY)

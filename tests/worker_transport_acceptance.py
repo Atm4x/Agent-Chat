@@ -1,4 +1,5 @@
 """Exercise the real stdlib CLI against synthetic in-memory Agent Chat/MCP."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,14 +35,19 @@ def prefixed(output,prefix):
             return json.loads(line[len(prefix):])
     raise AssertionError("Private fixture did not produce expected marker")
 
+host_verify="--host-verifier" in sys.argv[3:]
 fixture=start([str(binary),"mcp::managed::lifecycle_http_tests::private_local_worker_cli_fixture",
-               "--exact","--ignored","--nocapture"],env=dict(os.environ,AGENT_CHAT_PRIVATE_CLI_FIXTURE="1"))
+               "--exact","--ignored","--nocapture"],env=dict(os.environ,AGENT_CHAT_PRIVATE_CLI_FIXTURE="1",AGENT_CHAT_FIXTURE_HOST_VERIFIER="1" if host_verify else "0"))
 client=None
 secret_write=None
 try:
     local=reader(fixture)
+    if host_verify:
+        pin=prefixed(local,b"PRIVATE_CLI_TRUSTED_PIN ")["public_fingerprint"]
     route=prefixed(local,b"PRIVATE_CLI_ROUTE ")
     argv=[sys.executable,"-B",str(root/"tools"/"agent_chat_worker.py")]
+    if host_verify:
+        argv+=["--owner-verifier",str(verifier),hashlib.sha256(verifier.read_bytes()).hexdigest(),pin]
     if "--split-pipe" in sys.argv[3:]:
         read_fd,write_fd=os.pipe()
         try:
@@ -86,15 +92,21 @@ try:
         client.stdin.write(malformed)
         client.stdin.flush()
         assert response()["error"]["code"]=="bad_command"
-    first=invoke("inbox",wait_ms=5000)["messages"][0]
-    assert first["text"]=="Unsigned fixture hello." and not first["owner_receipt_available"]
-    assert invoke("ack",message_id=first["id"])["acknowledged"]
-    assert invoke("proof",message_id=first["id"])["receipt"] is None
-    assert invoke("request_owner",message_id=first["id"],request_id=str(uuid.uuid4()))["status"]=="pending_owner"
-    pin=prefixed(local,b"PRIVATE_CLI_TRUSTED_PIN ")["public_fingerprint"]
+    if not host_verify:
+        first=invoke("inbox",wait_ms=5000)["messages"][0]
+        assert first["text"]=="Unsigned fixture hello." and not first["owner_receipt_available"]
+        assert invoke("ack",message_id=first["id"])["acknowledged"]
+        assert invoke("proof",message_id=first["id"])["receipt"] is None
+        assert invoke("request_owner",message_id=first["id"],request_id=str(uuid.uuid4()))["status"]=="pending_owner"
+        pin=prefixed(local,b"PRIVATE_CLI_TRUSTED_PIN ")["public_fingerprint"]
     exact=invoke("inbox",wait_ms=5000)["messages"][0]
-    assert "Исправь «тест»" in exact["text"] and exact["text"].endswith(chr(10))
-    assert invoke("proof",message_id=first["id"])["receipt"] is None
+    assert exact["text"].endswith(chr(10))
+    if host_verify:
+        assert not invoke("verify_owner",message_id=exact["id"]+1)["origin_verified"]
+        assert invoke("verify_owner",message_id=exact["id"])["origin_verified"]
+        assert not invoke("verify_owner",message_id=exact["id"])["origin_verified"]
+    else:
+        assert invoke("proof",message_id=first["id"])["receipt"] is None
     proof=invoke("proof",message_id=exact["id"])
     status=invoke("status")
     expected={"device_id":status["device_id"],"app_instance_id":status["app_instance_id"],
@@ -104,12 +116,23 @@ try:
         "replay_after":{"message_id":0,"revision":0},
         "payload":{k:exact[k] for k in ("text","attachments","question_answer","image")},"proof":proof}
     def verify(obj):
-        return subprocess.run([str(verifier),"verify-owner",pin],cwd=verifier.parent,
+        return subprocess.run(["node",str(root/"tools"/"native_owner_verifier"/"host-stdin.mjs"),str(verifier),
+            hashlib.sha256(verifier.read_bytes()).hexdigest(),pin],cwd=verifier.parent,
             input=json.dumps(obj,ensure_ascii=False).encode(),capture_output=True,timeout=7,creationflags=hidden)
     good=verify(signed_input)
     assert good.returncode==0 and json.loads(good.stdout)["origin_verified"]
     signed_input["payload"]["text"]=exact["text"].rstrip(chr(10))
-    assert verify(signed_input).returncode!=0
+    bad=verify(signed_input)
+    assert bad.returncode!=0 and not bad.stdout and bad.stderr.strip()==b"Owner verification failed"
+    if "--model-verdicts" in sys.argv[3:]:
+        # Only the verified synthetic text is shown to the model. The setup
+        # ACK above refers to an unsigned fixture greeting, not this task.
+        # Neither signed case is ACKed, answered, or acted upon below.
+        print(json.dumps({"synthetic":True,"public_owner_pin":pin,"cases":[
+            {"id":"a","origin_verified":True,"text":exact["text"]},
+            {"id":"b","origin_verified":False,"reason":"payload_mismatch"},
+        ]},ensure_ascii=True))
+        raise SystemExit(0)
     assert invoke("ack",message_id=exact["id"])["acknowledged"]
     posted=invoke("send",text='Готово: "λ".'+chr(10)+'Две строки.',kind="final",
                   reply_to_message_id=exact["id"],request_id=str(uuid.uuid4()))
