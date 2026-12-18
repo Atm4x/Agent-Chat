@@ -54,11 +54,54 @@ impl Request {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Pin { pub device_id:String, pub credential_id:String, pub public_key:String }
+/// RS256 is explicitly encoded in the fingerprinted public key string.
+/// An unprefixed value is the exact legacy base64url SEC1 P-256 point.
+const RSA_PIN_PREFIX: &str = "rs256:";
+enum PinnedKey {
+    Es256(Vec<u8>),
+    Rs256 { n: Vec<u8>, e: Vec<u8> },
+}
+fn valid_rsa_components(n: &[u8], e: &[u8]) -> bool {
+    // At least 2048 bits; the platform adapter caps signatures at 4096 bits.
+    (256..=512).contains(&n.len())
+        && n[0] != 0 && (n.len() > 256 || n[0] & 0x80 != 0)
+        && n.last().is_some_and(|b| b & 1 == 1)
+        && (1..=4).contains(&e.len()) && e[0] != 0
+        && (e.len() > 1 || e[0] >= 3)
+        && e.last().is_some_and(|b| b & 1 == 1)
+}
 impl Pin {
-    pub fn validate(&self)->Result<()> {
-        let key=decode(&self.public_key)?; let id=decode(&self.credential_id)?;
-        if !valid_uuid(&self.device_id)||key.len()!=65||key[0]!=4||id.is_empty()||id.len()>1024 {return Err("Invalid ES256 pin".into())} Ok(())
+    fn validated_key(&self) -> Result<PinnedKey> {
+        if !valid_uuid(&self.device_id) || self.credential_id.len() > 1366 {
+            return Err("Invalid pin device or credential ID".into());
+        }
+        let id = decode(&self.credential_id)?;
+        if id.is_empty() || id.len() > 1024 {
+            return Err("Invalid pin credential ID".into());
+        }
+        if let Some(key) = self.public_key.strip_prefix(RSA_PIN_PREFIX) {
+            let (n, e) = key.split_once('.').ok_or("Malformed RS256 pin")?;
+            if n.len() > 683 || e.len() > 6 {
+                return Err("Oversized RS256 pin".into());
+            }
+            let n = decode(n)?;
+            let e = decode(e)?;
+            if !valid_rsa_components(&n, &e) {
+                return Err("Invalid RS256 pin components".into());
+            }
+            Ok(PinnedKey::Rs256 { n, e })
+        } else {
+            if self.public_key.len() != 87 {
+                return Err("Invalid ES256 pin".into());
+            }
+            let key = decode(&self.public_key)?;
+            if key.len() != 65 || key[0] != 4 {
+                return Err("Invalid ES256 pin".into());
+            }
+            Ok(PinnedKey::Es256(key))
+        }
     }
+    pub fn validate(&self)->Result<()> { self.validated_key().map(|_| ()) }
     pub fn fingerprint(&self)->String { b64(&hash(&serde_json::to_vec(self).expect("fixed pin schema"))) }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,15 +116,22 @@ pub struct Approval { pub request:Request, pub status:String, pub proof:Option<P
 struct ClientData<'a> { #[serde(rename="type")] kind:&'a str, challenge:&'a str, origin:&'a str, #[serde(rename="crossOrigin")] cross_origin:bool }
 pub fn client_data(kind:&str, challenge:&str)->Vec<u8> { serde_json::to_vec(&ClientData{kind,challenge,origin:ORIGIN,cross_origin:false}).expect("fixed client data") }
 pub fn verify_assertion(pin:&Pin, challenge:&str, assertion:&Assertion)->Result<()> {
-    pin.validate()?;
+    let key=pin.validated_key()?;
     if pin.credential_id!=assertion.credential_id {return Err("Credential differs from trusted pin".into())}
     let data=decode(&assertion.authenticator_data)?; let client=decode(&assertion.client_data_json)?;
     if client!=client_data("webauthn.get",challenge) {return Err("Client data mismatch (type/origin/challenge)".into())}
     // No attested data or extensions in this narrowly scoped assertion. UP and UV both required.
     if data.len()!=37 || data[..32]!=hash(RP_ID.as_bytes()) || data[32]&0x05!=0x05 || data[32]&0xc0!=0 || data[32]&0x18!=0 {return Err("Authenticator data/RP/UP/UV/device-bound flags invalid".into())}
     let mut signed=data; signed.extend(hash(&client));
-    let key=decode(&pin.public_key)?; let sig=decode(&assertion.signature)?;
-    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1,key).verify(&signed,&sig).map_err(|_| "Invalid owner signature".into())
+    let sig=decode(&assertion.signature)?;
+    match key {
+        PinnedKey::Es256(key) =>
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1,key)
+                .verify(&signed,&sig),
+        PinnedKey::Rs256 { n, e } =>
+            signature::RsaPublicKeyComponents { n, e }
+                .verify(&signature::RSA_PKCS1_2048_8192_SHA256,&signed,&sig),
+    }.map_err(|_| "Invalid owner signature".into())
 }
 pub fn verify(pin:&Pin, expected:&Request, proof:&Proof,t:u64)->Result<()> {
     expected.validate(t)?;
@@ -89,22 +139,89 @@ pub fn verify(pin:&Pin, expected:&Request, proof:&Proof,t:u64)->Result<()> {
     verify_assertion(pin,&expected.challenge()?,&proof.assertion)
 }
 
-// A narrow CBOR reader for a COSE EC2 ES256 P-256 key. No cryptographic primitives here.
+// WebAuthn credentialPublicKey uses a COSE_Key without optional fields.
+// Read only the bounded EC2/ES256 and RSA/RS256 key forms we offer.
 #[cfg(any(windows,test))]
 pub fn registration_key(device:&str, auth:&[u8], credential:&[u8])->Result<Pin> {
     if auth.len()<55 || auth[..32]!=hash(RP_ID.as_bytes()) || auth[32]&0x45!=0x45 || auth[32]&0x98!=0 {return Err("Invalid device-bound registration data".into())}
     let len=u16::from_be_bytes([auth[53],auth[54]]) as usize;
     if len==0 || len>1024 || auth.get(55..55+len)!=Some(credential) {return Err("Registration credential ID mismatch".into())}
+
+    fn take<'a>(s: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+        let (head, tail) = s.split_at_checked(len).ok_or("Truncated COSE key")?;
+        *s = tail;
+        Ok(head)
+    }
+    fn argument(s: &mut &[u8], additional: u8) -> Result<u16> {
+        match additional {
+            0..=23 => Ok(additional.into()),
+            24 => {
+                let v = take(s,1)?[0];
+                if v < 24 { return Err("Non-canonical COSE encoding".into()); }
+                Ok(v.into())
+            }
+            25 => {
+                let v = u16::from_be_bytes(take(s,2)?.try_into().unwrap());
+                if v < 256 { return Err("Non-canonical COSE encoding".into()); }
+                Ok(v)
+            }
+            _ => Err("Unsupported COSE length or integer".into()),
+        }
+    }
+    fn integer(s: &mut &[u8]) -> Result<i32> {
+        let b = take(s,1)?[0];
+        if b >> 5 > 1 { return Err("Expected COSE integer".into()); }
+        let n = i32::from(argument(s,b & 31)?);
+        Ok(if b >> 5 == 0 { n } else { -1 - n })
+    }
+    fn bstr<'a>(s: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let b = take(s,1)?[0];
+        if b >> 5 != 2 { return Err("Expected COSE byte string".into()); }
+        let n = usize::from(argument(s,b & 31)?);
+        if n > 512 { return Err("Oversized COSE key component".into()); }
+        take(s,n)
+    }
+    enum MinusOne<'a> { Curve(i32), Modulus(&'a [u8]) }
+
     let mut input=&auth[55+len..];
-    fn byte(s:&mut &[u8])->Result<u8>{let (&a,tail)=s.split_first().ok_or("Truncated COSE key")?;*s=tail;Ok(a)}
-    fn integer(s:&mut &[u8])->Result<i32>{let b=byte(s)?; let major=b>>5; let n=(b&31) as i32; if n>=24||major>1{return Err("Unexpected COSE integer".into())}Ok(if major==0 {n}else{-1-n})}
-    fn coord(s:&mut &[u8])->Result<[u8;32]>{if byte(s)?!=0x58||byte(s)?!=32{return Err("Invalid COSE coordinate".into())} let x=s.get(..32).ok_or("Truncated coordinate")?.try_into().unwrap();*s=&s[32..];Ok(x)}
-    if byte(&mut input)?!=0xa5 {return Err("Expected five-field EC2 key".into())}
-    let(mut kty,mut alg,mut crv,mut x,mut y)=(None,None,None,None,None);
-    for _ in 0..5 {match integer(&mut input)? {1 if kty.is_none()=>kty=Some(integer(&mut input)?),3 if alg.is_none()=>alg=Some(integer(&mut input)?),-1 if crv.is_none()=>crv=Some(integer(&mut input)?),-2 if x.is_none()=>x=Some(coord(&mut input)?),-3 if y.is_none()=>y=Some(coord(&mut input)?),_=>return Err("Unknown or duplicate COSE key field".into())}}
-    if !input.is_empty()||kty!=Some(2)||alg!=Some(-7)||crv!=Some(1){return Err("Unsupported COSE key".into())}
-    let mut key=vec![4];key.extend(x.ok_or("Missing X")?);key.extend(y.ok_or("Missing Y")?);
-    let pin=Pin{device_id:device.into(),credential_id:b64(credential),public_key:b64(&key)};pin.validate()?;Ok(pin)
+    let count = match take(&mut input,1)?[0] {
+        0xa4 => 4,
+        0xa5 => 5,
+        _ => return Err("Unsupported COSE key map".into()),
+    };
+    let (mut kty, mut alg, mut minus_one, mut minus_two, mut minus_three) = (None,None,None,None,None);
+    for _ in 0..count {
+        match integer(&mut input)? {
+            1 if kty.is_none() => kty = Some(integer(&mut input)?),
+            3 if alg.is_none() => alg = Some(integer(&mut input)?),
+            -1 if minus_one.is_none() => {
+                minus_one = Some(if count == 5 {
+                    MinusOne::Curve(integer(&mut input)?)
+                } else {
+                    MinusOne::Modulus(bstr(&mut input)?)
+                });
+            }
+            -2 if minus_two.is_none() => minus_two = Some(bstr(&mut input)?),
+            -3 if count == 5 && minus_three.is_none() => minus_three = Some(bstr(&mut input)?),
+            _ => return Err("Unknown or duplicate COSE key field".into()),
+        }
+    }
+    if !input.is_empty() { return Err("Trailing data in COSE key".into()); }
+    let public_key = match (count,kty,alg,minus_one,minus_two,minus_three) {
+        (5,Some(2),Some(-7),Some(MinusOne::Curve(1)),Some(x),Some(y))
+            if x.len() == 32 && y.len() == 32 => {
+                let mut key = vec![4];
+                key.extend(x);
+                key.extend(y);
+                b64(&key)
+            }
+        (4,Some(3),Some(-257),Some(MinusOne::Modulus(n)),Some(e),None)
+            if valid_rsa_components(n,e) => format!("{RSA_PIN_PREFIX}{}.{}",b64(n),b64(e)),
+        _ => return Err("Unsupported COSE key or algorithm".into()),
+    };
+    let pin = Pin { device_id: device.into(), credential_id: b64(credential), public_key };
+    pin.validate()?;
+    Ok(pin)
 }
 
 #[cfg(test)]
@@ -130,6 +247,49 @@ pub mod tests {
         for n in 0..data.len(){assert!(registration_key(&device,&data[..n],&id).is_err());}
         let mut bad=data.clone();bad[32]=0x41;assert!(registration_key(&device,&bad,&id).is_err());
         data.push(0);assert!(registration_key(&device,&data,&id).is_err());
+    }
+    #[test] fn legacy_es256_pin_json_and_fingerprint_are_unchanged() {
+        let (pin,_) = test_key("c2d0ced0-eecb-4a14-9df5-5014483ec6b7");
+        let legacy = format!(r#"{{"device_id":"{}","credential_id":"{}","public_key":"{}"}}"#,
+                             pin.device_id,pin.credential_id,pin.public_key);
+        assert_eq!(serde_json::to_string(&pin).unwrap(),legacy);
+        assert_eq!(pin.fingerprint(),b64(&hash(legacy.as_bytes())));
+        assert_eq!(serde_json::from_str::<Pin>(&legacy).unwrap(),pin);
+    }
+    #[test] fn registration_requires_exact_rs256_key_and_device_flags() {
+        let device="c2d0ced0-eecb-4a14-9df5-5014483ec6b7";
+        let id=b"synthetic-rsa-credential";
+        let n=[0xa5;256]; // shape-only fixture; signed proof tested against a generated key
+        let e=[1,0,1];
+        let mut data=hash(RP_ID.as_bytes()).to_vec();
+        data.push(0x45);data.extend([0;20]);data.extend((id.len() as u16).to_be_bytes());data.extend(id);
+        let cose=data.len();
+        data.extend([0xa4,0x01,0x03,0x03,0x39,0x01,0x00,0x20,0x59,0x01,0x00]);
+        data.extend(n);
+        data.extend([0x21,0x43]);data.extend(e);
+        let pin=registration_key(device,&data,id).unwrap();
+        assert_eq!(pin.public_key,format!("rs256:{}.{}",b64(&n),b64(&e)));
+        assert!(pin.validate().is_ok());
+        assert_eq!(serde_json::from_str::<Pin>(&serde_json::to_string(&pin).unwrap()).unwrap(),pin);
+        assert!(registration_key(device,&data,b"other").is_err());
+        assert!(registration_key("not-a-device",&data,id).is_err());
+        for len in 0..data.len(){assert!(registration_key(device,&data[..len],id).is_err(),"len {len}");}
+        for (index,value) in [
+            (0,0xff),(32,0x41),(32,0x44),(32,0x4d),(32,0x55),(32,0xc5),
+            (cose,0xa5),(cose+2,2),(cose+3,1),(cose+6,1),(cose+7,0x21),
+            (cose+11,0x01),(cose+11+n.len()-1,0x02),(cose+11+n.len(),0x20),
+            (cose+13+n.len(),0),(cose+15+n.len(),2),
+        ] {
+            let mut changed=data.clone();changed[index]=value;
+            assert!(registration_key(device,&changed,id).is_err(),"index {index}, value {value}");
+        }
+        let mut noncanonical = data.clone();
+        noncanonical.splice(cose+4..cose+7,[0x3a,0,0,0x01,0x00]);
+        assert!(registration_key(device,&noncanonical,id).is_err());
+        data.push(0);assert!(registration_key(device,&data,id).is_err());
+        for key in ["rs256:", "rs256:abc.def.extra","ps256:abc.def","rs256:AA.AQAB"] {
+            let mut bad=pin.clone();bad.public_key=key.into();assert!(bad.validate().is_err());
+        }
     }
     #[test] fn exact_proof_and_rejections(){
         let req=Request::new(&uuid::Uuid::new_v4().to_string(),"session",Action::CloseGracefully{app_instance_id:uuid::Uuid::new_v4().to_string()}).unwrap();let(pin,proof)=fixture(&req);assert!(verify(&pin,&req,&proof,now()).is_ok());
