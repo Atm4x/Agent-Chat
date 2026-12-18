@@ -1467,6 +1467,10 @@ pub(super) mod lifecycle_http_tests {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        if std::env::var("AGENT_CHAT_FIXTURE_HOST_VERIFIER").as_deref()==Ok("1") {
+            let pin=s.authorize_synthetic_owner_for_acceptance();
+            println!("PRIVATE_CLI_TRUSTED_PIN {}",json!({"public_fingerprint":pin}));
+        }
         println!("PRIVATE_CLI_ROUTE {}",json!({"url":url,"run_id":run,"invitation":invite}));
         std::io::stdout().flush().unwrap();
         let wait_free=||async{
@@ -1479,6 +1483,7 @@ pub(super) mod lifecycle_http_tests {
         };
         wait_free().await;
         let r=AvailableWorker(&run);
+        if std::env::var("AGENT_CHAT_FIXTURE_HOST_VERIFIER").as_deref()!=Ok("1") {
         let unsigned=s.send_user_to_recipient(&first,Some(r),"Unsigned fixture hello.",&[],None).unwrap();
         tokio::time::timeout(Duration::from_secs(12),async{
             loop {
@@ -1490,6 +1495,7 @@ pub(super) mod lifecycle_http_tests {
         let pin=s.authorize_synthetic_owner_for_acceptance();
         println!("PRIVATE_CLI_TRUSTED_PIN {}",json!({"public_fingerprint":pin}));
         std::io::stdout().flush().unwrap();
+        }
         let exact="Исправь «тест»: \"alpha\".\nСтрока 2: λ.\n";
         let signed=s.send_user_to_recipient(&first,Some(r),exact,&[],None).unwrap();
         wait_free().await;

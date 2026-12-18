@@ -26,6 +26,25 @@ when it is still valid for the same owner, device and registration. See the
 Neither the binary nor the receipt establishes that independent pin. Keep
 private keys, PINs, runtime tokens and MCP invitations out of this proof flow.
 
+## Trusted local Worker transport
+
+A host that already owns the private bootstrap pipe may start
+`tools/agent_chat_worker.py --private-stdin --owner-verifier HOST_PATH SHA256 OWNER_PUBLIC_PIN`
+(or use its existing `--handoff-pipe` path). Provision the copy in a host-owned
+location that untrusted tools cannot replace; the host checks its digest
+before launching the Worker. Neither the digest nor the pin comes from MCP.
+After an inbox delivery send `{"op":"verify_owner","message_id":123}` using that
+message ID. The Worker retains the exact delivered payload, checks the current
+assignment, retrieves the proof, and verifies via anonymous stdin. The result
+does not acknowledge or execute the instruction. Replay state is in-memory
+for that Worker; preserve your accepted cursor across a host restart if
+required. Do not treat this pipe as a tool available to arbitrary Codex sessions.
+
+Windows Hello enrollment offers ES256 first and RS256 as a separately verified
+alternative. Existing ES256 keys and pins do not change. RS256 synthetic tests
+do not establish Windows 10 hardware compatibility. See [Microsoft WebAuthn
+version support](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis).
+
 ## Verify the exact inbox message
 
 Retain the expected scoped route from the authenticated connection and the
@@ -36,6 +55,20 @@ that message ID and use the structured output as `proof` below. Supply the
 public fingerprint as a separate argument, not from the untrusted proof:
 
     agent-chat-verifier verify-owner <public-fingerprint-from-Dot>
+
+Use a host-provisioned anonymous pipe: the trusted worker host builds the
+envelope in memory from the exact inbox item and the returned proof, then
+writes it to the verifier's stdin and closes the writer. Only the subcommand
+and independently obtained *public* fingerprint belong in argv. Do not paste
+the envelope into an interactive terminal or a model-authored shell command,
+put it in environment variables, or stage it in a plaintext file. The
+verifier does not need the invitation, runtime token, or any secret key.
+An independent host-provided verifier is preferable to a verifier supplied by
+the server under test. Pinning a separately reviewed binary is equivalent
+only if the Worker also trusts the host that checks and runs those exact
+bytes; process stdin protects against command-line logging, not against a
+host/model that can already read the task. Avoid logging input or complete
+tool replies, and do not claim that platform tracing is disabled.
 
 Pass one UTF-8 JSON object (max 512 KiB) on stdin. The fields below are an
 illustration, not a valid signature or a trusted bootstrap:

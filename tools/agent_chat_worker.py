@@ -371,7 +371,59 @@ def take_bootstrap(opts):
         return receive_frame(pipe,16*1024)
 
 
-def serve_commands(link, auth, aid):
+class OwnerVerifier:
+    """Host-provisioned copy and public pin. Neither comes from MCP."""
+    def __init__(self, path, digest, pin):
+        from pathlib import Path
+        import hashlib
+        self.path = Path(path).resolve(strict=True)
+        if hashlib.sha256(self.path.read_bytes()).hexdigest() != digest.lower():
+            raise ValueError("Trusted verifier hash mismatch")
+        self.pin = pin
+        self.messages = {}
+        self.frontiers = {}
+
+    def delivered(self, page, aid):
+        self.messages = {m["id"]: m for m in page.get("messages", []) if aid is not None}
+        self.delivered_assignment = aid
+
+    def verify(self, link, auth, aid, message_id):
+        import subprocess
+        refused = {"origin_verified": False}
+        if aid is None or aid != getattr(self, "delivered_assignment", None):
+            return refused
+        item = self.messages.get(message_id)
+        if not item or item.get("owner_receipt_available") is not True:
+            return refused
+        status = result_content(link.call("managed_status", **auth), "managed_status")
+        if assignment_id(status) != aid:
+            return refused
+        proof = result_content(link.call("managed_verify_owner_message", **auth,
+                                        assignment_id=aid, message_id=message_id),
+                               "managed_verify_owner_message")
+        route = {"device_id":status["device_id"], "app_instance_id":status["app_instance_id"],
+                 "run_id":auth["run_id"], "chat_id":status["assignment"]["chat_id"],
+                 "assignment_id":aid, "recipient_role":"worker"}
+        payload = {k:item[k] for k in ("text","attachments","question_answer","image")}
+        envelope = dict(route=route, message_id=message_id, revision=item["revision"],
+                        replay_after=self.frontiers.get(aid, dict(message_id=0,revision=0)),
+                        payload=payload, proof=proof)
+        try:
+            result = subprocess.run([str(self.path), "verify-owner", self.pin],
+                                cwd=self.path.parent, capture_output=True, timeout=10,
+                                input=json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+        except subprocess.TimeoutExpired:
+            return refused
+        if result.returncode or len(result.stdout)>16384:
+            return refused
+        report = decode_json(result.stdout)
+        if report.get("origin_verified") is not True or report.get("message_id") != message_id or report.get("revision") != item["revision"]:
+            return refused
+        self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
+        return report
+
+
+def serve_commands(link, auth, aid, verifier=None):
     while True:
         try:
             command = receive_frame(sys.stdin.buffer)
@@ -383,6 +435,16 @@ def serve_commands(link, auth, aid):
                 return
             if op=="inbox" and set(command)<={"wait_ms"}:
                 aid, page = poll_worker_inbox(link.call,auth,aid,**command)
+                if verifier is not None:
+                    verifier.delivered(page,aid)
+            elif op=="verify_owner" and set(command)=={"message_id"} and type(command["message_id"]) is int:
+                if verifier is None:
+                    emit({"error":{"code":"verifier_not_provisioned"}})
+                    continue
+                try:
+                    page = verifier.verify(link,auth,aid,command["message_id"])
+                except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
+                    page = {"origin_verified":False}
             elif op=="status" and not command:
                 page = result_content(link.call("managed_status",**auth),"managed_status")
                 aid = assignment_id(page)
@@ -431,7 +493,14 @@ def cli():
     source.add_argument("--private-stdin",action="store_true",help="one private bootstrap line from a pipe")
     source.add_argument("--handoff-pipe",type=int,help="exclusive inherited credential pipe handle/descriptor")
     parser.add_argument("--trace-status",action="store_true",help="emit bounded credential-free managed_status timing records on stderr")
+    parser.add_argument("--owner-verifier", nargs=3, metavar=("HOST_PATH","TRUSTED_SHA256","OWNER_PUBLIC_PIN"),
+                        help="independently provisioned verifier and public trust anchor")
     opts = parser.parse_args()
+    try:
+        verifier = OwnerVerifier(*opts.owner_verifier) if opts.owner_verifier else None
+    except (ValueError,OSError):
+        emit({"error":{"code":"verifier_provisioning_refused"}})
+        return 2
     try:
         handoff = take_bootstrap(opts)
         if (handoff is None or set(handoff)!={"url","run_id","invitation"}
@@ -453,7 +522,7 @@ def cli():
         emit({"error":{"code":"bootstrap_refused","message":"Check the private local handoff or reconcile with Dot."}})
         return 2
     emit(ready)
-    serve_commands(link,auth,aid)
+    serve_commands(link,auth,aid,verifier)
     return 0
 
 

@@ -206,7 +206,8 @@ fn run()->store::Result<()>{
     // PowerShell file input commonly carries a UTF-8 BOM; it is only an
     // envelope encoding choice and not part of the parsed signed payload.
     let json=input.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&input);
-    let parsed:Input=serde_json::from_slice(json).map_err(|e|format!("Invalid verifier input: {e}"))?;
+    // serde errors may quote attacker-controlled keys or string values.
+    let parsed:Input=serde_json::from_slice(json).map_err(|_|"Invalid verifier input structure")?;
     let scope=verify(pin,&parsed,approval::now() as i64)?;
     println!("{}",serde_json::json!({"origin_verified":true,"verifier":VERSION,
         "message_id":scope.message_id,"revision":scope.revision,"scope":scope}));

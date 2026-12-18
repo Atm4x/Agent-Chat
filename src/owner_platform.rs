@@ -28,8 +28,10 @@ mod win {
         let h=hwnd(parent)?;let mut uid=uuid::Uuid::parse_str(device).map_err(|_|"Invalid device ID")?.into_bytes();let mut bytes=approval::client_data("webauthn.create",&approval::nonce()?);let cd=data(&mut bytes);
         let rp=WEBAUTHN_RP_ENTITY_INFORMATION{dwVersion:1,pwszId:w!("agent-chat.local"),pwszName:w!("Agent Chat"),..Default::default()};
         let user=WEBAUTHN_USER_ENTITY_INFORMATION{dwVersion:1,cbId:uid.len() as u32,pbId:uid.as_mut_ptr(),pwszName:w!("Agent Chat owner"),pwszDisplayName:w!("Agent Chat owner"),..Default::default()};
-        let mut alg=WEBAUTHN_COSE_CREDENTIAL_PARAMETER{dwVersion:1,pwszCredentialType:WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,lAlg:WEBAUTHN_COSE_ALGORITHM_ECDSA_P256_WITH_SHA256};
-        let algs=WEBAUTHN_COSE_CREDENTIAL_PARAMETERS{cCredentialParameters:1,pCredentialParameters:&mut alg};
+        let ec=WEBAUTHN_COSE_CREDENTIAL_PARAMETER{dwVersion:1,pwszCredentialType:WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,lAlg:WEBAUTHN_COSE_ALGORITHM_ECDSA_P256_WITH_SHA256};
+        let rsa=WEBAUTHN_COSE_CREDENTIAL_PARAMETER{lAlg:WEBAUTHN_COSE_ALGORITHM_RSASSA_PKCS1_V1_5_WITH_SHA256,..ec};
+        let mut supported=[ec,rsa];
+        let algs=WEBAUTHN_COSE_CREDENTIAL_PARAMETERS{cCredentialParameters:supported.len() as u32,pCredentialParameters:supported.as_mut_ptr()};
         let options=WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS{dwVersion:1,dwTimeoutMilliseconds:60000,dwAuthenticatorAttachment:WEBAUTHN_AUTHENTICATOR_ATTACHMENT_PLATFORM,dwUserVerificationRequirement:WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,dwAttestationConveyancePreference:WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE,..Default::default()};
         let ptr=unsafe{WebAuthNAuthenticatorMakeCredential(h,&rp,&user,&algs,&cd,Some(&options))}.map_err(|e|format!("Windows Hello enrollment not completed: {e}"))?;if ptr.is_null(){return Err("Empty registration".into())}let out=Registration(ptr);
         let a=unsafe{&*out.0};let raw=unsafe{copy(a.pbAuthenticatorData,a.cbAuthenticatorData,4096)?};let id=unsafe{copy(a.pbCredentialId,a.cbCredentialId,1024)?};approval::registration_key(device,&raw,&id)

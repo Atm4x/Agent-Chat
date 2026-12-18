@@ -12,7 +12,7 @@ import re
 import time
 import uuid
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa, padding
 
 PURPOSE = 'agent-chat/external-owner/v1'
 RP = 'agent-chat.local'
@@ -86,6 +86,17 @@ def canonical_request(obj, now):
     return r
 
 
+def verify_hello_signature(encoded, sig, message):
+    if encoded.startswith("rsa:"):
+        n,e = (decode(x) for x in encoded[4:].split("."))
+        require(len(n) in (256,384,512) and n[0]>=128 and n[-1]&1 and e==b"\x01\x00\x01", "Invalid RS256 key")
+        rsa.RSAPublicNumbers(65537,int.from_bytes(n,"big")).public_key().verify(sig,message,padding.PKCS1v15(),hashes.SHA256())
+    else:
+        key=decode(encoded,65)
+        require(key[0]==4, "Invalid ES256 key")
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(),key).verify(sig,message,ec.ECDSA(hashes.SHA256()))
+
+
 def verify(expected_request, evidence, *, trusted_pin=None, expected_message=None, now=None):
     """Use a locally retained request validated against the verifier's own challenge.
 
@@ -99,8 +110,7 @@ def verify(expected_request, evidence, *, trusted_pin=None, expected_message=Non
     require(canonical_request(e['request'], now) == request, 'Unexpected request')
     pin = ordered(e['pin'], PIN)
     require(pin['device_id'] == request['device_id'], 'Wrong device')
-    key = decode(pin['public_key'], 65)
-    require(key[0] == 4 and 0 < len(decode(pin['credential_id'])) <= 1024, 'Invalid credential')
+    require(0 < len(decode(pin['credential_id'])) <= 1024, 'Invalid credential')
     if trusted_pin is not None:
         require(ordered(trusted_pin, PIN) == pin, 'Pinned key mismatch')
     if request['kind']['kind'] == 'delegate_messages':
@@ -116,5 +126,5 @@ def verify(expected_request, evidence, *, trusted_pin=None, expected_message=Non
     require(client == compact({'type':'webauthn.get','challenge':challenge,'origin':ORIGIN,'crossOrigin':False}), 'Wrong client data')
     auth = decode(a['authenticator_data'], 37)
     require(auth[:32] == sha(RP.encode()) and auth[32] & 5 == 5 and not auth[32] & 0xd8, 'Wrong RP/UP/UV/flags')
-    ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key).verify(decode(a['signature']), auth + sha(client), ec.ECDSA(hashes.SHA256()))
+    verify_hello_signature(pin['public_key'], decode(a['signature']), auth + sha(client))
     return fingerprint
