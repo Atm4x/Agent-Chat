@@ -9,9 +9,13 @@ The default desktop app is **target/debug/agent-chat.exe**. Its sibling
 Python, no project, no Agent Chat connection, no private key, and no Internet.
 On other build hosts use the matching target-native binary. Check
 `agent-chat-verifier --version`; the CLI report below is
-`agent-chat-managed-owner-verifier/2`. Signed envelopes and verification rules
-are unchanged from /1; the success report only describes verified origin and
-binding.
+`agent-chat-managed-owner-verifier/3`. It accepts both existing ES256 pins and
+RS256 pins from compatible Windows Hello authenticators. Existing pin JSON,
+fingerprints and signed envelopes remain valid. For RS256, the fingerprinted
+`public_key` field is `rs256:<base64url(n)>.<base64url(e)>`, using unpadded
+base64url of the unsigned big-endian modulus and exponent without leading
+zero bytes. Deploy /3 before using RS256 pins; /2 fails closed on them.
+The success report only describes verified origin and binding.
 
 ## Trusted delivery
 
@@ -84,7 +88,7 @@ been superseded before acting. A no-project message is valid even when its
 workspace digest is null; file writes still require an authorized working
 folder and a current message signed for that exact scope.
 
-The verifier rejects an altered original payload, invalid Hello P-256
+The verifier rejects an altered original payload, invalid Hello ES256 or RS256
 assertion, invalid detached Ed25519 signature, mismatched pin/route, expired
 lease and stale replay cursor. Use the same exact check for both Worker and
 Leader; only Worker has managed filesystem operations.

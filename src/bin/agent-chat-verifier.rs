@@ -7,7 +7,7 @@ mod store { pub type Result<T> = std::result::Result<T, String>; }
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
-const VERSION: &str = "agent-chat-managed-owner-verifier/2";
+const VERSION: &str = "agent-chat-managed-owner-verifier/3";
 const AUTH_DOMAIN: &[u8] = b"agent-chat/pool/device-message-authorization/v2\0";
 const MESSAGE_DOMAIN: &[u8] = b"agent-chat/managed-owner-message/v1\0";
 
