@@ -513,6 +513,128 @@ mod tests {
         click(&mut rt,"controls-access");
         rt
     }
+
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_owner_host_profile_projectless_absolute_effect_needs_current_signature() {
+        use serde_json::json;
+        let (s,scratch,root,chat,mut client,auth,server)=workspace_ui_fixture(false).await;
+        let path=scratch.join("outside-cwd.txt");
+        fs::write(&path,"before").unwrap();
+        let path_text=path.to_str().unwrap().trim_start_matches(r"\\?\");
+        let command=format!("[IO.File]::WriteAllText('{}','updated')",path_text.replace(char::from(39),"''"));
+        let unsigned=fixture_http_followup(&s,&mut client,&chat,&auth,"Unsigned fixture command.").await;
+        let rpc=|mid|json!({"name":"managed_exec_command","arguments":extras(&auth,json!({
+            "cmd":command,"owner_message_id":mid,"yield_time_ms":5000
+        }))});
+        assert_eq!(client.rpc("tools/call",rpc(unsigned),false).await["isError"],true);
+        let mut ui=fixture_access_runtime(&s,&chat);
+        click(&mut ui,"managed-access-picker");
+        click(&mut ui,"managed-host-enable-owner-full");
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"enabled","{:?}",ui.state.error);
+        assert!(s.local_managed_host_access(&chat).unwrap().owner_full);
+        assert_eq!(client.rpc("tools/call",rpc(unsigned),false).await["isError"],true);
+        assert_eq!(fs::read_to_string(&path).unwrap(),"before");
+        s.authorize_synthetic_owner_for_acceptance();
+        let signed=fixture_http_followup(&s,&mut client,&chat,&auth,"Signed isolated absolute-path fixture command.").await;
+        let context=client.call("managed_get_project_context",auth.clone()).await;
+        assert_eq!(context["project_selected"],false);
+        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
+        let result=client.call("managed_exec_command",rpc(signed)["arguments"].clone()).await;
+        assert_eq!(result["exit_code"],0,"{result}");
+        assert_eq!(fs::read_to_string(&path).unwrap(),"updated");
+        click(&mut ui,"managed-access-picker");
+        click(&mut ui,"managed-host-revoke");
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off");
+        assert_eq!(client.rpc("tools/call",rpc(signed),false).await["isError"],true);
+        drop(ui);client.close().await;server.abort();
+        fs::remove_file(path).unwrap();
+        clear_workspace(&scratch,&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires isolated registered AppContainer MCP fixture"]
+    async fn registered_appcontainer_projectless_managed_exec_command() {
+        use serde_json::json;
+        let fixture=std::path::PathBuf::from(std::env::var_os("AGENT_CHAT_APPCONTAINER_FIXTURE_DIR").unwrap());
+        let fixture=crate::project_context::canonical_directory(&fixture).unwrap();
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        assert_eq!(fixture.parent(),Some(target.as_path()));
+        assert_eq!(fixture.file_name(),Some(std::ffi::OsStr::new("appcontainer-process-probe")));
+        let automatic=std::env::var_os("AGENT_CHAT_APPCONTAINER_OWNER_PROVISION").is_some();
+        let profile_dir=if automatic{fixture.join(format!("mcp-auto-{}",uuid::Uuid::new_v4().simple()))}else{fixture.join("mcp-profile")};
+        if automatic{fs::create_dir(&profile_dir).unwrap();}
+        let root=crate::managed_path::prepare_default_workspace(&profile_dir).unwrap();
+        let allowed=root.join("allowed-mcp.txt");
+        let denied=if automatic{profile_dir.join("denied-mcp.txt")}else{fixture.join("denied-mcp.txt")};
+        if automatic{fs::write(&denied,"before").unwrap();}
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.install_default_pool_workspace(&root).unwrap();
+        let chat=s.create_pool_chat("Isolated managed AppContainer",true).unwrap();
+        let mut cleanup=None;
+        if automatic {
+            let mut ui=fixture_access_runtime(&s,&chat);
+            click(&mut ui,"managed-access-picker");
+            click(&mut ui,"managed-host-enable-restricted");
+            let view=s.local_managed_host_access(&chat).unwrap();
+            assert!(view.restricted&&view.state=="enabled","restricted selection failed: {:?}",ui.state.error);
+            drop(ui);
+            struct TestCleanup(Store,String,String);
+            impl Drop for TestCleanup{
+                fn drop(&mut self){let _=self.0.revoke_managed_host_profile(&self.1,&self.2);}
+            }
+            cleanup=Some(TestCleanup(s.clone(),chat.clone(),s.local_managed_host_access(&chat).unwrap().profile_id.unwrap()));
+            fs::write(&allowed,"before").unwrap();
+        } else {
+            s.fixture_grant_managed_host(&chat,"host").unwrap();
+            let profile=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
+            s.bind_provisioned_appcontainer(&chat,&profile,
+                &std::env::var("AGENT_CHAT_APPCONTAINER_FIXTURE_SID").unwrap(),&root).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&allowed).unwrap(),"before");
+        assert_eq!(fs::read_to_string(&denied).unwrap(),"before");
+        s.authorize_synthetic_owner_for_acceptance();
+        let (mut client,server)=fixture_http_client(&s).await;
+        let worker=fixture_http_worker(&s,&mut client).await;
+        let (auth,mid)=fixture_http_task(&s,&mut client,&chat,&worker,"Run the bounded MCP fixture.").await;
+        let ctx=client.call("managed_get_project_context",auth.clone()).await;
+        assert_eq!(ctx["project_selected"],false);
+        assert_eq!(ctx["workspace_source"],"default_workspace");
+        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
+        let cmd="[IO.File]::WriteAllText('allowed-mcp.txt','bounded')";
+        let ok=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
+        assert_eq!(ok["exit_code"],0,"{ok}");
+        assert_eq!(fs::read_to_string(&allowed).unwrap().trim(),"bounded");
+        let path=denied.to_str().unwrap().trim_start_matches(r"\\?\");
+        let cmd=format!("[IO.File]::WriteAllText('{}','outside')",path.replace(char::from(39),"''"));
+        let refused=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
+        assert!(refused["exit_code"].as_i64().is_some_and(|code|code!=0),"{refused}");
+        assert_eq!(fs::read_to_string(&denied).unwrap(),"before");
+        if automatic {
+            let profile=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
+            s.revoke_managed_host_profile(&chat,&profile).unwrap();
+            assert!(!s.local_managed_host_access(&chat).unwrap().restricted);
+            let mut ui=fixture_access_runtime(&s,&chat);
+            click(&mut ui,"managed-access-picker");
+            click(&mut ui,"managed-host-enable-owner-full");
+            let view=s.local_managed_host_access(&chat).unwrap();
+            assert!(view.owner_full&&view.state=="enabled","owner full selection failed: {:?}",ui.state.error);
+            let old=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd,"owner_message_id":mid}))}),false).await;
+            assert_eq!(old["isError"],true,"a profile transition must not reuse a prior grant");
+            let next=fixture_http_followup(&s,&mut client,&chat,&auth,"Signed exact outer fixture comparison.").await;
+            let full=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":next,"yield_time_ms":5000}))).await;
+            assert_eq!(full["exit_code"],0,"{full}");
+            assert_eq!(fs::read_to_string(&denied).unwrap(),"outside");
+            click(&mut ui,"managed-access-picker");
+            click(&mut ui,"managed-host-revoke");
+            assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off");
+        }
+        drop(cleanup);
+        client.close().await;server.abort();
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=3)]
     async fn native_workspace_persistent_chat_profile_cold_mcp_reassignment_and_revocation() {
         use serde_json::json;
@@ -530,7 +652,9 @@ mod tests {
         }
         let mut rt=fixture_access_runtime(&s,&chat);
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off");
-        click(&mut rt,"managed-host-enable");
+        s.fixture_grant_managed_host(&chat,"host").unwrap();
+        rt.update(|st,_|{st.refresh();});
+        settle(&mut rt);
         let profile=s.local_managed_host_access(&chat).unwrap();
         assert_eq!(profile.state,"enabled");
         let profile_id=profile.profile_id.unwrap();
@@ -539,6 +663,9 @@ mod tests {
 
         let ctx=client.call("managed_get_project_context",auth.clone()).await;
         assert_eq!(ctx["managed_shell"],true);
+        assert_eq!(ctx["project_selected"],false);
+        assert_eq!(ctx["workspace_source"],"default_workspace");
+        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
         assert_eq!(ctx["managed_shell_grant_scope"],"current_chat");
         assert_eq!(ctx["managed_read_only_shell"],false);
         let receipt=client.call("managed_verify_owner_message",extras(&auth,json!({"message_id":mid}))).await;
@@ -624,6 +751,7 @@ mod tests {
         };
         rt.update(|st,_|{st.refresh();});
         settle(&mut rt);
+        click(&mut rt,"managed-access-picker");
         let hit=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some("managed-host-revoke")).unwrap().rect;
         click(&mut rt,"managed-host-revoke");
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"off",
@@ -650,7 +778,9 @@ mod tests {
             let denied=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":tty}))),false).await;
             assert_eq!(denied["isError"],true);
         }
-        click(&mut rt,"managed-host-enable");
+        s.fixture_grant_managed_host(&chat,"host").unwrap();
+        rt.update(|st,_|{st.refresh();});
+        settle(&mut rt);
         let profile_id=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
         let revoked_owner_epoch=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":second_mid}))),false).await;
         assert_eq!(revoked_owner_epoch["isError"],true,"re-enabling cannot revive a revoked instruction");
@@ -683,6 +813,7 @@ mod tests {
         let out=client.call("managed_exec_command",extras(&cold,json!({"cmd":command,"owner_message_id":signed}))).await;
         assert_eq!(out["exit_code"],7);
         let mut rt=fixture_access_runtime(&s,&chat);
+        click(&mut rt,"managed-access-picker");
         click(&mut rt,"managed-host-revoke");
         drop(rt);
         s.drain_app_shutdown().await;

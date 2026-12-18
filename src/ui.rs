@@ -9,6 +9,7 @@ mod agent_pool;
 mod icons;
 mod i18n;
 mod codex_mcp_settings;
+mod dot_access_ui;
 use i18n::{UiLanguage, tr};
 use composer::DraftImage;
 use icons::Icon;
@@ -154,6 +155,7 @@ impl State {
     }
 
     fn open_controls(&mut self, tab:ControlTab) {
+        self.pool_ui.access_picker=false;
         self.visual.active_popup=None;
         if self.controls.is_none() {
             let path=self.active.as_ref().and_then(|id|self.store.local_project_context(id).ok()).and_then(|c|c.root).unwrap_or_default();
@@ -935,7 +937,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     if user && m.kind=="dot_delegated" && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated") {
         let content=col().w_full().min_w(0.).gap(4.)
             .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
-                .help(tr("Delegated Dot message. Not signed by the owner.")))
+                .help(tr("Message from Dot. Not signed by the owner.")))
             .child(l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere());
         return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
             .child(user_message_bubble(m,content,false));
@@ -1632,7 +1634,7 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0));
     s.last_incoming=incoming.0;
-    let changed=s.poll_hello() | s.codex_mcp.poll() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if s.sound {crate::notifications::sound();}
         if !s.focused || !s.visible || s.unread_total>0 {crate::notifications::attention(true);}

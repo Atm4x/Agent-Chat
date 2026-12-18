@@ -238,6 +238,11 @@ impl Store {
                 FROM pool_runs WHERE phase='connected';
             UPDATE pool_assignments SET ended_at=unixepoch() WHERE ended_at IS NULL;
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
+            CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pool_enrolled_workspaces(
+                chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                root TEXT NOT NULL
+            );
             CREATE TEMP TABLE IF NOT EXISTS pool_default_workspace(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL
             );
@@ -534,6 +539,7 @@ impl Store {
             return Err("Only a pending request can issue an invitation".into());
         }
         Self::prevent_duplicate_lifecycle_launch(&tx,id)?;
+        Self::prevent_host_claim_reissue(&tx,id)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE replacement=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
             return Err("Use the existing session-change request to refresh this replacement connection.".into());
         }
@@ -551,9 +557,11 @@ impl Store {
             chat.as_deref(),
             "Owner exported a one-time invitation; prior invitation invalid",
         )?;
+        let owner_read=Self::mint_owner_host_read_in(&tx,chat.as_deref())?;
+        let owner_launch=Self::mint_host_launch_offer_in(&tx,id,&invitation,expires_at)?;
         tx.commit().map_err(err)?;
         Ok(
-            serde_json::json!({"run_id":id,"invitation":invitation,"model":model,"role":role,
+            serde_json::json!({"run_id":id,"invitation":invitation,"model":model,"role":role,"owner_host_read":owner_read,"owner_host_launch":owner_launch,
             "idle_policy":{"first_seconds":pool::FIRST_IDLE_SECONDS,"after_finished_seconds":pool::NEXT_IDLE_SECONDS},"expires_at":expires_at,"device_id":self.device_id()}),
         )
     }
@@ -671,6 +679,7 @@ impl Store {
         // checked again at the atomic state change. No intermediate accepted
         // state, and no new capability is issued for any other run or slot.
         Self::require_dot_lifecycle_invitation(&tx,id)?;
+        Self::require_native_dot_invitation(&tx,id)?;
         let changed=tx.execute(
             "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,invitation_expires_at=NULL,
                 runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3
@@ -1389,6 +1398,22 @@ impl Store {
         }))
     }
 
+    pub(crate) fn pool_find_managed_repository(&self,run:&str,token:&str,assignment:&str,name:&str)->Result<Value>{
+        let db=self.0.lock().unwrap();
+        let r=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&r,assignment)?;
+        if r.role!=pool::WORKER||!Self::managed_owner_message_delivered(&db,&a.chat_id,&a.id)? {
+            return Err("Workspace discovery requires a live Worker that received this chat's instruction".into());
+        }
+        let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? else{
+            return Ok(serde_json::json!({"status":"no_approved_workspace","matches":[]}));
+        };
+        check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
+        let mut found=crate::project_context::discover_repositories(Path::new(&workspace.root),name)?;
+        found["workspace_source"]=workspace.source.into();
+        Ok(found)
+    }
+
     pub(crate) fn pool_project_context_after_delivery(
         &self,run:&str,token:&str,assignment:&str,
     )->Result<Value>{
@@ -1399,26 +1424,38 @@ impl Store {
         if r.role!=pool::WORKER || !received {
             return Err("Project context is available after this Worker receives an owner or delegated Dot message".into());
         }
+        let native_workspace = |write_policy: &str| serde_json::json!({
+            "route":"use_host_provided_coding_tools",
+            "availability":"not_visible_to_agent_chat",
+            "authority":"host_enforces_its_existing_workspace_and_approvals",
+            "agent_chat_folder_required":false,
+            "agent_chat_project_write_policy":write_policy,
+            "enforces_native_effects":false,
+            "tool_events_observed":false,
+        });
         if let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? {
             check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
             let name=Path::new(&workspace.root).file_name().and_then(|p|p.to_str());
             let project=workspace.source=="selected_project";
-            return Ok(serde_json::json!({"project_selected":project,"project_name":if project{name}else{None},
+            let write_forbidden=Self::managed_workspace_write_policy(&db,&workspace)?.0;
+            return Ok(serde_json::json!({"native_workspace":native_workspace(if write_forbidden{"deny_writes"}else{"no_app_write_block"}),"project_selected":project,"project_name":if project{name}else{None},
                 "workspace_available":true,"workspace_name":name,"workspace_source":workspace.source,"paths":"workspace_relative",
-                "write_forbidden":Self::managed_workspace_write_policy(&db,&workspace)?.0,
-                "initial_managed_cwd":".","workspace_display":if project{name}else{Some("~/.chatagent/workspace")},
+                "write_forbidden":write_forbidden,
+                "initial_managed_cwd":".","workspace_display":if workspace.source=="default_workspace"{Some("~/.chatagent/workspace")}else{name},
                 "requires_signed_task_for_writes":true,"managed_shell":Self::has_managed_host_access(&db,&a.chat_id,&a.id,&workspace)?,
                 "managed_shell_profile":Self::managed_host_profile_status(&db,&a.chat_id,Some(&workspace))?,
+                "managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
-                "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false,
+                "managed_shell_owner_only":Self::requires_owner_only_shell(&db,&a.chat_id)?,
+                "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false,
                 "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
-        Ok(serde_json::json!({"project_selected":false,"workspace_available":false,"workspace_source":"none",
+        Ok(serde_json::json!({"native_workspace":native_workspace("no_managed_workspace"),"project_selected":false,"workspace_available":false,"workspace_source":"none",
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
-            "managed_shell_profile":"workspace_unavailable","managed_shell_schedule":null,
+            "managed_shell_profile":"workspace_unavailable","managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,"managed_shell_schedule":null,
             "managed_shell_grant_scope":"current_chat",
-            "managed_shell_requires_signed_owner_message":true,"managed_read_only_shell":false}))
+            "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false}))
     }
 
     pub(crate) fn pool_report_activity(
@@ -1836,7 +1873,7 @@ pub(super) fn current_device_lease(db: &Connection) -> Result<Option<(String, i6
 }
 
 pub(super) const NO_MANAGED_WORKSPACE: &str =
-    "No authorized working folder has been supplied to the managed bridge. A project is optional; use the permitted platform workspace if available.";
+    "No authorized working folder is available to Agent Chat managed tools. A project selection is optional. This server cannot inherit the caller native executor workspace or permission policy.";
 
 pub(super) struct ManagedWorkspace {
     pub root: String,
@@ -2036,6 +2073,18 @@ impl Store {
         if let Some(root)=Self::project_binding(db,chat)? {
             return Ok(Some(ManagedWorkspace{root,source:"selected_project"}));
         }
+        let enrolled=db.query_row(
+            "SELECT coalesce((SELECT root FROM pool_enrolled_workspaces WHERE chat=?1),
+                            (SELECT root FROM pool_shared_workspace WHERE singleton=1))
+              WHERE EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
+                WHERE a.chat_id=?1 AND a.ended_at IS NULL AND (?2 IS NULL OR a.id=?2)
+                  AND r.role='worker' AND r.phase='connected' AND r.lease_expires_at>?3)",
+            params![chat,assignment,now()],|r|r.get::<_,Option<String>>(0),
+        ).optional().map_err(err)?.flatten();
+        if let Some(root)=enrolled {
+            Self::validate_enrolled_workspace(Path::new(&root))?;
+            return Ok(Some(ManagedWorkspace{root,source:"owner_workspace"}));
+        }
         let root=db.query_row(
             "SELECT w.root FROM temp.pool_default_workspace w WHERE singleton=1
               AND EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
@@ -2044,6 +2093,103 @@ impl Store {
             params![chat,assignment,now()],|r|r.get::<_,String>(0),
         ).optional().map_err(err)?;
         Ok(root.map(|root|ManagedWorkspace{root,source:"default_workspace"}))
+    }
+
+    pub(super) fn validate_enrolled_workspace(root:&Path)->Result<()> {
+        crate::managed_path::check_workspace_root(root)?;
+        for part in root.ancestors() {
+            let metadata=std::fs::symlink_metadata(part).map_err(|e|format!("Working folder unavailable: {e}"))?;
+            if !metadata.is_dir() || crate::managed_path::is_link(&metadata) {
+                return Err("Workspace may not include a link or redirected directory".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enrolled_workspace_db(db:&Connection,chat:&str)->Result<Option<String>> {
+        db.query_row("SELECT root FROM pool_enrolled_workspaces WHERE chat=?1",
+            [chat],|r|r.get(0)).optional().map_err(err)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn local_managed_workspace_root(&self,chat:&str)->Result<Option<String>> {
+        self.require_pool_owner()?;
+        Self::enrolled_workspace_db(&self.0.lock().unwrap(),chat)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn revoke_managed_workspace_root(&self,chat:&str,expected:Option<&str>)->Result<()> {
+        self.set_managed_workspace_root(chat,None,expected)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn set_managed_workspace_root(&self,chat:&str,root:Option<&Path>,expected:Option<&str>)->Result<()> {
+        #[cfg(not(test))]
+        if root.is_some(){return Err("Existing workspace access can only be revoked".into());}
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        if let Some(root)=root { Self::validate_enrolled_workspace(root)?; }
+        let root=root.map(|p|p.to_str().ok_or("Working folder is not UTF-8")).transpose()?;
+        let mut conn=self.0.lock().unwrap();
+        let db=conn.transaction().map_err(err)?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1)
+            AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1)
+            AND NOT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",
+            [chat],|r|r.get::<_,bool>(0)).map_err(err)? {
+            return Err("Choose a managed Worker chat".into());
+        }
+        let old=Self::enrolled_workspace_db(&db,chat)?;
+        if old.as_deref()!=expected { return Err("Workspace enrollment changed; reopen Access".into()); }
+        if old.as_deref()==root { return Ok(()); }
+        match root {
+            Some(root)=>{ db.execute("INSERT INTO pool_enrolled_workspaces(chat,root) VALUES(?1,?2)
+                ON CONFLICT(chat) DO UPDATE SET root=excluded.root",params![chat,root]).map_err(err)?; },
+            None=>{ db.execute("DELETE FROM pool_enrolled_workspaces WHERE chat=?1",[chat]).map_err(err)?; },
+        }
+        Self::advance_managed_execution_epoch(&db,chat)?;
+        db.commit().map_err(err)?;
+        drop(conn);self.2.notify_waiters();Ok(())
+    }
+
+    pub(super) fn shared_workspace_db(db:&Connection)->Result<Option<String>> {
+        db.query_row("SELECT root FROM pool_shared_workspace WHERE singleton=1",[],|row|row.get(0)).optional().map_err(err)
+    }
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn local_shared_workspace(&self)->Result<Option<String>> {
+        self.require_pool_owner()?;
+        Self::shared_workspace_db(&self.0.lock().unwrap())
+    }
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn revoke_shared_workspace(&self,expected:Option<&str>)->Result<()> {
+        self.set_shared_workspace(None,expected)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn set_shared_workspace(&self,root:Option<&Path>,expected:Option<&str>)->Result<()> {
+        #[cfg(not(test))]
+        if root.is_some(){return Err("Existing workspace access can only be revoked".into());}
+        self.require_pool_owner()?;self.require_app_running()?;
+        if let Some(p)=root{Self::validate_enrolled_workspace(p)?;}
+        let root=root.map(crate::project_context::canonical_directory).transpose()?;
+        if let Some(p)=root.as_deref(){Self::validate_enrolled_workspace(p)?;}
+        let root=root.as_deref().map(|p|p.to_str().ok_or("Working folder is not UTF-8")).transpose()?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let old=Self::shared_workspace_db(&tx)?;
+        if old.as_deref()!=expected{return Err("Shared workspace changed; reopen Access".into());}
+        if old.as_deref()==root{return Ok(());}
+        if let Some(root)=root{
+            tx.execute("INSERT INTO pool_shared_workspace VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET root=excluded.root",[root]).map_err(err)?;
+        }else{tx.execute("DELETE FROM pool_shared_workspace WHERE singleton=1",[]).map_err(err)?;}
+        let chats={
+            let mut rows=tx.prepare("SELECT c.id FROM pool_chats c WHERE c.archived=0
+                AND NOT EXISTS(SELECT 1 FROM chat_projects p WHERE p.agent=c.id)
+                AND NOT EXISTS(SELECT 1 FROM pool_enrolled_workspaces w WHERE w.chat=c.id)").map_err(err)?;
+            rows.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        };
+        for chat in chats{Self::advance_managed_execution_epoch(&tx,&chat)?;}
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();Ok(())
     }
 
     /// Main's local desktop bootstrap is the only production caller. The path
@@ -2205,7 +2351,7 @@ impl Store {
             Self::check_coding_tool_admission(db,chat,&a,&workspace,tool)?;
             if tool.requires_signed_owner_task(){
                 let mid=task.ok_or("A current signed owner task is required for this host operation")?;
-                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root)?;
+                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root,matches!(tool,crate::coding::Tool::ExecCommand{..}))?;
             }
             return Ok(())
         }
@@ -2760,6 +2906,11 @@ mod tests {
             ] {
                 let _ = std::fs::remove_file(self.0.join(name));
             }
+            let app=self.0.join(".chatagent");
+            let default=app.join("workspace");
+            let _=std::fs::remove_file(default.join("fixture.txt"));
+            let _=std::fs::remove_dir(default);
+            let _=std::fs::remove_dir(app);
             let _ = std::fs::remove_dir(&self.0);
         }
     }
@@ -3041,8 +3192,48 @@ mod tests {
     }
 
     #[test]
+    fn enrolled_workspace_supports_no_picker_and_revokes_exact_live_scope() {
+        let path=std::env::current_dir().unwrap().join("target").join(format!("approved-{}",Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let root=crate::project_context::canonical_directory(&path).unwrap();
+        std::fs::write(root.join("fixture.txt"),"approved workspace").unwrap();
+        let s=store();
+        let chat=s.create_pool_chat("No picker",false).unwrap();
+        let other=s.create_pool_chat("Not approved",false).unwrap();
+        s.set_managed_workspace_root(&chat,Some(&root),None).unwrap();
+        assert_eq!(s.local_managed_workspace_root(&chat).unwrap().as_deref(),root.to_str());
+        assert!(s.local_managed_workspace_root(&other).unwrap().is_none());
+        let w=launch(&s,Some(&chat),"gpt-6.2-sol");
+        let a=w.assignment.as_ref().unwrap();
+        let (run,token,aid)=(&w.run_id,&w.runtime_token,&a.id);
+        send_and_ack(&s,&w,a,"Please read the fixture.");
+        let context=s.pool_project_context_after_delivery(run,token,aid).unwrap();
+        assert_eq!(context["project_selected"],false);
+        assert_eq!(context["workspace_source"],"owner_workspace");
+        let read=||Operation::ReadFile{path:"fixture.txt".into()};
+        let (id,_)=s.request_pool_read(run,token,aid,"approved-read",read()).unwrap();
+        assert_eq!(settle_operation(&s,&w,aid,id).stdout,"approved workspace");
+        assert!(s.set_managed_workspace_root(&chat,None,None).is_err());
+        s.set_managed_workspace_root(&chat,None,root.to_str()).unwrap();
+        assert!(s.request_pool_read(run,token,aid,"revoked-read",read()).is_err());
+        std::fs::remove_file(root.join("fixture.txt")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
     fn managed_no_project_chat_independently_signs_and_uses_only_trusted_default_workspace() {
-        let home=FixturePath::new();
+        // The real app roots this under USERPROFILE, not AppData\\Local\\Temp.
+        // On Windows temp_dir can be inside an intentionally protected root.
+        let fixture_parent=std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&fixture_parent).unwrap();
+        let home_path=fixture_parent.join(format!("agent-chat-profile-fixture-{}",Uuid::new_v4()));
+        std::fs::create_dir(&home_path).unwrap();
+        let home=FixturePath(crate::project_context::canonical_directory(&home_path).unwrap());
+        #[cfg(windows)]
+        if let Some(raw)=std::env::var_os("LOCALAPPDATA")
+            && let Ok(protected)=crate::project_context::canonical_directory(Path::new(&raw)){
+            assert!(crate::managed_path::check_workspace_root(&protected).is_err());
+        }
         let other=FixturePath::new();
         let default=crate::managed_path::prepare_default_workspace(&home.0).unwrap();
         assert_eq!(default,home.0.join(".chatagent").join("workspace"));
@@ -3108,8 +3299,15 @@ mod tests {
         let cold=s.create_pool_chat("Cold file gate",false).unwrap();
         let other_worker=launch(&s,Some(&cold),"gpt-6.2-sol");
         let a=other_worker.assignment.as_ref().unwrap();
-        assert!(s.request_pool_read(&other_worker.run_id,&other_worker.runtime_token,&a.id,"too-early",read("fixture.txt"))
-            .unwrap_err().contains("first owner message"));
+        assert!(s.pool_project_context_after_delivery(&other_worker.run_id,&other_worker.runtime_token,&a.id).is_err());
+        let denied=s.request_pool_read(&other_worker.run_id,&other_worker.runtime_token,&a.id,"too-early",read("fixture.txt")).unwrap_err();
+        // Runtime text may mention both Owner and Dot, but the boundary must
+        // still refuse access until the first delivered scoped instruction.
+        assert!(denied.contains("first owner")||denied.contains("receives an owner"),"{denied}");
+        let signed=send_and_ack(&s,&other_worker,a,"Read now after this first instruction.");
+        assert!(signed>0);
+        let (id,_)=s.request_pool_read(&other_worker.run_id,&other_worker.runtime_token,&a.id,"after-first",read("fixture.txt")).unwrap();
+        assert_eq!(settle_operation(&s,&other_worker,&a.id,id).stdout,"updated\n");
     }
 
     #[test]
@@ -3157,6 +3355,7 @@ mod tests {
         let s=store();
         let chat=s.create_pool_chat("Patch fixture",false).unwrap();
         let same_root=s.create_pool_chat("Same project",false).unwrap();
+        let canonical_root=crate::project_context::canonical_directory(&p.0).unwrap();
         s.set_project_root(&chat,Some(&p.0)).unwrap();
         s.set_project_root(&same_root,Some(&p.0)).unwrap();
         {
@@ -3205,11 +3404,11 @@ mod tests {
         }
         let (cancelled,start)=request("cancel-on-switch",Some(owner)).unwrap();
         assert_eq!(start.status,"queued");
-        s.set_pool_project_write_forbidden(&same_root,p.0.to_str().unwrap(),true).unwrap();
+        s.set_pool_project_write_forbidden(&same_root,canonical_root.to_str().unwrap(),true).unwrap();
         assert!(s.local_pool_project_write_forbidden(&chat).unwrap());
         assert_eq!(settle_operation(&s,&run,&a.id,cancelled).status,"cancelled");
         assert!(request("forbidden",Some(owner)).unwrap_err().contains("forbidden"));
-        s.set_pool_project_write_forbidden(&chat,p.0.to_str().unwrap(),false).unwrap();
+        s.set_pool_project_write_forbidden(&chat,canonical_root.to_str().unwrap(),false).unwrap();
         assert!(request("old-policy",Some(owner)).is_err());
         let owner=send_and_ack(&s,&run,a,instruction);
         let (stale,start)=request("stale",Some(owner)).unwrap();

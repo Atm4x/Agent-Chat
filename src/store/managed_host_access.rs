@@ -19,6 +19,8 @@ pub(crate) struct ManagedHostView {
     pub profile_id:Option<String>,
     pub state:&'static str,
     pub parallel:bool,
+    pub restricted:bool,
+    pub owner_full:bool,
 }
 
 impl Store {
@@ -32,11 +34,53 @@ impl Store {
                 mode TEXT NOT NULL CHECK(mode IN ('host','host_parallel')),
                 project_write_epoch INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pool_host_appcontainer(
+                chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                profile_id TEXT NOT NULL,
+                root TEXT NOT NULL,
+                sid TEXT NOT NULL,
+                provisioned_name TEXT
+            );
+            CREATE TABLE IF NOT EXISTS pool_owner_full_host(
+                chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                profile_id TEXT NOT NULL
+            );
             -- Older releases wrote a durable baseline for a TEMP assignment
             -- grant. That old intent is not consent for a persistent profile.
             UPDATE execution_access SET root='',mode='disabled',native_shell=0,epoch=epoch+1
              WHERE (mode<>'disabled' OR native_shell<>0) AND agent IN (SELECT id FROM pool_chats);",
         ).map_err(err)
+    }
+
+    // Preserve chat identity/history/cwd. No old credential or shell grant becomes
+    // a new-profile opt-in. Exact explicit profiles survive subsequent opens.
+    pub(super) fn migrate_unified_chat_access(db:&Connection)->Result<()> {
+        let tx=db.unchecked_transaction().map_err(err)?;
+        let former={
+            let mut q=tx.prepare("SELECT id FROM agents WHERE NOT EXISTS (SELECT 1 FROM pool_chats WHERE pool_chats.id=agents.id)").map_err(err)?;
+            q.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        };
+        for chat in former{
+            Self::revoke_agent(&tx,&chat,"Converted to managed chat")?;
+            Self::revoke_proxy(&tx,&chat)?;
+            Self::revoke_managed_assignment_execution(&tx,&chat)?;
+            tx.execute("UPDATE agents SET session=NULL WHERE id=?1",[&chat]).map_err(err)?;
+            tx.execute("DELETE FROM pool_legacy_slots WHERE agent=?1",[&chat]).map_err(err)?;
+            tx.execute("INSERT INTO pool_chats(id) VALUES(?1)",[&chat]).map_err(err)?;
+        }
+        let old={
+            let mut q=tx.prepare("SELECT h.chat FROM pool_host_profiles h
+                 WHERE NOT EXISTS(SELECT 1 FROM pool_owner_full_host f WHERE f.chat=h.chat AND f.profile_id=h.profile_id)
+                   AND NOT EXISTS(SELECT 1 FROM pool_host_appcontainer a WHERE a.chat=h.chat AND a.profile_id=h.profile_id AND a.root=h.root)").map_err(err)?;
+            q.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        };
+        for chat in old{
+            tx.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[&chat]).map_err(err)?;
+            Self::advance_managed_execution_epoch(&tx,&chat)?;
+            Self::expire_queued_managed_host_operations(&tx,&chat,"Legacy command profile reset to Off")?;
+            Self::audit(&tx,&chat,"managed_host.legacy_profile_retired",None,None,"default_off")?;
+        }
+        tx.commit().map_err(err)
     }
 
     fn managed_host_profile(db:&Connection,chat:&str)->Result<Option<HostProfile>> {
@@ -59,6 +103,19 @@ impl Store {
     pub(super) fn managed_host_profile_status(db:&Connection,chat:&str,workspace:Option<&ManagedWorkspace>)->Result<&'static str> {
         let profile=Self::managed_host_profile(db,chat)?;
         Self::managed_host_state(db,profile.as_ref(),workspace)
+    }
+
+    pub(super) fn managed_host_profile_kind(db:&Connection,chat:&str)->Result<&'static str> {
+        Ok(db.query_row("SELECT CASE
+            WHEN EXISTS(SELECT 1 FROM pool_owner_full_host f WHERE f.chat=h.chat AND f.profile_id=h.profile_id) THEN 'full'
+            WHEN EXISTS(SELECT 1 FROM pool_host_appcontainer a WHERE a.chat=h.chat AND a.profile_id=h.profile_id AND a.root=h.root) THEN 'restricted'
+            ELSE 'legacy' END FROM pool_host_profiles h WHERE h.chat=?1",
+            [chat],|r|match r.get::<_,String>(0)?.as_str(){"full"=>Ok("full"),"restricted"=>Ok("restricted"),_=>Ok("legacy")})
+            .optional().map_err(err)?.unwrap_or("off"))
+    }
+
+    pub(super) fn requires_owner_only_shell(db:&Connection,chat:&str)->Result<bool>{
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_owner_full_host WHERE chat=?1)",[chat],|r|r.get(0)).map_err(err)
     }
 
     // Scheduler may inspect the existing profile, but only the authenticated
@@ -117,21 +174,72 @@ impl Store {
         let state=Self::managed_host_state(&db,profile.as_ref(),workspace.as_ref().filter(|_|available))?;
         let (root,source)=workspace.map_or((None,"none"),|w|(Some(w.root),w.source));
         let parallel=state=="enabled"&&profile.as_ref().is_some_and(|p|p.mode=="host_parallel");
-        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel})
+        let restricted=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        let owner_full=Self::requires_owner_only_shell(&db,chat)?;
+        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel,restricted,owner_full})
     }
 
-    #[cfg(any(feature="desktop",test))]
+    #[cfg(all(windows,feature="desktop"))]
+    pub(crate) fn enable_restricted_default_commands(&self,chat:&str,expected:Option<&str>)->Result<()>{
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        let root={
+            let db=self.0.lock().unwrap();
+            Self::require_managed_host_chat(&db,chat)?;
+            Self::owner_host_workspace(&db,chat)?.filter(|w|w.source=="default_workspace")
+                .ok_or("Restricted commands require the app-owned default workspace")?.root
+        };
+        let path=Path::new(&root);
+        // Do not propagate a new inherited ACE through existing user files.
+        if std::fs::read_dir(path).map_err(|e|e.to_string())?.next().is_some(){
+            return Err("Restricted workspace provisioning requires an empty app-owned workspace".into());
+        }
+        let prepared=crate::windows_pty::ProvisionedWorkspace::create(path)?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        Self::require_managed_host_chat(&tx,chat)?;
+        let workspace=Self::owner_host_workspace(&tx,chat)?
+            .filter(|w|w.source=="default_workspace"&&w.root==root).ok_or("Working directory changed")?;
+        let prior=Self::managed_host_profile(&tx,chat)?;
+        if prior.as_ref().map(|p|p.id.as_str())!=expected{return Err("Local command profile changed".into());}
+        if Self::requires_owner_only_shell(&tx,chat)? {return Err("Turn off the explicit owner-only profile before changing modes".into());}
+        let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if exists{return Err("Revoke the existing restricted profile before provisioning another".into());}
+        let (blocked,epoch)=Self::managed_workspace_write_policy(&tx,&workspace)?;
+        if blocked{return Err("Project writes are forbidden by the owner".into());}
+        let profile_id=Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch)
+            VALUES(?1,?2,?3,'default_workspace','host',?4) ON CONFLICT(chat) DO UPDATE
+            SET profile_id=excluded.profile_id,root=excluded.root,source=excluded.source,mode=excluded.mode,project_write_epoch=excluded.project_write_epoch",
+            params![chat,profile_id,root,epoch]).map_err(err)?;
+        tx.execute("INSERT INTO pool_host_appcontainer(chat,profile_id,root,sid,provisioned_name) VALUES(?1,?2,?3,?4,?5)",
+            params![chat,profile_id,root,prepared.sid,prepared.name]).map_err(err)?;
+        Self::advance_managed_execution_epoch(&tx,chat)?;
+        Self::expire_queued_managed_host_operations(&tx,chat,"Owner switched to restricted Windows commands")?;
+        Self::audit(&tx,chat,"managed_host.restricted_profile_bound",None,None,"default_workspace")?;
+        tx.commit().map_err(err)?;
+        prepared.retain();
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    #[cfg(all(test,feature="desktop"))]
     pub(crate) fn enable_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>)->Result<()> {
-        self.set_managed_host_profile(chat,root,source,expected,"host",false)
+        self.set_managed_host_profile(chat,root,source,expected,"host",false,false)
     }
 
-    #[cfg(feature="desktop")]
+    #[cfg(all(windows,feature="desktop"))]
+    pub(crate) fn enable_owner_full_default_commands(&self,chat:&str,root:&str,expected:Option<&str>)->Result<()> {
+        self.set_managed_host_profile(chat,root,"default_workspace",expected,"host",false,true)
+    }
+
+    #[cfg(all(test,feature="desktop"))]
     pub(crate) fn set_managed_host_parallel(&self,chat:&str,root:&str,source:&str,expected:&str,parallel:bool)->Result<()> {
-        self.set_managed_host_profile(chat,root,source,Some(expected),if parallel{"host_parallel"}else{"host"},true)
+        self.set_managed_host_profile(chat,root,source,Some(expected),if parallel{"host_parallel"}else{"host"},true,false)
     }
 
     #[cfg(any(feature="desktop",test))]
-    fn set_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>,mode:&str,change_only:bool)->Result<()> {
+    fn set_managed_host_profile(&self,chat:&str,root:&str,source:&str,expected:Option<&str>,mode:&str,change_only:bool,owner_full:bool)->Result<()> {
         self.require_pool_owner()?;
         self.require_app_running()?;
         let mut connection=self.0.lock().unwrap();
@@ -141,13 +249,18 @@ impl Store {
             .filter(|w|w.root==root && w.source==source)
             .ok_or("Working folder changed; reopen Access")?;
         let prior=Self::managed_host_profile(&db,chat)?;
+        let already_full=Self::requires_owner_only_shell(&db,chat)?;
+        if already_full && !owner_full {return Err("Turn off the explicit owner-only profile before changing modes".into());}
+        if owner_full && db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{
+            return Err("Turn off the restricted profile before changing modes".into());
+        }
         if prior.as_ref().map(|p|p.id.as_str())!=expected {return Err("Chat profile changed; reopen Access".into())}
         let (blocked,project_epoch)=Self::managed_workspace_write_policy(&db,&workspace)?;
         if blocked {return Err("Project writes are forbidden by the owner".into())}
         Self::validate_host_workspace(&workspace)?;
         let enabled=Self::managed_host_state(&db,prior.as_ref(),Some(&workspace))?=="enabled";
         if change_only && !enabled {return Err("Enable local commands for this working folder first".into())}
-        if enabled && prior.as_ref().is_some_and(|p|p.mode==mode) {return Ok(())}
+        if enabled && already_full==owner_full && prior.as_ref().is_some_and(|p|p.mode==mode) {return Ok(())}
         if enabled {
             let reserved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls p
               JOIN proxy_process_observation o ON o.message_id=p.message_id
@@ -162,10 +275,18 @@ impl Store {
         // No authority changes on assignment, and no new Hello prompt. A
         // first opt-in can enable the already-current, correctly signed task.
         // Explicit revocation and directory changes still fence older receipts.
+        let profile_id=Uuid::new_v4().to_string();
         db.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch) VALUES(?1,?2,?3,?4,?5,?6)
             ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id,root=excluded.root,source=excluded.source,
             mode=excluded.mode,project_write_epoch=excluded.project_write_epoch",
-            params![chat,Uuid::new_v4().to_string(),root,source,mode,project_epoch]).map_err(err)?;
+            params![chat,profile_id,root,source,mode,project_epoch]).map_err(err)?;
+        if owner_full {
+            db.execute("INSERT INTO pool_owner_full_host(chat,profile_id) VALUES(?1,?2) ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id",
+                params![chat,profile_id]).map_err(err)?;
+            Self::advance_managed_execution_epoch(&db,chat)?;
+            Self::expire_queued_managed_host_operations(&db,chat,"Owner switched to owner-signed host commands")?;
+            Self::audit(&db,chat,"managed_host.owner_full_selected",None,None,"default_workspace")?;
+        }
         Self::audit(&db,chat,if change_only{"managed_host.schedule_changed"}else{"managed_host.profile_enabled"},None,None,
             if change_only{mode}else{source})?;
         db.commit().map_err(err)?;
@@ -181,16 +302,34 @@ impl Store {
         let mut connection=self.0.lock().unwrap();
         let db=connection.transaction().map_err(err)?;
         Self::require_managed_host_chat(&db,chat)?;
+        #[cfg(all(windows,feature="desktop"))]
+        let provisioned=db.query_row("SELECT provisioned_name,sid,root FROM pool_host_appcontainer
+            WHERE chat=?1 AND profile_id=?2 AND provisioned_name IS NOT NULL",params![chat,profile_id],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(err)?;
+        #[cfg(all(windows,feature="desktop"))]
+        if provisioned.is_some() && db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls p JOIN messages m ON m.id=p.message_id
+                          WHERE m.agent=?1 AND p.status='running')",[chat],|r|r.get::<_,bool>(0)).map_err(err)? {
+            return Err("Wait for active commands before removing the restricted profile".into());
+        }
         if db.execute("DELETE FROM pool_host_profiles WHERE chat=?1 AND profile_id=?2",params![chat,profile_id]).map_err(err)?!=1 {
             return Err("Chat profile changed; reopen Access".into());
         }
         // Fence queued host operations and pre-effect admissions. No claim
         // that this terminated or undid an already launched host process.
+        db.execute("DELETE FROM pool_owner_full_host WHERE chat=?1 AND profile_id=?2",params![chat,profile_id]).map_err(err)?;
         Self::advance_managed_execution_epoch(&db,chat)?;
         Self::expire_queued_managed_host_operations(&db,chat,"Local commands were turned off in this chat")?;
         Self::audit(&db,chat,"managed_host.profile_revoked",None,None,"current_chat")?;
         db.commit().map_err(err)?;
         drop(connection);
+        #[cfg(all(windows,feature="desktop"))]
+        if let Some((name,sid,root))=provisioned {
+            // Keep the restrictive binding on cleanup failure, never fall
+            // through to an uncontained shell.
+            crate::windows_pty::ProvisionedWorkspace::remove(&name,&sid,Path::new(&root))?;
+            self.0.lock().unwrap().execute("DELETE FROM pool_host_appcontainer WHERE chat=?1 AND profile_id=?2 AND sid=?3",
+                params![chat,profile_id,sid]).map_err(err)?;
+        }
         self.2.notify_waiters();
         Ok(())
     }
@@ -198,7 +337,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fixture_grant_managed_host(&self,chat:&str,mode:&str)->Result<()> {
         let v=self.local_managed_host_access(chat)?;
-        self.set_managed_host_profile(chat,&v.root.ok_or("No fixture working folder")?,v.source,v.profile_id.as_deref(),mode,false)
+        self.set_managed_host_profile(chat,&v.root.ok_or("No fixture working folder")?,v.source,v.profile_id.as_deref(),mode,false,false)
     }
 }
 

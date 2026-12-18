@@ -114,6 +114,8 @@ impl Store {
     }
     #[cfg(any(feature="desktop",test))]
     pub fn set_execution_access(&self,id:&str,mode:&str)->Result<()> {
+        #[cfg(not(test))]
+        if mode!="disabled"{return Err("Existing legacy access can only be revoked".into());}
         if !self.3.desktop{return Err("Local owner interface required".into());}
         if !matches!(mode,"disabled"|"read"|"project"|"host"|"host_parallel"){return Err("Invalid access scope".into());}
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;

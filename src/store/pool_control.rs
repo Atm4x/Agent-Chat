@@ -433,7 +433,8 @@ impl Store {
         if let Some(a)=&current {
             Self::release_pool_db(&tx,run,&a.id,"Runtime ended local MCP session; conversation retained","managed_mcp")?;
         }
-        let held=has_open_replacement(&tx,run)?;
+        let held=has_open_replacement(&tx,run)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_launch_host_claims WHERE run=?1)",
+            [run],|r|r.get::<_,bool>(0)).map_err(err)?;
         tx.execute("UPDATE pool_runs SET phase=?2,runtime_hash=NULL,
                      invitation_hash=NULL WHERE id=?1",params![run,if held{"reconcile"}else{"disconnected"}]).map_err(err)?;
         pool_store::event(&tx,run,"runtime.disconnected","managed_mcp",current.as_ref().map(|a|a.chat_id.as_str()),
@@ -1185,9 +1186,11 @@ impl Store {
         tx.execute("INSERT INTO pool_change_tickets(request_id,secret_hash,revision,expires_at) VALUES(?1,?2,?3,?4)
                     ON CONFLICT(request_id) DO UPDATE SET secret_hash=excluded.secret_hash,revision=excluded.revision,expires_at=excluded.expires_at",
             params![id,hash(&invite),change.revision,expires]).map_err(err)?;
+        let owner_read=Self::mint_owner_host_read_in(&tx,change.chat.as_deref())?;
         tx.commit().map_err(err)?;
         let mut result=change_export_view(&change,target.as_deref(),expires);
         result["change_invitation"]=json!(invite);
+        result["owner_host_read"]=json!(owner_read);
         result["device_id"]=json!(self.device_id());
         result["broker_app_instance_id"]=json!(self.instance_id());
         self.2.notify_waiters();
@@ -1269,10 +1272,11 @@ impl Store {
             params![next,hash(&launch_secret),launch_expires]).map_err(err)?;
         tx.execute("UPDATE pool_change_tickets SET revision=?2 WHERE request_id=?1",
             params![id,revision+1]).map_err(err)?;
+        let owner_launch=Self::mint_host_launch_offer_in(&tx,&next,&launch_secret,launch_expires)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(json!({"request_id":id,"revision":revision+1,"state":"accepted","fresh":true,
-            "requested_chat":change.chat,"replacement_run_id":next,"launch":{"run_id":next,"invitation":launch_secret,
+            "requested_chat":change.chat,"replacement_run_id":next,"owner_host_launch":owner_launch,"launch":{"run_id":next,"invitation":launch_secret,
             "expires_at":launch_expires,"model":change.model,"role":change.role,"duration_minutes":change.minutes},
             "handoff_expires_at":expires,"host_started":false,"host_report_independently_verified":false}))
     }
@@ -1312,6 +1316,8 @@ impl Store {
                         params![actual,hash(&secret),expires]).map_err(err)?
         } else {
             // A replacement may need a fresh invitation, but issuing it never executes or restarts a host.
+            Self::prevent_duplicate_lifecycle_launch(&tx,&actual)?;
+            Self::prevent_host_claim_reissue(&tx,&actual)?;
             tx.execute("UPDATE pool_runs SET invitation_hash=?2,invitation_expires_at=?3 WHERE id=?1 AND phase IN ('pending','accepted')",
                         params![actual,hash(&secret),expires]).map_err(err)?
         };

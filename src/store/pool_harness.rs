@@ -8,6 +8,48 @@ use serde_json::{Value, json};
 
 const DOCUMENT_BYTES: usize = 64 * 1024;
 const CHAT_DOCUMENT_BYTES: i64 = 8 * 1024 * 1024;
+const PRIOR_CHAT_BYTES:usize=2048;
+
+/// This projection exports visible message text only. Credentials and private
+/// attachment metadata embedded in known handoff formats are never replayed.
+fn prior_public_text(raw:&[u8])->(String,bool) {
+    let mut end=raw.len().min(PRIOR_CHAT_BYTES);
+    while end<raw.len()&&raw[end]&0xc0==0x80{end-=1;}
+    let source=String::from_utf8_lossy(&raw[..end]);
+    let mut out=String::new();
+    let mut altered=end<raw.len();
+    let mut private_block=false;
+    for line in source.split_inclusive('\n') {
+        let lower=line.to_ascii_lowercase();
+        let lower=lower.trim_start();
+        let graphical=lower.starts_with("```agent-ui")||lower.starts_with("~~~agent-ui");
+        let pkey=lower.contains("-----begin")&&lower.contains("private key-----");
+        if graphical||pkey{private_block=true;}
+        let close=private_block&&!graphical&&!pkey&&
+            ((lower.starts_with("```")||lower.starts_with("~~~"))||
+                (lower.contains("-----end")&&lower.contains("private key-----")));
+        let secret=lower.contains("authorization: bearer ")||lower.contains("ac_read_v1_")||
+            lower.contains("owner_host_launch")||lower.contains("owner_host_read")||
+            ["controller_token","runtime_token","session_token","host_read_token","setup_invitation",
+             "change_invitation","invitation","owner_signature","signed_owner_receipt","private_key"].iter()
+                .any(|key|lower.contains(&format!("\"{key}\""))||lower.starts_with(&format!("{key}:"))||
+                    lower.starts_with(&format!("{key}=")));
+        if private_block||secret||lower.starts_with("local path:") {
+            if !private_block||graphical||pkey {
+                out.push_str("[private handoff, attachment metadata or interactive block omitted]");
+                if line.ends_with('\n'){out.push('\n');}
+            }
+            altered=true;
+            if close{private_block=false;}
+            continue;
+        }
+        let length=out.len();
+        out.extend(line.chars().filter(|c|!c.is_control()||matches!(c,'\n'|'\t')));
+        altered|=out.len()-length!=line.len();
+    }
+    (out,altered)
+}
+
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocumentInfo {
@@ -478,6 +520,66 @@ impl Store {
            "history_before_assignment_hidden":true,"affects_delivery_receipts":false}),
         )
     }
+
+    /// Prior same-chat public context is distinct from the current assignment
+    /// transcript, inbox receipts, author signatures, and operation history.
+    pub(crate) fn managed_prior_chat_history(
+        &self,run:&str,token:&str,assignment:&str,before:Option<i64>,limit:Option<usize>,
+    )->Result<Value> {
+        self.require_app_running()?;
+        let limit=limit.unwrap_or(8);
+        if !(1..=16).contains(&limit)||before.is_some_and(|id|id<1) {
+            return Err("Use a positive before_id and a page size from 1 to 16".into());
+        }
+        let db=self.0.lock().unwrap();
+        let runtime=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&runtime,assignment)?;
+        if runtime.role!=crate::pool::WORKER {
+            return Err("Worker prior history requires an active Worker assignment".into());
+        }
+        Self::check_pool_outbound(&db,&a.chat_id,Some(&a.id))?;
+        let mid=Self::latest_managed_owner_message(&db,&a.id)?
+            .filter(|mid|*mid>a.after_id).ok_or("Read and acknowledge the current instruction first")?;
+        let read=db.query_row("SELECT EXISTS(
+            SELECT 1 FROM pool_message_origin o JOIN agent_receipts r ON r.message_id=o.message_id
+             WHERE o.message_id=?1 AND o.assignment_id=?2 AND o.run_id=?3 AND r.acknowledged=1
+               AND NOT EXISTS(SELECT 1 FROM pool_task_leases t WHERE t.assignment_id=o.assignment_id
+                 AND t.finished_through>=o.message_id))",params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !read {return Err("Read and acknowledge the current instruction first".into());}
+        Self::require_dot_project_task_live(&db,&a.id)?;
+        let mut stmt=db.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?5),k.kind,o.source,
+                 length(CAST(m.text AS BLOB))>?6
+          FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
+            LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
+          WHERE m.agent=?1 AND m.id<=?2 AND m.id<?3 AND m.role IN ('user','agent')
+            AND (e.kind IS NULL OR e.kind IN ('message','dot_delegated'))
+            AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed q WHERE q.message_id=m.id)
+            AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
+          ORDER BY m.id DESC LIMIT ?4").map_err(err)?;
+        let mut rows=stmt.query(params![a.chat_id,a.after_id,before.unwrap_or(i64::MAX),(limit+1) as i64,
+            (PRIOR_CHAT_BYTES+4) as i64,PRIOR_CHAT_BYTES as i64]).map_err(err)?;
+        let mut messages=Vec::new();
+        let mut cursor=None;
+        let mut more=false;
+        while let Some(row)=rows.next().map_err(err)? {
+            if messages.len()==limit{more=true;break;}
+            let id=row.get::<_,i64>(0).map_err(err)?;
+            let role=row.get::<_,String>(1).map_err(err)?;
+            let raw=row.get::<_,Vec<u8>>(2).map_err(err)?;
+            let kind=row.get::<_,Option<String>>(3).map_err(err)?;
+            let source=row.get::<_,Option<String>>(4).map_err(err)?;
+            let cropped=row.get::<_,bool>(5).map_err(err)?;
+            let (text,trimmed)=prior_public_text(&raw);
+            let author=if source.as_deref()==Some("dot_delegated"){"dot"}else if role=="user"{"owner"}else{"agent"};
+            messages.push(json!({"id":id,"author":author,
+              "kind":if kind.as_deref()==Some("intermediate"){"intermediate"}else{"message"},
+              "text":text,"omitted_or_truncated":cropped||trimmed}));
+            cursor=Some(id);
+        }
+        Ok(json!({"view":"prior_public_chat_context","chat_id":a.chat_id,"assignment_id":a.id,
+            "messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,
+            "conveys_authorization":false,"affects_delivery_receipts":false}))
+    }
     pub(crate) fn managed_pool_document(
         &self,
         run: &str,
@@ -642,5 +744,71 @@ impl Store {
             signature: approval::b64(signature.as_ref()),
         };
         self.complete_pool_device_challenge(&challenge, &assertion)
+    }
+}
+
+
+#[cfg(test)]
+mod prior_chat_tests {
+    use super::*;
+
+    #[test]
+    fn managed_prior_history_requires_current_ack_and_never_promotes_old_authority() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic chat",true).unwrap();
+        let foreign=s.create_pool_chat("Other synthetic chat",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        let (first,last)={
+            let db=s.0.lock().unwrap();
+            let seed=|chat:&str,role:&str,key:&str,text:&str|{
+                db.execute("INSERT INTO messages(agent,role,request_id,text) VALUES(?1,?2,?3,?4)",
+                    params![chat,role,key,text]).unwrap();
+                db.last_insert_rowid()
+            };
+            let first=seed(&chat,"user","old-owner","Earlier ordinary question.");
+            seed(&chat,"tool","old-tool","Fixture tool data");
+            seed(&foreign,"agent","outside","Cross-chat canary");
+            let notice=seed(&chat,"user","past-notice","Fixture private authorization");
+            db.execute("UPDATE inbox_entries SET kind='permission_decision' WHERE message_id=?1",[notice]).unwrap();
+            let last=seed(&chat,"agent","old-reply","Public reply\nruntime_token: synthetic secret");
+            (first,last)
+        };
+        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invitation=handoff["invitation"].as_str().unwrap();
+        let connection=s.connect_pool_runtime_with_consent(&run,invitation,Some("worker")).unwrap();
+        let auth=&connection.runtime_token;
+        assert!(connection.assignment.is_none());
+        assert!(s.managed_prior_chat_history(&run,auth,"not-assigned",None,None).is_err(),"an idle reserved Worker cannot read history");
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let prior=|b,limit|s.managed_prior_chat_history(&run,auth,&assignment.id,b,limit);
+        assert!(prior(None,None).is_err(),"assignment without an active task cannot read history");
+        let sender=|text|s.send_user_composed_to(&chat,Some(&assignment.id),text,&[],None).unwrap();
+        let now=sender("Current exact task");
+        assert!(prior(None,None).is_err());
+        s.managed_inbox(&run,auth,&assignment.id).unwrap();
+        assert!(prior(None,None).is_err(),"delivery is not an ACK");
+        s.ack_managed_message(&run,auth,&assignment.id,now).unwrap();
+        assert!(s.managed_prior_chat_history(&run,"wrong",&assignment.id,None,None).is_err());
+        assert!(s.managed_prior_chat_history(&run,auth,"other-assignment",None,None).is_err());
+        let next=prior(None,Some(1)).unwrap();
+        assert_eq!(next["messages"][0]["id"],last);
+        assert_eq!(next["next_before_id"],last);
+        assert_eq!(next["conveys_authorization"],false);
+        assert_eq!(next["affects_delivery_receipts"],false);
+        assert_eq!(next["messages"][0]["omitted_or_truncated"],true);
+        let all=prior(None,None).unwrap().to_string();
+        assert!(all.contains("Earlier ordinary question"));
+        assert!(!all.contains("synthetic secret")&&!all.contains("Current exact task")
+            &&!all.contains("Fixture tool data")&&!all.contains("Cross-chat canary")&&!all.contains("Fixture private authorization"));
+        let tail=prior(Some(last),Some(1)).unwrap();
+        assert_eq!(tail["messages"][0]["id"],first);
+        assert_eq!(tail["has_more"],false);
+        assert_eq!(prior(Some(i64::MAX),None).unwrap()["messages"].as_array().unwrap().len(),2);
+        let steer=sender("New exact task revision");
+        assert!(prior(None,None).is_err(),"unacknowledged steering prevents another read");
+        s.managed_inbox(&run,auth,&assignment.id).unwrap();
+        s.ack_managed_message(&run,auth,&assignment.id,steer).unwrap();
+        assert!(prior(None,None).is_ok());
     }
 }

@@ -61,13 +61,6 @@ pub(super) fn menu_item(icon: Icon, title: impl Into<String>) -> El {
         .child(l(title, 12.5, 475., INK).truncate().min_w(0.))
 }
 
-fn access_name(mode: &str) -> &'static str {
-    match mode {
-        "read" | "project" => "Restricted (legacy)",
-        "host" | "host_parallel" => "Enabled",
-        _ => "Disabled",
-    }
-}
 
 pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> El {
     let base = col()
@@ -799,110 +792,57 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
     let Some(a) = selected else {
         return note(tr("No conversation selected."));
     };
-    let access = s.store.local_effective_access(&a.id).ok().flatten();
-    let mode = access
-        .as_ref()
-        .map(|a| a.mode.as_str())
-        .unwrap_or("disabled");
-    col().w_full().gap(9.).child(heading(tr("Project directory (optional)")))
-        .child(row().w_full().items_center().gap(6.).child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path").label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(9.).color(c(INK)).fill(c(BG)).radius(7.).placeholder(tr("Absolute project directory…"),c(MUTED)).on_edit(|s:&mut State|&mut s.project_draft)).child(action(tr("Browse…")).disabled(s.project_pick_open).on_press(|s:&mut State,tx: &mut rune::Tx|s.browse_project(tx))))
-        .child(note(tr(if a.managed {"A project is optional. Its folder scopes typed file tools and starts commands. Changing the folder turns off this chat’s local commands profile."} else {"A project sets the task scope and starting directory. Local execution works without a project. Changing this binding clears execution trust."})))
-        .child(row().items_center().gap(6.).child(action(tr(if a.managed {"No project"} else {"Use default"})).disabled(s.project_pick_open).on_press(|s:&mut State|s.save_project(true))).child(spacer()).child(col().px(12.).py(7.).radius(7.).fill(c(ACCENT)).hover(c(INK)).child(l(tr("Save"),12.,600.,BG)).disabled(s.project_pick_open||s.project_draft.text.trim().is_empty()).on_press(|s:&mut State|s.save_project(false))))
-        .child(separator()).child(row().items_center().gap(6.).child(note(if a.managed{tr("Managed access")}else{tr("Local execution")})).child(spacer()).child(action(if a.managed{tr("Manage")}else{access_name(mode)}).on_press(|s:&mut State|s.open_controls(Tab::Access))))
+    let mut body=col().w_full().gap(8.).child(heading(tr("Project folders")));
+    let selected=a.project_root.as_deref();
+    for (index,root) in s.store.local_project_shortcuts(&a.id).unwrap_or_default().into_iter().enumerate(){
+        let shown=root.rsplit(['\\','/']).next().filter(|v|!v.is_empty()).unwrap_or(&root).to_owned();
+        let folder=root.clone();let choose=root.clone();let remove=root.clone();
+        let chat=a.id.clone();let remove_chat=a.id.clone();
+        let active=selected==Some(root.as_str());
+        body=body.child(row().w_full().min_w(0.).items_center().gap(6.).padding(6.).radius(7.).fill(c(SURFACE))
+            .child(Icon::Folder.draw(15.,INK))
+            .child(l(shown,12.,600.,INK).truncate().min_w(0.).grow(1.).help(root))
+            .child(agent_pool::btn("Open folder",true).key(format!("project-shortcut-open-{index}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                match crate::project_context::canonical_directory(std::path::Path::new(&folder))
+                    .and_then(|p|tx.open_path(p).map_err(|e|e.to_string())){
+                    Ok(())=>s.error.clear(),Err(e)=>s.error=e,
+                }
+            }))
+            .child(agent_pool::btn(if active{"Selected"}else{"Use"},false).key(format!("project-shortcut-use-{index}")).disabled(active)
+                .on_press(move|s:&mut State|{
+                    match s.store.set_project_root(&chat,Some(std::path::Path::new(&choose))){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
+                    s.refresh();
+                }))
+            .child(agent_pool::btn("Remove",false).disabled(active)
+                .on_press(move|s:&mut State|{
+                    match s.store.change_project_shortcut(&remove_chat,std::path::Path::new(&remove),false){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
+                    s.refresh();
+                })));
+    }
+    let chat=a.id.clone();
+    body.child(row().w_full().items_center().gap(6.)
+        .child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path")
+            .label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(8.).color(c(INK)).fill(c(BG)).radius(7.)
+            .on_edit(|s:&mut State|&mut s.project_draft))
+        .child(agent_pool::btn("Browse…",true).disabled(s.project_pick_open).on_press(|s:&mut State,tx:&mut rune::Tx|s.browse_project(tx)))
+        .child(agent_pool::btn("Add folder",true).key("project-shortcut-add").disabled(s.project_pick_open||s.project_draft.text.trim().is_empty())
+            .on_press(move|s:&mut State|{
+                match s.store.change_project_shortcut(&chat,std::path::Path::new(s.project_draft.text.trim()),true){
+                    Ok(())=>{s.project_draft.replace_text(String::new());s.error.clear();},Err(e)=>s.error=e,
+                }
+                s.refresh();
+            })))
+        .child(agent_pool::btn(if a.managed{"No project"}else{"Use default"},false)
+            .disabled(selected.is_none()).on_press(|s:&mut State|s.save_project(true)))
+
 }
 fn access(s: &State, selected: Option<&Agent>) -> El {
     let Some(a) = selected else {
         return note(tr("No conversation selected."));
     };
-    if a.managed {
-        return agent_pool::managed_access(s, a);
-    }
-    let context = s.store.local_execution_context(&a.id).ok();
-    let access = s.store.local_effective_access(&a.id).ok().flatten();
-    let mode = access
-        .as_ref()
-        .map(|a| a.mode.as_str())
-        .unwrap_or("disabled");
-    let enabled = matches!(mode, "host" | "host_parallel");
-    let id = a.id.clone();
-    let next = if enabled { "disabled" } else { "host" };
-    let mut body=col().w_full().gap(7.)
-        .child(row().w_full().items_center().gap(8.).child(heading(tr("Local execution"))).child(spacer())
-            .child(action(if enabled{"Disable"}else{"Enable"}).help(if enabled{"Revoke local execution"}else{"Trust this connection with local OS account execution, including shell. Not sandboxed."}).on_press(move|s:&mut State|{if let Err(e)=s.store.set_execution_access(&id,next){s.error=e;}else{s.error.clear();}s.refresh();})))
-        .child(note(if enabled{"Enabled · routine work runs directly under the local OS account."}else if mode=="disabled"{"Disabled · enable only for a trusted agent. Shell is not sandboxed."}else{"Existing restricted connection. Enable for normal local work, including unsandboxed shell."}))
-        .child(note(tr("Project selection is optional. Enable authorizes the native shell unless the launcher overrides or disables it.")))
-        .children(context.map(|ctx|note(match ctx.root{Some(root)=>format!("Starting directory: {root} ({})",ctx.source),None=>ctx.detail.unwrap_or_else(||"Execution directory unavailable".into())})));
-    if enabled {
-        let parallel = mode == "host_parallel";
-        let id = a.id.clone();
-        let mode = if parallel { "host" } else { "host_parallel" };
-        body = body.child(
-            row()
-                .items_center()
-                .child(note(tr("Parallel shell")))
-                .child(spacer())
-                .child(
-                    action(if parallel { "On" } else { "Off" })
-                        .help(tr(
-                            "Concurrent shell commands can have conflicting effects.",
-                        ))
-                        .on_press(move |s: &mut State| {
-                            if let Err(e) = s.store.set_execution_access(&id, mode) {
-                                s.error = e;
-                            } else {
-                                s.error.clear();
-                            }
-                            s.refresh();
-                        }),
-                ),
-        );
-    }
-    body = body
-        .child(separator())
-        .child(heading(tr("Approved sensitive actions")));
-    let mut active = s
-        .permission_requests
-        .iter()
-        .filter(|r| r.status == "active")
-        .peekable();
-    if active.peek().is_none() {
-        return body.child(note(tr("None")));
-    }
-    for r in active {
-        let id = a.id.clone();
-        let key = r.request_id.clone();
-        body = body.child(
-            row()
-                .w_full()
-                .items_start()
-                .gap(7.)
-                .padding(6.)
-                .radius(6.)
-                .fill(c(BG))
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(3.)
-                        .child(l(&r.title, 12., 550., INK).wrap())
-                        .child(note(if r.mode == "sensitive" {
-                            "Confirmed for this connection".into()
-                        } else {
-                            format!("Legacy {} grant", r.mode)
-                        })),
-                )
-                .child(action(tr("Revoke")).on_press(move |s: &mut State| {
-                    if let Err(e) = s.store.decide_operation_permission(&id, &key, "revoked") {
-                        s.error = e;
-                    } else {
-                        s.error.clear();
-                    }
-                    s.refresh();
-                })),
-        );
-    }
-    body
+    agent_pool::managed_access(s,a)
 }
+
 fn info(label: &str, value: impl Into<String>) -> El {
     row()
         .w_full()

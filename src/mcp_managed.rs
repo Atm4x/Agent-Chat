@@ -66,7 +66,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec_command",
-        description: "Start a local command for the exact Worker assignment. Supply the current signed owner_message_id; check managed_get_project_context for the active shell profile. The working folder is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Compact output by default: output_delta with cursor, otherwise one cumulative output preview; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
+        description: "Start a local command for the exact Worker assignment. Supply the current authorized signed instruction ID as owner_message_id (Owner or scoped Dot); check managed_get_project_context for the active shell profile. The working folder is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Compact output by default: output_delta with cursor, otherwise one cumulative output preview; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
         required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
         optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes","output_format"],
     },
@@ -119,12 +119,6 @@ const DEFS: &[Definition] = &[
         description: "Return an authorized workspace-relative PNG, JPEG or WebP preview.",
         required: &["run_id", "runtime_token", "assignment_id", "path"],
         optional: &["request_id"],
-    },
-    Definition {
-        name: "managed_pair_controller",
-        description: "Consume the desktop owner's exact private one-time setup invitation. A Dot delegation offer yields a dispatch-only credential; existing orchestration offers keep their original authority. Pairing alone does not choose a Leader, enable a chat grant, start or stop a host, or grant platform permissions. Keep the returned credential private.",
-        required: &["setup_invitation"],
-        optional: &[],
     },
     Definition {
         name: "managed_choose_leader",
@@ -180,17 +174,36 @@ const DEFS: &[Definition] = &[
         required:&["request_id","change_invitation","revision","old_run_id","previous"],
         optional:&["old_assignment_id","old_chat_id"],
     },
+    Definition {name:"managed_dot_access_challenge",description:"Issue a short-lived Ed25519 enrollment challenge. No chat data or permissions are returned.",required:&["public_key"],optional:&[]},
+    Definition {name:"managed_dot_access_submit",description:"Submit proof of possession before the owner can bind the verified key in their existing Configure action.",required:&["request_id", "signature"],optional:&[]},
+    Definition {name:"managed_dot_access_status",description:"Signed status for this exact enrollment request. Only an approved requester receives a grant ID and scope. IDs are not credentials.",required:&["request_id", "issued_at", "nonce", "signature"],optional:&[]},
+    Definition {name:"managed_dot_access_action",description:"Signed, exact lifecycle action under an owner-configured scope. The server does not launch or stop a host, or grant filesystem rights.",required:&["grant_id", "issued_at", "nonce", "action", "parameters", "signature"],optional:&[]},
     Definition {
-        name:"managed_dot_dispatch",
-        description:"Send a Dot-authored instruction, inspect readiness, or request a typed Restore for one owner-delegated chat and exact Worker run. Requires the paired controlling Dot credential. This is not an owner signature, host start/stop, or a grant of tool access. Send requires request_id and text; reuse the ID only for the identical Send. Status accepts an optional request_id to look up that Send. Restore accepts neither.",
-        required:&["controller_token","chat_id","run_id","action"],
-        optional:&["request_id","text"],
+        name:"managed_host_launch_handoff",
+        description:"Coordinate one exact owner-exported launch using the controller-only host_launch_token, never the Worker invitation. Status is read-only. Claim uses a UUID and permits at most one external start attempt; a retry or uncertain result is not permission to start again. Report records an exact host reference for that claim, without independently verifying the host. A matching Worker managed_connect is separate.",
+        required:&["host_launch_token","run_id","action"],
+        optional:&["claim_id","host_ref"],
     },
     Definition {
-        name:"managed_dot_lifecycle",
-        description:"Manage only the owner-approved lifecycle for the exact anchored Worker and chat. Actions: list, status, launch_handoff, record_host_launch, request_stop, confirm_host_stop, request_restore, restore_handoff. List accepts only action and controller_token; all other actions require the exact chat_id and anchored run_id. Requires a private paired Dot credential and applicable owner grant. Local requests and invitations are not host actions. Report host launch or termination only after independently checking the exact host agent; reports are distinct from verified local MCP connection.",
-        required:&["controller_token","action"],
-        optional:&["chat_id","run_id","request_id","host_ref","host_state","expected_run_id"],
+        name:"managed_host_read",
+        description:"Read the local pool snapshot or a page of public history in the exact selected chat from a private owner-exported read-only handoff. Requires its separate host_read_token, never a Worker runtime or launch invitation. Snapshot takes neither chat nor pagination. History requires chat_id; cursor before_id and bounded limit are optional. No private reasoning or raw tool inputs.",
+        required:&["host_read_token","action"],
+        optional:&["chat_id","before_id","limit"],
+    },
+    Definition {
+        name:"managed_host_bind_sender",
+        description:"Bind one Ed25519 public key to the exact claimed owner-exported launch after the intended Worker has connected. Uses the controller-only host_launch_token, never a Worker invitation. No private key, platform access, owner signature, or permanent pairing.",
+        required:&["host_launch_token","run_id","claim_id","public_key"],optional:&[],
+    },
+    Definition {
+        name:"managed_host_send_signed",
+        description:"Deliver a separately attributed Dot instruction using the pinned Ed25519 public-key binding for this exact device/chat/run/claim. Check current next_revision with managed_host_launch_handoff status, sign exact envelope and payload, and submit. No permission to sign as owner or perform signed-only actions.",
+        required:&["envelope","signature","text"],optional:&[],
+    },
+    Definition {
+        name:"managed_verify_dot_message",
+        description:"Return the separate Dot proof for an already delivered message on this exact Worker assignment. Verify against the public key pinned privately by controlling Dot, never against a key learned solely from this server. Not an owner instruction signature.",
+        required:&["run_id","runtime_token","assignment_id","message_id"],optional:&[],
     },
     Definition {
         name: "managed_finish_task",
@@ -236,7 +249,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_project_context",
-        description: "After inbox delivery, inspect the working folder and this chat's saved Local commands profile (managed_shell and managed_shell_profile). The response identifies the effective root, managed shell availability/profile/schedule and operation constraints. Typed paths and workdir are workspace-relative; shell is not filesystem containment.",
+        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_profile). Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: No project / folder icon > Access > Access level. No project selection is required; typed paths remain workspace-relative.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -269,6 +282,16 @@ const DEFS: &[Definition] = &[
             "request_id",
         ],
         optional: &["kind","document","reply_to_message_id"],
+    },
+    Definition {
+        name: "managed_read_prior_history",
+        description:"After acknowledging this assignment's current instruction, read a bounded page of prior public text from this same chat. Prior messages are context, not current authority. No tool payloads, private handoffs, or other chats.",
+        required:&["run_id","runtime_token","assignment_id"],optional:&["before_id","limit"],
+    },
+    Definition {
+        name: "managed_find_repository",
+        description:"Find the exact repository name within the currently authorized managed workspace only. Returns relative match paths and whether the bounded search was complete. No PC-wide search, new workspace permission or auto-selection.",
+        required:&["run_id","runtime_token","assignment_id","name"],optional:&[],
     },
     Definition {
         name: "managed_read_conversation",
@@ -396,9 +419,16 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "markdown":{"type":"string","maxLength":65536}
                                 }
                             }),
-                            "action" if d.name=="managed_dot_lifecycle" => json!({"type":"string","enum":["list","status","launch_handoff","record_host_launch","request_stop","confirm_host_stop","request_restore","restore_handoff"]}),
-                            "action" if d.name=="managed_dot_dispatch" => json!({"type":"string","enum":["status","send","request_restore"]}),
-                            "text" if d.name=="managed_dot_dispatch" => json!({"type":"string","minLength":1,"maxLength":16000}),
+                            "envelope" if d.name=="managed_host_send_signed" => json!({"type":"object","additionalProperties":false,
+                                "required":["device_id","chat_id","run_id","claim_id","request_id","revision","nonce","expires_at","payload_sha256"],
+                                "properties":{"device_id":{"type":"string"},"chat_id":{"type":"string"},"run_id":{"type":"string"},
+                                    "claim_id":{"type":"string"},"request_id":{"type":"string"},"revision":{"type":"integer","minimum":0},
+                                    "nonce":{"type":"string"},"expires_at":{"type":"integer","minimum":1},"payload_sha256":{"type":"string"}}}),
+                            "issued_at" => json!({"type":"integer","minimum":1}),
+                            "parameters" if d.name=="managed_dot_access_action" => json!({"type":"object","description":"Exact canonically signed action parameters"}),
+                            "action" if d.name=="managed_dot_access_action" => json!({"type":"string","enum":["snapshot","history","list_chats","open_chat","create_chat","get_settings","update_settings","find_repository","select_recipient","delete_chat","reserve","record_host","stop","settle","restore"]}),
+                            "action" if d.name=="managed_host_launch_handoff" => json!({"type":"string","enum":["status","claim","report"]}),
+                            "action" if d.name=="managed_host_read" => json!({"type":"string","enum":["snapshot","history"]}),
                             "outcome" => json!({"enum":["accepted","refused","error","confirmed"]}),
                             "previous" => json!({"enum":["completed","stopped","absent"]}),
                             "change_outcome" => json!({"enum":["accepted","refused","error"]}),
@@ -475,28 +505,38 @@ pub(super) async fn dispatch(
         v["revision"].as_i64().filter(|n|*n>0).ok_or("Invalid session-change revision".into())
     };
     match name {
-        "managed_dot_lifecycle"=>{
-            s.require_app_running()?;
+        "managed_dot_access_challenge"=>return s.dot_access_challenge(string(&v,"public_key")?),
+        "managed_dot_access_submit"=>return s.dot_access_submit(string(&v,"request_id")?,string(&v,"signature")?),
+        "managed_dot_access_status"=>return s.dot_access_status(string(&v,"request_id")?,
+            v["issued_at"].as_i64().ok_or("Invalid signed timestamp")?,string(&v,"nonce")?,string(&v,"signature")?),
+        "managed_dot_access_action"=>{
             let action=string(&v,"action")?;
-            if action=="list"{
-                if fields.keys().any(|k|!matches!(k.as_str(),"controller_token"|"action")){
-                    return Err("List accepts only action and paired controller credential".into());
-                }
-                return s.list_dot_lifecycles(ctrl()?);
-            }
-            return s.dot_lifecycle(ctrl()?,string(&v,"chat_id")?,string(&v,"run_id")?,action,
-                optional_string("request_id")?,optional_string("host_ref")?,optional_string("host_state")?,optional_string("expected_run_id")?);
+            return s.dot_access_effect(string(&v,"grant_id")?,v["issued_at"].as_i64().ok_or("Invalid signed timestamp")?,
+                string(&v,"nonce")?,action,&v["parameters"],string(&v,"signature")?,
+                |scope|s.native_dot_effect(scope,action,&v["parameters"]));
         }
-        "managed_dot_dispatch"=>{
-            s.require_app_running()?;
-            let action=string(&v,"action")?;
-            let request=optional_string("request_id")?;
-            let text=optional_string("text")?;
-            if !matches!((action,request,text),
-                ("status",_,None)|("send",Some(_),Some(_))|("request_restore",None,None)){
-                return Err("Invalid Dot delegation action or arguments".into());
-            }
-            return s.dot_dispatch(ctrl()?,string(&v,"chat_id")?,string(&v,"run_id")?,action,request,text);
+        "managed_host_launch_handoff"=>{
+            return s.host_launch_handoff(string(&v,"run_id")?,string(&v,"host_launch_token")?,string(&v,"action")?,
+                optional_string("claim_id")?,optional_string("host_ref")?);
+        }
+        "managed_host_bind_sender"=>{
+            return s.bind_host_dot_sender(string(&v,"run_id")?,string(&v,"host_launch_token")?,string(&v,"claim_id")?,string(&v,"public_key")?);
+        }
+        "managed_host_send_signed"=>{
+            let envelope:crate::dot_signature::Envelope=serde_json::from_value(v["envelope"].clone())
+                .map_err(|_|"Invalid signed Dot envelope")?;
+            return s.send_host_dot_signed(&envelope,string(&v,"signature")?,string(&v,"text")?);
+        }
+        "managed_verify_dot_message"=>{
+            let mid=v["message_id"].as_i64().filter(|n|*n>0).ok_or("Invalid message_id")?;
+            return s.managed_dot_message_proof(string(&v,"run_id")?,string(&v,"runtime_token")?,string(&v,"assignment_id")?,mid);
+        }
+        "managed_host_read"=>{
+            let positive=|key:&str|->crate::store::Result<Option<i64>>{
+                fields.get(key).map(|value|value.as_i64().filter(|x|*x>0).ok_or_else(||format!("Invalid {key}"))).transpose()
+            };
+            return s.host_handoff_read(string(&v,"host_read_token")?,string(&v,"action")?,optional_string("chat_id")?,
+                positive("before_id")?,positive("limit")?);
         }
         "managed_session_change_status"=>{
             let (id,invite)=change_route()?;
@@ -515,14 +555,11 @@ pub(super) async fn dispatch(
         }
         _=>{},
     }
-    if matches!(name,"managed_pair_controller"|"managed_choose_leader"|"managed_read_leader_advice"
+    if matches!(name,"managed_choose_leader"|"managed_read_leader_advice"
         |"managed_control_feedback"|"managed_control_handoff"|"managed_prepare_replacement") {
         s.require_app_running()?;
     }
     match name {
-        "managed_pair_controller" => {
-            return s.pair_pool_controller(string(&v, "setup_invitation")?);
-        }
         "managed_choose_leader" => {
             return s.choose_pool_leader(
                 ctrl()?,
@@ -703,6 +740,12 @@ pub(super) async fn dispatch(
         "managed_verify_owner_message" => {
             s.managed_owner_message_authentication(run, token, assignment, positive("message_id")?)
         }
+        "managed_read_prior_history" => {
+            let before=fields.get("before_id").map(|v|v.as_i64().filter(|x|*x>0).ok_or("Invalid before_id")).transpose()?;
+            let limit=fields.get("limit").map(|v|v.as_u64().and_then(|x|usize::try_from(x).ok()).filter(|x|(1..=16).contains(x)).ok_or("Invalid limit")).transpose()?;
+            s.managed_prior_chat_history(run,token,assignment,before,limit)
+        }
+        "managed_find_repository" => s.pool_find_managed_repository(run,token,assignment,string(&v,"name")?),
         "managed_read_conversation" => {
             let before = fields
                 .get("before_id")
@@ -929,13 +972,14 @@ pub(super) mod lifecycle_http_tests {
     }
 
     impl Client {
-        pub(crate) async fn connect(url:String)->Self {
+        pub(crate) async fn connect(url:String)->Self {Self::connect_named(url,"Generic lifecycle test client").await}
+        async fn connect_named(url:String,name:&str)->Self {
             let mut s=Self{
                 http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
                 url,session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,
             };
             let init=s.rpc("initialize",json!({"protocolVersion":s.protocol,"capabilities":{},
-                "clientInfo":{"name":"Generic lifecycle test client","version":"1"}}),false).await;
+                "clientInfo":{"name":name,"version":"1"}}),false).await;
             s.protocol=init["protocolVersion"].as_str().expect("MCP protocol response").into();
             s.instructions=init["instructions"].as_str().unwrap_or_default().into();
             assert!(s.session.is_some());
@@ -1068,6 +1112,9 @@ pub(super) mod lifecycle_http_tests {
         let mut client=Client::connect(url).await;
         let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
         let skill=managed["skill"].as_str().unwrap();
+        assert!(skill.contains("Before the first workspace action") && skill.contains("managed_shell_mode"));
+        assert!(skill.contains("Без проекта / значок папки → Доступ → Уровень доступа"));
+        assert!(skill.contains("Off is the default for commands, not a blanket ban"));
         assert!(skill.contains("same owner, device and current registration"));
         assert!(skill.contains("to the intended Worker or Leader immediately at launch or restore"));
         assert!(skill.contains("Dot privately relays the already-confirmed owner public pin"));
@@ -1417,229 +1464,376 @@ pub(super) mod lifecycle_http_tests {
     }
 
 
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn dot_delegation_mcp_exact_worker_and_non_owner_steering() {
+    async fn dot_access_mcp_exact_configure_reserve_dispatch_and_restore(){
+        use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+        let key=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let other=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let b64=|data:&[u8]|crate::approval::b64(data);
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let chat=s.create_pool_chat("Dot fixture",false).unwrap();
-        let other=s.create_pool_chat("Another chat",false).unwrap();
-        let run=uuid::Uuid::new_v4().to_string();
-        let elsewhere=uuid::Uuid::new_v4().to_string();
-        let setup=s.pool_controller_invitation().unwrap();
-        let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
-        let token=controller["controller_token"].as_str().unwrap();
-        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
-        let offer=s.pool_handoff(&run).unwrap();
+        let chat=s.create_pool_chat("Dot scope fixture",false).unwrap();
+        let workspace=crate::project_context::canonical_directory(&std::env::current_dir().unwrap()).unwrap();
+        s.set_project_root(&chat,Some(&workspace)).unwrap();
+        s.fixture_grant_managed_host(&chat,"host").unwrap();
+
+        let foreign=s.create_pool_chat("Foreign, not visible",false).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut dot=Client::connect(url.clone()).await;
         let mut worker=Client::connect(url).await;
-        let runtime=worker.call("managed_connect",json!({"run_id":run,"invitation":offer["invitation"],"accept_role":"worker"})).await;
-        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
-        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
-        let name=format!("dot-project-fixture-{}.txt",uuid::Uuid::new_v4());
-        let file=root.join(&name);
-        std::fs::write(&file,b"Scoped fixture value: 31\n").unwrap();
-        struct FileFixture(std::path::PathBuf);
-        impl Drop for FileFixture{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
-        let _file_fixture=FileFixture(file.clone());
-        s.set_project_root(&chat,Some(&root)).unwrap();
-        let scoped=json!({"controller_token":token,"chat_id":chat,"run_id":run,"action":"status"});
-        let rejected=|args|json!({"name":"managed_dot_dispatch","arguments":args});
-        assert_eq!(dot.rpc("tools/call",rejected(scoped.clone()),false).await["isError"],true);
-        s.desktop_grant_dot(&chat,&run).unwrap();
-        assert_eq!(dot.call("managed_dot_dispatch",scoped.clone()).await["readiness"],"connected");
-        let digit=token.find(|c:char|c.is_ascii_alphabetic()).expect("synthetic token has an ASCII letter");
-        let mut changed_case=token.to_owned();
-        let byte=token.as_bytes()[digit];
-        let flip=if byte.is_ascii_uppercase(){byte.to_ascii_lowercase()}else{byte.to_ascii_uppercase()};
-        changed_case.replace_range(digit..digit+1,&char::from(flip).to_string());
-        for changes in [
-            json!({"controller_token":runtime["runtime_token"]}),
-            json!({"controller_token":changed_case}),
-            json!({"controller_token":format!("{token}a")}),
-            json!({"chat_id":other}),
-            json!({"run_id":elsewhere}),
-            json!({"action":"status","text":"Never accept content attached to status."}),
-            json!({"action":"send"}),
-            json!({"action":"send","request_id":"unexpected","text":"x","owner_receipt_available":true}),
-        ] {
-            assert_eq!(dot.rpc("tools/call",rejected(with(&scoped,changes)),false).await["isError"],true);
-        }
-        let route=json!({"run_id":run,"runtime_token":runtime["runtime_token"],"assignment_id":assignment.id});
-        s.authorize_synthetic_owner_for_acceptance();
-        let original=s.send_user_composed_to(&chat,Some(&assignment.id),"Start the harmless fixture.",&[],None).unwrap();
-        worker.call("managed_read_inbox",route.clone()).await;
-        worker.call("managed_ack_message",with(&route,json!({"message_id":original}))).await;
-        let message=with(&scoped,json!({"action":"send","request_id":"fixture-dot-1","text":"Summarize only the first result."}));
-        let sent=dot.call("managed_dot_dispatch",message.clone()).await;
-        let repeat=dot.call("managed_dot_dispatch",message.clone()).await;
-        assert_eq!(sent["state"],"queued");
-        assert_eq!(sent["author"],"Dot");
-        assert_eq!(sent["owner_signed"],false);
-        assert!(sent["message_id"].as_i64().is_some(),"live exact assignment should have a durable id");
-        assert_eq!(sent["message_id"],repeat["message_id"],"retry returns same durable message");
-        assert_eq!(dot.rpc("tools/call",rejected(with(&message,json!({"text":"Different payload."}))),false).await["isError"],true);
-        let page=worker.call("managed_read_inbox",route.clone()).await;
-        let rows=page["messages"].as_array().unwrap();
-        assert_eq!(rows.len(),1);
-        let row=&rows[0];
-        let mid=row["id"].as_i64().unwrap();
-        assert_eq!(row["text"],message["text"]);
-        assert!(row["sender"].as_str().is_some_and(|sender|sender.eq_ignore_ascii_case("dot")));
-        assert_eq!(row["owner_receipt_available"],false);
-        let proof=worker.rpc("tools/call",json!({"name":"managed_verify_owner_message","arguments":with(&route,json!({"message_id":mid}))}),false).await;
-        assert!(proof["isError"]==true||proof["structuredContent"]["receipt"].is_null());
-        assert_ne!(proof["structuredContent"]["current_owner_message"],true);
+        let challenge=dot.call("managed_dot_access_challenge",json!({"public_key":b64(key.public_key().as_ref())})).await;
+        let id=challenge["request_id"].as_str().unwrap();
+        let payload=crate::approval::decode(challenge["challenge_payload"].as_str().unwrap()).unwrap();
+        let denied=|name:&str,args:Value|json!({"name":name,"arguments":args});
+        let enrollment=|k:&Ed25519KeyPair|json!({"request_id":id,"signature":b64(k.sign(&payload).as_ref())});
+        assert_eq!(dot.rpc("tools/call",denied("managed_dot_access_submit",enrollment(&other)),false).await["isError"],true);
+        assert!(s.desktop_dot_access_pending().unwrap().is_empty());
+        assert_eq!(dot.call("managed_dot_access_submit",enrollment(&key)).await["state"],"pending");
+        let timestamp=||crate::approval::now() as i64;
+        let nonce=||crate::approval::nonce().unwrap();
+        let uuid=||uuid::Uuid::new_v4().to_string();
+        let proof=|k:&Ed25519KeyPair,authority:&str,action:&str,parameters:&Value|{
+            let issued_at=timestamp();let n=nonce();
+            let bytes=crate::store::dot_access::dot_access_action_bytes(s.device_id(),s.instance_id(),authority,issued_at,&n,action,parameters).unwrap();
+            json!({"issued_at":issued_at,"nonce":n,"signature":b64(k.sign(&bytes).as_ref())})
+        };
+        let status=||with(&proof(&key,id,"access_status",&json!({})),json!({"request_id":id}));
+        let pending=dot.call("managed_dot_access_status",status()).await;
+        assert_eq!(pending["state"],"pending");
+        assert!(pending.get("chat_id").is_none());
+        s.desktop_dot_access_decide(id,Some(&chat),true).unwrap();
+        let approved=dot.call("managed_dot_access_status",status()).await;
+        assert_eq!(approved["chat_id"],chat);
+        let grant=approved["grant_id"].as_str().unwrap();
+        let args=|k:&Ed25519KeyPair,action:&str,parameters:Value|with(&proof(k,grant,action,&parameters),
+            json!({"grant_id":grant,"action":action,"parameters":parameters}));
+        let snap=||args(&key,"snapshot",json!({}));
+        let op=|action:&str,parameters:Value|args(&key,action,parameters);
+        let method="managed_dot_access_action";
+        assert_eq!(worker.rpc("tools/call",denied(method,args(&other,"snapshot",json!({}))),false).await["isError"],true);
+        let request=snap();
+        assert_eq!(dot.call(method,request.clone()).await["chat_id"],chat);
+        assert_eq!(dot.rpc("tools/call",denied(method,request),false).await["isError"],true);
+        assert_eq!(dot.rpc("tools/call",denied(method,op("history",json!({"chat_id":foreign}))),false).await["isError"],true);
+        let open=dot.call(method,op("list_chats",json!({}))).await;
+        assert_eq!(open["chats"].as_array().unwrap().len(),1);
+        let created=dot.call(method,op("create_chat",json!({"request_id":uuid(),"title":"Synthetic Dot chat"}))).await;
+        let new_chat=created["chat_id"].as_str().unwrap();
+        assert_eq!(dot.call(method,op("open_chat",json!({"chat_id":new_chat}))).await["title"],"Synthetic Dot chat");
+        let settings=dot.call(method,op("get_settings",json!({"chat_id":new_chat}))).await;
+        let change=json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":settings["revision"],"title":"Renamed Dot chat"});
+        let renamed=dot.call(method,op("update_settings",change)).await;
+        assert_eq!(renamed["settings"]["title"],"Renamed Dot chat");
+        assert_eq!(settings["approved_project_options"][0],workspace.to_str().unwrap());
+        let detach=dot.call(method,op("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),
+            "expected_revision":renamed["settings"]["revision"],"detach_project":true}))).await;
+        assert!(detach["settings"]["selected_project"].is_null());
+        let invalid=op("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),
+            "expected_revision":detach["settings"]["revision"],"project_root":"unapproved-project"}));
+        assert_eq!(dot.rpc("tools/call",denied(method,invalid),false).await["isError"],true);
+        let rebind=dot.call(method,op("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),
+            "expected_revision":detach["settings"]["revision"],"project_root":workspace.to_str().unwrap()}))).await;
+        assert_eq!(rebind["settings"]["selected_project"],workspace.to_str().unwrap());
+        assert_eq!(dot.rpc("tools/call",denied(method,op("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":settings["revision"],"title":"Stale"}))),false).await["isError"],true);
+        assert_eq!(dot.rpc("tools/call",denied(method,op("get_settings",json!({"chat_id":foreign}))),false).await["isError"],true);
+        assert_eq!(dot.rpc("tools/call",denied(method,op("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"enable_shell":true}))),false).await["isError"],true);
+
+        assert_eq!(dot.rpc("tools/call",denied(method,op("delete_chat",json!({"chat_id":foreign,"request_id":uuid()}))),false).await["isError"],true);
+        let disposable=dot.call(method,op("create_chat",json!({"request_id":uuid(),"title":"Disposable synthetic chat"}))).await;
+        let archived=dot.call(method,op("delete_chat",json!({"chat_id":disposable["chat_id"],"request_id":uuid()}))).await;
+        assert_eq!(archived["history_preserved"],true);
+        assert_eq!(dot.rpc("tools/call",denied(method,op("open_chat",json!({"chat_id":disposable["chat_id"]}))),false).await["isError"],true);
+        let reserve=json!({"chat_id":chat,"request_id":uuid(),"model":"gpt-6.2-sol","slot":2});
+        let issue=dot.call(method,op("reserve",reserve.clone())).await;
+        assert_eq!(issue["may_launch_once"],true);
+        assert!(dot.call(method,op("reserve",reserve)).await.get("invitation").is_none());
+        let run=issue["run_id"].as_str().unwrap();
+        let record=|request:String|json!({"chat_id":chat,"run_id":run,"host_ref":"fixture/exact-sol","request_id":request});
+        assert_eq!(dot.call(method,op("record_host",record(uuid()))).await["host_state"],"launch_reported");
+        let connect=json!({"run_id":run,"invitation":issue["invitation"],"accept_role":"worker"});
+        let connected=worker.call("managed_connect",connect.clone()).await;
+        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
+        assert!(connected["assignment"].is_null());
+        assert_eq!(worker.rpc("tools/call",denied("managed_connect",connect),false).await["isError"],true);
+        let after_connect=dot.call(method,snap()).await;
+        let select=op("select_recipient",json!({"chat_id":new_chat,"run_id":run,"request_id":uuid()}));
+        assert_eq!(dot.call(method,select).await["chat_id"],new_chat);
+        assert_eq!(dot.call(method,op("select_recipient",json!({"chat_id":chat,"run_id":run,"request_id":uuid()}))).await["chat_id"],chat);
+
+        let content="Please inspect the synthetic run.";
+        let envelope=crate::dot_signature::Envelope{
+            device_id:s.device_id().into(),chat_id:chat.clone(),run_id:run.into(),claim_id:issue["claim_id"].as_str().unwrap().into(),
+            request_id:uuid(),revision:after_connect["next_revision"].as_i64().unwrap(),nonce:nonce(),
+            expires_at:timestamp()+35,payload_sha256:crate::dot_signature::payload_sha256(content)
+        };
+        let sig=b64(key.sign(&envelope.signing_bytes().unwrap()).as_ref());
+        assert_eq!(dot.call("managed_host_send_signed",json!({"envelope":envelope,"signature":sig,"text":content})).await["author"],"Dot");
+        let bound=worker.call("managed_read_inbox",auth.clone()).await;
+        let route=with(&auth,json!({"assignment_id":bound["assignment"]["id"]}));
+        let inbox=worker.call("managed_read_inbox",route.clone()).await;
+        assert_eq!(inbox["messages"][0]["sender"],"dot");
+        assert_eq!(inbox["messages"][0]["owner_receipt_available"],false);
+        let mid=inbox["messages"][0]["id"].as_i64().unwrap();
         worker.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
-        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==mid&&m.delivered&&m.read));
-        assert!(s.history(&other).unwrap().is_empty());
-        let status=dot.call("managed_dot_dispatch",with(&scoped,json!({"request_id":"fixture-dot-1"}))).await;
-        assert_eq!(status["message"]["state"],"read");
-        let context=worker.call("managed_get_project_context",route.clone()).await;
-        assert_eq!(context["project_selected"],true);
-        let read=worker.call("managed_read_file",with(&route,json!({"path":name}))).await;
-        assert!(read.to_string().contains("Scoped fixture value: 31"),"{read}");
-        let outside=worker.rpc("tools/call",json!({"name":"managed_read_file","arguments":with(&route,json!({"path":"../Cargo.toml"}))}),false).await;
-        let denied_tool=|res:&Value|res["isError"]==true || (res["structuredContent"]["status"]=="failed" && !res["structuredContent"]["error"].is_null());
-        assert!(denied_tool(&outside),"{outside}");
-        // Dot provenance is not an owner receipt, and an older valid owner
-        // signature cannot be reused for a different current instruction.
-        let patch=format!("*** Begin Patch\n*** Update File: {name}\n@@\n-Scoped fixture value: 31\n+Scoped fixture value: 32\n*** End Patch");
-        for attempted_proof in [mid,original] {
-            let denied=worker.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":with(&route,
-                json!({"patch":patch,"owner_message_id":attempted_proof}))}),false).await;
-            assert!(denied_tool(&denied),"{denied}");
-        }
-        assert_eq!(std::fs::read(&file).unwrap(),b"Scoped fixture value: 31\n");
-        let revocable=with(&scoped,json!({"action":"send","request_id":"fixture-dot-2","text":"Never deliver this revoked instruction."}));
-        let revocable_id=dot.call("managed_dot_dispatch",revocable).await["message_id"].as_i64().unwrap();
-        s.desktop_revoke_dot(&chat).unwrap();
-        assert_eq!(dot.rpc("tools/call",rejected(message),false).await["isError"],true);
-        let rejected_page=worker.call("managed_read_conversation",route.clone()).await;
-        assert!(rejected_page["messages"].as_array().unwrap().iter().any(|m|m["id"]==mid),
-            "already-delivered history stays visible");
-        assert!(!rejected_page["messages"].as_array().unwrap().iter().any(|m|m["id"]==revocable_id),
-            "never deliver an undelivered revoked instruction via history");
-        let stopped=worker.rpc("tools/call",json!({"name":"managed_read_file","arguments":with(&route,json!({"path":name,"request_id":"read-after-revoke"}))}),false).await;
-        assert!(denied_tool(&stopped),"{stopped}");
-        let revoked_inbox=worker.call("managed_read_inbox",route).await;
-        assert!(revoked_inbox["messages"].as_array().unwrap().is_empty());
-        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==mid));
-        assert!(s.history(&chat).unwrap().iter().any(|m|m.id==revocable_id&&!m.delivered));
-        worker.close().await;
-        dot.close().await;
-        server.abort();
+        let command=worker.call("managed_exec_command",with(&route,json!({"cmd":"Write-Output 'dot-fixture-only'",
+            "owner_message_id":mid,"yield_time_ms":5000}))).await;
+        assert_eq!(command["status"],"succeeded","{command}");
+        assert_eq!(command["exit_code"],0);
+        assert!(command["output"].to_string().contains("dot-fixture-only"));
+        worker.call("managed_report_activity",with(&route,json!({"detail":"Synthetic work"}))).await;
+        let progress=dot.call(method,snap()).await;
+        assert!(progress["slots"].as_array().unwrap().iter().any(|slot|slot["slot"]==2&&slot["working"]==true));
+        let next="Please adjust that synthetic work.";
+        let steer=crate::dot_signature::Envelope{
+            device_id:s.device_id().into(),chat_id:chat.clone(),run_id:run.into(),claim_id:issue["claim_id"].as_str().unwrap().into(),
+            request_id:uuid(),revision:progress["next_revision"].as_i64().unwrap(),nonce:nonce(),
+            expires_at:timestamp()+35,payload_sha256:crate::dot_signature::payload_sha256(next)
+        };
+        let sig=b64(key.sign(&steer.signing_bytes().unwrap()).as_ref());
+        let steered=dot.call("managed_host_send_signed",json!({"envelope":steer,"signature":sig,"text":next})).await;
+        let next_mid=steered["message_id"].as_i64().unwrap();
+        let follow=worker.call("managed_read_inbox",route.clone()).await;
+        assert!(follow["messages"].as_array().unwrap().iter().any(|row|row["id"]==next_mid));
+        worker.call("managed_ack_message",with(&route,json!({"message_id":next_mid}))).await;
+        worker.call("managed_send_message",with(&route,json!({"text":"Synthetic final.","request_id":uuid(),"kind":"final","reply_to_message_id":next_mid}))).await;
+        s.assign_pool_runtime(run,&foreign).unwrap();
+        assert_eq!(dot.rpc("tools/call",denied(method,op("history",json!({"chat_id":foreign}))),false).await["isError"],true);
+        assert_eq!(dot.call(method,op("stop",record(uuid()))).await["host_stopped"],false);
+        assert_eq!(dot.rpc("tools/call",denied(method,op("restore",record(uuid()))),false).await["isError"],true);
+        let settle=with(&record(uuid()),json!({"host_state":"completed"}));
+        assert_eq!(dot.rpc("tools/call",denied(method,op("settle",settle.clone())),false).await["isError"],true);
+        s.fixture_native_dot_stale(run).unwrap();
+        let offline=dot.call(method,snap()).await;
+        assert!(offline["slots"].as_array().unwrap().iter().any(|slot|slot["slot"]==2));
+        s.archive_pool_chat(&chat,true).unwrap();
+        assert_eq!(dot.rpc("tools/call",denied(method,snap()),false).await["isError"],true);
+        assert_eq!(dot.call(method,op("settle",settle)).await["host_state_reported"],"completed");
+        let mut restore=record(uuid());
+        restore.as_object_mut().unwrap().remove("chat_id");
+        let again=dot.call(method,op("restore",restore.clone())).await;
+        assert!(dot.call(method,op("restore",restore)).await.get("invitation").is_none());
+        assert_ne!(again["run_id"],run);
+        assert_eq!(again["slot"],2);
+        assert!(again["chat_id"].is_null());
+        let restored=worker.call("managed_connect",json!({"run_id":again["run_id"],"invitation":again["invitation"],"accept_role":"worker"})).await;
+        assert_eq!(restored["slot"],2);
+        assert!(restored["assignment"].is_null());
+        s.desktop_dot_access_revoke(grant).unwrap();
+        assert_eq!(dot.rpc("tools/call",denied(method,snap()),false).await["isError"],true);
+        assert_eq!(worker.rpc("tools/call",denied("managed_connect",json!({"run_id":again["run_id"],"invitation":again["invitation"],"accept_role":"worker"})),false).await["isError"],true);
+        worker.close().await;dot.close().await;server.abort();
     }
 
 
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn dot_delegation_mcp_offline_requires_exact_restored_worker_and_live_grant() {
-        for revoke in [false,true] {
-            let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-            let chat=s.create_pool_chat("Dot offline fixture",false).unwrap();
-            let run=uuid::Uuid::new_v4().to_string();
-            let setup=s.pool_controller_invitation().unwrap();
-            let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
-            let token=controller["controller_token"].as_str().unwrap();
-            s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
-            let offer=s.pool_handoff(&run).unwrap();
-            s.ack_pool_launch(&run,offer["invitation"].as_str().unwrap(),true).unwrap();
-            let old=s.connect_pool_runtime_fixture(&run,offer["invitation"].as_str().unwrap()).unwrap();
-            let old_assignment=&old.assignment.as_ref().unwrap().id;
-            s.desktop_grant_dot(&chat,&run).unwrap();
-            s.lifecycle_test_age_contact(&run).unwrap();
-            let other=uuid::Uuid::new_v4().to_string();
-            s.queue_pool_launch(&other,None,None,"gpt-6.2-sol","worker",20).unwrap();
-            let other_offer=s.pool_handoff(&other).unwrap();
-            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url=format!("http://{}/mcp",listener.local_addr().unwrap());
-            let server=tokio::spawn(super::super::serve(s.clone(),listener));
-            let mut dot=Client::connect(url.clone()).await;
-            let mut next=Client::connect(url).await;
-            let route=json!({"controller_token":token,"chat_id":chat,"run_id":run,"action":"status"});
-            assert_eq!(dot.call("managed_dot_dispatch",route.clone()).await["readiness"],"offline_or_unconfirmed");
-            let queued=with(&route,json!({"action":"send","request_id":"offline-instruction","text":"Restate the offline fixture."}));
-            let waiting=dot.call("managed_dot_dispatch",queued).await;
-            assert_eq!(waiting["state"],"queued");
-            assert!(waiting["message_id"].is_null());
-            assert!(s.history(&chat).unwrap().is_empty(),"offline instruction has not entered an inbox");
-            let impostor=next.call("managed_connect",json!({"run_id":other,"invitation":other_offer["invitation"],"accept_role":"worker"})).await;
-            assert!(impostor["assignment"].is_null(),"same-model Worker has no task");
-            let request=with(&route,json!({"action":"request_restore"}));
-            let restore=dot.call("managed_dot_dispatch",request.clone()).await;
-            assert_eq!(restore["host_started"],false);
-            assert_eq!(restore["requires_existing_restore_verification"],true);
-            let id=restore["restore_request_id"].as_str().unwrap();
-            assert_eq!(dot.call("managed_dot_dispatch",request).await["restore_request_id"],id);
-            let ticket=s.export_pool_session_change(id).unwrap();
-            let auth=json!({"request_id":id,"change_invitation":ticket["change_invitation"]});
-            let status=dot.call("managed_session_change_status",auth.clone()).await;
-            assert_eq!(status["old_run_id"],run);
-            assert_eq!(status["old_assignment_id"],*old_assignment);
-            let accepted=dot.call("managed_session_change_feedback",with(&auth,json!({"revision":status["revision"],"change_outcome":"accepted"}))).await;
-            let completion=with(&auth,json!({"revision":accepted["revision"],"old_run_id":run,"old_assignment_id":old_assignment,"old_chat_id":chat}));
-            let unknown=dot.rpc("tools/call",json!({"name":"managed_complete_session_change","arguments":with(&completion,json!({"previous":"unknown"}))}),false).await;
-            assert_eq!(unknown["isError"],true);
-            let fresh=dot.call("managed_complete_session_change",with(&completion,json!({"previous":"completed"}))).await;
-            assert_eq!(fresh["host_started"],false);
-            let launch=&fresh["launch"];
-            assert_ne!(launch["run_id"],run);
-            assert_ne!(launch["run_id"],other);
-            if revoke {s.desktop_revoke_dot(&chat).unwrap();}
-            let connected=next.call("managed_connect",json!({"run_id":launch["run_id"],"invitation":launch["invitation"],"accept_role":"worker"})).await;
-            if revoke {
-                assert!(connected["assignment"].is_null());
-                assert!(s.history(&chat).unwrap().is_empty());
-                assert_eq!(dot.rpc("tools/call",json!({"name":"managed_dot_dispatch","arguments":route}),false).await["isError"],true);
-            } else {
-                let active=next.call("managed_status",json!({"run_id":connected["run_id"],"runtime_token":connected["runtime_token"]})).await;
-                let assignment=active["assignment"]["id"].as_str().expect("exact restored Worker has queued assignment");
-                assert_ne!(assignment,old_assignment);
-                let inbox=next.call("managed_read_inbox",json!({"run_id":connected["run_id"],"runtime_token":connected["runtime_token"],"assignment_id":assignment})).await;
-                let message=&inbox["messages"][0];
-                assert_eq!(message["text"],"Restate the offline fixture.");
-                assert!(message["sender"].as_str().is_some_and(|sender|sender.eq_ignore_ascii_case("dot")));
-                assert_eq!(message["owner_receipt_available"],false);
-                let status=dot.call("managed_dot_dispatch",with(&route,json!({"request_id":"offline-instruction"}))).await;
-                assert_eq!(status["effective_run_id"],connected["run_id"]);
-                assert_eq!(status["message"]["state"],"delivered");
-            }
-            next.close().await;
-            dot.close().await;
-            server.abort();
+    async fn codex_mcp_observation_is_separate_from_config_and_active_instance(){
+        let store=Store::open(Path::new(":memory:")).unwrap();
+        let other=Store::open(Path::new(":memory:")).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let task=tokio::spawn(super::super::serve(store.clone(),listener));
+        let generic=Client::connect(url.clone()).await;
+        assert!(!store.codex_mcp_initialized_this_instance());
+        let named=Client::connect_named(url,"codex").await;
+        for _ in 0..30{
+            if store.codex_mcp_initialized_this_instance(){break;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(store.codex_mcp_initialized_this_instance(),"initialized client metadata observed");
+        assert!(!other.codex_mcp_initialized_this_instance());
+        store.clear_codex_mcp_observation();
+        assert!(!store.codex_mcp_initialized_this_instance(),"old observation cannot confirm reconfigured tools");
+        generic.close().await; named.close().await;task.abort();
     }
 
-
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn dot_delegation_mcp_narrow_pairing_does_not_authorize_raw_admin() {
+    async fn dot_authorized_workspace_task_finds_patches_and_replies_without_picker(){
+        use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+        let key=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let uuid=||uuid::Uuid::new_v4().to_string();
+        let root_dir=std::env::current_dir().unwrap().join("target").join(format!("approved-fixture-{}",uuid()));
+        let repo=root_dir.join("fixture-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap(); // synthetic marker, not a checkout
+        let input=repo.join("check.txt");
+        std::fs::write(&input,"before\n").unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){
+            let path=self.0.join("fixture-repo");
+            let _=std::fs::remove_file(path.join("check.txt"));
+            let _=std::fs::remove_dir(path.join(".git"));
+            let _=std::fs::remove_dir(path);
+            let _=std::fs::remove_dir(&self.0);
+        }}
+        let _cleanup=Cleanup(root_dir.clone());
+        let root=crate::project_context::canonical_directory(&root_dir).unwrap();
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let narrow_offer=s.dot_controller_invitation().unwrap();
+        let chat=s.create_pool_chat("Synthetic approved workspace",false).unwrap();
+        let policy_origin=s.create_pool_chat("Shared workspace setup fixture",false).unwrap();
+        s.set_shared_workspace(Some(&root),None).unwrap();
+        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
+        assert!(s.local_managed_workspace_root(&policy_origin).unwrap().is_none());
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
-        let mut client=Client::connect(url).await;
-        let invitation=json!({"setup_invitation":narrow_offer["setup_invitation"]});
-        let narrow=client.call("managed_pair_controller",invitation.clone()).await;
-        let rejected=|tool,args|json!({"name":tool,"arguments":args});
-        assert_eq!(client.rpc("tools/call",rejected("managed_pair_controller",invitation),false).await["isError"],true);
-        let token=&narrow["controller_token"];
-        assert!(token.as_str().is_some_and(|s|!s.is_empty()));
-        for (name,args) in [
-            ("managed_control_events",json!({"controller_token":token,"wait_ms":0})),
-            ("managed_choose_leader",json!({"controller_token":token,"request_id":"narrow-never-creates-leader","model":"gpt-6.2-sol"})),
-            ("managed_control_handoff",json!({"controller_token":token,"request_id":"no-handoff"})),
-            ("managed_prepare_replacement",json!({"controller_token":token,"request_id":"no-replacement","previous":"absent"})),
-        ] {
-            assert_eq!(client.rpc("tools/call",rejected(name,args),false).await["isError"],true,"narrow token reached raw {name}");
+        let mut dot=Client::connect(url.clone()).await;
+        let mut worker=Client::connect(url).await;
+        let encode=|b:&[u8]|crate::approval::b64(b);
+        let fresh=dot.call("managed_dot_access_challenge",json!({"public_key":encode(key.public_key().as_ref())})).await;
+        let req=fresh["request_id"].as_str().unwrap();
+        let bytes=crate::approval::decode(fresh["challenge_payload"].as_str().unwrap()).unwrap();
+        dot.call("managed_dot_access_submit",json!({"request_id":req,"signature":encode(key.sign(&bytes).as_ref())})).await;
+        let approved=s.desktop_dot_access_decide_exact(req,&chat,fresh["fingerprint"].as_str().unwrap(),None).unwrap();
+        let grant=approved["grant_id"].as_str().unwrap();
+        let action=|verb:&str,params:Value|{
+            let issued=crate::approval::now() as i64;let nonce=crate::approval::nonce().unwrap();
+            let proof=crate::store::dot_access::dot_access_action_bytes(s.device_id(),s.instance_id(),grant,issued,&nonce,verb,&params).unwrap();
+            json!({"grant_id":grant,"action":verb,"parameters":params,"issued_at":issued,
+                "nonce":nonce,"signature":encode(key.sign(&proof).as_ref())})
+        };
+        let found=dot.call("managed_dot_access_action",action("find_repository",json!({"name":"fixture-repo"}))).await;
+        assert!(found["matches"].to_string().contains("fixture-repo"));
+        let issue=dot.call("managed_dot_access_action",action("reserve",json!({"chat_id":chat,"request_id":uuid(),"model":"gpt-6.2-sol"}))).await;
+        let run=issue["run_id"].as_str().unwrap();
+        let connected=worker.call("managed_connect",json!({"run_id":run,"invitation":issue["invitation"],"accept_role":"worker"})).await;
+        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
+        let state=dot.call("managed_dot_access_action",action("snapshot",json!({}))).await;
+        let task="Change before to after in fixture-repo/check.txt, then verify the file.";
+        let envelope=crate::dot_signature::Envelope{
+            device_id:s.device_id().into(),chat_id:chat.clone(),run_id:run.into(),claim_id:issue["claim_id"].as_str().unwrap().into(),
+            request_id:uuid(),revision:state["next_revision"].as_i64().unwrap(),nonce:crate::approval::nonce().unwrap(),
+            expires_at:crate::approval::now() as i64+120,payload_sha256:crate::dot_signature::payload_sha256(task),
+        };
+        let signature=encode(key.sign(&envelope.signing_bytes().unwrap()).as_ref());
+        let sent=dot.call("managed_host_send_signed",json!({"envelope":envelope,"signature":signature,"text":task})).await;
+        let mid=sent["message_id"].as_i64().unwrap();
+        let route=worker.call("managed_read_inbox",auth.clone()).await;
+        let route=with(&auth,json!({"assignment_id":route["assignment"]["id"]}));
+        worker.call("managed_read_inbox",route.clone()).await;
+        let patch="*** Begin Patch\n*** Update File: fixture-repo/check.txt\n@@\n-before\n+after\n*** End Patch";
+        let patch_args=||with(&route,json!({"patch":patch,"owner_message_id":mid,"request_id":uuid(),"yield_time_ms":5000}));
+        let tool=|name:&str,args:Value|json!({"name":name,"arguments":args});
+        assert_eq!(worker.rpc("tools/call",tool("managed_apply_patch",patch_args()),false).await["isError"],true,"no write before ACK");
+        worker.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
+        let context=worker.call("managed_get_project_context",route.clone()).await;
+        assert_eq!(context["project_selected"],false);
+        assert_eq!(context["workspace_source"],"owner_workspace");
+        assert_eq!(context["native_workspace"]["availability"],"not_visible_to_agent_chat");
+        assert_eq!(context["native_workspace"]["agent_chat_folder_required"],false);
+        assert_eq!(context["managed_shell"],false);
+        let found=worker.call("managed_find_repository",with(&route,json!({"name":"fixture-repo"}))).await;
+        assert!(found["matches"].to_string().contains("fixture-repo"));
+        let proof=worker.call("managed_verify_dot_message",with(&route,json!({"message_id":mid}))).await;
+        crate::dot_signature::verify(&encode(key.public_key().as_ref()),proof["signature"].as_str().unwrap(),&envelope,task).unwrap();
+        assert_eq!(worker.rpc("tools/call",tool("managed_exec_command",with(&route,json!({"cmd":"Write-Output 'fixture'", "owner_message_id":mid}))),false).await["isError"],true);
+        let result=worker.call("managed_apply_patch",patch_args()).await;
+        assert_eq!(result["status"],"succeeded","{result}");
+        assert_eq!(std::fs::read_to_string(&input).unwrap(),"after\n");
+        let read=worker.call("managed_read_file",with(&route,json!({"path":"fixture-repo/check.txt"}))).await;
+        assert_eq!(read["status"],"succeeded");
+        let escaped=tool("managed_read_file",with(&route,json!({"path":"../outside.txt"})));
+        let denied_path=worker.rpc("tools/call",escaped,false).await;
+        assert!(denied_path["isError"]==true || denied_path["structuredContent"]["status"]=="failed","{denied_path}");
+        s.set_shared_workspace(None,root.to_str()).unwrap();
+        let no_enrollment=worker.call("managed_get_project_context",route.clone()).await;
+        assert_eq!(no_enrollment["project_selected"],false);
+        assert_ne!(no_enrollment["workspace_source"],"owner_workspace");
+        assert_eq!(no_enrollment["native_workspace"]["route"],"use_host_provided_coding_tools");
+        assert_eq!(no_enrollment["native_workspace"]["agent_chat_folder_required"],false);
+        assert_eq!(no_enrollment["native_workspace"]["enforces_native_effects"],false);
+        assert_eq!(no_enrollment["native_workspace"]["tool_events_observed"],false);
+        assert_eq!(worker.rpc("tools/call",tool("managed_apply_patch",patch_args()),false).await["isError"],true);
+        worker.call("managed_send_message",with(&route,json!({"text":"Fixture updated and read back.","request_id":uuid(),"kind":"final","reply_to_message_id":mid}))).await;
+        let history=dot.call("managed_dot_access_action",action("history",json!({"chat_id":chat}))).await;
+        assert!(history["messages"].to_string().contains("Fixture updated and read back."));
+        worker.close().await;dot.close().await;server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn host_handoff_mcp_requires_exact_owner_proof_and_rejects_replay(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Host fixture",false).unwrap();
+        let foreign=s.create_pool_chat("Not shared",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut dot=Client::connect(url.clone()).await;
+        let mut worker=Client::connect(url).await;
+        let read=|token:Value,action:&str|json!({"host_read_token":token,"action":action});
+        let launch=|token:Value,action:&str|json!({"host_launch_token":token,"action":action,"run_id":run});
+        let reject=|name:&str,args:Value|json!({"name":name,"arguments":args});
+        let private=handoff["owner_host_read"]["host_read_token"].clone();
+        let host=handoff["owner_host_launch"]["host_launch_token"].clone();
+        assert!(private.is_string()&&host.is_string()&&private!=host&&host!=handoff["invitation"]);
+        for name in ["managed_pair_controller","managed_dot_dispatch","managed_dot_lifecycle"]{
+            assert_eq!(dot.rpc("tools/call",reject(name,json!({})),false).await["isError"],true);
         }
-        let previous=s.pool_controller_invitation().unwrap();
-        let old_scope=client.call("managed_pair_controller",json!({"setup_invitation":previous["setup_invitation"]})).await;
-        let events=client.call("managed_control_events",json!({"controller_token":old_scope["controller_token"],"wait_ms":0})).await;
-        assert!(events["events"].as_array().is_some(),"explicit old orchestration route remains compatible");
-        client.close().await;
-        server.abort();
+        assert_eq!(worker.rpc("tools/call",reject("managed_host_launch_handoff",launch(handoff["invitation"].clone(),"status")),false).await["isError"],true);
+        assert_eq!(worker.rpc("tools/call",reject("managed_host_read",read(handoff["invitation"].clone(),"snapshot")),false).await["isError"],true);
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_read",with(&read(private.clone(),"history"),json!({"chat_id":foreign}))),false).await["isError"],true);
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_read",with(&read(private.clone(),"snapshot"),json!({"owner":"Artem"}))),false).await["isError"],true);
+        let scope=dot.call("managed_host_read",read(private.clone(),"snapshot")).await;
+        assert!(scope.is_object());
+        let claim=uuid::Uuid::new_v4().to_string();
+        let exact=with(&launch(host.clone(),"claim"),json!({"claim_id":claim}));
+        assert_eq!(dot.call("managed_host_launch_handoff",exact.clone()).await["host_launch_permitted_once"],true);
+        assert_eq!(dot.call("managed_host_launch_handoff",exact).await["host_launch_permitted_once"],false);
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_launch_handoff",with(&launch(host.clone(),"claim"),json!({"claim_id":uuid::Uuid::new_v4().to_string()}))),false).await["isError"],true);
+        let connected=worker.call("managed_connect",json!({"run_id":run,"invitation":handoff["invitation"],"accept_role":"worker"})).await;
+        let proof=dot.call("managed_host_launch_handoff",launch(host,"status")).await;
+        assert_eq!(proof["local_mcp_connected"],true);
+        assert_eq!(proof["host_report_independently_verified"],false);
+        assert_eq!(worker.rpc("tools/call",reject("managed_host_read",read(connected["runtime_token"].clone(),"snapshot")),false).await["isError"],true);
+        use ring::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+        let key=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let public=crate::approval::b64(key.public_key().as_ref());
+        let pinned=dot.call("managed_host_bind_sender",json!({"host_launch_token":handoff["owner_host_launch"]["host_launch_token"],
+            "run_id":run,"claim_id":claim,"public_key":public})).await;
+        let content="Summarize the synthetic chat.";
+        let envelope=crate::dot_signature::Envelope{
+            device_id:pinned["device_id"].as_str().unwrap().into(),chat_id:chat.clone(),run_id:run.clone(),
+            claim_id:claim.to_string(),request_id:"signed-fixture-1".into(),revision:pinned["next_revision"].as_i64().unwrap(),
+            nonce:crate::approval::nonce().unwrap(),expires_at:(crate::approval::now() as i64)+60,
+            payload_sha256:crate::dot_signature::payload_sha256(content)
+        };
+        let signature=crate::approval::b64(key.sign(&envelope.signing_bytes().unwrap()).as_ref());
+        let args=json!({"envelope":envelope,"signature":signature,"text":content});
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_send_signed",with(&args,json!({"text":"Tamper."}))),false).await["isError"],true);
+        let sent=dot.call("managed_host_send_signed",args.clone()).await;
+        let mid=sent["message_id"].as_i64().unwrap();
+        assert_eq!(dot.call("managed_host_send_signed",args).await["message_id"],mid);
+        let sign=|env:&crate::dot_signature::Envelope|json!({"envelope":env,
+            "signature":crate::approval::b64(key.sign(&env.signing_bytes().unwrap()).as_ref()),"text":content});
+        let mut wrong=envelope.clone();
+        wrong.chat_id=foreign.clone();wrong.request_id="wrong-route".into();
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_send_signed",sign(&wrong)),false).await["isError"],true);
+        let mut stale=envelope.clone();
+        stale.request_id="stale-revision".into();stale.nonce=crate::approval::nonce().unwrap();
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_send_signed",sign(&stale)),false).await["isError"],true);
+        let mut replay=envelope.clone();replay.request_id="new-id-but-old-nonce".into();replay.revision+=1;
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_send_signed",sign(&replay)),false).await["isError"],true);
+        let mut expired=envelope.clone();expired.request_id="expired".into();expired.revision+=1;
+        expired.nonce=crate::approval::nonce().unwrap();expired.expires_at=(crate::approval::now() as i64)-1;
+        assert_eq!(dot.rpc("tools/call",reject("managed_host_send_signed",sign(&expired)),false).await["isError"],true);
+        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
+        let bound=worker.call("managed_read_inbox",auth.clone()).await;
+        let route=with(&auth,json!({"assignment_id":bound["assignment"]["id"]}));
+        let inbox=worker.call("managed_read_inbox",route.clone()).await;
+        assert_eq!(inbox["messages"][0]["id"],mid);
+        assert_eq!(inbox["messages"][0]["sender"],"dot");
+        assert_eq!(inbox["messages"][0]["owner_receipt_available"],false);
+        let verify=worker.call("managed_verify_dot_message",with(&route,json!({"message_id":mid}))).await;
+        assert_eq!(verify["public_key"],public);
+        assert_eq!(verify["owner_signed"],false);
+        assert_eq!(verify["trust_anchor_required_out_of_band"],true);
+        let typed:crate::dot_signature::Envelope=serde_json::from_value(verify["envelope"].clone()).unwrap();
+        crate::dot_signature::verify(&public,verify["signature"].as_str().unwrap(),&typed,content).unwrap();
+        worker.close().await;dot.close().await;server.abort();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

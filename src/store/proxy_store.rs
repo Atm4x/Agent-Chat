@@ -146,7 +146,8 @@ impl Store {
         if managed_host_write{
             let task=owner_message.ok_or("A current signed owner task is required for this host operation")?;
             let (_,assigned,_)=managed_origin.as_ref().expect("checked managed route");
-            self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root)?;
+            self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root,
+                matches!(&operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}))?;
         }
         let epoch=if !fixture {Some(Self::proxy_operation_epoch(&db,id,&root,&operation)?)}else{None};
         if let Operation::RestoreCheckpoint{checkpoint_id}=operation {Self::validate_restore(&db,id,checkpoint_id,Path::new(&root))?;}
@@ -218,7 +219,23 @@ impl Store {
         // reservation and before spawning the worker. The durable call record
         // is authoritative; the runtime handle is only the live cancellation and capture mechanism.
         let token={let db=self.0.lock().unwrap();let requested=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get::<_,String>(0)).ok().and_then(|raw|from_json::<Call>(&raw).ok()).map_or(true,|c|c.cancel_requested);
-            let token=Arc::new(crate::local_tool::ProcessRuntime::new(requested));self.3.active_processes.lock().unwrap().insert(mid,token.clone());token};
+            let token=Arc::new(crate::local_tool::ProcessRuntime::new(requested));
+            // A selected constrained binding must never become a host-shell
+            // fallback if the policy row, scope or profile no longer matches.
+            #[cfg(windows)]
+            if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}) {
+                let scope=db.query_row("SELECT a.sid,a.root,coalesce(a.profile_id=h.profile_id,0) FROM messages m
+                    JOIN pool_host_appcontainer a ON a.chat=m.agent
+                    LEFT JOIN pool_host_profiles h ON h.chat=a.chat WHERE m.id=?1",
+                    [mid],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?))).optional();
+                let required=match scope {
+                    Ok(None)=>None,
+                    Ok(Some((sid,root,true))) if root==call.root=>Some(sid),
+                    _=>Some(String::new()),
+                };
+                *token.appcontainer_sid.lock().unwrap()=required;
+            }
+            self.3.active_processes.lock().unwrap().insert(mid,token.clone());token};
         self.2.notify_waiters();
         std::thread::spawn(move||{
             #[cfg(test)]
@@ -636,4 +653,37 @@ fn live_output_scope_and_transition_to_immutable_capture(){
     // Ledger is authoritative even in the interval before live handle cleanup.
     let done=s.read_local_tool_output("a",&resumed.session_token,mid,"stdout",0,1024).unwrap();
     assert_eq!(done["live"],false);assert_eq!(done["finished"],true);assert_eq!(done["data"],"done");assert_eq!(done["capture"]["complete"],true);assert!(done["capture"]["sha256"].is_string());
+}
+
+
+
+#[cfg(windows)]
+impl Store {
+    /// Internal owner-only transition after local provisioning of a registered
+    /// AppContainer for the managed default workspace. No public MCP setter.
+    pub(crate) fn bind_provisioned_appcontainer(&self,chat:&str,expected_profile:&str,sid:&str,root:&Path)->Result<()> {
+        self.require_pool_owner()?;
+        self.require_app_running()?;
+        if !sid.starts_with("S-1-15-2-") || sid.len()>192 || !sid.bytes().all(|b|b.is_ascii_digit()||b==b'-'||b==b'S'){
+            return Err("Invalid provisioned AppContainer identity".into());
+        }
+        crate::managed_path::validate_default_workspace(root)?;
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let profile=tx.query_row("SELECT root FROM pool_host_profiles WHERE chat=?1 AND profile_id=?2 AND source='default_workspace'",
+            params![chat,expected_profile],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("Local command profile changed")?;
+        let default=tx.query_row("SELECT root FROM temp.pool_default_workspace WHERE singleton=1",[],|r|r.get::<_,String>(0)).map_err(err)?;
+        if profile!=default || Some(default.as_str())!=root.to_str(){
+            return Err("Restricted profile requires the exact installed default workspace".into());
+        }
+        tx.execute("INSERT INTO pool_host_appcontainer(chat,profile_id,root,sid) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id,root=excluded.root,sid=excluded.sid",
+            params![chat,expected_profile,default,sid]).map_err(err)?;
+        Self::advance_managed_execution_epoch(&tx,chat)?;
+        Self::expire_queued_managed_host_operations(&tx,chat,"Owner selected a restricted Windows profile")?;
+        Self::audit(&tx,chat,"managed_host.restricted_profile_bound",None,None,"default_workspace")?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
 }

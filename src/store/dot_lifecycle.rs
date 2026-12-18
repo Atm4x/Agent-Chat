@@ -266,7 +266,9 @@ impl Store{
           JOIN pool_dot_lifecycle l ON l.grant_id=r.grant_id AND l.current_run=r.run
           JOIN pool_dot_grants_live g ON g.id=r.grant_id WHERE r.run=?1 AND r.host_state='stop_requested'",
           [run],|row|row.get::<_,String>(0)).optional().map_err(err)?;
-        Ok(grant.is_some_and(|chat|current.as_ref().is_none_or(|a|a.chat_id==chat)))
+        let native_chat=db.query_row("SELECT r.requested_chat FROM pool_native_dot_runs n JOIN pool_dot_access_grants_live g ON g.id=n.grant_id
+            JOIN pool_runs r ON r.id=n.run WHERE n.run=?1 AND n.host_state='stop_requested'",[run],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        Ok(grant.or(native_chat).is_some_and(|chat|current.as_ref().is_none_or(|a|a.chat_id==chat)))
     }
     fn issue_dot_lifecycle_launch(db:&Connection,r:&Route,run:&str,request:&str)->Result<Value>{
         let secret=approval::nonce()?;

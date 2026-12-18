@@ -185,6 +185,8 @@ pub(crate) struct ProcessRuntime {
     interactive: AtomicBool,
     #[cfg(windows)]
     require_native_job: AtomicBool,
+    #[cfg(windows)]
+    pub(crate) appcontainer_sid: Mutex<Option<String>>,
     pty_size: Mutex<Option<PtySize>>,
     #[cfg(windows)]
     pub(crate) pty: Mutex<Option<crate::windows_pty::Endpoint>>,
@@ -426,7 +428,9 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
     let size=*runtime.pty_size.lock().unwrap();
     #[cfg(windows)]
     let managed=(||->Result<Option<(Running,Instant)>,String>{
-        if size.is_none()&&!runtime.require_native_job.load(Ordering::Acquire){return Ok(None);}
+        let sid=runtime.appcontainer_sid.lock().unwrap().clone();
+        if sid.is_some()&&size.is_some(){return Err("Restricted Windows commands require separate pipes; no PTY fallback".into());}
+        if sid.is_none()&&size.is_none()&&!runtime.require_native_job.load(Ordering::Acquire){return Ok(None);}
         let start=||{
             if cancel.load(Ordering::Acquire){return Err("CANCELLED_BEFORE_START".into());}
             admit()?;
@@ -442,7 +446,11 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
             err.lock().unwrap().done=true;
             (child,started)
         }else{
-            let (child,input,stdout,stderr)=crate::windows_pty::spawn_pipes(&cmd,start)?;
+            let (child,input,stdout,stderr)=if let Some(sid)=sid.as_deref(){
+                crate::windows_pty::spawn_registered_appcontainer_pipes(&cmd,sid,start)?
+            }else{
+                crate::windows_pty::spawn_pipes(&cmd,start)?
+            };
             if runtime.interactive.load(Ordering::Acquire){
                 *runtime.stdin.lock().unwrap()=Some(Box::new(input));
             }else{drop(input);}
@@ -519,6 +527,18 @@ pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:
             if !scoped_managed_fs{return Err("Managed worker required".into())}
             crate::terminal::validate(cmd,*timeout_seconds)?;
             let cwd=crate::managed_path::target_dir(&root,workdir.as_deref().unwrap_or("."))?;
+            #[cfg(windows)]
+            let restricted_command=if runtime.appcontainer_sid.lock().unwrap().is_some(){
+                if shell.is_some()||*login{return Err("The restricted Windows profile requires the default non-login PowerShell".into());}
+                let cwd=cwd.to_str().ok_or("Restricted work directory must be Unicode")?;
+                let cwd=cwd.strip_prefix(r"\\?\").unwrap_or(cwd).replace(char::from(39),"''");
+                // A shell provider may reset its location during startup.
+                // Never execute the user script if initializing the exact
+                // managed cwd fails, even though the OS token is restricted.
+                Some(format!("try {{ [Environment]::CurrentDirectory = '{cwd}' }} catch {{ [Console]::Error.WriteLine('Restricted OS working directory rejected: ' + $_.Exception.GetBaseException().GetType().Name); exit 1 }}\ntry {{ New-PSDrive -Name AgentChatWorkspace -PSProvider FileSystem -Root '{cwd}' -Scope Script -ErrorAction Stop | Out-Null; Set-Location -LiteralPath 'AgentChatWorkspace:\\' -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine('Restricted PowerShell working directory rejected: ' + $_.Exception.GetBaseException().GetType().Name); exit 1 }}\n{cmd}"))
+            }else{None};
+            #[cfg(windows)]
+            let cmd=restricted_command.as_deref().unwrap_or(cmd);
             let command=crate::coding::command(&cwd,cmd,shell.as_deref(),*login)?;
             runtime.interactive.store(*interactive,Ordering::Release);
             #[cfg(windows)]
@@ -676,4 +696,94 @@ fn process_start_rechecks_admission_and_cancellation_without_effects() {
     drop(control);
     assert!(root.join("unexpected").exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(windows, test))]
+mod appcontainer_backend_probe {
+    use std::ffi::c_void;
+
+    // A non-mutating prerequisite check. Deriving a SID is not enough to
+    // sandbox a process or grant it access to an existing workspace.
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn DeriveAppContainerSidFromAppContainerName(
+            name: *const u16, sid: *mut *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn IsValidSid(sid: *mut c_void) -> i32;
+        fn FreeSid(sid: *mut c_void) -> *mut c_void;
+    }
+
+    #[repr(C)]
+    struct SecurityCapabilities {
+        app_container_sid: *mut c_void,
+        capabilities: *const c_void,
+        capability_count: u32,
+        reserved: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void, count: u32, flags: u32, size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void, flags: u32, attribute: usize, value: *mut c_void,
+            size: usize, previous: *mut c_void, returned: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+    }
+
+    fn prepare_capability_attribute(sid: *mut c_void) -> std::io::Result<()> {
+        const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+        let mut size = 0usize;
+        // SAFETY: Win32's initial size query uses a null buffer.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        if !(1..=65536).contains(&size) {
+            return Err(std::io::Error::other("Invalid process attribute storage size"));
+        }
+        let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        let mut caps = SecurityCapabilities {
+            app_container_sid: sid,
+            capabilities: std::ptr::null(),
+            capability_count: 0,
+            reserved: 0,
+        };
+        // SAFETY: aligned storage sized from Win32 and live throughout the call.
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the SID and caps remain live until the list is deleted.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&mut caps as *mut SecurityCapabilities).cast(),
+                std::mem::size_of::<SecurityCapabilities>(),
+                std::ptr::null_mut(), std::ptr::null_mut(),
+            )
+        };
+        let result = if updated == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+        unsafe { DeleteProcThreadAttributeList(list) };
+        result
+    }
+
+    #[test]
+    fn windows_appcontainer_sid_derivation_requires_no_profile_creation() {
+        let name: Vec<u16> = "AgentChat.BackendProbe".encode_utf16().chain(Some(0)).collect();
+        let mut sid = std::ptr::null_mut();
+        // SAFETY: NUL-terminated input and a writable out-pointer. The Win32
+        // API owns the allocation until we release it with FreeSid.
+        let result = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+        assert!(result >= 0, "AppContainer SID derivation HRESULT: {result:#010x}");
+        assert!(!sid.is_null());
+        let valid = unsafe { IsValidSid(sid) };
+        let attribute = prepare_capability_attribute(sid);
+        let remaining = unsafe { FreeSid(sid) };
+        assert!(remaining.is_null());
+        assert_ne!(valid, 0);
+        attribute.expect("Windows rejected capability-free AppContainer attribute");
+    }
 }

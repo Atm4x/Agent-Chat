@@ -15,6 +15,7 @@ pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, A
 struct OwnerRuntime {
     bridge: crate::codex_mcp::bridge::Pool,
     plan_generation:std::sync::atomic::AtomicU64,
+    codex_initialized_at:std::sync::atomic::AtomicU64,
     agent_pass_generation:std::sync::atomic::AtomicU64,
     cells: crate::code_mode::Cells,
     instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
@@ -131,7 +132,7 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS message_kinds(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('intermediate','final')));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS visual_state(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,payload TEXT NOT NULL);").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, info TEXT NOT NULL, source_path TEXT NOT NULL, bytes BLOB NOT NULL);").map_err(err)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL);").map_err(err)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chat_project_shortcuts(chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL, PRIMARY KEY(chat,root));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS diff_snapshots(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,snapshot_id TEXT NOT NULL,manifest TEXT NOT NULL,total_bytes INTEGER NOT NULL CHECK(total_bytes>0),PRIMARY KEY(agent,snapshot_id)); CREATE TABLE IF NOT EXISTS diff_snapshot_files(agent TEXT NOT NULL,snapshot_id TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),payload TEXT NOT NULL,PRIMARY KEY(agent,snapshot_id,ordinal),FOREIGN KEY(agent,snapshot_id) REFERENCES diff_snapshots(agent,snapshot_id) ON DELETE CASCADE);").map_err(err)?;
         Self::reset_proxy(&db)?;
         Self::init_steering(&db)?;
@@ -146,9 +147,14 @@ impl Store {
         Self::init_agent_passes(&db)?;
         Self::init_dot_delegation(&db)?;
         Self::init_dot_lifecycle(&db)?;
+        Self::init_dot_access(&db)?;
+        Self::init_native_dot(&db)?;
+        Self::init_host_launch(&db)?;
+        Self::init_host_read(&db)?;
+        if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]
@@ -156,6 +162,17 @@ impl Store {
             closing_at:std::sync::OnceLock::new(),
         }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
     }
+    pub(crate) fn note_codex_mcp_initialized(&self){
+        self.3.codex_initialized_at.store(approval::now(),std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn codex_mcp_initialized_this_instance(&self)->bool{
+        let at=self.3.codex_initialized_at.load(std::sync::atomic::Ordering::Acquire);
+        at>0&&approval::now().saturating_sub(at)<900
+    }
+    pub(crate) fn clear_codex_mcp_observation(&self){
+        self.3.codex_initialized_at.store(0,std::sync::atomic::Ordering::Release);
+    }
+
     #[cfg(feature="desktop")]
     pub(crate) fn enable_desktop_preferences(&self,file:std::path::PathBuf)->Result<()> {
         if !self.3.desktop || !file.is_absolute(){return Err("Invalid desktop settings path".into());}
@@ -623,6 +640,10 @@ mod pool_store;
 mod pool_control;
 mod dot_delegation;
 mod dot_lifecycle;
+mod host_launch;
+mod host_read;
+pub(crate) mod dot_access;
+mod native_dot;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;
 pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};

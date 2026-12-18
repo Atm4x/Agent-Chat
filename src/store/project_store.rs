@@ -32,6 +32,27 @@ impl Store {
         }
         Ok(project_context::context(bound.as_deref()))
     }
+    #[cfg(feature="desktop")]
+    pub(crate) fn local_project_shortcuts(&self,id:&str)->Result<Vec<String>> {
+        self.require_pool_owner()?;
+        let db=self.0.lock().unwrap();
+        let mut q=db.prepare("SELECT root FROM chat_project_shortcuts WHERE chat=?1 UNION SELECT root FROM chat_projects WHERE agent=?1 ORDER BY root").map_err(err)?;
+        q.query_map([id],|r|r.get(0)).map_err(err)?.collect::<rusqlite::Result<_>>().map_err(err)
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn change_project_shortcut(&self,id:&str,path:&Path,add:bool)->Result<()> {
+        self.require_pool_owner()?;
+        let root=if add{project_context::canonical_directory(path)?.to_string_lossy().into_owned()}else{path.to_string_lossy().into_owned()};
+        let db=self.0.lock().unwrap();
+        if add {
+            let count:i64=db.query_row("SELECT count(*) FROM chat_project_shortcuts WHERE chat=?1",[id],|r|r.get(0)).map_err(err)?;
+            if count>=64{return Err("Project shortcut list is full".into());}
+            db.execute("INSERT OR IGNORE INTO chat_project_shortcuts(chat,root) VALUES(?1,?2)",params![id,root]).map_err(err)?;
+        } else {
+            db.execute("DELETE FROM chat_project_shortcuts WHERE chat=?1 AND root=?2",params![id,root]).map_err(err)?;
+        }
+        Ok(())
+    }
     /// Local owner UI only: a project directory is not an authorization grant.
     #[cfg(any(feature="desktop",test))]
     pub fn set_project_root(&self,id:&str,path:Option<&Path>)->Result<()> {

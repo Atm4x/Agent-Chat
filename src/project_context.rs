@@ -131,3 +131,95 @@ mod tests {
         std::fs::remove_dir_all(parent).unwrap();
     }
 }
+/// Read-only name discovery inside an explicitly approved local root. This is
+/// metadata only; matching a repository never authorizes or changes cwd.
+pub(crate) fn discover_repositories(root: &Path, name: &str) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::fs;
+    fn linked(m: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 { return true; }
+        }
+        m.file_type().is_symlink()
+    }
+    fn hidden(m: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        { use std::os::windows::fs::MetadataExt; m.file_attributes() & (0x2 | 0x4) != 0 }
+        #[cfg(not(windows))]
+        { let _ = m; false }
+    }
+    let name = name.trim();
+    if name.is_empty() || name.len() > 160 || name.starts_with('.') ||
+        name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?')) {
+        return Err("Provide a repository directory name, not a path or pattern".into());
+    }
+    if canonical_directory(root)? != root || root.parent().is_none() {
+        return Err("The approved workspace root is no longer an exact local directory".into());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut pending = VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut matches = Vec::new();
+    let mut complete = true;
+    let mut entries = 0;
+    while let Some((dir, depth)) = pending.pop_front() {
+        if std::time::Instant::now() >= deadline { complete = false; break; }
+        if dir.ancestors().take_while(|p| *p != root).chain(std::iter::once(root))
+            .any(|p| fs::symlink_metadata(p).map_or(true, |m| linked(&m) || !m.is_dir())) ||
+            canonical_directory(&dir).ok().as_deref() != Some(dir.as_path()) {
+            complete = false;
+            continue;
+        }
+        if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) &&
+           fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| !linked(&m) && (m.is_dir() || m.is_file())) {
+            matches.push(dir.strip_prefix(root).unwrap_or(Path::new(".")).to_str()
+                .filter(|s| !s.is_empty()).unwrap_or(".").replace('\\', "/"));
+            if matches.len() == 16 { complete = false; break; }
+        }
+        let Ok(read) = fs::read_dir(&dir) else { complete = false; continue };
+        for entry in read {
+            entries += 1;
+            if entries > 4096 || std::time::Instant::now() >= deadline {
+                complete = false;
+                break;
+            }
+            let Ok(entry) = entry else { complete = false; continue };
+            let file_name = entry.file_name();
+            let Some(label) = file_name.to_str() else { continue };
+            if label.starts_with('.') || matches!(label, "target" | "node_modules" | "vendor" | "__pycache__") { continue; }
+            let Ok(m) = fs::symlink_metadata(entry.path()) else { complete = false; continue };
+            if !m.is_dir() || linked(&m) || hidden(&m) { continue; }
+            if depth >= 6 { complete = false; continue; }
+            pending.push_back((entry.path(), depth + 1));
+        }
+        if entries > 4096 { break; }
+    }
+    matches.sort_unstable();
+    Ok(json!({"matches": matches, "complete": complete, "path_kind": "approved_workspace_relative"}))
+}
+
+#[cfg(test)]
+#[test]
+fn repository_discovery_matches_only_inside_approved_root() {
+    let dir = std::env::current_dir().unwrap().join("target").join(format!("discovery-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("workspace");
+    std::fs::create_dir_all(root.join("projects/Example/.git")).unwrap();
+    std::fs::create_dir_all(root.join("second/Example")).unwrap();
+    std::fs::create_dir_all(root.join(".private/Example/.git")).unwrap();
+    std::fs::create_dir_all(dir.join("elsewhere/Example/.git")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("elsewhere"),root.join("linked")).unwrap();
+    std::fs::write(root.join("second/Example/.git"),b"gitdir: not read").unwrap();
+    let root = canonical_directory(&root).unwrap();
+    let found = discover_repositories(&root,"example").unwrap();
+    assert_eq!(found["matches"], serde_json::json!(["projects/Example","second/Example"]));
+    assert_eq!(found["complete"],true);
+    assert!(discover_repositories(&root,"../Example").is_err());
+    assert!(discover_repositories(&root,"C:/Example").is_err());
+    assert_eq!(discover_repositories(&root,"Missing").unwrap()["matches"],serde_json::json!([]));
+    std::fs::remove_dir_all(dir.join("workspace")).unwrap();
+    std::fs::remove_dir_all(dir.join("elsewhere")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
