@@ -146,8 +146,7 @@ impl Store {
         if managed_host_write{
             let task=owner_message.ok_or("A current signed owner task is required for this host operation")?;
             let (_,assigned,_)=managed_origin.as_ref().expect("checked managed route");
-            self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root,
-                matches!(&operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}))?;
+            self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root)?;
         }
         #[cfg(all(windows,feature="desktop"))]
         let configured_isolation=if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::ExecCommand{terminal_size,..}})=(&managed_origin,&operation){

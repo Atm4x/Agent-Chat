@@ -1,6 +1,8 @@
 use crate::store::Store;
 #[path="mcp_managed.rs"]
 mod managed;
+#[path="mcp_status_trace.rs"]
+mod status_trace;
 #[cfg(all(test,feature="desktop"))]
 pub(crate) use managed::lifecycle_http_tests::Client as TestMcpClient;
 pub(crate) use managed::nested_call;
@@ -89,10 +91,17 @@ impl ServerHandler for ChatService {
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let name=req.name.as_ref();let args=Value::Object(req.arguments.unwrap_or_default());
+        let trace=(name=="managed_status").then(||status_trace::Trace::from_context(&ctx)).flatten();
+        if let Some(t)=&trace{
+            t.recognize(args.get("trace_id").and_then(Value::as_str).and_then(status_trace::parse_id));
+            t.dispatch_start();
+        }
         if managed::contains(name) {
             let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin")
                 && args.get("output_format").and_then(Value::as_str)!=Some("legacy");
-            let result=match managed::dispatch(&self.store,name,args,&ctx).await {
+            let dispatched=managed::dispatch(&self.store,name,args,&ctx).await;
+            if let Some(t)=&trace{t.dispatch_end(dispatched.is_ok());}
+            let mut result=match dispatched {
                 Ok(mut v)=>{
                     let image=v.as_object_mut().and_then(|o|o.remove("_image_data")).and_then(|b|b.as_str().map(str::to_owned));
                     let mime=v["preview"]["mime"].as_str().unwrap_or("image/png").to_owned();
@@ -108,6 +117,12 @@ impl ServerHandler for ChatService {
                 },
                 Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
             };
+            if let Some(t)=&trace{
+                result.meta=Some(MetaObject(serde_json::Map::from_iter([
+                    ("agent-chat/status-trace".into(),t.meta())
+                ])));
+                t.adapted();
+            }
             return Ok(result.into());
         }
         let reply=if name=="read_chat_skill" {
@@ -123,6 +138,9 @@ impl ServerHandler for ChatService {
     }
 }
 pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    serve_with_status_trace(store,listener,status_trace::Switch::environment()).await
+}
+async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,trace_switch:Option<status_trace::Switch>)->std::io::Result<()> {
     let service = StreamableHttpService::new(
         move || {
             Ok(ChatService {
@@ -135,12 +153,14 @@ pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::
     loop {
         let (stream, _) = listener.accept().await?;
         let service = service.clone();
+        let trace_switch=trace_switch.clone();
         tokio::spawn(async move {
             let _ = http1::Builder::new()
                 .serve_connection(
                     TokioIo::new(stream),
                     service_fn(move |req: Request<Incoming>| {
                         let mut service = service.clone();
+                        let trace_switch=trace_switch.clone();
                         async move {
                             if req.uri().path() != "/mcp" || req.headers().contains_key("origin") {
                                 let status = if req.uri().path() != "/mcp" { 404 } else { 403 };
@@ -155,7 +175,26 @@ pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::
                                         .unwrap(),
                                 );
                             }
-                            service.call(req).await
+                            #[cfg(test)]
+                            let began=std::time::Instant::now();
+                            let result=if let Some(switch)=trace_switch.filter(|_|req.method()==http::Method::POST) {
+                                use http_body_util::BodyExt;
+                                let mut req=req;
+                                let trace=status_trace::Trace::new(switch,req.headers());
+                                req.extensions_mut().insert(trace.clone());
+                                let mut pending=status_trace::BeforeHeaders(Some(trace.clone()));
+                                let resp=service.handle(req.map(|body|status_trace::ObserveBody::new(body,Some(trace.clone()),false))).await;
+                                trace.headers(resp.status().as_u16());
+                                let resp=resp.map(|body|status_trace::ObserveBody::new(body,pending.0.take(),true).boxed());
+                                Ok(resp)
+                            }else{service.call(req).await};
+                            #[cfg(test)]
+                            let result=result.map(|mut response|{
+                                response.headers_mut().insert("x-agent-chat-fixture-app-us",
+                                    hyper::header::HeaderValue::from_str(&began.elapsed().as_micros().to_string()).unwrap());
+                                response
+                            });
+                            result
                         }
                     }),
                 )

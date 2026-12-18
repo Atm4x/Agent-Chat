@@ -111,6 +111,7 @@ impl Store{
             id TEXT PRIMARY KEY,public_key TEXT NOT NULL,fingerprint TEXT NOT NULL,
             chat TEXT NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,workspace_root TEXT,
             issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER);
+          CREATE TABLE IF NOT EXISTS pool_dot_app_admin(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id) ON DELETE CASCADE);
           CREATE INDEX IF NOT EXISTS pool_dot_access_grants_chat ON pool_dot_access_grants(chat,expires_at);
           CREATE TABLE IF NOT EXISTS pool_dot_access_requests(
             id TEXT PRIMARY KEY,public_key TEXT NOT NULL,fingerprint TEXT NOT NULL,challenge TEXT NOT NULL,
@@ -126,11 +127,13 @@ impl Store{
           DROP VIEW IF EXISTS pool_dot_access_grants_live;
           DROP VIEW IF EXISTS pool_dot_access_trusted;
           CREATE VIEW pool_dot_access_trusted AS SELECT g.* FROM pool_dot_access_grants g
-            JOIN pool_chats c ON c.id=g.chat AND c.archived=0
+            JOIN pool_chats c ON c.id=g.chat
             LEFT JOIN chat_projects p ON p.agent=g.chat
-            WHERE g.revoked_at IS NULL AND p.root IS g.workspace_root
-            AND NOT EXISTS(SELECT 1 FROM pool_dot_access_content_revoked x WHERE x.id=g.id)
-            AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=g.chat);
+            WHERE g.revoked_at IS NULL AND
+                (EXISTS(SELECT 1 FROM pool_dot_app_admin admin WHERE admin.id=g.id)
+                 OR (c.archived=0 AND p.root IS g.workspace_root
+                     AND NOT EXISTS(SELECT 1 FROM pool_dot_access_content_revoked x WHERE x.id=g.id)
+                     AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=g.chat)));
           DROP VIEW IF EXISTS pool_dot_access_grants_live;
           CREATE VIEW pool_dot_access_grants_live AS SELECT * FROM pool_dot_access_trusted WHERE expires_at>unixepoch();
           DROP TRIGGER IF EXISTS pool_dot_access_archive_revoke;
@@ -231,12 +234,12 @@ impl Store{
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?.ok_or(INVALID)?;
         consume_proof(&tx,self.device_id(),self.instance_id(),&key,request_id,issued_at,nonce,"access_status",&json!({}),signature)?;
         let approval=grant.as_ref().map(|id|tx.query_row(
-            "SELECT chat,workspace_root,expires_at FROM pool_dot_access_grants WHERE id=?1 AND revoked_at IS NULL AND expires_at>unixepoch()",[id],
-            |r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?))).optional())
+            "SELECT g.chat,g.workspace_root,g.expires_at,EXISTS(SELECT 1 FROM pool_dot_app_admin d WHERE d.id=g.id) FROM pool_dot_access_grants g WHERE g.id=?1 AND revoked_at IS NULL AND expires_at>unixepoch()",[id],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?))).optional())
             .transpose().map_err(err)?.flatten();
-        let output=if let Some((chat,workspace,grant_expires))=approval{
+        let output=if let Some((chat,workspace,grant_expires,app_admin))=approval{
             json!({"request_id":request_id,"state":"approved","grant_id":grant,"chat_id":chat,
-                "workspace_root":workspace,"expires_at":grant_expires,"requires_signed_action":true})
+                "workspace_root":workspace,"expires_at":grant_expires,"requires_signed_action":true,"authority_scope":if app_admin{"application_admin"}else{"chat"}})
         }else{
             let state=if state=="denied"{"denied"}else if expires<=now()||matches!(state.as_str(),"expired"|"approved"){"expired"}else{state.as_str()};
             json!({"request_id":request_id,"state":state})
@@ -256,23 +259,44 @@ impl Store{
     pub(crate) fn desktop_dot_access_grants(&self,chat:&str)->Result<Vec<Value>>{
         self.require_pool_owner()?;
         let db=self.0.lock().unwrap();
-        let mut stmt=db.prepare("SELECT id,fingerprint,expires_at,workspace_root IS NOT NULL
-            FROM pool_dot_access_grants_live WHERE chat=?1 ORDER BY issued_at,id").map_err(err)?;
+        let mut stmt=db.prepare("SELECT g.id,g.fingerprint,g.expires_at,g.workspace_root IS NOT NULL,
+            EXISTS(SELECT 1 FROM pool_dot_app_admin d WHERE d.id=g.id)
+            FROM pool_dot_access_grants_live g WHERE g.chat=?1 OR EXISTS(SELECT 1 FROM pool_dot_app_admin d WHERE d.id=g.id)
+            ORDER BY g.issued_at,g.id").map_err(err)?;
         stmt.query_map([chat],|r|Ok(json!({"grant_id":r.get::<_,String>(0)?,"fingerprint":r.get::<_,String>(1)?,
-            "expires_at":r.get::<_,i64>(2)?,"workspace_available":r.get::<_,bool>(3)?})))
+            "expires_at":r.get::<_,i64>(2)?,"workspace_available":r.get::<_,bool>(3)?,"app_admin":r.get::<_,bool>(4)?})))
             .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
     }
     /// Called only from the owner's explicit, scoped desktop Configure flow.
     pub(crate) fn desktop_dot_access_decide(&self,request_id:&str,chat:Option<&str>,approve:bool)->Result<Value>{
         if approve && !cfg!(test){return Err("Configure must verify the exact displayed Dot fingerprint and workspace".into());}
-        self.desktop_dot_access_decide_impl(request_id,chat,approve,None)
+        self.desktop_dot_access_decide_impl(request_id,chat,approve,None,false)
     }
     pub(crate) fn desktop_dot_access_decide_exact(&self,request_id:&str,chat:&str,expected_fingerprint:&str,
         expected_workspace:Option<&str>)->Result<Value>{
-        self.desktop_dot_access_decide_impl(request_id,Some(chat),true,Some((expected_fingerprint,expected_workspace)))
+        self.desktop_dot_access_decide_impl(request_id,Some(chat),true,Some((expected_fingerprint,expected_workspace)),false)
+    }
+    pub(crate) fn desktop_dot_configure_app_admin(&self,request_id:&str,chat:&str,expected_fingerprint:&str,
+        expected_workspace:Option<&str>)->Result<Value>{
+        self.desktop_dot_access_decide_impl(request_id,Some(chat),true,Some((expected_fingerprint,expected_workspace)),true)
+    }
+
+    pub(crate) fn desktop_dot_promote_existing_app_admin(&self,id:&str,chat:&str,fingerprint:&str)->Result<()> {
+        self.require_pool_owner()?;self.require_app_running()?;
+        let _gate=EFFECT_GATE.lock().map_err(|_|"Dot access state unavailable")?;
+        let mut db=self.0.lock().unwrap();
+        let db=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let exact=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_access_grants_live WHERE id=?1 AND chat=?2 AND fingerprint=?3)",
+            params![id,chat,fingerprint],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !exact{return Err("The previously configured Dot is no longer active; review Configure again.".into());}
+        db.execute("UPDATE pool_dot_access_grants SET revoked_at=unixepoch() WHERE id<>?1 AND revoked_at IS NULL
+            AND id IN (SELECT id FROM pool_dot_app_admin)",[id]).map_err(err)?;
+        db.execute("INSERT OR IGNORE INTO pool_dot_app_admin VALUES(?1)",[id]).map_err(err)?;
+        Self::audit(&db,chat,"dot.app_admin_approved",None,None,"desktop_configure")?;
+        db.commit().map_err(err)
     }
     fn desktop_dot_access_decide_impl(&self,request_id:&str,chat:Option<&str>,approve:bool,
-        expected:Option<(&str,Option<&str>)>)->Result<Value>{
+        expected:Option<(&str,Option<&str>)>,app_admin:bool)->Result<Value>{
         self.require_pool_owner()?;self.require_app_running()?;
         if !valid_id(request_id){return Err(INVALID.into());}
         let _gate=EFFECT_GATE.lock().map_err(|_|"Dot access state unavailable")?;
@@ -299,11 +323,20 @@ impl Store{
             }
             let id=uuid::Uuid::new_v4().to_string();
             let expires_at=t+GRANT_TTL;
+            // The local Configure switch owns one application-wide identity.
+            if app_admin{
+                tx.execute("UPDATE pool_dot_access_grants SET revoked_at=?1 WHERE revoked_at IS NULL
+                    AND id IN (SELECT id FROM pool_dot_app_admin)",[t]).map_err(err)?;
+            }
             // Do not create two active identities for one authorized chat.
             tx.execute("UPDATE pool_dot_access_grants SET revoked_at=?2
                 WHERE (chat=?1 OR public_key=?3) AND revoked_at IS NULL",params![chat,t,key]).map_err(err)?;
             tx.execute("INSERT INTO pool_dot_access_grants(id,public_key,fingerprint,chat,workspace_root,issued_at,expires_at)
                 VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,key,fingerprint,chat,workspace,t,expires_at]).map_err(err)?;
+            if app_admin{
+                tx.execute("INSERT INTO pool_dot_app_admin VALUES(?1)",[&id]).map_err(err)?;
+                Self::audit(&tx,chat,"dot.app_admin_approved",None,None,"desktop_configure")?;
+            }
             tx.execute("UPDATE pool_dot_access_requests SET state='approved',result_grant=?2 WHERE id=?1",
                 params![request_id,id]).map_err(err)?;
             json!({"state":"approved","grant_id":id,"chat_id":chat,"expires_at":expires_at,

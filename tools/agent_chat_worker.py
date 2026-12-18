@@ -108,6 +108,7 @@ import json
 import os
 import stat
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -221,7 +222,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class LocalMcp:
-    def __init__(self, endpoint):
+    def __init__(self, endpoint, trace_status=False):
         parts = urllib.parse.urlsplit(endpoint)
         if (parts.scheme != "http" or parts.hostname != "127.0.0.1"
                 or parts.path != "/mcp" or not parts.port
@@ -233,6 +234,7 @@ class LocalMcp:
         self.sequence = 0
         self.protocol = PROTOCOL
         self.ready = False
+        self.trace_remaining = 128 if trace_status else 0
 
     def rpc(self, method, params, notification=False):
         self.sequence += 1
@@ -246,22 +248,60 @@ class LocalMcp:
             headers["Mcp-Session-Id"] = self.session
         wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(self.endpoint, data=wire, headers=headers, method="POST")
+        trace_id = None
+        if self.trace_remaining and method == "tools/call" and params.get("name") == "managed_status":
+            self.trace_remaining -= 1
+            trace_id = str(uuid.uuid4())
+            req.add_header("X-Agent-Chat-Status-Trace",trace_id)
+        started = time.monotonic_ns() if trace_id else None
+        trace = {"event":"agent_chat_status_client","trace_id":trace_id,
+                 "send_boundary":"before_urllib_open","send_unix_ms":time.time_ns()//1_000_000,
+                 "headers_observed_us":None,"matching_result_decoded_us":None,
+                 "http_status":None,"outcome":"abandoned"} if trace_id else None
+        def elapsed():
+            return (time.monotonic_ns()-started)//1000
         try:
             with self.opener.open(req, timeout=72) as response:
+                if trace is not None:
+                    trace["headers_observed_us"]=elapsed()
+                    trace["http_status"]=response.status
                 self.session = response.headers.get("Mcp-Session-Id") or self.session
                 if notification:
                     return None
                 packet = self.read_rpc(response)
+            if packet.get("id") != self.sequence or "result" not in packet:
+                if trace is not None:
+                    trace["outcome"]="rpc_error"
+                raise LocalTransportError("rpc_error")
+            if trace is not None:
+                trace["matching_result_decoded_us"]=elapsed()
+                trace["outcome"]="tool_error" if isinstance(packet["result"],dict) and packet["result"].get("isError") else "ok"
+            return packet["result"]
         except urllib.error.HTTPError as err:
             self.ready = False
             err.close()
+            if trace is not None:
+                trace["headers_observed_us"]=elapsed()
+                trace["http_status"]=err.code
+                trace["outcome"]="http_error"
             raise LocalTransportError("http_error", err.code) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
             self.ready = False
+            if trace is not None:
+                trace["outcome"]="timeout" if isinstance(err,TimeoutError) or isinstance(getattr(err,"reason",None),TimeoutError) else "transport_or_frame_error"
             raise LocalTransportError("transport_or_frame_error") from None
-        if packet.get("id") != self.sequence or "result" not in packet:
-            raise LocalTransportError("rpc_error")
-        return packet["result"]
+        except KeyboardInterrupt:
+            if trace is not None:
+                trace["outcome"]="interrupted"
+            raise
+        finally:
+            if trace is not None:
+                trace["end_unix_ms"]=time.time_ns()//1_000_000
+                trace["elapsed_us"]=elapsed()
+                try:
+                    print(json.dumps(trace,separators=(",",":")),file=sys.stderr,flush=True)
+                except OSError:
+                    pass
 
     def read_rpc(self, response):
         if "text/event-stream" not in response.headers.get("Content-Type", ""):
@@ -390,13 +430,14 @@ def cli():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--private-stdin",action="store_true",help="one private bootstrap line from a pipe")
     source.add_argument("--handoff-pipe",type=int,help="exclusive inherited credential pipe handle/descriptor")
+    parser.add_argument("--trace-status",action="store_true",help="emit bounded credential-free managed_status timing records on stderr")
     opts = parser.parse_args()
     try:
         handoff = take_bootstrap(opts)
         if (handoff is None or set(handoff)!={"url","run_id","invitation"}
                 or any(not isinstance(v,str) or not v for v in handoff.values())):
             raise ValueError("Invalid private bootstrap")
-        link = LocalMcp(handoff["url"])
+        link = LocalMcp(handoff["url"],trace_status=opts.trace_status)
         link.initialize()  # A preflight failure has not sent the one-time invite.
         credentials, auth, aid = connect_runtime(link.call,handoff["run_id"],handoff.pop("invitation"))
         ready = {"event":"ready","assignment":credentials["assignment"]}

@@ -119,12 +119,45 @@ pub(crate) struct State {
     managed_write_forbidden: Option<bool>,
     hello_job: crate::owner_worker::Worker<HelloResult>,
     last_incoming: i64,
+    reply_reveals:HashMap<i64,ReplyReveal>,
+    reply_history_floor:i64,
     last_tick: Option<std::time::Instant>,
     focused: bool,
     visible: bool,
-    sound: bool,
+    preferences_generation:u64,
     unread_total: i64,
     title_unread: Option<i64>,
+}
+const REPLY_REVEAL_MS:u128=240;
+struct ReplyReveal {
+    start:std::time::Instant,
+    original:String,
+    boundaries:Vec<usize>,
+    live:rune::LiveText,
+    shown:usize,
+}
+impl ReplyReveal {
+    fn new(text:&str,start:std::time::Instant)->Self{
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut boundaries=text.grapheme_indices(true).map(|(i,_)|i).skip(1).chain([text.len()]).collect::<Vec<_>>();
+        let count=boundaries.len();
+        if count>96{
+            boundaries=boundaries.into_iter().enumerate().filter_map(|(i,end)|
+                ((i+1)%count.div_ceil(96)==0 || i+1==count).then_some(end)).collect();
+        }
+        let live=rune::LiveText::new(&text[..boundaries[0]]);
+        Self{start,original:text.to_owned(),boundaries,live,shown:1}
+    }
+    fn advance(&mut self, now:std::time::Instant,visible:bool)->bool{
+        let total=self.boundaries.len();
+        let elapsed=now.saturating_duration_since(self.start).as_millis();
+        let n=if visible {1+(elapsed.min(REPLY_REVEAL_MS)*(total.saturating_sub(1) as u128)/REPLY_REVEAL_MS) as usize}else{total};
+        if n>self.shown{
+            self.shown=n;
+            self.live.set_instant(&self.original[..self.boundaries[n-1]]);
+        }
+        n<total
+    }
 }
 struct PendingSearch { generation:u64, agent:String, scope:SearchScope, phrase:String, cursors:Vec<Option<i64>> }
 enum HelloResult { Enrollment(crate::approval::Pin), Completed }
@@ -182,10 +215,12 @@ impl State {
         let continuous_history=std::env::var_os("AGENT_CHAT_HISTORY_CONTINUOUS_PREVIEW").as_deref()==Some(std::ffi::OsStr::new("1"));
         let mut s = Self {
             last_incoming: store.incoming_head().unwrap_or(0),
+            reply_reveals:HashMap::new(),
+            reply_history_floor:0,
             last_tick: None,
             focused: false,
             visible: true,
-            sound: std::env::var_os("AGENT_CHAT_MUTE").is_none(),
+            preferences_generation:store.desktop_preferences_generation(),
             unread_total: 0,
             title_unread:None,
             language: UiLanguage::with_default(store.desktop_language().ok().flatten().as_deref(),store.desktop_locale_default()),
@@ -241,6 +276,16 @@ impl State {
         s.refresh();
         s
     }
+    fn begin_reply_reveals(&mut self,after:i64,through:i64,now:std::time::Instant){
+        let after=after.max(self.reply_history_floor);
+        if !self.visible||self.image_preview_open||self.history_visibility.preserve_window()||self.history.bounds.has_newer||through<=after{return;}
+        for m in self.history.rows.iter().rev().take_while(|m|m.id>after)
+            .filter(|m|m.id<=through&&m.role=="agent"&&m.image.is_none()&&m.document.is_none()
+                &&m.attachments.is_empty()&&m.text.len()>=8&&m.text.len()<=16_384&&plain_user_text(&m.text)).take(4){
+            self.reply_reveals.entry(m.id).or_insert_with(||ReplyReveal::new(&m.text,now));
+        }
+    }
+
     fn refresh(&mut self) -> bool { self.refresh_with_follow(false) }
     fn refresh_with_follow(&mut self, force_follow:bool) -> bool { self.refresh_history(force_follow,None) }
     fn refresh_from_poll(&mut self,tx:&mut rune::Tx)->bool { self.refresh_history(false,Some(tx)) }
@@ -363,7 +408,15 @@ impl State {
         self.managed_write_forbidden=managed_chat.and_then(|id|self.store.local_pool_project_write_forbidden(id).ok());
         let clock=crate::approval::now();let clock_changed=self.pool_ui.panel&&self.pool_ui.clock!=clock;
         self.pool_ui.clock=clock;
-        let metadata_changed=pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden);
+        let preferences_generation=self.store.desktop_preferences_generation();
+        let preferences_changed=self.preferences_generation!=preferences_generation;
+        if preferences_changed {
+            self.preferences_generation=preferences_generation;
+            if let Ok(value)=self.store.desktop_language(){
+                self.language=UiLanguage::with_default(value.as_deref(),self.store.desktop_locale_default());
+            }
+        }
+        let metadata_changed=preferences_changed || pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden);
         let timeline_profile=crate::history_profile::phase("timeline");
         match &history_change {
             HistoryChange::Unchanged=>{},
@@ -739,6 +792,8 @@ impl State {
             .replace_text(self.drafts.remove(&id).unwrap_or_default());
         self.draft_attachments=self.attachment_drafts.remove(&id).unwrap_or_default();
         self.active = Some(id.clone());
+        self.reply_reveals.clear();
+        self.reply_history_floor=self.store.incoming_head().unwrap_or(self.last_incoming);
         self.reset_history();
         self.expanded_runtime_notices.clear();
         self.refresh();
@@ -933,6 +988,16 @@ fn runtime_notice_summary(m:&Message)->String {
         _=>tr("Runtime notice").into(),
     }
 }
+fn reply_copy_button(m:&Message,language:UiLanguage)->Option<El>{
+    if m.role!="agent" || m.kind!="final" || m.text.is_empty(){return None;}
+
+    let original=m.text.clone();
+    Some(row().key(format!("copy-reply-{}",m.id)).gap(5.).items_center().px(7.).py(3.)
+        .radius(5.).hover(c(PANEL)).role("button").focusable(true).press_on_return()
+        .label(tr("Copy reply"))
+        .child(Icon::Copy.draw(13.,MUTED)).child(l(if language==UiLanguage::Russian{"Скопировать"}else{"Copy"},11.5,500.,MUTED))
+        .on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(original.clone())))
+}
 fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool) -> El {
     let user = m.role == "user";
     if user && m.kind=="dot_delegated" && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated") {
@@ -945,7 +1010,9 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     }
     let runtime = user && matches!(m.kind.as_str(),"workspace_change"|"permission_decision");
     let choice = user.then(||crate::choice_ui::response_summary(&m.text)).flatten();
-    let body = if let Some(answer)=m.question_answer.as_ref() {
+    let body = if let Some(reveal)=s.reply_reveals.get(&m.id).filter(|_|!user) {
+        l("",14.,400.,INK).live_text_reflow(&reveal.live).key(format!("reply-reveal-{}",m.id)).wrap_anywhere().selectable(true).min_w(0.)
+    } else if let Some(answer)=m.question_answer.as_ref() {
         col().gap(4.).child(l(&answer.question,11.5,450.,MUTED).wrap()).child(l(&answer.answer,14.,450.,INK).wrap().selectable(true))
     } else if let Some((id, selected)) = choice.as_ref() {
         l(selected,14.,450.,INK).selectable(true).help(format!("Selection · {id}"))
@@ -986,7 +1053,8 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
             .child(col().grow(1.).min_w(0.).gap(5.)
                 .child(body)
                 .children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
-                .children(m.document.as_ref().map(|info|document_card(m.id,agent,info))));
+                .children(m.document.as_ref().map(|info|document_card(m.id,agent,info)))
+                .children(reply_copy_button(m,s.language).map(|button|row().child(button))));
     }
     row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
@@ -994,7 +1062,8 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
             .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,crate::pool::role_label(&o.role)),11.5,650.,ACCENT)))
             .child(body).children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
             .children(m.document.as_ref().map(|info|document_card(m.id,agent,info)))
-            .children(message_time(m)))
+            .children(message_time(m))
+            .children(reply_copy_button(m,s.language).map(|button|row().child(button))))
 }
 fn document_card(mid:i64,chat:&str,info:&crate::store::DocumentInfo)->El{
     let chat=chat.to_owned();
@@ -1617,6 +1686,11 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     let search_changed=s.poll_history_search(tx);
     let now=std::time::Instant::now();
     s.pass_clocks.tick(s.visible&&!s.image_preview_open);
+    const REPLY_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f52504c59);
+    let show=s.visible&&!s.image_preview_open&&!s.history_visibility.preserve_window();
+    s.reply_reveals.retain(|id,r|r.advance(now,show&&s.active_message_ids.contains(id)));
+    if s.reply_reveals.is_empty(){tx.cancel_wake(REPLY_WAKE);}
+    else{tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
     const TOOL_CLOCK_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f54494d45);
     if let Some(after)=s.tool_viewport.tick(now,s.visible&&!s.image_preview_open) {
         tx.wake_after_key(TOOL_CLOCK_WAKE,after);
@@ -1633,11 +1707,19 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.image_job.is_some()||!s.image_drafts.is_empty();
     match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
+    let prior_incoming=s.last_incoming;
+    let prior_chat=s.active.clone();
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0));
     s.last_incoming=incoming.0;
-    let changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
-        if s.sound {crate::notifications::sound();}
+        if prior_chat.is_some() && prior_chat==s.active {
+            let prior_reveals=s.reply_reveals.len();
+            s.begin_reply_reveals(prior_incoming,incoming.0,now);
+            changed|=prior_reveals!=s.reply_reveals.len();
+            if !s.reply_reveals.is_empty(){tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
+        }
+        if s.store.desktop_sound() {crate::notifications::sound();}
         if !s.focused || !s.visible || s.unread_total>0 {crate::notifications::attention(true);}
     }
     if s.title_unread!=Some(s.unread_total) {
@@ -1693,6 +1775,82 @@ mod tool_render_regression {
     fn settle(rt:&mut rune::Runtime<State>) {for _ in 0..28{rt.frame(0.016);}}
     fn visible_text(rt:&rune::Runtime<State>,text:&str)->bool{
         rt.elements().iter().any(|e|!e.exiting&&e.text.as_ref().is_some_and(|t|t.contains(text)))
+    }
+    #[test]
+    fn native_rune_new_plain_reply_reveals_once_and_leaves_markdown_intact(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let credential=store.connect("reply-fixture","Reply",None).unwrap();
+        let old=store.send_agent("reply-fixture",&credential.session_token,"Existing history stays complete.","old").unwrap();
+        let state=State::new(store.clone(),"render fixture".into());
+        let mut rt=rune::Runtime::new(state,counted_view,(1120.,900.),rune::Env::new(true,1.));
+        settle(&mut rt);
+        assert!(visible_text(&rt,"Existing history stays complete."));
+        let progress=store.send_agent_kind("reply-fixture",&credential.session_token,
+            "Checking which diagnostic fields are available.","progress","intermediate").unwrap();
+        let fresh=store.send_agent("reply-fixture",&credential.session_token,"A newly delivered plain reply.","new").unwrap();
+        let markdown=store.send_agent("reply-fixture",&credential.session_token,"**Structured Markdown**","md").unwrap();
+        let start=std::time::Instant::now();
+        rt.update(|st,_|{st.refresh();st.begin_reply_reveals(old,markdown,start);});
+        rt.frame(0.016);
+        let key=format!("reply-reveal-{fresh}");
+        assert!(visible_text(&rt,"Checking")||rt.state.reply_reveals.contains_key(&progress));
+        assert!(rt.elements().iter().all(|e|e.key.as_deref()!=Some(format!("copy-reply-{progress}").as_str())));
+
+        let board=rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        for (mid,full) in [(old,"Existing history stays complete."),(fresh,"A newly delivered plain reply."),(markdown,"**Structured Markdown**")]{
+            let button=format!("copy-reply-{mid}");
+            let entry=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(button.as_str())).expect("reply copy button");
+            assert_eq!(entry.role,"button");
+            assert!(entry.focusable);
+            let [x,y,w,h]=entry.rect;
+            rt.pointer_down(x+w/2.,y+h/2.);
+            rt.pointer_up(x+w/2.,y+h/2.);
+            rt.frame(0.016);
+            assert_eq!(board.text().as_deref().map(String::as_str),Some(full));
+        }
+
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(key.as_str())&&e.text.as_deref()==Some("A")));
+        assert!(visible_text(&rt,"Structured Markdown"));
+        use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
+        let gpu=std::env::var_os("AGENT_CHAT_REPLY_REVEAL_PNG").map(|_|Gpu::test_headless().expect("offscreen Rune GPU"));
+        let mut renderer=gpu.as_ref().map(|g|Renderer::new(&g.device,OFFSCREEN_FORMAT));
+        let target=gpu.as_ref().map(|g|Offscreen::new(&g.device,1120,900));
+        let mut capture=|rt:&mut rune::Runtime<State>,file:&'static str|{
+            let (Some(gpu),Some(renderer),Some(target))=(gpu.as_ref(),renderer.as_mut(),target.as_ref()) else{return;};
+            for _ in 0..28{
+                rt.frame(0.016);
+                renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);
+            }
+            rt.update(|_,tx|tx.capture_frame(move |_:&mut State,result,_|{
+                let frame=result.unwrap();
+                image::save_buffer(file,&frame.rgba,frame.width,frame.height,image::ColorType::Rgba8).unwrap();
+            }));
+            rt.frame(0.016);
+            renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);
+            rt.frame(0.016);
+        };
+        rt.state.reply_reveals.get_mut(&fresh).unwrap().advance(start+Duration::from_millis(100),true);
+        capture(&mut rt,"target/agent-chat-reveal-start.png");
+        assert!(!rt.state.reply_reveals.contains_key(&old));
+        assert!(!rt.state.reply_reveals.contains_key(&markdown));
+        rt.state.reply_reveals.get_mut(&fresh).unwrap().advance(start+Duration::from_millis(240),true);
+        rt.frame(0.016);
+        assert!(visible_text(&rt,"A newly delivered plain reply."));
+        capture(&mut rt,"target/agent-chat-reveal-end.png");
+        rt.update(|st,_|st.set_ui_language(UiLanguage::Russian));
+        settle(&mut rt);
+        assert!(visible_text(&rt,"Скопировать"));
+        capture(&mut rt,"target/agent-chat-reply-copy.png");
+        rt.update(|st,_|{st.reply_reveals.clear();st.refresh();st.begin_reply_reveals(markdown,markdown,start);});
+        settle(&mut rt);
+        assert!(rt.state.reply_reveals.is_empty());
+        assert!(visible_text(&rt,"A newly delivered plain reply."));
+        let unicode="👩🏽‍💻".repeat(1200);
+        let mut long=ReplyReveal::new(&unicode,start);
+        assert!(long.boundaries.len()<=96);
+        assert!(!long.advance(start+Duration::from_millis(240),true));
+        assert_eq!(long.live.get().as_ref(),unicode);
     }
     fn compose_fixture()->(State,i64){
         let s=Store::open(std::path::Path::new(":memory:")).unwrap();

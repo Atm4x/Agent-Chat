@@ -1218,11 +1218,12 @@ fn action_run(form: &Form) -> Option<&str> {
     }
 }
 
-fn compact_slot_action(r: &Slot, form: &Form) -> El {
+fn compact_slot_action(s:&State, form: &Form) -> El {
     let Some(run) = action_run(form) else {
         return col();
     };
     let run = run.to_owned();
+    let confirm_unverified_host=matches!(form,Form::Forget{..})&&s.store.pool_release_needs_confirmation(&run).unwrap_or(true);
     let (head, description, button, key) = match form {
         Form::SessionChange { kind, .. } if *kind == "restore" => (
             "Restore session",
@@ -1242,7 +1243,7 @@ fn compact_slot_action(r: &Slot, form: &Form) -> El {
             "Queue stop request",
             "pool-confirm-stop",
         ),
-        Form::Forget { .. } if r.phase=="pending" => (
+        Form::Forget { .. } if !confirm_unverified_host => (
             "Free slot",
             "Cancel the pending launch and revoke its invitation. Chat history stays.",
             "Free slot",
@@ -1255,7 +1256,6 @@ fn compact_slot_action(r: &Slot, form: &Form) -> El {
             "pool-confirm-forget",
         ),
     };
-    let confirm_unverified_host=r.phase!="pending";
     let destructive=matches!(form,Form::SessionChange{kind:"reset",..})||
         matches!(form,Form::Forget{..})&&confirm_unverified_host;
     let form = form.clone();
@@ -1349,7 +1349,7 @@ fn occupied_slot(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
                .key(format!("slot-inline-stop-copy-{}",r.slot)).on_press(move|s:&mut State,tx:&mut rune::Tx|s.copy_stop_handoff(&run,tx)))
         }))
         .children((!show_details&&r.replacement_in_progress).then(||session_change_controls(r,manual)).flatten())
-        .children(s.pool_ui.inline_action.as_ref().filter(|f|action_run(f)==Some(r.run_id.as_str())).map(|f|compact_slot_action(r,f)))
+        .children(s.pool_ui.inline_action.as_ref().filter(|f|action_run(f)==Some(r.run_id.as_str())).map(|f|compact_slot_action(s,f)))
         .children(show_details.then(||details_card(s,r).key("agent-context-details")))
 }
 
@@ -1887,18 +1887,20 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
                 }}
                 s.refresh();
             }));
-        let scoped_default=managed.source=="default_workspace" && !from_enrollment;
-        let root=managed.root.clone().filter(|_|scoped_default);
+        let use_project=managed.source=="selected_project";
+        let enabled_scope=matches!(managed.source,"default_workspace"|"selected_project") && !from_enrollment;
+        let root=managed.root.clone().filter(|_|enabled_scope);
         let id=chat.id.clone();
         let previous=managed.profile_id.clone();
-        list=list.child(option("Full Access","Windows account rights. Owner signature required.",Icon::ShieldVerified,full)
+        list=list.child(option("Full Access","Windows account rights. No AppContainer.",Icon::ShieldVerified,full)
             .key("managed-host-enable-owner-full").disabled(full||!cfg!(windows)||root.is_none())
             .on_press(move|s:&mut State|{
                 #[cfg(windows)]
                 if let Some(root)=root.as_deref(){
                     let result=(|| {
                         if let Some(p)=previous.as_deref(){s.store.revoke_managed_host_profile(&id,p)?;}
-                        s.store.enable_owner_full_default_commands(&id,root,None)
+                        if use_project{s.store.enable_owner_full_project_commands(&id,root,None)}
+                        else{s.store.enable_owner_full_default_commands(&id,root,None)}
                     })();
                     match result{Ok(())=>{s.error.clear();s.pool_ui.access_picker=false;},Err(e)=>s.error=tr(&e).into()}
                     s.refresh();
@@ -2167,8 +2169,7 @@ pub(super) fn overlays(
         }
         Form::Forget { run } => {
             let run=run.clone();
-            let uncertain=s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run)
-                .is_some_and(|r|r.phase!="pending");
+            let uncertain=s.store.pool_release_needs_confirmation(&run).unwrap_or(true);
             let description=if uncertain {
                 tr("The host may still be running. This revokes local access and invitations only; chat history stays. Verify the old host before starting another.")
             }else{

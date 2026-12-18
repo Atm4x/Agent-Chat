@@ -383,23 +383,28 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
-        if archive && tx.query_row(
+        Self::archive_pool_chat_in(&tx,id,archive)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn archive_pool_chat_in(db:&Connection,id:&str,archive:bool)->Result<()>{
+        if archive && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL)
                  OR EXISTS(SELECT 1 FROM pool_runs WHERE requested_chat=?1 AND phase IN ('pending','accepted'))
                  OR EXISTS(SELECT 1 FROM pool_controls WHERE chat_id=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted'))",
             [id], |r| r.get::<_,bool>(0),
         ).map_err(err)? { return Err("Release the assignment or cancel its pending request before archiving".into()); }
-        let wrote = tx
+        let wrote = db
             .execute(
-                "UPDATE pool_chats SET archived=?2 WHERE id=?1 AND is_main=0 AND NOT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",
+                "UPDATE pool_chats SET archived=?2 WHERE id=?1 AND is_main=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",
                 params![id, archive],
             )
             .map_err(err)?;
         if wrote == 0 {
             return Err("Chat cannot be archived".into());
         }
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(())
     }
 
@@ -912,7 +917,15 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
-        if control::has_open_replacement(&tx,run)? {
+        Self::release_pool_assignment_in(&tx,run,assignment,"desktop")?;
+        tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn release_pool_assignment_in(tx:&Connection,run:&str,assignment:&str,source:&str)->Result<()> {
+        if control::has_open_replacement(tx,run)? {
             return Err("The conversation is reserved by the pending session change".into());
         }
         if tx
@@ -938,15 +951,12 @@ impl Store {
             return Err("The worker still has an active task. Finish it, or explicitly request a host reset/stop.".into());
         }
         Self::release_pool_db(
-            &tx,
+            tx,
             run,
             assignment,
             "Conversation preserved; undelivered messages were not forwarded",
-            "desktop",
+            source,
         )?;
-        tx.commit().map_err(err)?;
-        self.bump_agent_pass_generation();
-        self.2.notify_waiters();
         Ok(())
     }
 
@@ -954,6 +964,24 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        Self::forget_pool_runtime_in(&tx,run,confirm_unverified_host,"desktop")?;
+        tx.commit().map_err(err)?;
+        self.bump_agent_pass_generation();
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn pool_release_needs_confirmation(&self,run:&str)->Result<bool>{
+        Self::pool_release_needs_confirmation_in(&self.0.lock().unwrap(),run)
+    }
+
+    fn pool_release_needs_confirmation_in(tx:&Connection,run:&str)->Result<bool>{
+        tx.query_row("SELECT phase<>'pending' OR invitation_hash IS NOT NULL OR
+            EXISTS(SELECT 1 FROM pool_launch_host_claims WHERE run=?1) FROM pool_runs WHERE id=?1",[run],|r|r.get(0))
+            .map_err(err)
+    }
+
+    pub(super) fn forget_pool_runtime_in(tx:&Connection,run:&str,confirm_unverified_host:bool,source:&str)->Result<bool> {
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls
             WHERE replacement=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted'))",
             [run],|r|r.get::<_,bool>(0)).map_err(err)? {
@@ -970,18 +998,18 @@ impl Store {
             prior.as_str(),
             "pending" | "accepted" | "connected" | "reconcile"
         ) {
-            return Ok(());
+            return Ok(false);
         }
-        if prior!="pending"&&!confirm_unverified_host {
+        if Self::pool_release_needs_confirmation_in(tx,run)?&&!confirm_unverified_host {
             return Err("The host may still be running. Confirm local-only release or verify that the host ended.".into());
         }
-        if let Some(a) = pool_assignment(&tx, run)? {
+        if let Some(a) = pool_assignment(tx, run)? {
             Self::release_pool_db(
-                &tx,
+                tx,
                 run,
                 &a.id,
                 "Owner ended local tracking; host session not stopped",
-                "desktop",
+                source,
             )?;
         }
         let next = if prior == "pending" || prior == "accepted" {
@@ -995,10 +1023,10 @@ impl Store {
         )
         .map_err(err)?;
         event(
-            &tx,
+            tx,
             run,
             "runtime.forgotten",
-            "desktop",
+            source,
             None,
             "Local tracking ended; no host stop command was sent",
         )?;
@@ -1011,21 +1039,19 @@ impl Store {
         };
         for id in controls {
             control::transition(
-                &tx,
+                tx,
                 &id,
                 "error",
-                "desktop_button",
+                source,
                 "Owner ended local tracking; no host state was confirmed",
             )?;
         }
         tx.execute("DELETE FROM pool_change_tickets WHERE request_id IN
                     (SELECT id FROM pool_controls WHERE run_id=?1 OR replacement=?1)",[run]).map_err(err)?;
         tx.execute("UPDATE pool_stop_requests SET phase='declined',invitation_hash=NULL WHERE run_id=?1 AND phase IN ('pending','accepted')",[run]).map_err(err)?;
-        tx.commit().map_err(err)?;
-        self.bump_agent_pass_generation();
-        self.2.notify_waiters();
-        Ok(())
+        Ok(true)
     }
+
 }
 
 struct LaunchInvitation{
@@ -1447,7 +1473,7 @@ impl Store {
                 "managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
-                "managed_shell_owner_only":Self::requires_owner_only_shell(&db,&a.chat_id)?,
+                "managed_shell_instruction_authors":["owner","trusted_dot"],
                 "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false,
                 "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
@@ -2357,7 +2383,7 @@ impl Store {
             Self::check_coding_tool_admission(db,chat,&a,&workspace,tool,false)?;
             if tool.requires_signed_owner_task(){
                 let mid=task.ok_or("A current signed owner task is required for this host operation")?;
-                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root,matches!(tool,crate::coding::Tool::ExecCommand{..}))?;
+                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root)?;
             }
             return Ok(())
         }

@@ -35,7 +35,7 @@ impl Route<'_> {
         }
         Ok(call)
     }
-    async fn wait(&self, mid: i64, ms: u64, cursor:Option<[u64;2]>, limit:usize, legacy:bool,
+    async fn wait(&self, mid: i64, ms: u64, cursor:Option<[u64;2]>, limit:usize, legacy:bool, until_exit:bool,
         ctx: &RequestContext<RoleServer>) -> StoreResult<Snapshot> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let notifier = self.store.notifier();
@@ -46,7 +46,7 @@ impl Route<'_> {
             // Register both notifications before looking at state. The global
             // signal covers steering/reservation/settlement. Live raw bytes
             // wake only waiters for this process and are never consumed here.
-            let process_signal=cursor.and_then(|_|self.store.process_changes(mid));
+            let process_signal=cursor.filter(|_|!until_exit).and_then(|_|self.store.process_changes(mid));
             let mut process_wake=process_signal.as_ref().map(|notify|Box::pin(notify.notified()));
             if let Some(wake)=&mut process_wake {wake.as_mut().enable();}
             let (call,shell)=self.store.managed_coding_snapshot(
@@ -54,7 +54,7 @@ impl Route<'_> {
             let notice=self.steering()?;
             let reason=if notice.is_some(){Some("steering")}
                 else if !call.in_flight(){Some("finished")}
-                else if shell.as_ref().is_some_and(ManagedProcessView::available){Some("output")}
+                else if !until_exit && shell.as_ref().is_some_and(ManagedProcessView::available){Some("output")}
                 else if ms==0 {Some("snapshot")}
                 else if Instant::now()>=deadline {Some("deadline")}
                 else{None};
@@ -68,6 +68,8 @@ impl Route<'_> {
         }
     }
 }
+pub(super) const SHELL_TIMEOUT_MAX_MS:u64=600_000;
+
 fn number(v: &Value, key: &str, default: u64, min: u64, max: u64) -> StoreResult<u64> {
     match v.get(key) {
         None => Ok(default),
@@ -115,7 +117,7 @@ fn operation(name: &str, v: &Value) -> StoreResult<Coding> {
             login: flag("login")?,
             interactive: pty||pipe_input,
             terminal_size,
-            timeout_seconds: number(v, "timeout_ms", 600000, 1, 600000)?.div_ceil(1000),
+            timeout_seconds: number(v, "timeout_ms", SHELL_TIMEOUT_MAX_MS, 1, SHELL_TIMEOUT_MAX_MS)?.div_ceil(1000),
         },
         n if n.contains("_mcp_") || n == "managed_tool_search" => Coding::Mcp {
             request: crate::codex_mcp::bridge::Request::parse(n, v)?,
@@ -171,6 +173,12 @@ async fn execute(
         0,
         60000,
     )?;
+    let until_exit=match v.get("wait_until"){
+        None=>false,
+        Some(value) if name=="managed_exec_command" && value=="output"=>false,
+        Some(value) if name=="managed_exec_command" && value=="exit"=>true,
+        Some(_)=>return Err("wait_until must be output or exit and applies only to managed_exec_command".into()),
+    };
     let shell_request = matches!(name,"managed_exec_command"|"managed_write_stdin");
     let legacy = match v.get("output_format") {
         None => false,
@@ -186,7 +194,7 @@ async fn execute(
         }
         let offset=|key|number(value,key,0,0,MAX_OUTPUT_CURSOR);
         Some([offset("stdout")?,offset("stderr")?])
-    }else{None};
+    }else{until_exit.then_some([0,0])};
     if !polling && cursor.is_some_and(|offsets|offsets!=[0,0]) {
         return Err("An initial output_cursor must start at zero. Poll the exact session_id to continue.".into());
     }
@@ -248,7 +256,7 @@ async fn execute(
             .0
     };
     crate::code_mode::record_operation(mid);
-    let Snapshot{call,shell,notice,reason}=route.wait(mid,if pending{0}else{ms},cursor,limit,legacy,ctx).await?;
+    let Snapshot{call,shell,notice,reason}=route.wait(mid,if pending{0}else{ms},cursor,limit,legacy,until_exit,ctx).await?;
     let in_flight=call.in_flight();
     let process=call.operation.captures_process_output();
     let pty=matches!(call.operation,Operation::Coding{tool:Coding::ExecCommand{terminal_size:Some(_),..}});

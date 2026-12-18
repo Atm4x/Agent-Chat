@@ -61,6 +61,8 @@ version = "0.97.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -81,6 +83,7 @@ dependencies = [
  "tokio",
  "toml_edit",
  "tower-service",
+ "unicode-segmentation",
  "uuid",
  "windows",
  "zmij",

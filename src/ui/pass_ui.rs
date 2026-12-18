@@ -235,7 +235,21 @@ mod tests{
         let has=|rt:&rune::Runtime<State>, key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
         settle(&mut rt);
         assert!(has(&rt,format!("entry-{progress}"))&&has(&rt,format!("entry-{answer}"))&&has(&rt,format!("tool-group-{tool}")));
-        capture(&mut rt,"Agent-Chat-pass-expanded.png",&mut renderer);
+        assert!(!has(&rt,format!("copy-reply-{progress}")));
+        assert!(!has(&rt,format!("copy-reply-{tool}")));
+        assert!(!has(&rt,format!("copy-reply-{first}")));
+        assert!(has(&rt,format!("copy-reply-{answer}")));
+        let board=rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        let copy=format!("copy-reply-{answer}");
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(copy.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);
+        rt.pointer_up(x+w/2.,y+h/2.);
+        settle(&mut rt);
+        let expected=rt.state.history.rows.iter().find(|m|m.id==answer).unwrap();
+        assert_eq!(board.text().as_deref().map(String::as_str),Some(expected.text.as_str()));
+
+        capture(&mut rt,"Agent-Chat-final-copy-only.png",&mut renderer);
         let toggle=format!("pass-toggle-{id}");
         let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
         rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);

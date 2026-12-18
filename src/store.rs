@@ -21,6 +21,10 @@ struct OwnerRuntime {
     instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
     #[cfg(feature="desktop")]
     desktop_preferences:std::sync::OnceLock<std::path::PathBuf>,
+    #[cfg(feature="desktop")]
+    desktop_sound:std::sync::atomic::AtomicBool,
+    #[cfg(feature="desktop")]
+    desktop_preferences_generation:std::sync::atomic::AtomicU64,
     #[cfg(all(debug_assertions,feature="desktop"))]
     harness: std::sync::OnceLock<(std::path::PathBuf,String,bool)>,
     closing_at: std::sync::OnceLock<Instant>,
@@ -159,6 +163,10 @@ impl Store {
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]
             desktop_preferences:std::sync::OnceLock::new(),
+            #[cfg(feature="desktop")]
+            desktop_sound:std::sync::atomic::AtomicBool::new(std::env::var_os("AGENT_CHAT_MUTE").is_none()),
+            #[cfg(feature="desktop")]
+            desktop_preferences_generation:std::sync::atomic::AtomicU64::new(0),
             closing_at:std::sync::OnceLock::new(),
         }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
     }
@@ -188,11 +196,15 @@ impl Store {
     }
     #[cfg(feature="desktop")]
     pub(crate) fn desktop_language(&self) -> Result<Option<String>> {
+        self.desktop_language_in(&self.0.lock().unwrap())
+    }
+    #[cfg(feature="desktop")]
+    fn desktop_language_in(&self,db:&Connection) -> Result<Option<String>> {
         if let Some(file)=self.3.desktop_preferences.get()
             && let Some(language)=crate::desktop_preferences::read(file).map_err(|e|e.to_string())? {
             return Ok(Some(language));
         }
-        self.legacy_desktop_language()
+        Self::legacy_desktop_language_in(db)
     }
     #[cfg(feature="desktop")]
     pub(crate) fn desktop_locale_default(&self)->&'static str {
@@ -200,22 +212,50 @@ impl Store {
     }
     #[cfg(feature="desktop")]
     fn legacy_desktop_language(&self)->Result<Option<String>> {
-        let db=self.0.lock().unwrap();
+        Self::legacy_desktop_language_in(&self.0.lock().unwrap())
+    }
+    #[cfg(feature="desktop")]
+    fn legacy_desktop_language_in(db:&Connection)->Result<Option<String>> {
         let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_preferences')",[],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !exists { return Ok(None); }
         db.query_row("SELECT language FROM desktop_preferences WHERE singleton=1",[],|r|r.get(0)).optional().map_err(err)
     }
     #[cfg(feature="desktop")]
     pub(crate) fn set_desktop_language(&self, language:&str) -> Result<()> {
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        self.set_desktop_language_in(&tx,language)?;
+        tx.commit().map_err(err)?;
+        self.notify_desktop_preferences();
+        Ok(())
+    }
+    #[cfg(feature="desktop")]
+    fn set_desktop_language_in(&self,db:&Connection,language:&str)->Result<()>{
         if !self.3.desktop || !matches!(language,"ru"|"en") {return Err("Invalid desktop language".into());}
         if let Some(file)=self.3.desktop_preferences.get(){
             return crate::desktop_preferences::write(file,language).map_err(|e|e.to_string());
         }
-        let mut db=self.0.lock().unwrap();
-        let tx=db.transaction().map_err(err)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS desktop_preferences(singleton INTEGER PRIMARY KEY CHECK(singleton=1), language TEXT NOT NULL CHECK(language IN ('en','ru')))").map_err(err)?;
-        tx.execute("INSERT INTO desktop_preferences(singleton,language) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET language=excluded.language",[language]).map_err(err)?;
-        tx.commit().map_err(err)
+        db.execute_batch("CREATE TABLE IF NOT EXISTS desktop_preferences(singleton INTEGER PRIMARY KEY CHECK(singleton=1), language TEXT NOT NULL CHECK(language IN ('en','ru')))").map_err(err)?;
+        db.execute("INSERT INTO desktop_preferences(singleton,language) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET language=excluded.language",[language]).map_err(err)?;
+        Ok(())
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn desktop_sound(&self)->bool {
+        self.3.desktop_sound.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn set_desktop_sound(&self,enabled:bool){
+        self.3.desktop_sound.store(enabled,std::sync::atomic::Ordering::Release);
+        self.notify_desktop_preferences();
+    }
+    #[cfg(feature="desktop")]
+    pub(crate) fn desktop_preferences_generation(&self)->u64 {
+        self.3.desktop_preferences_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(feature="desktop")]
+    fn notify_desktop_preferences(&self){
+        self.3.desktop_preferences_generation.fetch_add(1,std::sync::atomic::Ordering::Release);
+        self.2.notify_waiters();
     }
     pub fn connect(&self, id: &str, name: &str, resume: Option<&str>) -> Result<Credentials> {
         if id.is_empty()

@@ -977,8 +977,8 @@ fn settings(s: &State) -> El {
                 .child(heading(tr("Notification sound")))
                 .child(spacer())
                 .child(
-                    action(if s.sound { "On" } else { "Off" })
-                        .on_press(|s: &mut State| s.sound = !s.sound),
+                    action(if s.store.desktop_sound() { "On" } else { "Off" })
+                        .on_press(|s: &mut State| s.store.set_desktop_sound(!s.store.desktop_sound())),
                 ),
         )
         .child(separator())

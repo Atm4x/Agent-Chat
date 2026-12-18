@@ -21,19 +21,43 @@ impl Store {
           grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id), assignment TEXT NOT NULL REFERENCES pool_assignments(id),
           root TEXT NOT NULL, execution_epoch INTEGER NOT NULL, write_epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
           accepted_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pool_app_dot_messages(
+          message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+          run TEXT NOT NULL REFERENCES pool_runs(id),request_id TEXT NOT NULL,nonce TEXT NOT NULL,
+          public_key TEXT NOT NULL,envelope TEXT NOT NULL,signature TEXT NOT NULL,
+          UNIQUE(run,request_id),UNIQUE(run,nonce));
+        CREATE TABLE IF NOT EXISTS pool_app_dot_task_scope(
+          message_id INTEGER PRIMARY KEY REFERENCES pool_app_dot_messages(message_id) ON DELETE CASCADE,
+          grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id), assignment TEXT NOT NULL REFERENCES pool_assignments(id),
+          root TEXT NOT NULL, execution_epoch INTEGER NOT NULL, write_epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
+          accepted_at INTEGER NOT NULL);
+        DROP VIEW IF EXISTS pool_any_dot_messages;
+        CREATE VIEW pool_any_dot_messages AS SELECT * FROM pool_host_dot_messages UNION ALL SELECT * FROM pool_app_dot_messages;
+        DROP VIEW IF EXISTS pool_any_dot_task_scope;
+        CREATE VIEW pool_any_dot_task_scope AS SELECT * FROM pool_dot_task_scope UNION ALL SELECT * FROM pool_app_dot_task_scope;
         DROP VIEW IF EXISTS pool_host_dot_live;
         CREATE VIEW pool_host_dot_live AS SELECT s.* FROM pool_host_dot_senders s JOIN pool_chats c ON c.id=s.chat
           WHERE c.archived=0 AND s.expires_at>unixepoch() AND NOT EXISTS(SELECT 1 FROM pool_native_dot_runs n WHERE n.run=s.run
-            AND NOT EXISTS(SELECT 1 FROM pool_dot_access_grants_live g WHERE g.id=n.grant_id AND (g.chat=s.chat
+            AND NOT EXISTS(SELECT 1 FROM pool_dot_access_grants_live g WHERE g.id=n.grant_id AND (EXISTS(SELECT 1 FROM pool_dot_app_admin a WHERE a.id=g.id) OR g.chat=s.chat
               OR EXISTS(SELECT 1 FROM pool_native_dot_chats d LEFT JOIN chat_projects cp ON cp.agent=d.chat
-                        WHERE d.chat=s.chat AND d.grant_id=g.id AND cp.root IS g.workspace_root))));
+                        WHERE d.chat=s.chat AND d.grant_id=g.id AND cp.root IS g.workspace_root))))
+          AND NOT EXISTS(SELECT 1 FROM pool_admin_dot_senders a JOIN pool_dot_access_grants_live g ON g.id=a.grant_id
+                    WHERE a.run=s.run)
+          UNION ALL
+          SELECT a.run,a.chat,a.claim_id,g.public_key,g.expires_at FROM pool_admin_dot_senders a
+          JOIN pool_dot_app_admin d ON d.id=a.grant_id JOIN pool_dot_access_grants_live g ON g.id=d.id
+          JOIN pool_chats c ON c.id=a.chat AND c.archived=0;
+        DROP VIEW IF EXISTS pool_active_dot_task_grants;
+        CREATE VIEW pool_active_dot_task_grants AS
+          SELECT s.run,s.claim_id,n.grant_id FROM pool_host_dot_live s JOIN pool_native_dot_runs n ON n.run=s.run AND n.claim_id=s.claim_id
+          UNION ALL SELECT s.run,s.claim_id,a.grant_id FROM pool_host_dot_live s JOIN pool_admin_dot_senders a ON a.run=s.run AND a.claim_id=s.claim_id;
         DROP VIEW IF EXISTS pool_dot_suppressed;
         CREATE VIEW pool_dot_suppressed AS
           SELECT q.message_id FROM pool_dot_queue q WHERE q.message_id IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM pool_dot_grants_live g WHERE g.id=q.grant_id)
           AND NOT EXISTS(SELECT 1 FROM agent_receipts r WHERE r.message_id=q.message_id)
-          UNION ALL SELECT q.message_id FROM pool_host_dot_messages q WHERE
-          (NOT EXISTS(SELECT 1 FROM pool_host_dot_live s WHERE s.run=q.run)
+          UNION ALL SELECT q.message_id FROM pool_any_dot_messages q WHERE
+          (NOT EXISTS(SELECT 1 FROM pool_host_dot_live s WHERE s.run=q.run AND s.claim_id=json_extract(q.envelope,'$.claim_id'))
              OR coalesce(json_extract(q.envelope,'$.expires_at'),0)<=unixepoch())
           AND NOT EXISTS(SELECT 1 FROM agent_receipts r WHERE r.message_id=q.message_id);").map_err(err)
     }
@@ -160,7 +184,7 @@ impl Store {
         }
         crate::dot_signature::verify(&key,signature,e,text)?;
         let encoded=json(e)?;
-        if let Some((mid,prior,prior_sig))=tx.query_row("SELECT message_id,envelope,signature FROM pool_host_dot_messages
+        if let Some((mid,prior,prior_sig))=tx.query_row("SELECT message_id,envelope,signature FROM pool_any_dot_messages
             WHERE run=?1 AND request_id=?2",params![e.run_id,e.request_id],
             |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(err)? {
             if prior!=encoded||prior_sig!=signature{return Err("This signed Dot request ID is bound to another instruction".into());}
@@ -169,7 +193,16 @@ impl Store {
         let rev:i64=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
             [&e.chat_id],|r|r.get(0)).map_err(err)?;
         if rev!=e.revision{return Err("STEERING_REQUIRED: the signed Dot revision is not current".into());}
-        let assignment=Self::claim_worker_for_owner_send(&tx,&e.run_id,&e.chat_id)?;
+        let application_route=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_admin_dot_senders WHERE run=?1 AND claim_id=?2)",
+            params![e.run_id,e.claim_id],|r|r.get::<_,bool>(0)).map_err(err)?;
+        let assignment=if application_route && Self::pool_leader_chat_id(&tx)?.as_deref()==Some(e.chat_id.as_str()){
+            let assignment=pool_store::pool_assignment(&tx,&e.run_id)?
+                .filter(|a|a.chat_id==e.chat_id).ok_or("The exact Leader no longer owns its chat")?;
+            Self::check_pool_outbound(&tx,&e.chat_id,Some(&assignment.id))?;
+            assignment.id
+        }else{
+            Self::claim_worker_for_owner_send(&tx,&e.run_id,&e.chat_id)?
+        };
         Self::mark_owner_task_lease(&tx,&assignment)?;
         tx.execute("INSERT INTO messages(agent,role,text,request_id) VALUES(?1,'user',?2,?3)",
             params![e.chat_id,text,Uuid::new_v4().to_string()]).map_err(err)?;
@@ -177,9 +210,10 @@ impl Store {
         tx.execute("UPDATE inbox_entries SET kind='dot_delegated' WHERE message_id=?1",[mid]).map_err(err)?;
         tx.execute("INSERT INTO pool_message_origin(message_id,run_id,assignment_id,model,role,source)
             SELECT ?1,r.id,?2,r.model,r.role,'dot_delegated' FROM pool_runs r WHERE r.id=?3",params![mid,assignment,e.run_id]).map_err(err)?;
-        tx.execute("INSERT INTO pool_host_dot_messages(message_id,run,request_id,nonce,public_key,envelope,signature)
-            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![mid,e.run_id,e.request_id,e.nonce,key,encoded,signature]).map_err(err)?;
-        Self::record_live_dot_task_scope(&tx,e,&assignment,mid)?;
+        let sq=if application_route{"INSERT INTO pool_app_dot_messages"}else{"INSERT INTO pool_host_dot_messages"};
+        tx.execute(&format!("{sq}(message_id,run,request_id,nonce,public_key,envelope,signature)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)"),params![mid,e.run_id,e.request_id,e.nonce,key,encoded,signature]).map_err(err)?;
+        Self::record_live_dot_task_scope(&tx,e,&assignment,mid,application_route)?;
         control::record_queued_task(&tx,&assignment,mid)?;
         Self::invalidate_steered_mutations(&tx,&e.chat_id)?;
         tx.commit().map_err(err)?;
@@ -191,7 +225,7 @@ impl Store {
         let runtime=pool_store::check_runtime(&db,run,token)?;
         let _route=pool_store::check_assignment(&db,&runtime,assignment)?;
         let (key,envelope,signature):(String,String,String)=db.query_row("SELECT q.public_key,q.envelope,q.signature
-            FROM pool_host_dot_messages q JOIN pool_message_origin o ON o.message_id=q.message_id
+            FROM pool_any_dot_messages q JOIN pool_message_origin o ON o.message_id=q.message_id
             JOIN agent_receipts r ON r.message_id=q.message_id WHERE o.assignment_id=?1 AND o.run_id=?2 AND q.message_id=?3",
             params![assignment,run,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?
             .ok_or("No Dot signature for the exact delivered message")?;

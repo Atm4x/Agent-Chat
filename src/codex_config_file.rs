@@ -110,8 +110,12 @@ fn read(home:&Path)->FResult<ReadState>{
     Ok(ReadState{prior,doc,home_exists})
 }
 
+const PARALLEL:&str="supports_parallel_tool_calls";
 fn exact(table:&dyn TableLike,names:&[&str])->bool{
-    table.len()==3 && table.get("url").and_then(Item::as_str)==Some(ENDPOINT)
+    let parallel=table.get(PARALLEL);
+    table.len()==3+usize::from(parallel.is_some())
+        && parallel.is_none_or(|value|value.as_bool().is_some())
+        && table.get("url").and_then(Item::as_str)==Some(ENDPOINT)
         && table.get("enabled").and_then(Item::as_bool)==Some(true)
         && table.get("enabled_tools").and_then(Item::as_array).is_some_and(|tools|
             tools.len()==names.len()&&names.iter().all(|name|tools.iter().any(|entry|entry.as_str()==Some(*name))))
@@ -132,7 +136,9 @@ fn classify(doc:&DocumentMut)->Status{
     let Some(servers)=servers.as_table_like() else{return Status::Conflict;};
     let Some(item)=servers.get(NAME) else{return Status::NotConnected;};
     let Some(table)=item.as_table_like() else{return Status::Conflict;};
-    if exact(table,&TOOLS){return Status::Configured;}
+    if exact(table,&TOOLS){
+        return if table.get(PARALLEL).and_then(Item::as_bool)==Some(true){Status::Configured}else{Status::UpgradeAvailable};
+    }
     if [19,25,34,38,41,46,50].into_iter().any(|n|n<TOOLS.len()&&exact(table,&TOOLS[..n]))
         ||(1..=3).any(|n|exact(table,&old_tool_names(n))){return Status::UpgradeAvailable;}
     Status::Conflict
@@ -155,12 +161,22 @@ fn update(doc:&mut DocumentMut,status:Status,action:Action)->FResult<()> {
             entry.insert("url",value(ENDPOINT));
             entry.insert("enabled",value(true));
             entry.insert("enabled_tools",Item::Value(owned_tools()));
+            entry.insert(PARALLEL,value(true));
             servers.insert(NAME,Item::Table(entry));
         }
         (Action::Connect,Status::UpgradeAvailable)=>{
-            let tools=servers.get_mut(NAME).and_then(Item::as_table_like_mut)
-                .and_then(|e|e.get_mut("enabled_tools")).and_then(Item::as_value_mut).ok_or(Fault::Conflict)?;
-            let mut next=owned_tools();*next.decor_mut()=tools.decor().clone();*tools=next;
+            let entry=servers.get_mut(NAME).and_then(Item::as_table_like_mut).ok_or(Fault::Conflict)?;
+            if !exact(entry,&TOOLS){
+                let tools=entry.get_mut("enabled_tools").and_then(Item::as_value_mut).ok_or(Fault::Conflict)?;
+                let mut next=owned_tools();*next.decor_mut()=tools.decor().clone();*tools=next;
+            }
+            if let Some(flag)=entry.get_mut(PARALLEL).and_then(Item::as_value_mut){
+                if flag.as_bool()!=Some(true){
+                    let mut next=Value::from(true);*next.decor_mut()=flag.decor().clone();*flag=next;
+                }
+            }else{
+                entry.insert(PARALLEL,value(true));
+            }
         }
         (Action::Disconnect,Status::Configured|Status::UpgradeAvailable)=>{servers.remove(NAME);}
         _=>return Err(Fault::Conflict)
@@ -309,7 +325,8 @@ fn run_at(home:&Path,action:Action,endpoint_is_ours:bool)->Report{
                 Err(Fault::Conflict)=>Report::new(S::Conflict,D::WriteRejected),
                 Err(Fault::Io)=>Report::new(S::CheckFailed,D::WriteRejected),
                 Ok(())=>match read(home){
-                    Ok(written) if written.prior.as_ref().is_some_and(|p|p.bytes==next.as_bytes())=>{
+                    Ok(written) if written.prior.as_ref().is_some_and(|p|p.bytes==next.as_bytes())
+                        && classify(&written.doc)==if action==Action::Connect{S::Configured}else{S::NotConnected}=>{
                         let (status,detail)=if action==Action::Connect{(S::Configured,D::Connected)}else{(S::NotConnected,D::Disconnected)};
                         Report::new(status,detail)
                     }
@@ -379,6 +396,41 @@ mod tests{
         assert_eq!(fs::read_to_string(&isolated).unwrap(),stale);
         assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Configured);
 
+    }
+
+    #[test]
+    fn configure_parallel_only_updates_known_agent_chat_and_verify_is_read_only(){
+        let folder=Fixture::new();
+        assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Configured);
+        let path=folder.config();
+        let other="[mcp_servers.neighbor] # retain formatting\nurl = 'https://example.test/mcp'\nsupports_parallel_tool_calls = false # leave unchanged\n\n";
+        let new=fs::read_to_string(&path).unwrap();
+        assert!(new.contains("supports_parallel_tool_calls = true"));
+        for setting in ["","supports_parallel_tool_calls = false # owned flag\n","supports_parallel_tool_calls = true # owned flag\n"]{
+            let original=format!("{other}[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {} # keep array\n{setting}",
+                serde_json::to_string(&TOOLS[..]).unwrap());
+            fs::write(&path,&original).unwrap();
+            let status=run_at(&folder.0,Action::Verify,true);
+            assert_eq!(status.status,if setting.contains("= true"){Status::Configured}else{Status::UpgradeAvailable});
+            assert_eq!(fs::read_to_string(&path).unwrap(),original);
+            assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Configured);
+            let actual=fs::read_to_string(&path).unwrap();
+            assert!(actual.starts_with(other)&&actual.contains("# keep array"));
+            let parsed=actual.parse::<DocumentMut>().unwrap();
+            assert_eq!(parsed["mcp_servers"][NAME][PARALLEL].as_bool(),Some(true));
+            assert_eq!(parsed["mcp_servers"]["neighbor"][PARALLEL].as_bool(),Some(false));
+            if setting.contains("= true"){assert_eq!(actual,original);}
+            if setting.contains("= false"){assert_eq!(actual,original.replace("false # owned flag","true # owned flag"));}
+            assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Configured);
+            assert_eq!(fs::read_to_string(&path).unwrap(),actual);
+        }
+        let custom=format!("{other}[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = false\nbearer_token_env_var = 'FIXTURE_TOKEN'\n",
+            serde_json::to_string(&TOOLS[..]).unwrap());
+        for candidate in [custom.clone(),custom.replace(" = false\nbearer_token_env_var = 'FIXTURE_TOKEN'"," = 'false'")]{
+            fs::write(&path,&candidate).unwrap();
+            assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Conflict);
+            assert_eq!(fs::read_to_string(&path).unwrap(),candidate);
+        }
     }
 
     #[test]

@@ -116,7 +116,47 @@ impl Store {
             .optional().map_err(err)?.unwrap_or("restricted"))
     }
 
-    pub(super) fn requires_owner_only_shell(db:&Connection,chat:&str)->Result<bool>{
+    pub(super) fn set_admin_command_profile_in(db:&Connection,chat:&str,choice:&str)->Result<()>{
+        Self::require_managed_host_chat(db,chat)?;
+        if !matches!(choice,"restricted"|"full"){return Err("Choose restricted or full".into());}
+        if Self::managed_host_profile_kind(db,chat)?==choice{return Ok(());}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN messages m ON m.id=pc.message_id
+             WHERE m.agent=?1 AND pc.status='running')",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{
+            return Err("Settle live commands before changing the execution environment".into());
+        }
+        let workspace=Self::owner_host_workspace(db,chat)?;
+        let mut prepared=None;
+        if choice=="full" {
+            if !cfg!(all(windows,feature="desktop")){return Err("Full Access requires Agent Chat Desktop on Windows".into());}
+            let ws=workspace.as_ref().ok_or("The app workspace is unavailable")?;
+            Self::validate_host_workspace(ws)?;
+            let (blocked,epoch)=Self::managed_workspace_write_policy(db,ws)?;
+            if blocked{return Err("Project writes are forbidden by the current policy".into());}
+            prepared=Some((Uuid::new_v4().to_string(),ws,epoch));
+        }
+        // An older private AppContainer is adopted as a workspace identity
+        // only if no competing registration exists; do not broaden its ACL.
+        db.execute("INSERT OR IGNORE INTO pool_default_windows_isolation(root,name,sid)
+            SELECT root,provisioned_name,sid FROM pool_host_appcontainer WHERE chat=?1 AND provisioned_name IS NOT NULL",[chat]).map_err(err)?;
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer a WHERE a.chat=?1
+            AND a.provisioned_name IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pool_default_windows_isolation w WHERE w.root=a.root AND w.sid=a.sid))",
+            [chat],|r|r.get::<_,bool>(0)).map_err(err)? {
+            return Err("A legacy isolated workspace has competing registrations; no profile change applied".into());
+        }
+        db.execute("DELETE FROM pool_host_appcontainer WHERE chat=?1",[chat]).map_err(err)?;
+        db.execute("DELETE FROM pool_owner_full_host WHERE chat=?1",[chat]).map_err(err)?;
+        db.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[chat]).map_err(err)?;
+        if let Some((id,ws,epoch))=prepared{
+            db.execute("INSERT INTO pool_host_profiles(chat,profile_id,root,source,mode,project_write_epoch)
+                VALUES(?1,?2,?3,?4,'host',?5)",params![chat,id,ws.root,ws.source,epoch]).map_err(err)?;
+            db.execute("INSERT INTO pool_owner_full_host VALUES(?1,?2)",params![chat,id]).map_err(err)?;
+        }
+        Self::advance_managed_execution_epoch(db,chat)?;
+        Self::expire_queued_managed_host_operations(db,chat,"Command profile changed; queued command cancelled")?;
+        Self::audit(db,chat,"managed_host.admin_profile_changed",None,None,choice)
+    }
+
+    pub(super) fn full_host_profile_selected(db:&Connection,chat:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM pool_owner_full_host f JOIN pool_host_profiles h ON h.chat=f.chat AND h.profile_id=f.profile_id WHERE f.chat=?1)",[chat],|r|r.get(0)).map_err(err)
     }
 
@@ -136,7 +176,6 @@ impl Store {
            params![chat,assignment],|r|r.get(0)).map_err(err)
     }
 
-    #[cfg(any(feature="desktop",test))]
     fn require_managed_host_chat(db:&Connection,chat:&str)->Result<()> {
         let worker_chat=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1)
            AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1)
@@ -148,7 +187,6 @@ impl Store {
 
     // This is an owner-UI preview, not a way for a free Worker to obtain a
     // workspace. Managed operations still use managed_workspace_db + route.
-    #[cfg(any(feature="desktop",test))]
     fn owner_host_workspace(db:&Connection,chat:&str)->Result<Option<ManagedWorkspace>> {
         if let Some(root)=Self::project_binding(db,chat)? {
             return Ok(Some(ManagedWorkspace{root,source:"selected_project"}))
@@ -158,7 +196,6 @@ impl Store {
         Ok(root.map(|root|ManagedWorkspace{root,source:"default_workspace"}))
     }
 
-    #[cfg(any(feature="desktop",test))]
     fn validate_host_workspace(workspace:&ManagedWorkspace)->Result<()> {
         let path=Path::new(&workspace.root);
         if workspace.source=="default_workspace" {crate::managed_path::validate_default_workspace(path)}
@@ -177,7 +214,7 @@ impl Store {
         let (root,source)=workspace.map_or((None,"none"),|w|(Some(w.root),w.source));
         let parallel=state=="enabled"&&profile.as_ref().is_some_and(|p|p.mode=="host_parallel");
         let restricted=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
-        let owner_full=Self::requires_owner_only_shell(&db,chat)?;
+        let owner_full=Self::full_host_profile_selected(&db,chat)?;
         Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel,restricted,owner_full})
     }
 
@@ -239,6 +276,11 @@ impl Store {
         self.set_managed_host_profile(chat,root,"default_workspace",expected,"host",false,true)
     }
 
+    #[cfg(all(windows,feature="desktop"))]
+    pub(crate) fn enable_owner_full_project_commands(&self,chat:&str,root:&str,expected:Option<&str>)->Result<()> {
+        self.set_managed_host_profile(chat,root,"selected_project",expected,"host",false,true)
+    }
+
     #[cfg(all(test,feature="desktop"))]
     pub(crate) fn set_managed_host_parallel(&self,chat:&str,root:&str,source:&str,expected:&str,parallel:bool)->Result<()> {
         self.set_managed_host_profile(chat,root,source,Some(expected),if parallel{"host_parallel"}else{"host"},true,false)
@@ -255,7 +297,7 @@ impl Store {
             .filter(|w|w.root==root && w.source==source)
             .ok_or("Working folder changed; reopen Access")?;
         let prior=Self::managed_host_profile(&db,chat)?;
-        let already_full=Self::requires_owner_only_shell(&db,chat)?;
+        let already_full=Self::full_host_profile_selected(&db,chat)?;
         if already_full && !owner_full {return Err("Turn off the explicit owner-only profile before changing modes".into());}
         if owner_full && db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{
             return Err("Turn off the restricted profile before changing modes".into());
@@ -291,7 +333,7 @@ impl Store {
                 params![chat,profile_id]).map_err(err)?;
             Self::advance_managed_execution_epoch(&db,chat)?;
             Self::expire_queued_managed_host_operations(&db,chat,"Owner switched to owner-signed host commands")?;
-            Self::audit(&db,chat,"managed_host.owner_full_selected",None,None,"default_workspace")?;
+            Self::audit(&db,chat,"managed_host.owner_full_selected",None,None,source)?;
         }
         Self::audit(&db,chat,if change_only{"managed_host.schedule_changed"}else{"managed_host.profile_enabled"},None,None,
             if change_only{mode}else{source})?;

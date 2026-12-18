@@ -50,7 +50,7 @@ impl Store {
         let live=db.query_row("SELECT CASE WHEN o.source='dot_delegated' THEN EXISTS(
                 SELECT 1 FROM pool_dot_queue q JOIN pool_dot_grants_live g ON g.id=q.grant_id
                 WHERE q.message_id=m.id AND g.chat=m.agent) OR EXISTS(
-                SELECT 1 FROM pool_host_dot_messages q JOIN pool_host_dot_live d ON d.run=q.run AND d.chat=m.agent
+                SELECT 1 FROM pool_any_dot_messages q JOIN pool_host_dot_live d ON d.run=q.run AND d.chat=m.agent
                 WHERE q.message_id=m.id) ELSE 1 END
             FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
             JOIN agent_receipts r ON r.message_id=m.id

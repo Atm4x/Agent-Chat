@@ -86,30 +86,45 @@ impl Store {
             "receipt":receipt}))
     }
 
-    pub(super) fn record_live_dot_task_scope(db:&Connection,e:&crate::dot_signature::Envelope,assignment:&str,mid:i64)->Result<()>{
-        let grant=db.query_row("SELECT n.grant_id FROM pool_native_dot_runs n
-            JOIN pool_dot_access_grants_live g ON g.id=n.grant_id
-            JOIN pool_host_dot_senders s ON s.run=n.run AND s.public_key=g.public_key AND s.claim_id=n.claim_id
+    pub(super) fn record_live_dot_task_scope(db:&Connection,e:&crate::dot_signature::Envelope,assignment:&str,mid:i64,application_route:bool)->Result<()>{
+        let grant=db.query_row("SELECT n.grant_id FROM pool_active_dot_task_grants n
+            JOIN pool_host_dot_live s ON s.run=n.run AND s.claim_id=n.claim_id
             WHERE n.run=?1 AND n.claim_id=?2 AND s.chat=?3",
             params![e.run_id,e.claim_id,e.chat_id],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         let Some(grant)=grant else{return Ok(());}; // legacy private handoffs do not enroll scoped coding
         let Some(workspace)=Self::managed_workspace_db(db,&e.chat_id,Some(assignment))? else{return Ok(());};
         let profile_epoch=Self::execution_access_db(db,&e.chat_id)?.epoch;
         let (_,write_epoch)=Self::managed_workspace_write_policy(db,&workspace)?;
-        db.execute("INSERT INTO pool_dot_task_scope(message_id,grant_id,assignment,root,execution_epoch,write_epoch,revision,accepted_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())",params![mid,grant,assignment,workspace.root,profile_epoch,write_epoch,e.revision]).map_err(err)?;
+        let sq=if application_route{"INSERT INTO pool_app_dot_task_scope"}else{"INSERT INTO pool_dot_task_scope"};
+        db.execute(&format!("{sq}(message_id,grant_id,assignment,root,execution_epoch,write_epoch,revision,accepted_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())"),params![mid,grant,assignment,workspace.root,profile_epoch,write_epoch,e.revision]).map_err(err)?;
         Ok(())
     }
 
     fn verify_dot_managed_instruction(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,
         workspace:&super::pool_store::ManagedWorkspace)->Result<String>{
+        let exact=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments a
+            JOIN pool_message_origin o ON o.assignment_id=a.id AND o.run_id=a.run_id
+            JOIN messages m ON m.id=o.message_id AND m.agent=a.chat_id
+            WHERE a.chat_id=?1 AND a.run_id=?2 AND a.id=?3 AND a.ended_at IS NULL
+              AND m.id=?4 AND m.id>a.after_id AND o.source='dot_delegated')",
+            params![chat,run,assignment,mid],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !exact{return Err("ASSIGNMENT_MISMATCH: the Dot instruction is not in this active Worker assignment".into());}
+        let acknowledged=db.query_row("SELECT EXISTS(SELECT 1 FROM agent_receipts WHERE message_id=?1 AND acknowledged=1)",
+            [mid],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !acknowledged{return Err("INSTRUCTION_NOT_ACKNOWLEDGED: read and acknowledge this instruction first".into());}
+        let task_root=db.query_row("SELECT root FROM pool_any_dot_task_scope WHERE message_id=?1 AND assignment=?2",
+            params![mid,assignment],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        if task_root.as_deref().is_some_and(|p|p!=workspace.root){
+            return Err("WORKSPACE_CHANGED: the instruction is bound to an earlier workspace root".into());
+        }
         let (key,signature,body,text,epoch,write_epoch,revision,after,accepted):
             (String,String,String,String,i64,i64,i64,i64,i64)=db.query_row("
             SELECT d.public_key,d.signature,d.envelope,m.text,p.execution_epoch,p.write_epoch,p.revision,a.after_id,p.accepted_at
-              FROM pool_dot_task_scope p
-              JOIN pool_host_dot_messages d ON d.message_id=p.message_id
-              JOIN pool_host_dot_live actor ON actor.run=d.run AND actor.chat=?1 AND actor.public_key=d.public_key
-              JOIN pool_native_dot_runs host ON host.run=actor.run AND host.grant_id=p.grant_id AND host.claim_id=actor.claim_id
+              FROM pool_any_dot_task_scope p
+              JOIN pool_any_dot_messages d ON d.message_id=p.message_id
+              JOIN pool_host_dot_live actor ON actor.run=d.run AND actor.chat=?1 AND actor.public_key=d.public_key AND actor.claim_id=json_extract(d.envelope,'$.claim_id')
+              JOIN pool_active_dot_task_grants host ON host.run=actor.run AND host.grant_id=p.grant_id AND host.claim_id=actor.claim_id
               JOIN pool_dot_access_grants_live g ON g.id=p.grant_id AND g.public_key=actor.public_key
               JOIN pool_assignments a ON a.id=p.assignment AND a.chat_id=?1 AND a.run_id=?2 AND a.ended_at IS NULL
               JOIN pool_runs r ON r.id=a.run_id AND r.phase='connected' AND r.role='worker' AND r.lease_expires_at>unixepoch()
@@ -119,7 +134,7 @@ impl Store {
               JOIN agent_receipts receipt ON receipt.message_id=m.id AND receipt.acknowledged=1
               WHERE m.id=?4 AND a.id=?3 AND p.root=?5 AND m.id>a.after_id",
               params![chat,run,assignment,mid,workspace.root],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
-            .optional().map_err(err)?.ok_or("No live Configure-approved Dot task for this exact acknowledged assignment and working folder")?;
+            .optional().map_err(err)?.ok_or("UNTRUSTED_INSTRUCTION: no live trusted Dot authorization for this instruction (missing or revoked)")?;
         let instruction:crate::dot_signature::Envelope=from_json(&body)?;
         if instruction.device_id!=self.device_id()||instruction.chat_id!=chat||instruction.run_id!=run||instruction.revision!=revision{
             return Err("The Dot signature is bound to another instruction context".into());
@@ -131,7 +146,7 @@ impl Store {
         if Self::execution_access_db(db,chat)?.epoch!=epoch||Self::managed_workspace_write_policy(db,workspace)?.1!=write_epoch{
             return Err("The workspace or access policy changed since the Dot instruction was sent".into());
         }
-        crate::dot_signature::verify(&key,&signature,&instruction,&text)?;
+        crate::dot_signature::verify(&key,&signature,&instruction,&text).map_err(|e|format!("SIGNATURE_INVALID: {e}"))?;
         Ok(text)
     }
 
@@ -141,7 +156,7 @@ impl Store {
         &self, db: &Connection, chat: &str, run: &str, assignment: &str, mid: i64, root:&str,
         patch:&str,
     ) -> Result<()> {
-        let text=self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root,true)?;
+        let text=self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root)?;
         for path in crate::patch::managed_delete_paths(patch)? {
             if !text.lines().any(|line|line.strip_prefix("Delete project file: ")==Some(path)
                 || line.strip_prefix("Удалить файл проекта: ")==Some(path)) {
@@ -151,24 +166,26 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn check_signed_host_task(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str,allow_dot:bool)->Result<()> {
-        self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root,allow_dot&&!Self::requires_owner_only_shell(db,chat)?).map(|_|())
+    pub(super) fn check_signed_host_task(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str)->Result<()> {
+        self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root).map(|_|())
     }
 
-    fn verify_signed_managed_instruction(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str,allow_dot:bool)->Result<String> {
+    fn verify_signed_managed_instruction(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64,root:&str)->Result<String> {
         let workspace=Self::managed_workspace_db(db,chat,Some(assignment))?
-            .filter(|w|w.root==root).ok_or("No matching authorized working folder for this signed task")?;
+            .filter(|w|w.root==root).ok_or("WORKSPACE_CHANGED: the authorized workspace root no longer matches")?;
         if Self::managed_workspace_write_policy(db,&workspace)?.0 {
             return Err("Project writes are forbidden by the owner".into());
         }
-        if allow_dot&&db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_dot_messages WHERE message_id=?1)",[mid],|r|r.get::<_,bool>(0)).map_err(err)?{
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_any_dot_messages WHERE message_id=?1)",[mid],|r|r.get::<_,bool>(0)).map_err(err)?{
             return self.verify_dot_managed_instruction(db,chat,run,assignment,mid,&workspace);
         }
         let exact_root=approval::b64(&approval::hash(root.as_bytes()));
         let scope=Self::managed_owner_message_scope(db,chat,mid)?
-            .filter(|s|s.assignment_id==assignment&&s.run_id==run
-                && s.recipient_role=="worker" && s.project_sha256.as_deref()==Some(exact_root.as_str()))
-            .ok_or("Signed task does not belong to this worker and working folder")?;
+            .filter(|s|s.assignment_id==assignment&&s.run_id==run&&s.recipient_role=="worker")
+            .ok_or("ASSIGNMENT_MISMATCH: the owner instruction is not in this active Worker assignment")?;
+        if scope.project_sha256.as_deref()!=Some(exact_root.as_str()){
+            return Err("WORKSPACE_CHANGED: the instruction scope has a different working root".into());
+        }
         if Self::latest_managed_owner_message(db,assignment)?!=Some(mid) {
             return Err("STEERING_REQUIRED: signed task is not the latest owner instruction".into());
         }
@@ -181,7 +198,7 @@ impl Store {
         let signer=self.3.signing.lock().unwrap();
         let receipt=signer.device_receipt(&epoch,assignment,mid,now)
             .filter(|r|r.body.scope==scope)
-            .ok_or("No active trusted signature for this exact task, project and assignment")?;
+            .ok_or("UNTRUSTED_INSTRUCTION: no current trusted owner signature for this instruction")?;
         let proof=signer.device_proof(&epoch,now).ok_or("No active device signing authorization")?;
         let (text,paths,answer,image):(String,String,Option<String>,Option<String>)=db.query_row(
             "SELECT m.text,coalesce(c.attachments,'[]'),c.question_answer,i.info FROM messages m
@@ -195,7 +212,7 @@ impl Store {
         let payload=crate::message_signing::MessagePayload{
             text:&text,attachments:&paths,question_answer:answer.as_ref(),image:image.as_ref(),
         };
-        receipt.verify_payload(&proof.authorization.message_public_key,&payload)?;
+        receipt.verify_payload(&proof.authorization.message_public_key,&payload).map_err(|e|format!("SIGNATURE_INVALID: {e}"))?;
         Ok(text)
     }
 

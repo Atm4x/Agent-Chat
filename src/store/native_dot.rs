@@ -25,6 +25,9 @@ impl Store{
             run TEXT PRIMARY KEY REFERENCES pool_runs(id), grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),
             claim_id TEXT NOT NULL, host_hash TEXT, host_state TEXT NOT NULL DEFAULT 'not_reported',
             old_run TEXT UNIQUE REFERENCES pool_native_dot_runs(run));
+        CREATE TABLE IF NOT EXISTS pool_admin_dot_senders(
+            run TEXT PRIMARY KEY REFERENCES pool_runs(id), chat TEXT NOT NULL REFERENCES pool_chats(id),
+            grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id), claim_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pool_native_dot_chats(
             chat TEXT PRIMARY KEY REFERENCES pool_chats(id), grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id));
         CREATE TABLE IF NOT EXISTS pool_native_dot_requests(
@@ -43,7 +46,7 @@ impl Store{
     pub(crate) fn native_dot_effect(&self,scope:&DotAccessScope,action:&str,v:&Value)->Result<Value>{
         self.require_app_running()?;
         let selected=v.get("chat_id").map(|value|value.as_str().ok_or("Invalid chat_id")).transpose()?;
-        let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore");
+        let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore"|"request_local_stop"|"release_assignment"|"cancel_session_change"|"request_session_change"|"free_slot");
         let chat=selected.unwrap_or(&scope.chat_id);
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
@@ -51,20 +54,35 @@ impl Store{
         let in_scope=|tx:&Connection| tx.query_row(grant_sql,
             params![scope.grant_id,scope.chat_id],|r|r.get::<_,bool>(0)).map_err(err);
         if !in_scope(&tx)?{return Err("Dot access was revoked, expired, or its selected chat changed".into());}
-        if !lifecycle && chat!=scope.chat_id && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_chats d
+        let admin=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_app_admin WHERE id=?1)",
+            [&scope.grant_id],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if admin&&!lifecycle&&!matches!(action,"list_chats"|"archive_chat"|"delete_chat")&&!tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1
+            AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id))",
+            [chat],|r|r.get::<_,bool>(0)).map_err(err)? && selected.is_some(){
+            return Err("The requested chat is not active".into());
+        }
+        if !admin && !lifecycle && chat!=scope.chat_id && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_chats d
             JOIN pool_chats c ON c.id=d.chat AND c.archived=0 LEFT JOIN chat_projects p ON p.agent=d.chat
             WHERE d.grant_id=?1 AND d.chat=?2 AND (p.root IS ?3 OR p.root IS NULL) AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=d.chat))",
             params![scope.grant_id,chat,scope.workspace_root],|r|r.get::<_,bool>(0)).map_err(err)?{
             return Err("This chat is not in the approved Dot scope".into());
         }
+        #[cfg(feature="desktop")]
+        if action=="get_app_settings" {
+            if !admin{return Err("Application administrator required".into());}
+            limit_keys(v,&[])?;
+            return Ok(json!({"language":self.desktop_language_in(&tx)?.as_deref().unwrap_or(self.desktop_locale_default()),
+                "notification_sound":self.desktop_sound(),"sound_persistence":"current_process"}));
+        }
         if action=="find_repository"{
             limit_keys(v,&["chat_id","name"])?;
             let name=string(v,"name")?;
             let enrolled=Self::enrolled_workspace_db(&tx,chat)?.or(Self::shared_workspace_db(&tx)?);
-            let Some(root)=scope.workspace_root.as_deref().or(enrolled.as_deref()) else{
+            let project=if admin{Self::project_binding(&tx,chat)?}else{scope.workspace_root.clone()};
+            let Some(root)=project.as_deref().or(enrolled.as_deref()) else{
                 return Ok(json!({"status":"no_approved_workspace","matches":[]}));
             };
-            if scope.workspace_root.is_none(){Self::validate_enrolled_workspace(std::path::Path::new(root))?;}
+            if project.is_none(){Self::validate_enrolled_workspace(std::path::Path::new(root))?;}
             let mut found=crate::project_context::discover_repositories(std::path::Path::new(root),name)?;
             found["status"]=json!("searched");
             return Ok(found);
@@ -72,21 +90,28 @@ impl Store{
         if action=="get_settings"{
             limit_keys(v,&["chat_id"])?;string(v,"chat_id")?;
             let mut result=Self::native_dot_settings(&tx,chat)?;
-            result["approved_project_options"]=json!(scope.workspace_root.as_ref().map(|root|vec![root]).unwrap_or_default());
+            let options=if admin{
+                let mut stmt=tx.prepare("SELECT DISTINCT p.root FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
+                   WHERE c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id) ORDER BY p.root LIMIT 100").map_err(err)?;
+                stmt.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+            } else {scope.workspace_root.iter().cloned().collect()};
+            result["approved_project_options"]=json!(options);
+            if admin {result["available_updates"]=json!(["title","detach_project","project_root","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"]);}
             return Ok(result);
         }
         if action=="list_chats" || action=="open_chat"{
-            if action=="list_chats"{limit_keys(v,&["before_chat_id","limit"])?;}else{limit_keys(v,&["chat_id"])?;string(v,"chat_id")?;}
+            if action=="list_chats"{limit_keys(v,&["before_chat_id","limit","include_archived"])?;}else{limit_keys(v,&["chat_id"])?;string(v,"chat_id")?;}
+            let archived=admin&&v.get("include_archived")==Some(&Value::Bool(true));
             let n=v.get("limit").map(|i|i.as_i64().filter(|n|(1..=16).contains(n)).ok_or("Use a page size from 1 to 16")).transpose()?.unwrap_or(8);
             let before=v.get("before_chat_id").map(|i|i.as_str().filter(|s|s.len()<=64).ok_or("Invalid chat cursor")).transpose()?.unwrap_or("~");
-            let mut query=tx.prepare("SELECT c.id,a.name FROM pool_chats c JOIN agents a ON a.id=c.id
-                LEFT JOIN chat_projects p ON p.agent=c.id WHERE c.archived=0 AND c.id<?3 AND (p.root IS ?4 OR p.root IS NULL)
+            let mut query=tx.prepare("SELECT c.id,a.name,c.archived FROM pool_chats c JOIN agents a ON a.id=c.id
+                LEFT JOIN chat_projects p ON p.agent=c.id WHERE (?8 OR c.archived=0) AND c.id<?3 AND (?7 OR p.root IS ?4 OR p.root IS NULL)
                 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id)
-                AND (c.id=?1 OR EXISTS(SELECT 1 FROM pool_native_dot_chats n WHERE n.chat=c.id AND n.grant_id=?2))
+                AND (?7 OR c.id=?1 OR EXISTS(SELECT 1 FROM pool_native_dot_chats n WHERE n.chat=c.id AND n.grant_id=?2))
                 AND (?5 IS NULL OR c.id=?5) ORDER BY c.id DESC LIMIT ?6").map_err(err)?;
             let exact=(action=="open_chat").then_some(chat);
-            let mut chats=query.query_map(params![scope.chat_id,scope.grant_id,before,scope.workspace_root,exact,n+1],
-                |r|Ok(json!({"chat_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))).map_err(err)?
+            let mut chats=query.query_map(params![scope.chat_id,scope.grant_id,before,scope.workspace_root,exact,n+1,admin,archived],
+                |r|Ok(json!({"chat_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"archived":r.get::<_,bool>(2)?}))).map_err(err)?
                 .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
             if action=="open_chat"{
                 let mut value=chats.pop().ok_or("This approved chat is no longer available")?;
@@ -106,17 +131,36 @@ impl Store{
                 v.get("before_id").map(|i|i.as_i64().ok_or("Invalid before_id")).transpose()?,
                 v.get("limit").map(|i|i.as_i64().ok_or("Invalid limit")).transpose()?)?;
             if action=="snapshot"{
-                let mut stmt=tx.prepare("SELECT n.run,r.slot,r.model,r.phase,n.claim_id,n.host_state,n.host_hash IS NOT NULL
+                let mut stmt=tx.prepare("SELECT n.run,r.slot,r.model,r.phase,n.claim_id,n.host_state,n.host_hash IS NOT NULL,r.role
                     FROM pool_native_dot_runs n JOIN pool_runs r ON r.id=n.run
                     WHERE n.grant_id=?1 AND NOT EXISTS(SELECT 1 FROM pool_native_dot_runs t WHERE t.old_run=n.run)
                     ORDER BY r.slot LIMIT ?2").map_err(err)?;
                 let rows=stmt.query_map(params![scope.grant_id,pool::SLOT_COUNT], |r|Ok(json!({
                     "run_id":r.get::<_,String>(0)?,"slot":r.get::<_,i64>(1)?,"model":r.get::<_,String>(2)?,
                     "phase":r.get::<_,String>(3)?,"claim_id":r.get::<_,String>(4)?,"host_state":r.get::<_,String>(5)?,
-                    "host_ref_recorded":r.get::<_,bool>(6)?
+                    "host_ref_recorded":r.get::<_,bool>(6)?,"role":r.get::<_,String>(7)?
                 }))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
                 view["chat_id"]=json!(chat);
                 view["controlled_runs"]=json!(rows);
+                if admin {
+                    view["orchestrator_enabled"]=json!(control::orchestrator_preference(&tx)?);
+                    view["leader_chat_id"]=json!(Self::pool_leader_chat_id(&tx)?);
+                    let mut changes=tx.prepare("SELECT id,run_id,kind,state,revision FROM pool_controls
+                        WHERE kind IN ('restore','reset') AND state IN ('pending','accepted') ORDER BY rowid DESC LIMIT ?1").map_err(err)?;
+                    view["pending_session_changes"]=json!(changes.query_map([pool::SLOT_COUNT],|r|Ok(json!({
+                        "change_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
+                        "state":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?
+                    }))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?);
+
+                    let mut local=tx.prepare("SELECT r.slot,r.id,a.id,a.chat_id FROM pool_runs r
+                       LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
+                       WHERE r.phase IN ('pending','accepted','connected','reconcile') ORDER BY r.slot LIMIT ?1").map_err(err)?;
+                    view["local_routes"]=json!(local.query_map([pool::SLOT_COUNT],|r|Ok(json!({
+                        "slot":r.get::<_,i64>(0)?,"run_id":r.get::<_,String>(1)?,
+                        "assignment_id":r.get::<_,Option<String>>(2)?,"chat_id":r.get::<_,Option<String>>(3)?
+                    }))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?);
+                }
+
                 view["next_revision"]=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
                     [chat],|r|r.get::<_,i64>(0)).map_err(err)?.into();
             }
@@ -124,16 +168,26 @@ impl Store{
         }
         let keys:&[&str]=match action{
             "reserve"=>&["chat_id","request_id","slot","model"],
+            "choose_leader"=>&["request_id","model"],
+            "request_local_stop"=>&["request_id","run_id"],
+            "free_slot"=>&["request_id","run_id","confirm_local_only"],
+            "release_assignment"=>&["request_id","run_id","assignment_id"],
+            "cancel_session_change"=>&["request_id","change_id","revision"],
+            "request_session_change"=>&["request_id","run_id","kind"],
             "create_chat"=>&["request_id","title"],
-            "update_settings"=>&["chat_id","request_id","expected_revision","title","detach_project","project_root","revoke_local_commands"],
-            "delete_chat"=>&["chat_id","request_id"],
+            "archive_chat"=>&["chat_id","request_id","archived"],
+            "set_orchestrator"=>&["request_id","enabled"],
+            #[cfg(feature="desktop")]
+            "update_app_settings"=>&["request_id","language","notification_sound"],
+            "update_settings"=>&["chat_id","request_id","expected_revision","title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"],
+            "delete_chat"=>&["chat_id","request_id","confirm_delete"],
             "select_recipient"=>&["chat_id","request_id","run_id"],
             "record_host"|"stop"|"restore"=>&["chat_id","request_id","run_id","host_ref"],
             "settle"=>&["chat_id","request_id","run_id","host_ref","host_state"],
             _=>return Err("Unknown signed Dot action".into()),
         };
         limit_keys(v,keys)?;
-        if action!="create_chat" && !lifecycle {string(v,"chat_id")?;}
+        if !matches!(action,"create_chat"|"set_orchestrator"|"choose_leader"|"update_app_settings") && !lifecycle {string(v,"chat_id")?;}
         let request=string(v,"request_id")?;
         if Uuid::parse_str(request).is_err(){return Err("Provide a unique request UUID".into());}
         let digest=control::hash(&json(&(action,v))?);
@@ -142,13 +196,90 @@ impl Store{
             if prior!=digest{return Err("This request is already bound to different action or parameters".into());}
             return from_json(&receipt)
         }
-        let result=if action=="update_settings"{
+        #[cfg(feature="desktop")]
+        let pending_sound=if action=="update_app_settings"{
+            if !admin{return Err("Application administrator required".into());}
+            match (v.get("language"),v.get("notification_sound")){
+                (Some(language),None)=>{self.set_desktop_language_in(&tx,language.as_str().ok_or("Choose en or ru")?)?;None}
+                (None,Some(sound))=>Some(sound.as_bool().ok_or("notification_sound must be boolean")?),
+                _=>return Err("Set exactly one desktop preference".into()),
+            }
+        }else{None};
+        let result=if action=="update_app_settings"{
+            #[cfg(feature="desktop")]
+            {json!({"language":self.desktop_language_in(&tx)?.as_deref().unwrap_or(self.desktop_locale_default()),
+                "notification_sound":pending_sound.unwrap_or_else(||self.desktop_sound()),"sound_persistence":"current_process"})}
+            #[cfg(not(feature="desktop"))]
+            {return Err("Desktop settings are unavailable".into());}
+        }else if action=="choose_leader"{
+            if !admin{return Err("Application administrator required".into());}
+            let model=string(v,"model")?;
+            Self::reserve_native_dot_in(&tx,scope,None,None,model,None,pool::LEADER)?
+        }else if action=="free_slot"{
+            if !admin{return Err("Application administrator required".into());}
+            let run=string(v,"run_id")?;
+            let confirm=v.get("confirm_local_only").map(|v|v.as_bool().ok_or("confirm_local_only must be a boolean")).transpose()?.unwrap_or(false);
+            let changed=Self::forget_pool_runtime_in(&tx,run,confirm,"dot_signed")?;
+            json!({"run_id":run,"slot_freed_locally":changed,"host_stopped":false,
+                "host_state_verified":false,"host_started":false})
+        }else if action=="request_session_change"{
+            if !admin{return Err("Application administrator required".into());}
+            let run=string(v,"run_id")?;
+            let kind=string(v,"kind")?;
+            if !matches!(kind,"restore"|"reset"){return Err("Choose restore or reset".into());}
+            let id=Self::queue_pool_replacement_in(&tx,run,kind,None)?;
+            json!({"run_id":run,"change_id":id,"kind":kind,"host_stopped":false,"host_started":false})
+        }else if action=="cancel_session_change"{
+            if !admin{return Err("Application administrator required".into());}
+            let id=string(v,"change_id")?;
+            let rev=v.get("revision").and_then(Value::as_i64).ok_or("Provide the exact session-change revision")?;
+            let retained=Self::cancel_pool_session_change_in(&tx,id,rev,"dot_signed")?;
+            json!({"change_id":id,"cancelled":true,"replacement_needs_reconciliation":retained,"host_stopped":false})
+        }else if action=="release_assignment"{
+            if !admin{return Err("Application administrator required".into());}
+            let run=string(v,"run_id")?;
+            let assignment=string(v,"assignment_id")?;
+            if !pool_store::pool_assignment(&tx,run)?.is_some_and(|a|a.id==assignment){
+                return Err("The exact local assignment is no longer active".into());
+            }
+            Self::release_pool_assignment_in(&tx,run,assignment,"dot_signed")?;
+            json!({"run_id":run,"assignment_id":assignment,"assignment_released":true,"host_stopped":false})
+        }else if action=="request_local_stop"{
+            if !admin{return Err("Application administrator required".into());}
+            let run=string(v,"run_id")?;
+            let created=control::queue_stop(&tx,run,"dot_signed","App administrator requested a graceful stop; host termination not established")?;
+            json!({"run_id":run,"stop_request_created":created,"host_stopped":false})
+        }else if action=="set_orchestrator"{
+            if !admin{return Err("Application administrator required".into());}
+            let enabled=v.get("enabled").and_then(Value::as_bool).ok_or("Provide enabled boolean")?;
+            Self::set_pool_orchestrator_in(&tx,enabled)?;
+            json!({"orchestrator_enabled":enabled})
+        }else if action=="archive_chat"{
+            if !admin{return Err("Application administrator required".into());}
+            let archived=v.get("archived").and_then(Value::as_bool).ok_or("Provide archived boolean")?;
+            Self::archive_pool_chat_in(&tx,chat,archived)?;
+            Self::audit(&tx,chat,"dot.chat_archive_changed",None,None,"signed_app_admin")?;
+            json!({"chat_id":chat,"archived":archived})
+        }else if action=="update_settings"{
             let view=Self::native_dot_settings(&tx,chat)?;
             if v.get("expected_revision")!=view.get("revision"){
                 return Err("Chat settings changed; reload settings before updating".into());
             }
-            if !["title","detach_project","project_root","revoke_local_commands"].iter().any(|k|v.get(*k).is_some()){
+            if !["title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"].iter().any(|k|v.get(*k).is_some()){
                 return Err("Provide an explicit chat settings change".into());
+            }
+            for (name,add) in [("project_shortcut_add",true),("project_shortcut_remove",false)]{
+                if let Some(value)=v.get(name){
+                    if !admin{return Err("Application administrator required".into());}
+                    let root=value.as_str().ok_or("Provide the exact project shortcut path")?;
+                    if add{
+                        let known=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
+                            WHERE p.root=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",
+                            [root],|r|r.get::<_,bool>(0)).map_err(err)?;
+                        if !known{return Err("Use an existing active Agent Chat project binding".into());}
+                    }
+                    Self::change_project_shortcut_in(&tx,chat,std::path::Path::new(root),add)?;
+                }
             }
             let flag=|name:&str|v.get(name).map(|p|p.as_bool().filter(|n|*n)
                 .ok_or("Only explicit true is accepted for detaching or revoking")).transpose().map_err(str::to_owned);
@@ -156,7 +287,11 @@ impl Store{
             let revoke=flag("revoke_local_commands")?.is_some();
             let bind=v.get("project_root").map(|p|->Result<&str>{
                 let wanted=p.as_str().ok_or("Project must be an exact approved binding")?;
-                if scope.workspace_root.as_deref()!=Some(wanted){return Err("Project is not among this Configure scope's approved bindings".into());}
+                if admin{
+                    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
+                        WHERE p.root=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",
+                        [wanted],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Choose an existing active Agent Chat project binding".into());}
+                }else if scope.workspace_root.as_deref()!=Some(wanted){return Err("Project is not among this Configure scope's approved bindings".into());}
                 let actual=crate::project_context::canonical_directory(std::path::Path::new(wanted))?;
                 if actual.to_str()!=Some(wanted){return Err("The approved binding no longer resolves to the same folder".into());}
                 Ok(wanted)
@@ -190,21 +325,41 @@ impl Store{
                 }else{tx.execute("DELETE FROM chat_projects WHERE agent=?1",[chat]).map_err(err)?;}
 
             }
+            if !admin&&(v.get("command_profile").is_some()||v.get("forbid_project_writes").is_some()){
+                return Err("This Dot was configured for a chat only, not as application administrator".into());
+            }
+            if let Some(value)=v.get("forbid_project_writes"){
+                let forbid=value.as_bool().ok_or("forbid_project_writes must be a boolean")?;
+                let root=Self::project_binding(&tx,chat)?.ok_or("Project write policy needs a selected project")?;
+                Self::apply_project_write_policy_in(&tx,chat,&root,forbid)?;
+            }
+            if let Some(value)=v.get("command_profile"){
+                let profile=value.as_str().ok_or("Choose restricted or full")?;
+                Self::set_admin_command_profile_in(&tx,chat,profile)?;
+            }
             Self::audit(&tx,chat,"dot.chat_settings_updated",None,None,"signed_dot")?;
-            json!({"settings":Self::native_dot_settings(&tx,chat)?,"scope_change_may_require_new_configure":change_binding&&chat==scope.chat_id})
+            json!({"settings":Self::native_dot_settings(&tx,chat)?,"scope_change_may_require_new_configure":!admin&&change_binding&&chat==scope.chat_id})
         }else if action=="create_chat"{
             let title=string(v,"title")?.trim();
             if title.is_empty()||title.len()>160||title.chars().any(char::is_control){return Err("Use a chat title of 1–160 UTF-8 bytes".into());}
             let new=format!("chat-{}",Uuid::new_v4().simple());
             tx.execute("INSERT INTO agents(id,name,resume) VALUES(?1,?2,?3)",params![new,title,approval::nonce()?]).map_err(err)?;
             tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,0)",[&new]).map_err(err)?;
-            if let Some(root)=scope.workspace_root.as_deref(){
+            if let Some(root)=scope.workspace_root.as_deref().filter(|_|!admin){
                 tx.execute("INSERT INTO chat_projects(agent,root) VALUES(?1,?2)",params![new,root]).map_err(err)?;
             }
             tx.execute("INSERT INTO pool_native_dot_chats(chat,grant_id) VALUES(?1,?2)",params![new,scope.grant_id]).map_err(err)?;
             json!({"chat_id":new,"title":title,"created":true})
+        }else if action=="delete_chat"&&admin{
+            if v.get("confirm_delete")!=Some(&Value::Bool(true)){
+                return Err("Chat deletion removes local messages. Send a new explicitly confirmed exact request with confirm_delete=true.".into());
+            }
+            Self::audit(&tx,chat,"dot.chat_delete_confirmed",None,None,"signed_app_admin")?;
+            Self::delete_pool_chat_in(&tx,chat)?;
+            json!({"chat_id":chat,"removed_from_active_chats":true,"history_preserved":false,"mode":"delete"})
         }else if action=="delete_chat"{
-            if chat==scope.chat_id{return Err("The approved anchor chat cannot be removed by Dot".into());}
+            if !admin&&chat==scope.chat_id{return Err("The approved anchor chat cannot be removed by Dot".into());}
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("The Leader chat cannot be removed here".into());}
             let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL)
                 OR EXISTS(SELECT 1 FROM pool_runs WHERE requested_chat=?1 AND phase IN ('pending','accepted','connected','reconcile'))
                 OR EXISTS(SELECT 1 FROM pool_controls WHERE chat_id=?1 AND state IN ('pending','accepted'))
@@ -214,10 +369,34 @@ impl Store{
             tx.execute("UPDATE pool_chats SET archived=1 WHERE id=?1",[chat]).map_err(err)?;
             json!({"chat_id":chat,"removed_from_active_chats":true,"history_preserved":true,"mode":"archive"})
         }else if action=="select_recipient"{
-            if Self::project_binding(&tx,chat)?!=scope.workspace_root{
+            if !admin&&Self::project_binding(&tx,chat)?!=scope.workspace_root{
                 return Err("Attach this chat's approved project binding before choosing a Worker".into());
             }
             let run=string(v,"run_id")?;
+            let leader_chat=Self::pool_leader_chat_id(&tx)?.as_deref()==Some(chat);
+            if admin && (leader_chat || !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_runs WHERE run=?1)",[run],|r|r.get::<_,bool>(0)).map_err(err)?) {
+                let ready=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND role=?3 AND phase='connected'
+                    AND lease_expires_at>unixepoch() AND last_seen>=unixepoch()-?2)",
+                    params![run,pool::HEARTBEAT_SECONDS,if leader_chat {pool::LEADER}else{pool::WORKER}],|r|r.get::<_,bool>(0)).map_err(err)?;
+                if !ready{return Err("Select an exact connected recipient of the appropriate role".into());}
+                if pool_store::pool_assignment(&tx,run)?.map_or(leader_chat,|a|a.chat_id!=chat){
+                    return Err("The Worker already has an active assignment in another chat".into());
+                }
+                let existing:Option<(String,String,String)>=tx.query_row("SELECT chat,grant_id,claim_id FROM pool_admin_dot_senders WHERE run=?1",
+                    [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+                let claim=existing.filter(|(c,g,_)|c==chat&&g==&scope.grant_id).map(|(_,_,key)|key)
+                    .unwrap_or_else(||Uuid::new_v4().to_string());
+                tx.execute("INSERT INTO pool_admin_dot_senders(run,chat,grant_id,claim_id) VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(run) DO UPDATE SET chat=excluded.chat,grant_id=excluded.grant_id,claim_id=excluded.claim_id",
+                    params![run,chat,scope.grant_id,claim]).map_err(err)?;
+                let rev=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
+                    [chat],|r|r.get::<_,i64>(0)).map_err(err)?;
+                let reply=json!({"run_id":run,"chat_id":chat,"claim_id":claim,"next_revision":rev,"selected":true,"host_claimed":false});
+                tx.execute("INSERT INTO pool_native_dot_requests(grant_id,request_id,digest,receipt) VALUES(?1,?2,?3,?4)",
+                    params![scope.grant_id,request,digest,json(&reply)?]).map_err(err)?;
+                tx.commit().map_err(err)?;
+                return Ok(reply)
+            }
             let old=tx.query_row("SELECT r.requested_chat FROM pool_native_dot_runs n JOIN pool_runs r ON r.id=n.run
                 WHERE n.grant_id=?1 AND n.run=?2 AND r.phase='connected' AND n.host_state IN ('not_reported','launch_reported')
                 AND r.lease_expires_at>unixepoch() AND r.last_seen>=unixepoch()-?3",
@@ -233,14 +412,14 @@ impl Store{
             let rev=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",[chat],|r|r.get::<_,i64>(0)).map_err(err)?;
             json!({"run_id":run,"chat_id":chat,"next_revision":rev,"selected":true})
         }else if action=="reserve"{
-            if Self::project_binding(&tx,chat)?!=scope.workspace_root{
+            if !admin&&Self::project_binding(&tx,chat)?!=scope.workspace_root{
                 return Err("Attach this chat's approved project binding before reserving a Worker".into());
             }
             let model=string(v,"model")?;
             if !pool::MODELS.iter().any(|m|m.0==model){return Err("Select a model from the local Worker catalog".into());}
             let slot=v.get("slot").map(|s|s.as_i64().filter(|s|(1..=pool::SLOT_COUNT as i64).contains(s))
                 .ok_or("Invalid exact slot")).transpose()?;
-            Self::reserve_native_dot_in(&tx,scope,Some(chat),slot,model,None)?
+            Self::reserve_native_dot_in(&tx,scope,Some(chat),slot,model,None,pool::WORKER)?
         }else{
             let run=string(v,"run_id")?;
             let reference=string(v,"host_ref")?;
@@ -248,11 +427,11 @@ impl Store{
                 return Err("Use only the exact opaque host route, never credentials".into());
             }
             let hash=control::hash(reference);
-            let (prior,state,phase,slot,model,run_chat):(Option<String>,String,String,i64,String,Option<String>)=tx.query_row(
-                "SELECT n.host_hash,n.host_state,r.phase,r.slot,r.model,r.requested_chat FROM pool_native_dot_runs n JOIN pool_runs r ON r.id=n.run
+            let (prior,state,phase,slot,model,run_chat,role):(Option<String>,String,String,i64,String,Option<String>,String)=tx.query_row(
+                "SELECT n.host_hash,n.host_state,r.phase,r.slot,r.model,r.requested_chat,r.role FROM pool_native_dot_runs n JOIN pool_runs r ON r.id=n.run
                 WHERE n.grant_id=?1 AND n.run=?2
                 AND NOT EXISTS(SELECT 1 FROM pool_native_dot_runs newer WHERE newer.old_run=n.run)",
-                params![scope.grant_id,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))
+                params![scope.grant_id,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))
                 .optional().map_err(err)?.ok_or("This exact Worker run is not controllable under this grant")?;
             if selected.is_some_and(|id| Some(id) != run_chat.as_deref()) {
                 return Err("Lifecycle chat hint does not match the exact run reservation".into());
@@ -305,7 +484,7 @@ impl Store{
                     let valid_chat=if let Some(id)=run_chat.as_deref(){
                         tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1))",[id],|r|r.get::<_,bool>(0)).map_err(err)?
                     }else{false};
-                    Self::reserve_native_dot_in(&tx,scope,run_chat.as_deref().filter(|_|valid_chat),Some(slot),&model,Some(run))?
+                    Self::reserve_native_dot_in(&tx,scope,run_chat.as_deref().filter(|_|valid_chat),Some(slot),&model,Some(run),&role)?
                 }
                 _=>unreachable!(),
             }
@@ -316,6 +495,10 @@ impl Store{
         tx.execute("INSERT INTO pool_native_dot_requests(grant_id,request_id,digest,receipt) VALUES(?1,?2,?3,?4)",
             params![scope.grant_id,request,digest,json(&persisted)?]).map_err(err)?;
         tx.commit().map_err(err)?;
+        #[cfg(feature="desktop")]
+        if action=="update_app_settings"{
+            if let Some(enabled)=pending_sound{self.set_desktop_sound(enabled);}else{self.notify_desktop_preferences();}
+        }
         self.bump_agent_pass_generation();
         self.2.notify_waiters();
         Ok(result)
@@ -326,18 +509,23 @@ impl Store{
              FROM agents a LEFT JOIN chat_projects p ON p.agent=a.id LEFT JOIN pool_host_profiles h ON h.chat=a.id
              LEFT JOIN pool_project_write_policy w ON w.root=p.root WHERE a.id=?1",[chat],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(err)?;
-        let rev=control::hash(&json!((chat,&title,&root,&profile,parallel,blocked,write_epoch)).to_string());
-        Ok(json!({"chat_id":chat,"title":title,"selected_project":root,
+        let shortcuts=Self::project_shortcuts_in(db,chat)?;
+        let rev=control::hash(&json!((chat,&title,&root,&profile,parallel,blocked,write_epoch,&shortcuts)).to_string());
+        Ok(json!({"chat_id":chat,"title":title,"selected_project":root,"project_shortcuts":shortcuts,"command_profile":Self::managed_host_profile_kind(db,chat)?,
             "local_commands_profile_present":profile.is_some(),"local_commands_parallel_configured":parallel,
             "selected_project_write_forbidden":blocked,"revision":rev,
             "available_updates":["title","detach_project","project_root","revoke_local_commands"]}))
     }
-    fn reserve_native_dot_in(db:&Connection,scope:&DotAccessScope,chat:Option<&str>,slot:Option<i64>,model:&str,old:Option<&str>)->Result<Value>{
+    fn reserve_native_dot_in(db:&Connection,scope:&DotAccessScope,chat:Option<&str>,slot:Option<i64>,model:&str,old:Option<&str>,role:&str)->Result<Value>{
         let run=Uuid::new_v4().to_string();
         let claim=Uuid::new_v4().to_string();
         let expires=scope.expires_at.min(approval::now() as i64+pool::INVITATION_SECONDS);
         let token=approval::nonce()?;
-        Self::queue_pool_launch_in(db,&run,chat,slot,model,pool::WORKER,20)?;
+        if role==pool::LEADER{
+            Self::choose_pool_leader_in(db,&run,Some(model),slot)?;
+        }else{
+            Self::queue_pool_launch_in(db,&run,chat,slot,model,pool::WORKER,20)?;
+        }
         let actual:i64=db.query_row("SELECT slot FROM pool_runs WHERE id=?1",[&run],|r|r.get(0)).map_err(err)?;
         db.execute("INSERT INTO pool_native_dot_runs(run,grant_id,claim_id,old_run) VALUES(?1,?2,?3,?4)",
             params![run,scope.grant_id,claim,old]).map_err(err)?;
@@ -349,8 +537,8 @@ impl Store{
         db.execute("INSERT INTO pool_host_dot_senders(run,chat,claim_id,public_key,expires_at) VALUES(?1,?2,?3,?4,?5)",
             params![run,chat,claim,scope.public_key,scope.expires_at]).map_err(err)?;
         }
-        pool_store::event(db,&run,"invitation.issued","dot_signed",chat,"Exact Dot-authorized Worker invitation issued; native host not started")?;
-        Ok(json!({"run_id":run,"claim_id":claim,"chat_id":chat,"slot":actual,"model":model,"role":"worker",
+        pool_store::event(db,&run,"invitation.issued","dot_signed",chat,"Exact Dot-authorized role invitation issued; native host not started")?;
+        Ok(json!({"run_id":run,"claim_id":claim,"chat_id":chat,"slot":actual,"model":model,"role":role,
             "invitation":token,"expires_at":expires,"may_launch_once":true,"host_started":false,"replaces_run_id":old}))
     }
 }

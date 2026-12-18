@@ -51,8 +51,16 @@ pub(super) fn preview(s:&State,list:&[Value])->Option<El> {
             Some(root)=>format!("{} {root}",tr("Workspace:")),
             None=>tr("No workspace is available in this chat.").to_owned(),
         },11.5,500.,MUTED).wrap_anywhere().key("dot-access-workspace"))
-        .child(l(tr("Dot can see device-wide availability and counts, read this chat's visible transcript, and send separately signed messages. It can request a Worker reservation, restore or stop through existing host controls."),11.5,500.,INK).wrap().key("dot-access-capabilities"))
-        .child(l(tr("This key stays linked to this chat until revoked. Only Dot can renew its one-hour access."),11.5,500.,MUTED).wrap())
+        .child(l(tr("Configure grants the verified Dot app-wide Agent Chat administration. This does not grant OS or platform permissions."),11.5,500.,INK).wrap().key("dot-access-capabilities"))
+        .child(l(tr("This key stays trusted until revoked. Only Dot can renew its one-hour access."),11.5,500.,MUTED).wrap())
         .child(l(tr("Dot instructions can use already enabled workspace capabilities. Configure does not enable shell access or grant host permissions."),11.5,500.,MUTED).wrap())
-        .child(l(tr("Configure will approve this Dot for the selected chat. Click only if the fingerprint exactly matches the one from your intended Dot in your private conversation."),11.5,650.,INK).wrap().key("dot-access-compare")))
+        .child(l(tr("Configure will approve this Dot as an Agent Chat administrator. Click only if the fingerprint exactly matches the one from your intended Dot in your private conversation."),11.5,650.,INK).wrap().key("dot-access-compare")))
+}
+
+pub(super) fn existing_admin_upgrade(s:&State)->Option<(String,String,String)>{
+    let chat=chat(s)?;
+    let grants=s.store.desktop_dot_access_grants(&chat.id).ok()?;
+    let [grant]=grants.as_slice() else{return None;};
+    if grant["app_admin"]==true{return None;}
+    Some((grant["grant_id"].as_str()?.to_owned(),chat.id.clone(),grant["fingerprint"].as_str()?.to_owned()))
 }

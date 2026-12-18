@@ -704,21 +704,26 @@ impl Store {
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        let leader = has_active_leader(&tx)?;
+        Self::set_pool_orchestrator_in(&tx,enabled)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn set_pool_orchestrator_in(db:&Connection,enabled:bool)->Result<()> {
+        let leader = has_active_leader(db)?;
         if !enabled && leader {
             return Err(pool::ORCHESTRATOR_LEADER_OCCUPIED.into());
         }
-        if enabled && !leader && !free_slots(&tx)?.contains(&true) {
+        if enabled && !leader && !free_slots(db)?.contains(&true) {
             return Err(pool::ORCHESTRATOR_NEEDS_OPEN_SLOT.into());
         }
-        tx.execute(
+        db.execute(
             "INSERT INTO pool_orchestrator(singleton,enabled) VALUES(1,?1)
              ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled",
             [enabled],
         )
         .map_err(err)?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(())
     }
 
@@ -806,6 +811,15 @@ impl Store {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
         paired(&tx, token)?;
+        let result=Self::choose_pool_leader_in(&tx,request_id,model,None)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(result)
+    }
+
+    pub(super) fn choose_pool_leader_in(
+        tx:&Connection, request_id:&str, model:Option<&str>, slot_hint:Option<i64>,
+    )->Result<Value> {
         let prior: Option<(String, String)> = tx
             .query_row(
                 "SELECT model,role FROM pool_runs WHERE id=?1",
@@ -837,13 +851,12 @@ impl Store {
         if Uuid::parse_str(request_id).is_err() || !pool::MODELS.iter().any(|(m, _)| *m == model) {
             return Err("Select a supported model and unique request UUID".into());
         }
-        if orchestrator_preference(&tx)? != Some(true) {
+        if orchestrator_preference(tx)? != Some(true) {
             return Err("The owner disabled new orchestration requests".into());
         }
-        let slot = free_slots(&tx)?
-            .iter()
-            .rposition(|v| *v)
-            .map(|p| p as i64 + 1)
+        let slot = free_slots(tx)?.iter().enumerate().rev()
+            .find(|(i, free)| **free && slot_hint.is_none_or(|slot| slot == *i as i64 + 1))
+            .map(|(i, _)| i as i64 + 1)
             .ok_or("No free agent slot for the optional Leader")?;
         tx.execute(
             "INSERT INTO pool_runs(id,slot,model,role,minutes,phase,requested_at) VALUES(?1,?2,?3,'leader',20,'pending',?4)",
@@ -851,7 +864,7 @@ impl Store {
         ).map_err(err)?;
         let id = format!("launch:{request_id}");
         create(
-            &tx,
+            tx,
             &id,
             request_id,
             "launch",
@@ -859,8 +872,6 @@ impl Store {
             "controller_onboarding",
             "Dot requested the sole optional Leader; not a regular chat agent",
         )?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(json!({"request_id":id,"run_id":request_id}))
     }
 
@@ -1114,7 +1125,14 @@ impl Store {
         self.require_app_running()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let change=replacement_request(&tx,id)?;
+        let affected=Self::cancel_pool_session_change_in(&tx,id,revision,"desktop_button")?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(affected)
+    }
+
+    pub(super) fn cancel_pool_session_change_in(tx:&Connection,id:&str,revision:i64,source:&str)->Result<bool>{
+        let change=replacement_request(tx,id)?;
         if change.revision!=revision || !matches!(change.state.as_str(),"pending"|"accepted") {
             return Err("The session-change request has already changed. Refresh its status.".into());
         }
@@ -1122,7 +1140,7 @@ impl Store {
             let kept=tx.execute("UPDATE pool_runs SET phase='reconcile',invitation_hash=NULL,invitation_expires_at=NULL
                 WHERE id=?1 AND phase IN ('pending','accepted','reconcile') AND runtime_hash IS NULL",[child]).map_err(err)?;
             if kept!=1{return Err("The replacement already changed. Refresh its status.".into());}
-            pool_store::event(&tx,child,"replacement.cancelled_locally","desktop",change.chat.as_deref(),
+            pool_store::event(tx,child,"replacement.cancelled_locally",source,change.chat.as_deref(),
                 "The pending local invitation was revoked; the slot remains reserved for host reconciliation")?;
             true
         }else{false};
@@ -1138,9 +1156,7 @@ impl Store {
             params![id,revision,detail]).map_err(err)?;
         if changed!=1 {return Err("The session-change request has already changed. Refresh its status.".into());}
         tx.execute("DELETE FROM pool_change_tickets WHERE request_id=?1",[id]).map_err(err)?;
-        log(&tx,id,"desktop_button")?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
+        log(tx,id,source)?;
         Ok(affected)
     }
 
@@ -1337,6 +1353,13 @@ impl Store {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        Self::delete_pool_chat_in(&tx,chat)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn delete_pool_chat_in(tx:&Connection,chat:&str)->Result<()> {
         let is_main=tx.query_row("SELECT is_main FROM pool_chats WHERE id=?1",[chat],
             |r|r.get::<_,bool>(0)).optional().map_err(err)?.ok_or("This chat no longer exists.")?;
         if Self::pool_leader_chat_id(&tx)?.as_deref()==Some(chat) {
@@ -1388,8 +1411,6 @@ impl Store {
             .map_err(err)?;
         tx.execute("INSERT INTO pool_deleted_chats(id) VALUES(?1)", [chat])
             .map_err(err)?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(())
     }
 }

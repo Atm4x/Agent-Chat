@@ -206,6 +206,67 @@ async fn coding_fixture() -> (
     (s, Client::connect(url).await, base, chat, server)
 }
 
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn exit_wait_short_output_long_deadline_and_cursor_no_replay(){
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-wait-exit-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();
+    s.fixture_grant_managed_host(&chat,"host").unwrap();
+    s.authorize_synthetic_owner_for_acceptance();
+    let signed=s.send_user_composed_to(&chat,base["assignment_id"].as_str(),"signed exit wait fixture",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":signed}))).await;
+    let tools=client.rpc("tools/list",json!({}),false).await;
+    let tool=tools["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_exec_command").unwrap();
+    assert_eq!(tool["inputSchema"]["properties"]["wait_until"]["enum"],json!(["output","exit"]));
+    let args=|cmd:&str,yield_ms:u64,timeout:u64|with(&base,json!({"cmd":cmd,"owner_message_id":signed,
+        "request_id":uuid::Uuid::new_v4().to_string(),"wait_until":"exit","timeout_ms":timeout,"yield_time_ms":yield_ms}));
+    let short=if cfg!(windows){"Write-Output 'SHORT'; [Console]::Error.WriteLine('ERR'); exit 7"}else{"printf SHORT; printf ERR >&2; exit 7"};
+    let result=client.call("managed_exec_command",args(short,5000,10000)).await;
+    assert_eq!(result["wait_reason"],"finished","{result}");
+    assert_eq!(result["exit_code"],7,"{result}");
+    assert!(result["output_delta"]["stdout"]["data"].as_str().unwrap().contains("SHORT"));
+    assert!(result["output_delta"]["stderr"]["data"].as_str().unwrap().contains("ERR"));
+    assert_eq!(result["has_more_output"],false);
+    let echo=if cfg!(windows){"Write-Output 'OK'"}else{"printf OK"};
+    let same=args(echo,5000,10000);
+    let result=client.call("managed_exec_command",same.clone()).await;
+    assert_eq!(result["exit_code"],0,"{result}");
+    assert!(result["output_delta"]["stdout"]["data"].as_str().unwrap().contains("OK"));
+    let replay=client.call("managed_exec_command",same).await;
+    assert_eq!(replay["operation_id"],result["operation_id"]);
+
+    let noisy=if cfg!(windows){"Write-Output ('X' * 200); [Console]::Error.WriteLine('TAIL')"}else{"printf '%0200d' 0; printf TAIL >&2"};
+    let r=client.call("managed_exec_command",with(&args(noisy,5000,10000),json!({"output_window_bytes":16}))).await;
+    assert_eq!(r["exit_code"],0,"{r}");
+    assert_eq!(r["has_more_output"],true);
+    let tail=client.call("managed_write_stdin",with(&base,json!({"session_id":r["operation_id"],"chars":"",
+        "output_cursor":r["next_output_cursor"],"yield_time_ms":0}))).await;
+    assert_eq!(tail["has_more_output"],false,"{tail}");
+
+    let slow=if cfg!(windows){"Write-Output 'START'; Start-Sleep -Seconds 8"}else{"printf START; sleep 8"};
+    let r=client.call("managed_exec_command",args(slow,700,15000)).await;
+    assert_eq!(r["wait_reason"],"deadline","{r}");
+    assert_eq!(r["finished"],false);
+    let id=r["operation_id"].clone();
+    client.call("managed_cancel_operation",with(&base,json!({"operation_id":id}))).await;
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(5);
+    loop{
+        let r=client.call("managed_write_stdin",with(&base,json!({"session_id":id,"chars":"","yield_time_ms":100}))).await;
+        if r["finished"]==true {assert_eq!(r["status"],"cancelled","{r}");break;}
+        assert!(tokio::time::Instant::now()<deadline,"{r}");
+    }
+    let timed=client.call("managed_exec_command",args(slow,5000,1000)).await;
+    assert_eq!(timed["wait_reason"],"finished","{timed}");
+    assert_eq!(timed["finished"],true);
+    assert_ne!(timed["exit_code"],0);
+    assert_eq!(timed["status"],"unknown","timed-out process effects must remain unknown: {timed}");
+    server.abort();
+    fs::remove_dir(&root).unwrap();
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn managed_process_proves_launch_quiet_byte_cursor_retry_and_durable_copy() {
     let (s,mut client,base,chat,server)=coding_fixture().await;
@@ -408,6 +469,12 @@ async fn twenty_distinct_signed_workers_hold_real_parallel_shells_and_an_exclusi
     let (mut owner,base,queued)=start_process(url.clone(),routes[20].clone()).await;
     assert_eq!(queued["status"],"queued","{queued}");
     assert_eq!(queued["queue_reason"],"conflicting_operation_active","{queued}");
+    let before=std::time::Instant::now();
+    let typed=owner.call("managed_read_file",with(&base,json!({"path":"hold.py"}))).await;
+    assert_eq!(typed["status"],"succeeded","typed read does not wait behind shell effects: {typed}");
+    assert!(typed["output"].to_string().contains("READY"));
+    eprintln!("synthetic localhost: typed read with 20 live shells and one exclusive shell queued={} ms",before.elapsed().as_millis());
+
     let cancel=owner.call("managed_cancel_operation",with(&base,json!({"operation_id":queued["operation_id"]}))).await;
     assert_eq!(cancel["status"],"cancelled","{cancel}");
     let mut jobs=tokio::task::JoinSet::new();

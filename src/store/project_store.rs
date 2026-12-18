@@ -36,14 +36,19 @@ impl Store {
     pub(crate) fn local_project_shortcuts(&self,id:&str)->Result<Vec<String>> {
         self.require_pool_owner()?;
         let db=self.0.lock().unwrap();
+        Self::project_shortcuts_in(&db,id)
+    }
+    pub(super) fn project_shortcuts_in(db:&Connection,id:&str)->Result<Vec<String>> {
         let mut q=db.prepare("SELECT root FROM chat_project_shortcuts WHERE chat=?1 UNION SELECT root FROM chat_projects WHERE agent=?1 ORDER BY root").map_err(err)?;
         q.query_map([id],|r|r.get(0)).map_err(err)?.collect::<rusqlite::Result<_>>().map_err(err)
     }
     #[cfg(feature="desktop")]
     pub(crate) fn change_project_shortcut(&self,id:&str,path:&Path,add:bool)->Result<()> {
         self.require_pool_owner()?;
+        Self::change_project_shortcut_in(&self.0.lock().unwrap(),id,path,add)
+    }
+    pub(super) fn change_project_shortcut_in(db:&Connection,id:&str,path:&Path,add:bool)->Result<()> {
         let root=if add{project_context::canonical_directory(path)?.to_string_lossy().into_owned()}else{path.to_string_lossy().into_owned()};
-        let db=self.0.lock().unwrap();
         if add {
             let count:i64=db.query_row("SELECT count(*) FROM chat_project_shortcuts WHERE chat=?1",[id],|r|r.get(0)).map_err(err)?;
             if count>=64{return Err("Project shortcut list is full".into());}

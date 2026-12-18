@@ -526,7 +526,7 @@ pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:
         Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd,workdir,shell,login,interactive,terminal_size,timeout_seconds}}=>{
             if !scoped_managed_fs{return Err("Managed worker required".into())}
             crate::terminal::validate(cmd,*timeout_seconds)?;
-            let cwd=crate::managed_path::target_dir(&root,workdir.as_deref().unwrap_or("."))?;
+            let cwd=crate::managed_path::target_dir(&root,workdir.as_deref().unwrap_or(".")).map_err(|e|format!("INVALID_WORKDIR: use an existing directory relative to the workspace root (even in Full): {e}"))?;
             #[cfg(windows)]
             let restricted_command=if runtime.appcontainer_sid.lock().unwrap().is_some(){
                 if shell.is_some()||*login{return Err("The restricted Windows profile requires the default non-login PowerShell".into());}

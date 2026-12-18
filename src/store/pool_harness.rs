@@ -225,19 +225,24 @@ impl Store {
         self.require_pool_owner()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction().map_err(err)?;
-        if !Self::is_pool_chat(&tx,chat)? || Self::project_binding(&tx,chat)?.as_deref()!=Some(expected_root) {
-            return Err("Project changed; reopen its access settings".into());
-        }
-        let (old,_)=Self::project_write_policy(&tx,expected_root)?;
-        if old==forbid {return Ok(());}
-        tx.execute("INSERT INTO pool_project_write_policy(root,forbid,epoch) VALUES(?1,?2,1)
-             ON CONFLICT(root) DO UPDATE SET forbid=excluded.forbid,epoch=pool_project_write_policy.epoch+1",
-            params![expected_root,forbid]).map_err(err)?;
-        if forbid {Self::cancel_managed_writes(&tx,Some(expected_root),"Project writes forbidden by the owner")?;}
-        Self::audit(&tx,chat,if forbid{"project.write_blocked"}else{"project.write_unblocked"},
-            None,None,"owner_project_policy")?;
+        Self::apply_project_write_policy_in(&tx,chat,expected_root,forbid)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
+        Ok(())
+    }
+
+    pub(super) fn apply_project_write_policy_in(db:&Connection,chat:&str,expected_root:&str,forbid:bool)->Result<()> {
+        if !Self::is_pool_chat(db,chat)? || Self::project_binding(db,chat)?.as_deref()!=Some(expected_root) {
+            return Err("Project changed; reopen its access settings".into());
+        }
+        let (old,_)=Self::project_write_policy(db,expected_root)?;
+        if old==forbid {return Ok(());}
+        db.execute("INSERT INTO pool_project_write_policy(root,forbid,epoch) VALUES(?1,?2,1)
+             ON CONFLICT(root) DO UPDATE SET forbid=excluded.forbid,epoch=pool_project_write_policy.epoch+1",
+            params![expected_root,forbid]).map_err(err)?;
+        if forbid {Self::cancel_managed_writes(db,Some(expected_root),"Project writes forbidden by the owner")?;}
+        Self::audit(db,chat,if forbid{"project.write_blocked"}else{"project.write_unblocked"},
+            None,None,"owner_project_policy")?;
         Ok(())
     }
 
