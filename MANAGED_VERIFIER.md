@@ -88,3 +88,53 @@ The verifier rejects an altered original payload, invalid Hello P-256
 assertion, invalid detached Ed25519 signature, mismatched pin/route, expired
 lease and stale replay cursor. Use the same exact check for both Worker and
 Leader; only Worker has managed filesystem operations.
+
+## Optional Windows one-shot local receipt relay
+
+Use this only when the Worker's managed MCP environment and independently
+trusted native process do not share a private stdin channel. The existing
+call without relay arguments is unchanged. No project, shell permission, or
+new signing grant comes from the relay. The application never invokes a
+command or accepts an executable or arbitrary path.
+
+1. The Worker retains the exact delivered inbox item and authenticated run,
+   chat, assignment and role, obtains device and app instance from its current
+   managed route, and explicitly ACKs the message. Retain the previous verified
+   replay cursor independently. Compute canonical payload SHA-256 from the
+   Worker-held item, not the proof or a value supplied by Agent Chat. Restricted
+   native V8 can use agentChatInboxPayloadSha256 from
+   tools/owner_receipt_inbox_sha256.js after reviewing the helper.
+2. Independently launch the checked-in Python 3.11+ helper
+   tools/verify_owner_receipt_pipe.py as the same Windows account that runs
+   Agent Chat. Pass the independently trusted /2 or /3 verifier executable and its
+   pinned binary SHA-256, owner fingerprint, all exact route/delivery fields
+   and the digest from step 1 (see --help). Those arguments contain no message
+   text, receipt, runtime credential or private key. The helper owns a random,
+   first-instance, same-SID, nonremote pipe with a 30-second rendezvous limit
+   and a 512 KiB input bound.
+3. After the helper prints its nonce, call the already authorized
+   managed_verify_owner_message for the exact ID with relay_nonce,
+   relay_after_message_id and relay_after_revision. This mode is Windows-only
+   and requires the still-current, signed, delivered and ACKed Worker message.
+   The app opens only its fixed local pipe namespace under identification-only
+   QoS, verifies the server runs as its same Windows user, and writes the
+   exact verifier envelope without app, runtime or host credentials. No pipe
+   connection is retried and receipt_relayed is transport status, not proof.
+4. Only the trusted native helper's exit 0 plus origin_verified=true is
+   verification. The helper feeds the pinned verifier through a private child
+   stdin pipe, checks exact routing, replay and digest, and never prints any
+   proof, key, payload or verifier diagnostics. The Agent Chat process is
+   not trusted to report the verifier outcome. Advance the replay cursor
+   only on success. Recheck the live assignment/current task; workspace and
+   shell operations still go through their existing managed permissions.
+
+Keep the reviewed helper and verifier in a trusted local directory, not in an
+arbitrary writable project or on a network share. Do not select either
+executable or its dependencies through an untrusted working directory or
+search path. Malware running under that same Windows account is outside the
+relay's trust boundary; the relay does not isolate a compromised account.
+
+Do not run the helper with a broader access grant, cross-account ACL or by
+loosening platform policy. A blocked or interrupted rendezvous grants no
+authorization. If a newer message supersedes the verified one before managed
+execution, the existing Agent Chat current-task guard still blocks it.
