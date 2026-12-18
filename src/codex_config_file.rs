@@ -139,7 +139,7 @@ fn classify(doc:&DocumentMut)->Status{
     if exact(table,&TOOLS){
         return if table.get(PARALLEL).and_then(Item::as_bool)==Some(true){Status::Configured}else{Status::UpgradeAvailable};
     }
-    if [19,25,34,38,41,46,50].into_iter().any(|n|n<TOOLS.len()&&exact(table,&TOOLS[..n]))
+    if [19,25,34,38,41,46,50,52].into_iter().any(|n|n<TOOLS.len()&&exact(table,&TOOLS[..n]))
         ||(1..=3).any(|n|exact(table,&old_tool_names(n))){return Status::UpgradeAvailable;}
     Status::Conflict
 }
@@ -362,6 +362,24 @@ mod tests{
         fn drop(&mut self){
             for file in ["config.toml","another.toml"]{let _=fs::remove_file(self.0.join(file));}
             let _=fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn configure_upgrades_previous_managed_catalog(){
+        {
+            let names=TOOLS[..52].to_vec();
+            let input=format!("[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = true\n",
+                serde_json::to_string(&names).unwrap());
+            let mut doc=input.parse::<DocumentMut>().unwrap();
+            assert_eq!(classify(&doc),Status::UpgradeAvailable);
+            update(&mut doc,Status::UpgradeAvailable,Action::Connect).unwrap();
+            assert_eq!(classify(&doc),Status::Configured);
+            let actual=doc["mcp_servers"]["agent_chat"]["enabled_tools"].as_array().unwrap().iter()
+                .map(|v|v.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+            let expected=names.into_iter().chain(["managed_dot_chat_action","managed_dot_slot_action"])
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(actual,expected);
         }
     }
 

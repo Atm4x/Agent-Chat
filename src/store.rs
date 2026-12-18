@@ -18,7 +18,7 @@ struct OwnerRuntime {
     codex_initialized_at:std::sync::atomic::AtomicU64,
     agent_pass_generation:std::sync::atomic::AtomicU64,
     cells: crate::code_mode::Cells,
-    instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
+    instance: String, device: String, desktop: bool, signing: Mutex<crate::message_signing::Signing>, process_traces: Mutex<HashMap<i64,crate::mcp::status_trace::Trace>>, active_processes: Mutex<HashMap<i64,Arc<crate::local_tool::ProcessRuntime>>>,
     #[cfg(feature="desktop")]
     desktop_preferences:std::sync::OnceLock<std::path::PathBuf>,
     #[cfg(feature="desktop")]
@@ -158,7 +158,7 @@ impl Store {
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),active_processes:Mutex::new(HashMap::new()),
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]

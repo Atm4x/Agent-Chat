@@ -43,7 +43,7 @@ impl Store{
         Ok(())
     }
 
-    pub(crate) fn native_dot_effect(&self,scope:&DotAccessScope,action:&str,v:&Value)->Result<Value>{
+    pub(crate) fn native_dot_effect(&self,scope:&DotAccessScope,action:&str,v:&Value,ordinary_slot:bool)->Result<Value>{
         self.require_app_running()?;
         let selected=v.get("chat_id").map(|value|value.as_str().ok_or("Invalid chat_id")).transpose()?;
         let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore"|"request_local_stop"|"release_assignment"|"cancel_session_change"|"request_session_change"|"free_slot");
@@ -241,6 +241,12 @@ impl Store{
             let assignment=string(v,"assignment_id")?;
             if !pool_store::pool_assignment(&tx,run)?.is_some_and(|a|a.id==assignment){
                 return Err("The exact local assignment is no longer active".into());
+            }
+            if ordinary_slot && (control::operations_pending(&tx,assignment)? ||
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments a JOIN chat_questions q
+                    ON q.agent=a.chat_id WHERE a.id=?1 AND q.status='pending')",
+                    [assignment],|r|r.get::<_,bool>(0)).map_err(err)?) {
+                return Err("Ordinary release requires no pending operations or open questions".into());
             }
             Self::release_pool_assignment_in(&tx,run,assignment,"dot_signed")?;
             json!({"run_id":run,"assignment_id":assignment,"assignment_released":true,"host_stopped":false})
@@ -461,6 +467,10 @@ impl Store{
                     let terminal=string(v,"host_state")?;
                     if !HOST_TERMINAL.contains(&terminal)||state!="stop_requested"{
                         return Err("Use a verified terminal observation of the exact host after requesting stop".into());
+                    }
+                    if ordinary_slot && (!matches!(phase.as_str(),"disconnected"|"reconcile")
+                        || pool_store::pool_assignment(&tx,run)?.is_some()) {
+                        return Err("Ordinary settlement requires the exact run to have disconnected without an active assignment".into());
                     }
                     let fresh=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='connected' AND
                         lease_expires_at>unixepoch() AND last_seen>=unixepoch()-?2)",

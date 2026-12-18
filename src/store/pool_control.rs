@@ -237,7 +237,7 @@ pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>>
     ).optional().map_err(err)
 }
 
-fn operations_pending(db:&Connection,assignment:&str)->Result<bool> {
+pub(super) fn operations_pending(db:&Connection,assignment:&str)->Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id
                  WHERE o.assignment_id=?1 AND pc.status IN ('queued','running'))",
         [assignment],|r|r.get(0)).map_err(err)

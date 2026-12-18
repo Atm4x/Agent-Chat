@@ -6,7 +6,7 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 52] = [
+pub(crate) const TOOLS: [&str; 54] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -61,6 +61,8 @@ pub(crate) const TOOLS: [&str; 52] = [
     "managed_dot_access_action",
     "managed_read_prior_history",
     "managed_find_repository",
+    "managed_dot_chat_action",
+    "managed_dot_slot_action",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }

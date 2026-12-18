@@ -647,15 +647,20 @@ await yield_control(); await sleep(20000); return 'old task must not finish';"#;
     let start=tokio::time::Instant::now();
     let send=async{
         tokio::time::sleep(Duration::from_millis(120)).await;
-        s.send_user_composed_to(&chat,Some(aid),"replace both earlier instructions",&[],None).unwrap()
+        let mid=s.send_user_composed_to(&chat,Some(aid),"replace both earlier instructions",&[],None).unwrap();
+        (mid,tokio::time::Instant::now())
     };
-    let (a_wake,b_wake,message,mid)=tokio::join!(
+    let (a_wake,b_wake,message,(mid,commit_returned))=tokio::join!(
         client_a.call("managed_wait",wait_a.clone()),client_b.call("managed_wait",wait_b.clone()),
         inbox.call("managed_read_inbox",inbox_args),send);
     assert!(start.elapsed()<Duration::from_secs(3),"wait was not event-driven");
     for w in [a_wake,b_wake] {assert_eq!(w["steering"]["pending_message_id"],mid,"{w}");}
     assert_eq!(message["messages"][0]["id"],mid);
-    s.ack_managed_message(base["run_id"].as_str().unwrap(),base["runtime_token"].as_str().unwrap(),aid,mid).unwrap();
+    let wake_returned=tokio::time::Instant::now();
+    let ack=inbox.call("managed_ack_message",with(&base,json!({"message_id":mid}))).await;
+    assert_eq!(ack["acknowledged"],true);
+    eprintln!("isolated local_http steering_commit_return_to_three_results_us={} steering_ack_http_us={}",
+        (wake_returned-commit_returned).as_micros(),wake_returned.elapsed().as_micros());
     for req in [wait_a,wait_b]{
         let settled=owner.call("managed_wait",req).await;
         assert_eq!(settled["status"],"interrupted","{settled}");

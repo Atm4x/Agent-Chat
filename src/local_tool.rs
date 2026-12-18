@@ -177,6 +177,7 @@ impl PtySize {
 }
 #[derive(Default)]
 pub(crate) struct ProcessRuntime {
+    trace:Option<(i64,crate::mcp::status_trace::Trace)>,
     pub(crate) started: Option<Instant>,
     phase: Mutex<(Option<ProcessMark>, Option<ProcessMark>)>,
     pub(crate) changed: Arc<tokio::sync::Notify>,
@@ -197,11 +198,16 @@ impl ProcessRuntime {
     pub(crate) fn new(cancelled:bool)->Self {
         Self{started:Some(Instant::now()),cancel:AtomicBool::new(cancelled),..Self::default()}
     }
+    pub(crate) fn set_trace(&mut self,mid:i64,trace:crate::mcp::status_trace::Trace){self.trace=Some((mid,trace));}
+    pub(crate) fn trace_event(&self,phase:&'static str){
+        if let Some((id,trace))=&self.trace{trace.process_event(*id,phase);}
+    }
     // Called only after CreateProcess/ResumeThread or std::process::spawn
     // actually succeeds, before any capture thread publishes bytes.
     fn spawned(&self) -> Instant {
         let stamp=ProcessMark::now();
         self.phase.lock().unwrap().0 = Some(stamp);
+        self.trace_event("process_started");
         self.changed.notify_waiters();
         stamp.mono
     }
@@ -479,6 +485,7 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
     let mut last_publish=started;let mut previous=(String::new(),String::new());
     let (code,detail,mut cancelled,mut unknown)=loop{
         if cancel.load(Ordering::Acquire){
+            runtime.trace_event("process_cancel_requested");
             // Check before reaping: an owned, unreaped leader's PID cannot
             // have been reused for an unrelated process group.
             let (code,stopped,unverified)=child.terminate();
@@ -496,12 +503,13 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
             }
         }
         match child.status(){
-        Ok(Some(code))=>break(code,None,false,false),
+        Ok(Some(code))=>{runtime.trace_event("process_exit_observed");break(code,None,false,false)},
         Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
-        Ok(None)=>{let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
+        Ok(None)=>{runtime.trace_event("process_timeout");let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
         Err(e)=>{break(None,Some(format!("Process status unavailable; effects may be unknown: {e}")),false,true);}
     }};
     runtime.reaping();
+    runtime.trace_event("process_wait_ended");
     // A native Windows job owns descendants for the entire call lifetime.
     // Closing it kills remaining members before pipe drainage.
     // Do not wait on a possibly blocked stdin writer while shutting down.

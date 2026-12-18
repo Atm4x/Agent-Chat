@@ -186,6 +186,18 @@ impl Store {
         }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;
         #[cfg(all(windows,feature="desktop"))]
         if let Some(identity)=configured_isolation {identity.retain();}
+if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}) {
+            let _=crate::mcp::EXEC_REQUEST_TRACE.try_with(|trace|{
+                trace.link_operation(mid);
+                trace.process_event(mid,"queue_committed");
+                let mut traces=self.3.process_traces.lock().unwrap();
+                // Best-effort diagnostics only: never grow without bound if queued calls expire.
+                if traces.len()>=256 {
+                    if let Some(oldest)=traces.keys().min().copied(){traces.remove(&oldest);}
+                }
+                traces.insert(mid,trace.clone());
+            });
+        }
 drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok((mid,self.local_tool_result(id,t,mid)?));}Ok((mid,call))
     }
     fn proxy_current_root(db:&Connection,chat:&str)->Result<std::path::PathBuf>{
@@ -234,7 +246,12 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         // reservation and before spawning the worker. The durable call record
         // is authoritative; the runtime handle is only the live cancellation and capture mechanism.
         let token={let db=self.0.lock().unwrap();let requested=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get::<_,String>(0)).ok().and_then(|raw|from_json::<Call>(&raw).ok()).map_or(true,|c|c.cancel_requested);
-            let token=Arc::new(crate::local_tool::ProcessRuntime::new(requested));
+            let mut runtime=crate::local_tool::ProcessRuntime::new(requested);
+            if let Some(trace)=self.3.process_traces.lock().unwrap().remove(&mid){
+                runtime.set_trace(mid,trace);
+                runtime.trace_event("worker_registered");
+            }
+            let token=Arc::new(runtime);
             // A selected constrained binding must never become a host-shell
             // fallback if the policy row, scope or profile no longer matches.
             #[cfg(windows)]
@@ -267,6 +284,11 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                 _=>store.execute_managed(mid,root,op)
             },&token,scoped);
             if let Err(e)=store.finish_local_tool(mid,&mut result,output.as_ref()){eprintln!("Tool settlement persistence failed: {e}");if let Some(out)=output.as_ref(){let mut stdout=out.stdout.summary(false);let mut stderr=out.stderr.summary(false);stdout.limitation=Some("storage_error".into());stderr.limitation=Some("storage_error".into());result.output=Some(crate::local_tool::OutputSummary{stdout,stderr});}if let Err(e)=store.finish_local_tool(mid,&mut result,None){eprintln!("Tool outcome persistence failed: {e}");}}
+            token.trace_event(match result.status.as_str(){
+                "succeeded"=>"operation_succeeded","failed"=>"operation_failed",
+                "cancelled"=>"operation_cancelled","unknown"=>"operation_unknown",
+                _=>"operation_worker_finished",
+            });
             store.3.active_processes.lock().unwrap().remove(&mid);
             if let Err(e)=store.schedule_proxy(){eprintln!("Tool scheduling failed: {e}");}
         });
@@ -362,6 +384,11 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         Self::set_proxy(&db,mid,&call)?;
         if call.status=="cancelled" {Self::finish_managed_proxy(&db,mid,&call.status)?;}
         db.commit().map_err(err)?;
+        if call.status=="cancelled" {
+            if let Some(trace)=self.3.process_traces.lock().unwrap().remove(&mid){
+                trace.process_event(mid,"queue_cancelled_before_worker");
+            }
+        }
         if let Some(token)=self.3.active_processes.lock().unwrap().get(&mid){token.cancel.store(true,Ordering::Release);}
         drop(conn);
         // Keep the database -> Code Mode registry lock order acyclic. The
