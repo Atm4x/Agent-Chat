@@ -142,6 +142,7 @@ CODING_SPECS = {
 SPECS = {
     **CODING_SPECS,
     "ack": ("managed_ack_message", {"message_id"}, set()),
+    "signature_check": ("managed_report_signature_check", {"message_id", "expected_revision", "signature_state"}, set()),
     "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
     "proof": ("managed_verify_owner_message", {"message_id"}, set()),
     "history": ("managed_read_conversation", set(), {"before_id", "limit"}),
@@ -375,31 +376,70 @@ class OwnerVerifier:
     """Host-provisioned copy and public pin. Neither comes from MCP."""
     def __init__(self, path, digest, pin):
         from pathlib import Path
-        import hashlib
-        self.path = Path(path).resolve(strict=True)
-        if hashlib.sha256(self.path.read_bytes()).hexdigest() != digest.lower():
-            raise ValueError("Trusted verifier hash mismatch")
+        self.path = Path(path)
         self.pin = pin
         self.digest = digest
         self.host_runner = Path(__file__).resolve().with_name('native_owner_verifier') / 'host-stdin.mjs'
         self.messages = {}
         self.frontiers = {}
+        self.checking = set()
 
     def delivered(self, page, aid):
         self.messages = {m["id"]: m for m in page.get("messages", []) if aid is not None}
+        self.checking.intersection_update((aid,mid,m.get("revision")) for mid,m in self.messages.items())
         self.delivered_assignment = aid
 
-    def verify(self, link, auth, aid, message_id):
-        import subprocess
+    def prepare(self):
+        import hashlib
+        path = self.path.resolve(strict=True)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != self.digest.lower():
+            raise ValueError("Trusted verifier hash mismatch")
+        return path
+
+    def verify(self, link, auth, aid, message_id, finalize_unavailable=False):
         refused = {"origin_verified": False}
         if aid is None or aid != getattr(self, "delivered_assignment", None):
             return refused
         item = self.messages.get(message_id)
-        if not item or item.get("owner_receipt_available") is not True:
+        if item is None:
             return refused
+        def publish(state):
+            method = "managed_report_signature_check"
+            report = result_content(link.call(method, **auth, assignment_id=aid,
+                message_id=message_id, expected_revision=item["revision"] or 0,
+                signature_state=state), method)
+            if report.get("reported") is not True:
+                raise ValueError("Signature check status was not recorded")
+        key=(aid,message_id,item.get("revision"))
+        if key not in self.checking:
+            publish("checking")  # First action after choosing this delivered message.
+            self.checking.add(key)
+        if item.get("signature_present") is False:
+            publish("unsigned")
+            self.checking.discard(key)
+            return refused
+        if item.get("owner_receipt_available") is not True:
+            report, outcome = refused, "unavailable"
+        else:
+            try:
+                path = self.prepare()
+                report, outcome = self._verify_prepared(path, link, auth, aid, message_id, item)
+            except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
+                report, outcome = refused, "unavailable"
+        if outcome=="unavailable" and not finalize_unavailable:
+            return {"origin_verified":False,"checking":True,"reason":"verification_preparation_pending"}
+        publish(outcome)
+        self.checking.discard(key)
+        if outcome=="verified":
+            self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
+        return report
+
+    def _verify_prepared(self, path, link, auth, aid, message_id, item):
+        import subprocess
+        refused = {"origin_verified": False}
         status = result_content(link.call("managed_status", **auth), "managed_status")
         if assignment_id(status) != aid:
-            return refused
+            return refused, "unavailable"
         proof = result_content(link.call("managed_verify_owner_message", **auth,
                                         assignment_id=aid, message_id=message_id),
                                "managed_verify_owner_message")
@@ -411,18 +451,20 @@ class OwnerVerifier:
                         replay_after=self.frontiers.get(aid, dict(message_id=0,revision=0)),
                         payload=payload, proof=proof)
         try:
-            result = subprocess.run(["node", str(self.host_runner), str(self.path), self.digest, self.pin],
-                                cwd=self.path.parent, capture_output=True, timeout=10,
+            result = subprocess.run(["node", str(self.host_runner), str(path), self.digest, self.pin],
+                                cwd=path.parent, capture_output=True, timeout=10,
                                 input=json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         except subprocess.TimeoutExpired:
-            return refused
+            return refused, "unavailable"
+        if result.returncode == 3:
+            return refused, "failed"
         if result.returncode or len(result.stdout)>16384:
-            return refused
+            return refused, "unavailable"
         report = decode_json(result.stdout)
-        if report.get("origin_verified") is not True or report.get("message_id") != message_id or report.get("revision") != item["revision"]:
-            return refused
-        self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
-        return report
+        if (not isinstance(report,dict) or report.get("origin_verified") is not True
+            or report.get("message_id") != message_id or report.get("revision") != item["revision"]):
+            return refused, "unavailable"
+        return report, "verified"
 
 
 def serve_commands(link, auth, aid, verifier=None):
@@ -439,12 +481,13 @@ def serve_commands(link, auth, aid, verifier=None):
                 aid, page = poll_worker_inbox(link.call,auth,aid,**command)
                 if verifier is not None:
                     verifier.delivered(page,aid)
-            elif op=="verify_owner" and set(command)=={"message_id"} and type(command["message_id"]) is int:
+            elif (op=="verify_owner" and {"message_id"}<=set(command)<={"message_id","finalize_unavailable"}
+                  and type(command["message_id"]) is int and type(command.get("finalize_unavailable",False)) is bool):
                 if verifier is None:
                     emit({"error":{"code":"verifier_not_provisioned"}})
                     continue
                 try:
-                    page = verifier.verify(link,auth,aid,command["message_id"])
+                    page = verifier.verify(link,auth,aid,command["message_id"],command.get("finalize_unavailable",False))
                 except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
                     page = {"origin_verified":False}
             elif op=="status" and not command:

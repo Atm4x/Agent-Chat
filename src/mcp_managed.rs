@@ -269,6 +269,12 @@ const DEFS: &[Definition] = &[
         optional: &[],
     },
     Definition {
+        name: "managed_report_signature_check", effects: ToolEffects::A("Updates display-only signature check progress for this exact delivered revision; no ACK, proof verification or authorization effect."),
+        description: "Report checking before independent signature verification, then verified, unsigned, failed, or unavailable. Use the exact inbox message_id and expected_revision (0 if the inbox revision is null). This is an agent report, not a proof or an ACK.",
+        required:&["run_id","runtime_token","assignment_id","message_id","expected_revision","signature_state"],
+        optional:&[],
+    },
+    Definition {
         name: "managed_ack_message", effects: ToolEffects::A("Marks the exact delivered receipt read and advances the local task/pass frontier; does not change author proof, policy or chat content."),
         description: "Acknowledge one message already delivered to this assignment. This is not permission to act.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
@@ -396,6 +402,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             }
                             "after_seq" => json!({"type":"integer","minimum":0}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
+                            "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
                             "steps" | "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
                                 "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
@@ -848,6 +855,12 @@ pub(super) async fn dispatch(
                 "next_idle_seconds":crate::pool::NEXT_IDLE_SECONDS}))
         }
         "managed_get_project_context" => s.pool_project_context_after_delivery(run,token,assignment),
+        "managed_report_signature_check" => {
+            let revision=v["expected_revision"].as_i64().filter(|n|*n>=0).ok_or("Invalid expected_revision")?;
+            let next=string(&v,"signature_state")?;
+            s.report_signature_check(run,token,assignment,positive("message_id")?,revision,next)?;
+            Ok(json!({"reported":true}))
+        }
         "managed_ack_message" => {
             s.ack_managed_message(run, token, assignment, positive("message_id")?)?;
             Ok(json!({"acknowledged":true}))
@@ -1840,6 +1853,20 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(inbox["messages"][0]["sender"],"dot");
         assert_eq!(inbox["messages"][0]["owner_receipt_available"],false);
         let mid=inbox["messages"][0]["id"].as_i64().unwrap();
+        assert_eq!(inbox["messages"][0]["signature_present"],true);
+        let revision=inbox["messages"][0]["revision"].as_i64().unwrap_or(0);
+        let check=|state:&str|with(&route,json!({"message_id":mid,"expected_revision":revision,"signature_state":state}));
+        let denied_check=worker.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check("verified")}),false).await;
+        assert_eq!(denied_check["isError"],true);
+        assert_eq!(worker.call("managed_report_signature_check",check("checking")).await["reported"],true);
+        assert_eq!(worker.call("managed_report_signature_check",check("failed")).await["reported"],true);
+        let failed_state=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0;
+        assert_eq!(failed_state.iter().find(|m|m.id==mid).unwrap().signature_check.as_deref(),Some("failed"));
+        assert_eq!(worker.call("managed_report_signature_check",check("checking")).await["reported"],true);
+        assert_eq!(worker.call("managed_report_signature_check",check("verified")).await["reported"],true);
+        let item=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0.into_iter().find(|m|m.id==mid).unwrap();
+        assert_eq!(item.signature_check.as_deref(),Some("verified"));
+        assert!(item.delivered&&!item.read,"report must not ACK");
         worker.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
         let command=worker.call("managed_exec_command",with(&route,json!({"cmd":"Write-Output 'dot-fixture-only'",
             "owner_message_id":mid,"yield_time_ms":5000}))).await;
@@ -2685,6 +2712,25 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(page["messages"][0]["text"],request);
             let received=s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap();
             assert!(received.delivered&&!received.read);
+            assert_eq!(page["messages"][0]["signature_present"],false);
+            let revision=page["messages"][0]["revision"].as_i64().unwrap_or(0);
+            let check=|state:&str|with(&route,json!({"message_id":mid,"expected_revision":revision,"signature_state":state}));
+            let method="managed_report_signature_check";
+            let error_arg=with(&check("checking"),json!({"expected_revision":revision+1}));
+            assert_eq!(client.rpc("tools/call",json!({"name":method,"arguments":error_arg}),false).await["isError"],true);
+            let wrong=with(&check("checking"),json!({"assignment_id":"foreign"}));
+            assert_eq!(client.rpc("tools/call",json!({"name":method,"arguments":wrong}),false).await["isError"],true);
+            let mut projection=crate::store::HistoryProjection::default();
+            projection.refresh(&s,&chat,crate::store::HistoryRequest::Latest,&[],None).unwrap();
+            assert_eq!(client.call(method,check("checking")).await["reported"],true);
+            projection.refresh(&s,&chat,crate::store::HistoryRequest::Latest,&[],None).unwrap();
+            assert_eq!(projection.rows.iter().find(|m|m.id==mid).unwrap().signature_check.as_deref(),Some("checking"));
+            assert_eq!(client.rpc("tools/call",json!({"name":method,"arguments":check("verified")}),false).await["isError"],true);
+            let terminal=if key=="first"{"unsigned"}else{"unavailable"};
+            assert_eq!(client.call(method,check(terminal)).await["reported"],true);
+            let status=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0.into_iter().find(|m|m.id==mid).unwrap();
+            assert_eq!(status.signature_check.as_deref(),Some(terminal));
+            assert!(!status.read);
             assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Waiting to be read");
             let ack_started=std::time::Instant::now();
             assert_eq!(client.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await["acknowledged"],true);

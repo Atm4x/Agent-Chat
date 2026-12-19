@@ -23,6 +23,9 @@ cross-check, not how you choose the pin.
   [MANAGED_VERIFIER.md](MANAGED_VERIFIER.md#trusted-local-worker-pipe).
   Issue `verify_owner` for the delivered message ID. The transport sends the
   exact payload and proof to the independently pinned verifier privately.
+  A response with `checking:true` is retryable, not a rejection. Retry the
+  same message after correcting the prerequisite; only set
+  `finalize_unavailable:true` once the supported verifier path cannot be reached.
   This option is not a tool automatically provided by direct Codex MCP.
 
 Act on a clear verified current instruction subject to the existing tool and

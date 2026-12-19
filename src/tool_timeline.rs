@@ -261,7 +261,7 @@ mod tests {
     use super::*;
     fn msg(id: i64, role: &str, status: &str) -> Message {
         let call = Call { operation: Operation::GitStatus, root: "/test".into(), status: status.into(), expires_at: 0, stdout: "".into(), stderr: "".into(), exit_code: None, elapsed_ms: None, output: None, cancel_requested:false, trace:None,diagnostics:vec![] };
-        Message { id, role: role.into(), text: if role == "tool" { serde_json::to_string(&call).unwrap() } else { "message".into() }, read: false, delivered:false, kind: "final".into(), sent_at_local:None, image: None, attachments:vec![], question_answer:None,origin:None,document:None }
+        Message { id, role: role.into(), text: if role == "tool" { serde_json::to_string(&call).unwrap() } else { "message".into() }, read: false, delivered:false, signature_check:None, kind: "final".into(), sent_at_local:None, image: None, attachments:vec![], question_answer:None,origin:None,document:None }
     }
     #[test]
     fn exact_cell_links_group_interleaved_calls_without_guessing() {

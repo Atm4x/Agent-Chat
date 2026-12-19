@@ -47,6 +47,7 @@ impl Store {
         ",touch("NEW.id"),touch("NEW.id"))).map_err(err)?;
         for (table, key, predicate) in [
             ("agent_receipts", "message_id", "OLD.acknowledged IS NOT NEW.acknowledged"),
+            ("managed_signature_checks", "message_id", "OLD.state IS NOT NEW.state"),
             ("message_kinds", "message_id", "OLD.kind IS NOT NEW.kind"),
             ("message_images", "message_id", "OLD.info IS NOT NEW.info"),
             ("message_times", "message_id", "OLD.sent_at IS NOT NEW.sent_at"),

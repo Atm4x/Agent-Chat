@@ -949,19 +949,30 @@ fn message_time(m: &Message) -> Option<El> {
     Some(l(time,10.5,450.,MUTED).key("message-time").shrink().help(format!("Sent {full} · local time")))
 }
 fn receipt(m: &Message) -> El {
-    let (read,delivered)=(m.read,m.delivered);
-    let color=c(if read { ACCENT } else { MUTED });
-    let (shape,label,tip)=if read||delivered {
-        (if read{Shape::new().stroke(vec![[1.,8.],[5.,12.],[13.,4.]],1.5,color).stroke(vec![[8.,11.],[10.,12.],[18.,4.]],1.5,color)}else{Shape::new().stroke(vec![[3.,8.],[7.,12.],[15.,4.]],1.5,color)},
-            if read{tr("Read")}else{tr("Delivered")},if read{"Agent explicitly acknowledged the message; this does not prove understanding."}else{"Included in a tool response; agent ACK not yet received."})
-    }else{
-        (Shape::new().stroke(vec![[9.,2.],[13.,3.],[16.,7.],[15.,12.],[12.,15.],[7.,15.],[3.,12.],[2.,7.],[5.,3.],[9.,2.]],1.25,color).stroke(vec![[9.,5.],[9.,9.],[12.,10.]],1.35,color),tr("Queued"),"Persisted locally, not yet included in a tool response.")
+    let read=m.read||m.delivered;
+    let (label,reason,color,icon,checking)=match m.signature_check.as_deref(){
+        Some("checking")=>("Checking signature","Agent is independently checking the signature.","#f4ce65",Some(Icon::Shield),true),
+        Some("verified")=>("Verified","Agent reported successful independent verification.","#b6ed70",Some(Icon::ShieldVerified),false),
+        Some("unsigned")=>("Not verified","Not signed","#f68d91",Some(Icon::Shield),false),
+        Some("failed")=>("Not verified","Verification failed","#f68d91",Some(Icon::Shield),false),
+        Some("unavailable")=>("Not verified","Verification unavailable","#f68d91",Some(Icon::Shield),false),
+        _ if read=>("Read","Returned to the agent. Signature verification and ACK are separate.",ACCENT,None,false),
+        _=>("Queued","Persisted locally, not yet included in a tool response.",MUTED,None,false),
+    };
+    let icon=if let Some(icon)=icon{icon.draw(13.,color)}else{
+        let color=c(color);
+        let shape=if read{Shape::new().stroke(vec![[1.,8.],[5.,12.],[13.,4.]],1.5,color).stroke(vec![[8.,11.],[10.,12.],[18.,4.]],1.5,color)}
+        else{Shape::new().stroke(vec![[9.,2.],[13.,3.],[16.,7.],[15.,12.],[12.,15.],[7.,15.],[3.,12.],[2.,7.],[5.,3.],[9.,2.]],1.25,color).stroke(vec![[9.,5.],[9.,9.],[12.,10.]],1.35,color)};
+        canvas(shape.view_box(20.,17.)).size(15.,13.).shrink()
     };
     let status=row().key("message-receipt").min_w(0.).h(16.).gap(4.).items_center()
-        .label(label).help(format!("{label} · {tip}"))
-        .child(canvas(shape.view_box(20.,17.)).size(15.,13.).shrink())
-        .child(l(label,10.5,450.,if read{ACCENT}else{MUTED})
-            .key("message-receipt-label").min_w(0.).truncate());
+        .label(tr(label)).help(format!("{}: {}",tr(label),tr(reason)))
+        .child(icon).child(l(tr(label),10.5,450.,color).key("message-receipt-label").min_w(0.).truncate());
+    let status=if checking{status.clip_rounded(2.).child(col()
+        .key("signature-check-sweep").absolute(0.,0.).w_frac(0.28).h_full().inert()
+        .linear_gradient(std::f32::consts::FRAC_PI_2,[(0.,c("#f4ce6500")),(0.5,c("#fff3ad45")),(1.,c("#f4ce6500"))])
+        .looping(rune::LoopSpec::slide(0.62,[-1.,0.],[4.2,0.]).easing(rune::Easing::LINEAR))
+        .loop_times(1))}else{status};
     row().key("message-receipt-metadata").min_w(0.).h(16.).gap(6.).items_center()
         .children(message_time(m)).child(status)
 }
@@ -2017,7 +2028,7 @@ mod owner_card_tests {
         for (locale,text) in texts {
             for (read,delivered) in [(false,false),(false,true),(true,true)] {
                 for width in [140.,215.,350.] {
-                    let m=Message{id:1,role:"user".into(),text:text.into(),read,delivered,
+                    let m=Message{id:1,role:"user".into(),text:text.into(),read,delivered,signature_check:None,
                         kind:"final".into(),sent_at_local:Some("2026-12-09 19:42".into()),image:None,
                         attachments:vec![],question_answer:None,origin:None,document:None};
                     let mut rt=rune::Runtime::new((m,locale),view,(width,370.),rune::Env::new(true,1.));
@@ -2042,9 +2053,64 @@ mod owner_card_tests {
                     }
                     let received=elements.iter().find(|e|e.key.as_deref()==Some("message-receipt")).unwrap();
                     let _language=i18n::enter(locale);
-                    assert_eq!(received.label.as_deref(),Some(tr(if read{"Read"}else if delivered{"Delivered"}else{"Queued"})));
+                    assert_eq!(received.label.as_deref(),Some(tr(if read||delivered{"Read"}else{"Queued"})));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn signature_receipt_replaces_the_read_state_in_one_native_ru_en_row() {
+        let view=|(m,locale):&(Message,UiLanguage),_:&mut rune::Cx<_>| {
+            let _language=i18n::enter(*locale);
+            user_message_bubble(m,l("Fixture",14.,400.,INK),false)
+        };
+        for locale in [UiLanguage::English,UiLanguage::Russian] {
+            let mut original=None;
+            for (state,en,ru) in [
+                (None,"Read","Прочитано"),
+                (Some("checking"),"Checking signature","Проверяется"),
+                (Some("verified"),"Verified","Проверено"),
+                (Some("unsigned"),"Not verified","Не проверено"),
+                (Some("failed"),"Not verified","Не проверено"),
+                (Some("unavailable"),"Not verified","Не проверено"),
+            ] {
+                let label=if locale==UiLanguage::Russian{ru}else{en};
+                let m=Message{id:1,role:"user".into(),text:"Fixture".into(),read:false,delivered:true,
+                    signature_check:state.map(str::to_owned),kind:"final".into(),sent_at_local:Some("2026-12-19 10:00".into()),image:None,
+                    attachments:vec![],question_answer:None,origin:None,document:None};
+                let mut rt=rune::Runtime::new((m,locale),view,(215.,250.),rune::Env::new(true,1.));
+                rt.frame(0.);
+                let elements=rt.elements();
+                let statuses:Vec<_>=elements.iter().filter(|e|e.key.as_deref()==Some("message-receipt")).collect();
+                assert_eq!(statuses.len(),1);
+                let status=statuses[0];
+                assert_eq!(status.label.as_deref(),Some(label));
+                let rect=|key|elements.iter().find(|e|e.key.as_deref()==Some(key)).unwrap().rect;
+                let time=rect("message-time");let footer=rect("message-receipt-footer");
+                let bubble=rect("outgoing-message-bubble");
+                assert!((time[1]+time[3]/2.-status.rect[1]-8.).abs()<=0.5);
+                let geometry=(footer[1],footer[3],time[1],bubble[3]);
+                assert_eq!(*original.get_or_insert(geometry),geometry,"status changed the bubble height or moved the time to another line");
+                assert_eq!(elements.iter().any(|e|e.key.as_deref()==Some("signature-check-sweep")),state==Some("checking"));
+            }
+        }
+        if let Some(path)=std::env::var_os("AGENT_CHAT_SIGNATURE_PREVIEW") {
+            let mut rt=rune::Runtime::new((),|_,_:&mut rune::Cx<()>| {
+                let _locale=i18n::enter(UiLanguage::Russian);
+                let fixture=|id,state|Message{id,role:"user".into(),text:"Fixture".into(),read:false,delivered:true,
+                    signature_check:state,kind:"final".into(),sent_at_local:Some("2026-12-19 10:00".into()),
+                    image:None,attachments:vec![],question_answer:None,origin:None,document:None};
+                col().key("signature-preview").w_full().h_full().padding(16.).gap(8.).fill(c(BG))
+                    .children([None,Some("checking"),Some("verified"),Some("failed")].into_iter().enumerate().map(|(i,state)|
+                        user_message_bubble(&fixture(i as i64+1,state.map(str::to_owned)),l("Тестовое сообщение",14.,400.,INK),false)
+                            .key(format!("signature-sample-{i}"))))
+            },(430.,280.),rune::Env::new(true,1.));
+            rt.frame(0.);
+            rt.frame(0.20);
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"signature-preview").unwrap().with_rgba(|w,h,bytes|
+                image::save_buffer(path,bytes,w as u32,h as u32,image::ColorType::Rgba8).unwrap()).unwrap();
         }
     }
     #[test]
@@ -2153,7 +2219,7 @@ mod history_ui_tests {
     }
     fn fixture_call(mid:i64)->Message {
         let call=Call{operation:Operation::GitStatus,root:"/fixture".into(),status:"succeeded".into(),expires_at:0,stdout:format!("fixture-output-{mid}"),stderr:String::new(),exit_code:Some(0),elapsed_ms:Some(4),output:None,cancel_requested:false, trace:None,diagnostics:vec![]};
-        Message{id:mid,role:"tool".into(),text:serde_json::to_string(&call).unwrap(),read:true,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}
+        Message{id:mid,role:"tool".into(),text:serde_json::to_string(&call).unwrap(),read:true,delivered:false,signature_check:None,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}
     }
     fn fixture_view(s:&State,_:&mut rune::Cx<State>)->El {
         let tool_timeline::Entry::Tools(g)=&s.tool_timeline[0] else{panic!()};
@@ -2229,7 +2295,7 @@ mod history_ui_tests {
         }
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
         let s=State::new(store,"fixture".into());
-        let m=Message{id:1,role:"user".into(),text:"Owner-like wording".into(),read:false,delivered:false,
+        let m=Message{id:1,role:"user".into(),text:"Owner-like wording".into(),read:false,delivered:false,signature_check:None,
             kind:"dot_delegated".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,
             origin:Some(crate::pool::Origin{run_id:"fixture-run".into(),assignment_id:"fixture-assignment".into(),
                 model:"".into(),role:"controller".into(),source:"dot_delegated".into()}),document:None};
@@ -2980,7 +3046,7 @@ mod history_ui_tests {
     fn virtual_history_preview_reveals_unmounted_nested_group() {
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..32{rt.frame(0.016);}}
         let store=Store::open(std::path::Path::new(":memory:")).unwrap();let mut s=State::new(store,"fixture".into());s.virtual_history=true;s.set_history_request(HistoryRequest::Fixed{first:1,last:5064});
-        let ordinary=|id|Message{id,role:"agent".into(),text:("A long message.\n\n").repeat(8),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None};
+        let ordinary=|id|Message{id,role:"agent".into(),text:("A long message.\n\n").repeat(8),read:false,delivered:false,signature_check:None,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None};
         s.history.rows=(1..=32).map(ordinary).chain((33..=5032).map(fixture_call)).chain((5033..=5064).map(ordinary)).collect();
         for m in &s.history.rows {if m.role!="tool"{s.parsed.insert(m.id,Presentation::parse(&m.text));}}
         s.tool_timeline=tool_timeline::group(&s.history.rows);s.expanded_tool_groups.insert(33);s.expanded_tools.insert(4832,33);

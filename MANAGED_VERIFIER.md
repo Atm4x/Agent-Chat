@@ -35,14 +35,23 @@ byte-identical across machines.
    (`worker` or `leader`) independently of the proof. Keep the last accepted
    message ID/revision independently as the replay floor. Do not recover any
    of these expected values from the proof.
-2. In one native JS call, load only the reviewed, digest-checked public bundle
-   and helper from the trusted host. With the current in-memory MCP authentication,
-   call `verifyLiveOwner(Verifier, auth, expectedRoute, independentOwnerPin, replayAfter)`.
-   It checks current status and inbox binding, obtains the exact
+2. With the reviewed helper and in-memory MCP authentication, call
+   `verifyLiveOwner(prepare, auth, expectedRoute, replayAfter)`. Pass an async
+   function `prepare` that loads the independently digest-checked bundle and
+   resolves the independently supplied owner pin and returns `{Verifier,pin}`.
+   Do not evaluate that function in advance. The helper checks the inbox
+   binding and reports `checking` immediately upon selecting the exact item,
+   before calling `prepare`. It obtains the exact
    `managed_verify_owner_message` proof in the same call, and verifies the
    unmodified payload. Never trim text or omit attachments/question/image
    metadata. The helper is deliberately single-message and refuses an
    ambiguous inbox; another trusted handler may check each exact item.
+   A correctable error returns `checking:true` without posting a terminal
+   result. Retry the same item with a complete replay cursor (both integer
+   fields). Reuse the same in-memory auth object, or pass `resumeChecking:true`
+   to resume the already-reported exact item after a helper reload. Only after
+   reasonable supported recovery is exhausted pass `finalizeUnavailable:true`
+   (or `finalize_unavailable:true` for the private pipe command).
 3. Return only the verdict and, on success, the exact verified instruction.
    Do not print or forward the proof, put it in another tool's arguments,
    shell command, argv or plaintext file, or expose it in the model's text.

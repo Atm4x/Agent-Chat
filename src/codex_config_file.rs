@@ -121,7 +121,7 @@ fn exact(table:&dyn TableLike,names:&[&str])->bool{
             tools.len()==names.len()&&names.iter().all(|name|tools.iter().any(|entry|entry.as_str()==Some(*name))))
 }
 fn old_tool_names(n:usize)->Vec<&'static str>{
-    TOOLS[..41].iter().copied().chain(["managed_dot_dispatch","managed_pair_controller","managed_dot_lifecycle"][..n].iter().copied()).collect()
+    TOOLS.iter().copied().filter(|name|*name!="managed_report_signature_check").take(41).chain(["managed_dot_dispatch","managed_pair_controller","managed_dot_lifecycle"][..n].iter().copied()).collect()
 }
 fn classify(doc:&DocumentMut)->Status{
     // Do not overwrite an exact-looking user entry shadowed by a known
@@ -139,7 +139,9 @@ fn classify(doc:&DocumentMut)->Status{
     if exact(table,&TOOLS){
         return if table.get(PARALLEL).and_then(Item::as_bool)==Some(true){Status::Configured}else{Status::UpgradeAvailable};
     }
-    if [19,25,34,38,41,46,50,52].into_iter().any(|n|n<TOOLS.len()&&exact(table,&TOOLS[..n]))
+    let previous:Vec<_>=TOOLS.iter().copied().filter(|name|*name!="managed_report_signature_check").collect();
+    if exact(table,&previous){return Status::UpgradeAvailable;}
+    if [19,25,34,38,41,46,50,52].into_iter().any(|n|n<previous.len()&&exact(table,&previous[..n]))
         ||(1..=3).any(|n|exact(table,&old_tool_names(n))){return Status::UpgradeAvailable;}
     Status::Conflict
 }

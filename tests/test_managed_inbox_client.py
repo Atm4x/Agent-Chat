@@ -7,12 +7,73 @@ import sys as client_sys
 
 client_sys.path.insert(0, str(ClientPath(__file__).resolve().parents[1] / "tools"))
 from agent_chat_worker import (
-    ConnectOutcomeUnknown, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox,
+    ConnectOutcomeUnknown, OwnerVerifier, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox,
 )
 
 
 def result(**payload):
     return {"structuredContent": payload}
+
+
+class SignaturePreparationOrder(unittest.TestCase):
+    def test_malformed_runner_result_is_pending_and_retry_publishes_only_real_verdict(self):
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+        verifier=OwnerVerifier("prepared-fixture","synthetic","public-pin-fixture")
+        verifier.delivered({"messages":[{"id":8,"revision":4,
+            "signature_present":True,"owner_receipt_available":True,
+            "text":"Fixture","attachments":[],"question_answer":None,"image":None}]}, "a")
+        verifier.prepare=Mock(return_value=ClientPath("prepared-fixture"))
+        link=Mock()
+        def respond(method,**_):
+            if method=="managed_status":
+                return result(assignment={"id":"a","chat_id":"chat"},device_id="device",app_instance_id="app")
+            return result(reported=True)
+        link.call.side_effect=respond
+        auth={"run_id":"run","runtime_token":"fixture-only"}
+        with patch("subprocess.run",side_effect=[
+            CompletedProcess([],0,b'{"origin_verified":true,"message_id":8}',b''),
+            CompletedProcess([],0,b'{"origin_verified":true,"message_id":8,"revision":4}',b''),
+        ]):
+            self.assertTrue(verifier.verify(link,auth,"a",8)["checking"])
+            self.assertEqual(verifier.frontiers,{})
+            self.assertTrue(verifier.verify(link,auth,"a",8)["origin_verified"])
+        states=[c.kwargs["signature_state"] for c in link.call.call_args_list
+                if c.args==( "managed_report_signature_check",)]
+        self.assertEqual(states,["checking","verified"])
+        self.assertFalse(any(c.args==("managed_ack_message",) for c in link.call.call_args_list))
+
+    def test_checking_is_visible_while_preparation_is_blocked_then_reports_unavailable(self):
+        from threading import Event, Thread
+        prepared, release = Event(), Event()
+        verifier = OwnerVerifier("unprepared-fixture", "synthetic", "public-pin-fixture")
+        verifier.delivered({"messages": [{"id": 8, "revision": 4,
+                                         "signature_present": True, "owner_receipt_available": True}]}, "a")
+        def prepare():
+            prepared.set()
+            if not release.wait(2):
+                raise TimeoutError("test release timeout")
+            raise OSError("synthetic pin/provider unavailable")
+        verifier.prepare = Mock(side_effect=prepare)
+        link = Mock()
+        link.call.return_value = result(reported=True)
+        auth = {"run_id": "run", "runtime_token": "fixture-only"}
+        output = []
+        worker = Thread(target=lambda: output.append(verifier.verify(link, auth, "a", 8)))
+        worker.start()
+        try:
+            self.assertTrue(prepared.wait(2))
+            self.assertEqual(link.call.call_args_list, [call("managed_report_signature_check",
+                **auth, assignment_id="a", message_id=8, expected_revision=4, signature_state="checking")])
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(output, [{"origin_verified": False,"checking":True,"reason":"verification_preparation_pending"}])
+        self.assertEqual(link.call.call_count, 1)
+        self.assertEqual(verifier.verify(link,auth,"a",8,True),{"origin_verified":False})
+        self.assertEqual(link.call.call_args_list[-1], call("managed_report_signature_check",
+            **auth, assignment_id="a", message_id=8, expected_revision=4, signature_state="unavailable"))
+        self.assertEqual(link.call.call_count, 2)
 
 
 class BootstrapContract(unittest.TestCase):

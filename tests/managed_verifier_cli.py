@@ -64,17 +64,23 @@ def main(path, use_rsa=False):
     report=json.loads(r.stdout)
     assert report == dict(origin_verified=True, verifier="agent-chat-native-owner-verifier/1",
                           message_id=data["message_id"], revision=data["revision"])
-    def reject(obj, fingerprint=pin):
+    def reject(obj, fingerprint=pin, code=1):
         result=run(obj,fingerprint)
-        assert result.returncode==1 and not result.stdout
+        assert result.returncode==code and not result.stdout
         assert result.stderr.strip()==b"Owner verification failed"
     for change in (
         lambda x:x["payload"].update(text=x["payload"]["text"].rstrip("\n")),
         lambda x:x["proof"]["receipt"].update(signature=b64(bytes(64))),
+    ):
+        altered=copy.deepcopy(data); change(altered); reject(altered,code=3)
+    for change in (
         lambda x:x["route"].update(assignment_id="different assignment"),
         lambda x:x["replay_after"].update(message_id=2,revision=3),
+        lambda x:x["replay_after"].pop("revision"),
         lambda x:x.update(revision=x["revision"]+1),
         lambda x:x.pop("proof"),
+        lambda x:x["proof"]["receipt"].update(signature="not canonical base64!"),
+        lambda x:x["proof"]["delegation"]["assertion"].update(signature=b64(bytes(1))),
         lambda x:x.update(revision="synthetic-sensitive-input-must-not-be-echoed"),
     ):
         altered=copy.deepcopy(data); change(altered); reject(altered)

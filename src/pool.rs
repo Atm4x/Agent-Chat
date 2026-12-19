@@ -186,6 +186,8 @@ pub struct InboxEntry {
     pub kind: String,
     pub sender: &'static str,
     pub owner_receipt_available: bool,
+    /// Signature-at-send metadata only; never a verifier verdict or permission.
+    pub signature_present: Option<bool>,
     pub id: i64,
     pub revision: Option<i64>,
     pub text: String,
