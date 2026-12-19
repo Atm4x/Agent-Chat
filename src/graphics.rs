@@ -151,7 +151,14 @@ fn visit_shapes<'a>(leaves:Vec<ShapeLeaf<'a>>,root:&dyn VarRead,selection:bool,m
             let id=if interactive||selection&&highlight{instance_id(&p.id,&keys,index)}else{String::new()};
             let mark=Hit{id,index,points:pts,closed,filled:closed&&fill.is_some(),stroke:if stroke.is_some(){p.stroke_width}else{0.},event:p.on_click.clone(),selectable:p.selectable};
             let opaque_fill=mark.filled&&fill.is_some_and(|ink|ink.a>0.0005);
-            let area=if opaque_fill{retained_area.or_else(||world.and_then(|key|cache.as_deref_mut().and_then(|cache|cache.area(key))))}else{None};
+            // Rune may retain this Shape and repaint it for scroll/clip changes
+            // without calling this builder again. Do not leave a compound fill
+            // unprepared solely because its world key is still on probation.
+            let area=if opaque_fill{retained_area.or_else(||world.and_then(|key|cache.as_deref_mut().and_then(|cache|cache.area(key)))).or_else(|| {
+                (cache.is_some() && !geometry_cache::certified_simple_contour(&mark.points)).then(|| {
+                    rune::Area::new(&rune::Path::new().polygon(mark.points.to_vec()),rune::FillRule::EvenOdd)
+                })
+            })}else{None};
             // A retained filled contour must own its prepared Area. A contour
             // first observed with transparent paint waits for an opaque fill.
             if !was_retained&&world.is_some()&&(!closed||p.fill.is_none()||area.is_some()){
@@ -588,7 +595,23 @@ mod repeated_shapes_tests {
 
     #[test]
     fn native_simple_moving_cold_fills_match_compound_pixels_v107(){
-        fn pixels(shape:Shape,scale:f32)->Vec<u8>{let mut rt=rune::Runtime::new(shape,|s:&Shape,_|canvas(s.clone()).size(220.,180.).key("oracle"),(220.,180.),rune::Env::new(true,scale));rt.frame(0.);let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"oracle").unwrap().with_rgba(|_,_,rgba|rgba.to_vec()).unwrap()}
+        fn pixels(shape:Shape,scale:f32)->Vec<Vec<u8>>{
+            let mut rt=rune::Runtime::new(shape,|s:&Shape,_|col().w_full().h_full()
+                .key("oracle").scroll(rune::ScrollSpec { stick_bottom:false })
+                .child(canvas(s.clone()).w_full().h(180.).min_h(180.)),
+                (220.,120.),rune::Env::new(true,scale));
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            let mut frames=vec![];
+            for (width,offset) in [(220.,0.),(220.,19.),(220.,43.),(183.,23.),(220.,0.)] {
+                rt.set_viewport((width,120.),scale);
+                rt.update(|_,tx|tx.scroll_to_instant("oracle",0.,offset));
+                rt.frame(0.016);
+                frames.push(painter.capture_subtree(&mut rt,"oracle").unwrap()
+                    .with_rgba(|_,_,rgba|rgba.to_vec()).unwrap());
+            }
+            assert_ne!(frames[0],frames[1],"native scroll must actually change the visible raster");
+            frames
+        }
         let spec:GraphicsSpec=serde_json::from_str(r##"{"width":220,"height":180,"nodes":[{"type":"group","rotation":{"var":"angle"},"translate":[{"var":"x"},12],"nodes":[{"type":"shape","id":"circle","geometry":{"kind":"circle","center":[55,48],"radius":32},"fill":"#628caebf","stroke":"#d3dce6","selectable":true},{"type":"shape","id":"rect","geometry":{"kind":"rounded_rect","at":[50,42],"size":[75,48],"radius":8},"fill":"#c38553aa","stroke":"#124567","dash":[4,2]},{"type":"shape","id":"cross","geometry":{"kind":"polygon","points":[[20,70],[130,145],[20,145],[130,70],[80,150]]},"fill":"#43c5a180"}]}]}"##).unwrap();
         let mut cache=GeometryCache::default();let selected="circle".to_owned();
         for (x,angle) in [(0.,0.),(2.5,0.03),(13.,0.17),(-7.25,-0.05)]{
@@ -596,6 +619,8 @@ mod repeated_shapes_tests {
             let build=|cache:Option<&mut GeometryCache>|{let mut shape=Shape::new();let mut hits=Vec::new();let mut budget=4096;let mut outline=None;visit_shapes(spec.resolve_leaves(&vars).unwrap().shapes,&vars,true,cache,None,|p|{if let Some(h)=paint_shape(&mut shape,p,Some(&selected),None,&spec,&mut budget,&mut outline).unwrap(){hits.push(h);}}).unwrap();(shape.view_box(spec.width,spec.height),hits,budget)};
             let (expected,expected_hits,expected_budget)=build(None);let (actual,hits,budget)=build(Some(&mut cache));
             assert!(actual.ops.iter().any(|op|matches!(op,rune::shape::Op::Fill{points,..} if geometry_cache::certified_simple_contour(points))));
+            assert!(actual.ops.iter().any(|op|matches!(op,rune::shape::Op::FillArea{..})));
+            assert!(!actual.ops.iter().any(|op|matches!(op,rune::shape::Op::FillCompound{..})));
             assert_eq!(budget,expected_budget);assert_eq!(hits.len(),expected_hits.len());for (a,b) in hits.iter().zip(&expected_hits){assert_eq!(a.id,b.id);assert_eq!(a.points,b.points);}
             for scale in [1.,2.]{assert_eq!(pixels(expected.clone(),scale),pixels(actual.clone(),scale),"cold native fill differs at x={x} angle={angle} scale={scale}");}
         }
