@@ -6,12 +6,13 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 54] = [
+pub(crate) const TOOLS: [&str; 55] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
     "managed_read_inbox",
     "managed_ack_message",
+    "managed_report_signature_check",
     "managed_read_conversation",
     "managed_get_project_context",
     "managed_report_activity",

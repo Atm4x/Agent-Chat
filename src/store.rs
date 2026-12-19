@@ -85,6 +85,8 @@ pub struct Message {
     pub text: String,
     pub read: bool,
     pub delivered: bool,
+    #[serde(skip)]
+    pub signature_check: Option<String>,
     pub kind: String,
     #[serde(skip)]
     pub sent_at_local: Option<String>,
@@ -140,6 +142,11 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS diff_snapshots(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,snapshot_id TEXT NOT NULL,manifest TEXT NOT NULL,total_bytes INTEGER NOT NULL CHECK(total_bytes>0),PRIMARY KEY(agent,snapshot_id)); CREATE TABLE IF NOT EXISTS diff_snapshot_files(agent TEXT NOT NULL,snapshot_id TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),payload TEXT NOT NULL,PRIMARY KEY(agent,snapshot_id,ordinal),FOREIGN KEY(agent,snapshot_id) REFERENCES diff_snapshots(agent,snapshot_id) ON DELETE CASCADE);").map_err(err)?;
         Self::reset_proxy(&db)?;
         Self::init_steering(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS managed_signature_checks(
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            state TEXT CHECK(state IN ('checking','verified','unsigned','failed','unavailable')),
+            PRIMARY KEY(message_id,run_id,assignment_id,revision));").map_err(err)?;
         Self::init_message_times(&db)?;
         Self::init_execution_access(&db)?;
         Self::init_output(&db)?;
@@ -531,6 +538,7 @@ impl Store {
                 }
             }
         }
+        if managed && receipt.is_none(){Self::audit(&db,id,"owner_message.unsigned",Some(mid),None,"no_signature_created")?;}
         if let Err(e)=db.commit().map_err(err) {if used_legacy {signer.stop_agent(id);} return Err(e);}
         if let Some(receipt)=receipt { signer.record_device_receipt(receipt); }
         self.2.notify_waiters();
@@ -556,6 +564,7 @@ impl Store {
             read: r.get(3)?,
             kind: r.get(4)?,
             delivered: r.get(6)?,
+            signature_check: match r.as_ref().column_index("signature_check") {Ok(i)=>r.get(i)?,Err(_)=>None},
             sent_at_local: r.get(9)?,
             origin: match r.as_ref().column_index("pool_origin") {
                 Ok(i)=>r.get::<_,Option<String>>(i)?.map(|s|composer_store::decode(s,i)).transpose()?, Err(_)=>None,

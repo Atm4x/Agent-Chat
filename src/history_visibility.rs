@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn virtual_view_range_only_revokes_observations_and_rejects_stale_tokens() {
         use crate::{store::Message,tool_timeline::{group,contains_message,rebase_group}};
-        let msg=|id,role:&str|Message{id,role:role.into(),text:String::new(),read:false,delivered:false,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None};
+        let msg=|id,role:&str|Message{id,role:role.into(),text:String::new(),read:false,delivered:false,signature_check:None,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None};
         let mut rows=(1..=240).map(|i|msg(i*3,match i%5{0=>"user",1|2=>"tool",_=>"agent"})).collect::<Vec<_>>();
         let mut entries=group(&rows);
         let mut v=HistoryVisibility::default();

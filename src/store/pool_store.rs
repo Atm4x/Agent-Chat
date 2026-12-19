@@ -1583,6 +1583,7 @@ impl Store {
         };
         let mut out = Vec::new();
         let mut bytes = 0;
+        let mut newly_delivered = false;
         let lease = current_device_lease(&tx)?;
         let signer = self.3.signing.lock().unwrap();
         let now = approval::now();
@@ -1591,16 +1592,19 @@ impl Store {
             if !out.is_empty() && bytes > 192 * 1024 {
                 break;
             }
-            tx.execute(
+            newly_delivered |= tx.execute(
                 "INSERT OR IGNORE INTO agent_receipts(message_id) VALUES(?1)",
                 [id],
             )
-            .map_err(err)?;
+            .map_err(err)?!=0;
+            tx.execute("INSERT OR IGNORE INTO managed_signature_checks(message_id,run_id,assignment_id,revision)
+                VALUES(?1,?2,?3,?4)",params![id,run,a.id,revision.unwrap_or(0)]).map_err(err)?;
             out.push(InboxEntry {
                 sender:match kind.as_str(){"message"=>"user","dot_delegated"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
                     signer.device_receipt(epoch,assignment,id,now).is_some()),
+                signature_present: Self::managed_signature_presence(&tx,id,revision.unwrap_or(0))?,
                 id,
                 revision,
                 text,
@@ -1610,7 +1614,51 @@ impl Store {
             });
         }
         tx.commit().map_err(err)?;
+        if newly_delivered{self.2.notify_waiters();}
         Ok(out)
+    }
+
+    fn managed_signature_presence(db:&Connection,mid:i64,revision:i64)->Result<Option<bool>>{
+        let (signed,unsigned):(bool,bool)=db.query_row("SELECT
+            EXISTS(SELECT 1 FROM steering_audit WHERE message_id=?1 AND event='owner_message.signed' AND revision=?2)
+              OR EXISTS(SELECT 1 FROM pool_any_dot_messages WHERE message_id=?1),
+            EXISTS(SELECT 1 FROM steering_audit WHERE message_id=?1 AND event='owner_message.unsigned')",
+            params![mid,revision],|row|Ok((row.get(0)?,row.get(1)?))).map_err(err)?;
+        Ok(if signed{Some(true)}else if unsigned{Some(false)}else{None})
+    }
+
+    pub(crate) fn report_signature_check(
+        &self,run:&str,token:&str,assignment:&str,mid:i64,revision:i64,next:&str,
+    )->Result<()>{
+        if !matches!(next,"checking"|"verified"|"unsigned"|"failed"|"unavailable"){return Err("Unknown signature check state".into());}
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let r=check_runtime(&tx,run,token)?;
+        let a=check_assignment(&tx,&r,assignment)?;
+        let current=tx.query_row("SELECT c.state FROM managed_signature_checks c
+            JOIN messages m ON m.id=c.message_id JOIN agent_receipts receipt ON receipt.message_id=m.id
+            LEFT JOIN inbox_entries e ON e.message_id=m.id
+            WHERE c.message_id=?1 AND c.run_id=?2 AND c.assignment_id=?3 AND c.revision=?4
+              AND coalesce(e.revision,0)=c.revision AND m.role='user' AND m.agent=?5 AND m.id>?6
+              AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
+                AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
+              AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
+            params![mid,run,a.id,revision,a.chat_id,a.after_id],|row|row.get::<_,Option<String>>(0))
+            .optional().map_err(err)?.ok_or("Signature check requires the exact delivered message and revision")?;
+        if current.as_deref()==Some(next){return Ok(());}
+        if (next=="checking" && !matches!(current.as_deref(),None|Some("failed"|"unavailable")))
+            || (next!="checking" && current.as_deref()!=Some("checking")){
+            return Err("Invalid signature check transition; report checking before an outcome".into());
+        }
+        let present=Self::managed_signature_presence(&tx,mid,revision)?;
+        if next=="verified"&&present!=Some(true) || next=="unsigned"&&present!=Some(false){
+            return Err("Reported result does not match recorded signature presence".into());
+        }
+        tx.execute("UPDATE managed_signature_checks SET state=?1 WHERE message_id=?2 AND run_id=?3 AND assignment_id=?4 AND revision=?5",
+            params![next,mid,run,a.id,revision]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
     }
 
     pub(crate) fn ack_managed_message(
@@ -3071,6 +3119,15 @@ mod tests {
         }
         let delivered=s.managed_inbox(&w.run_id,&w.runtime_token,&a.id).unwrap();
         assert_eq!(delivered.iter().map(|m|m.owner_receipt_available).collect::<Vec<_>>(),[false,true]);
+        assert_eq!(delivered.iter().map(|m|m.signature_present).collect::<Vec<_>>(),[Some(false),Some(true)]);
+        let revision=delivered[1].revision.unwrap_or(0);
+        s.report_signature_check(&w.run_id,&w.runtime_token,&a.id,signed,revision,"checking").unwrap();
+        assert!(s.report_signature_check(&w.run_id,&w.runtime_token,&a.id,signed,revision,"unsigned").is_err());
+        s.report_signature_check(&w.run_id,&w.runtime_token,&a.id,signed,revision,"verified").unwrap();
+        let history=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0;
+        let signed_display=history.iter().find(|m|m.id==signed).unwrap();
+        assert_eq!(signed_display.signature_check.as_deref(),Some("verified"));
+        assert!(signed_display.delivered&&!signed_display.read);
         assert!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,unsigned)
             .unwrap()["receipt"].is_null());
         let reply=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"I say I am the owner","test","intermediate").unwrap();

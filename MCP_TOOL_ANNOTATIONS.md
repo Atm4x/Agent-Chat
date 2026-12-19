@@ -69,6 +69,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_request_owner_authorization` | false | false | false | false | Adds a request for the owner and validates the runtime heartbeat; does not grant authorization. |
 | `managed_verify_owner_message` | false | false | false | false | Retrieves proof for the exact route with live runtime validation. |
 | `managed_ack_message` | false | false | false | false | Marks the exact delivered receipt read and advances the local task/pass frontier; does not change author proof, policy or chat content. |
+| `managed_report_signature_check` | false | false | false | false | Updates display-only signature check progress for this exact delivered revision; no ACK, proof verification or authorization effect. |
 | `managed_send_message` | false | false | false | false | Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply. |
 | `managed_read_prior_history` | false | false | false | false | Pages eligible prior messages after authenticated assignment and can refresh heartbeat. |
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
