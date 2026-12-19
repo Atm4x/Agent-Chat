@@ -2,45 +2,40 @@
 
 ## Quick start
 
-**Use Intelligent UI when seeing the answer makes it easier to understand.**
-It is a normal part of a reply: choose it yourself when it helps, even when
-the user did not ask for a chart. An ordinary explanation, code snippet or
-status update should stay Markdown when text already does the job.
+**When layout or visuals make a substantial answer clearer, author the whole
+reply as one JSX `Document`.** Think in a single article: give the conclusion,
+then place prose, section headings, tables, charts and diagrams in reading
+order, next to the claims they explain. The Document is already the page; do
+not wrap the whole answer in a Card or Callout. Use those locally only when
+something really needs emphasis. Keep short answers, progress updates and
+explanations that only need text in ordinary Markdown.
 
-| What the reader needs to see | Smallest useful visual |
-| --- | --- |
-| Key figures, percentages, before/after, bounds or a pass threshold | A few labeled `Value`/`Metrics` or a compact comparison. Show units, denominator and the reference point when they matter. |
-| A trend, distribution or pattern across runs | A chart or a small table; keep the compared scales honest. |
-| Architecture, data flow, a dependency tree or spatial relationships | A native vector diagram with named blocks and arrows, or a grid for spatial structure. |
-| What changes if an assumption or parameter moves | A local slider or interactive view; use a bounded simulation only when motion or state progression adds insight. |
-| A choice or small set of values to collect | A clear choice or form with an explicit submit action. |
-
-1. Keep a short conclusion in Markdown. Put the visual **next to the point it
-   explains**, not in a second report at the end. Use the smallest block that
-   makes the point; do not restate every number or add decoration to every reply.
-   Use actual evidence, and label any illustrative values or assumptions.
-2. Add a top-level fenced block labeled exactly `agent-ui`. Close it and keep it
-   outside lists, quotes, and other fences. Prefer the JSX-style syntax.
-3. Send the **whole Markdown message** through `managed_send_message` on a
-   managed route; it checks the visual blocks before storing the reply. If a widget is rejected, fix the diagnostic or send useful
-   Markdown; do not make a broken widget the only report.
+- Send `managed_send_message` with the raw `jsx` argument shown below.
+  Pass the same assignment, request ID and other
+  reply fields as usual. Do not send both `text` and `jsx`.
+- Use `Markdown` for formatted prose, links, code or formulas within the
+  document; use native views for graphics and interactive controls. Put the key
+  result in readable prose as well as an accessible label where appropriate;
+  copying a visual reply extracts its readable content, not widget state.
+- The answer call validates the document before saving it. No separate preview,
+  duplicate Markdown answer or extra render call is required. If validation
+  fails, fix the diagnostic or send a useful ordinary Markdown answer.
+- Existing Markdown with top-level `agent-ui` fences is still supported via
+  `text`. An immutable Markdown attachment still uses `document={name, markdown}`;
+  it is separate from the reply body.
 
 ### A compact threshold comparison
 
-Example only: the candidate crosses the pass threshold, while the previous
-result falls short. The inline metrics carry the figures without repeating
-them in the prose.
+The example shows the exact `jsx` argument in the tool's JSON payload.
+Add your normal assignment and request fields alongside it. The `ui;` prefix enables the current JSX dialect.
 
-```agent-ui
-ui;
-<Metrics items={[
-  {label:'Previous', value:1.04},
-  {label:'Candidate', value:1.14},
-  {label:'Pass threshold', value:1.125}
-]}/>
+```json
+{
+  "jsx": "ui;\n<Document><Markdown text=\"**The candidate passes.**\"/><Section title=\"Comparison\"><Metrics items={[{label:'Previous', value:1.04}, {label:'Candidate', value:1.14}, {label:'Pass threshold', value:1.125}]}/></Section></Document>"
+}
 ```
 
-An `agent-ui` block is **bounded declarative markup**, not React, a browser or
+Agent Chat JSX is **bounded declarative markup**, not React, a browser or
 JavaScript execution. For vector diagrams use native `Graphics`, not raw
 SVG/XML; inline raster images support PNG, JPEG and WebP. What-if controls and
 simulations run locally with bounded state and rules. They cannot call tools,
@@ -129,7 +124,7 @@ still accepted; prefer the modern examples for new messages.
 
 | Want to show | Use |
 | --- | --- |
-| A visual report | One `Card` for a coherent result, `Section` for an unboxed heading, `Column`/`Row` to group content, `Divider` sparingly. |
+| A visual report | Start with one unboxed `Document`. Put prose, visuals, and `Section` headings directly in its flow. Use `Card` only for an individual block that needs a frame. |
 | A responsive set of tiles | `Metrics` or `Box direction="grid" minColumnWidth={150}`. Use a soft status surface such as `success_soft`, `info_soft`, `warning_soft` or `danger_soft` only when grouping adds meaning. Flat `Value` nodes do not need individual frames. |
 | Text and math | `Text`, `Markdown text`, `Math tex` (no delimiters in `tex`), `RichText` for styled runs, `Typography` for report hierarchy, `Badge`/`Callout` for presentation. `signed` colors numbers by sign, not by whether the change is good. |
 | Group or progressively disclose | `Tabs bind={page}` with `Tab label value`, `Carousel bind={page}` with `Slide label value`, or `Disclosure bind={open} title`. Use stable IDs matching the initial page; only the active/open body displays. |

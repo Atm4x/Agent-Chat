@@ -20,7 +20,7 @@ fn corner_samples()->&'static [Point;36]{
 }
 #[path="graphics_geometry.rs"] mod geometry_cache;
 use geometry_cache::{Recipe,Contour,GeometryCache};
-#[path="graphics_projection.rs"] pub(crate) mod projection_cache;
+use agent_chat_presentation::graphics_projection as projection_cache;
 use projection_cache::PreparedGeometry;
 #[cfg(test)]
 fn geometry(g:&Geometry,v:&dyn VarRead)->Result<(Vec<Point>,bool),String>{Ok(Recipe::resolve(g,v)?.contour())}
@@ -46,6 +46,24 @@ fn fit_native_scene(spec:&GraphicsSpec,vars:&dyn VarRead,available:f32)->Result<
     if let Some(plan)=&spec.dag{return plan.fit(spec,vars,available,&measure).map(Some);}
     spec.fit_flow_using(vars,available,Some(&measure))
 }
+// A fixed scene's geometry is authored independently of its text. Shape and
+// connector bounds stay unchanged: only complete lines from Rune's native text
+// layout may occupy the label's inset box.
+fn fixed_scene_text(value:String,style:rune::TextStyle,width:f32,height:f32,line_height:f32)->El{
+    let (wrapped_width,wrapped_height)=rune::text::measure_with(
+        &value,&[],style,Some(width.max(0.)),rune::text::RichLayoutOptions::new());
+    let lines=((height+0.001)/line_height).floor() as usize;
+    if width<=0.||lines==0 {
+        return col().role("text").label(&value).help(value);
+    }
+    if wrapped_height<=height+0.001 && wrapped_width<=width+0.001 {
+        return rune::text(value).font(style).wrap();
+    }
+    // Clamp only overflowing labels. Word wrapping with grapheme fallback
+    // also keeps very long names from spilling past the right edge. Rune's
+    // elision is visual; accessible text retains the original full string.
+    rune::text(value.clone()).font(style).wrap_anywhere().max_lines(lines).help_when_truncated(value)
+}
 fn scene_label(l:&SceneLabel,vars:&dyn VarRead,w:f32,h:f32,transform:Option<SceneTransform>,label_scale:f32,intrinsic:bool)->Result<Option<(El,Option<String>)>,String>{
     if let Some(e)=&l.visible{if !e.eval(vars)?.boolean().ok_or("Graphics label visibility requires boolean")?{return Ok(None);}}
     let [mut x,mut y]=point(&l.at,vars)?;let [lw,lh]=point(&l.size,vars)?;
@@ -58,10 +76,32 @@ fn scene_label(l:&SceneLabel,vars:&dyn VarRead,w:f32,h:f32,transform:Option<Scen
     }
     let ink=resolve_paint_with(&l.color,vars,crate::layout_model::color,|color|Ok(crate::layout_ui::ink(color)))?;
     let alignment=match l.align{crate::layout_model::Alignment::Start=>rune::Align::Start,crate::layout_model::Alignment::End=>rune::Align::End,_=>rune::Align::Center};
+    let layout_scale=label_scale;
+    let label_scale=((layout_scale.clamp(0.1,1.))*100.).round()/100.;
     let font_size=l.font_size*label_scale;
+    let padding=l.inset.min(lw/4.).min(lh/4.)*label_scale;
+    // In a short block, spend vertical inset on the first complete line instead
+    // of hiding text that fits the block itself. Horizontal inset remains intact.
+    let vertical_padding=if intrinsic||l.tex.is_some(){padding}else{
+        padding.min(((lh*layout_scale-font_size*1.25)/2.).max(0.))
+    };
     let mut caption=None;
-    let content=if let Some(tex)=&l.tex{rune_kit::math::scene_formula(tex,font_size,ink)}else{let value=l.resolved_text(vars)?;if l.block_target.is_some(){caption=Some(value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect());}{let text=rune::text(value).font(scene_text_style(l,label_scale)).color(ink).align(alignment).align_y(rune::Align::Center).w_full().h_full();if intrinsic{text.wrap_anywhere()}else{text.wrap()}}};
-    Ok(Some((col().absolute(0.,0.).w_full().h_full().gap(0.).child(col().h_frac(y/h)).child(row().w_full().h_frac(lh/h).gap(0.).child(col().w_frac(x/w)).child(col().w_frac(lw/w).h_full().clip_rounded(0.).padding(l.inset.min(lw/4.).min(lh/4.)*label_scale).child(content))),caption)))
+    let content=if let Some(tex)=&l.tex{
+        rune_kit::math::scene_formula(tex,font_size,ink)
+    }else{
+        let value=l.resolved_text(vars)?;
+        if l.block_target.is_some(){
+            caption=Some(value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect());
+        }
+        let style=scene_text_style(l,label_scale);
+        let text=if intrinsic{
+            rune::text(value).font(style).wrap_anywhere()
+        }else{
+            fixed_scene_text(value,style,lw*layout_scale-2.*padding,lh*layout_scale-2.*vertical_padding,font_size*1.25)
+        };
+        text.color(ink).align(alignment).align_y(rune::Align::Center).w_full().h_full()
+    };
+    Ok(Some((col().absolute(0.,0.).w_full().h_full().gap(0.).child(col().h_frac(y/h)).child(row().w_full().h_frac(lh/h).gap(0.).child(col().w_frac(x/w)).child(col().w_frac(lw/w).h_full().clip_rounded(0.).px(padding).py(vertical_padding).child(content))),caption)))
 }
 #[derive(Clone)]
 struct Hit {id:String,index:Option<usize>,points:Contour,closed:bool,filled:bool,stroke:f32,event:std::sync::Arc<crate::dsl::ChangeHandler>,selectable:bool}
@@ -111,7 +151,14 @@ fn visit_shapes<'a>(leaves:Vec<ShapeLeaf<'a>>,root:&dyn VarRead,selection:bool,m
             let id=if interactive||selection&&highlight{instance_id(&p.id,&keys,index)}else{String::new()};
             let mark=Hit{id,index,points:pts,closed,filled:closed&&fill.is_some(),stroke:if stroke.is_some(){p.stroke_width}else{0.},event:p.on_click.clone(),selectable:p.selectable};
             let opaque_fill=mark.filled&&fill.is_some_and(|ink|ink.a>0.0005);
-            let area=if opaque_fill{retained_area.or_else(||world.and_then(|key|cache.as_deref_mut().and_then(|cache|cache.area(key))))}else{None};
+            // Rune may retain this Shape and repaint it for scroll/clip changes
+            // without calling this builder again. Do not leave a compound fill
+            // unprepared solely because its world key is still on probation.
+            let area=if opaque_fill{retained_area.or_else(||world.and_then(|key|cache.as_deref_mut().and_then(|cache|cache.area(key)))).or_else(|| {
+                (cache.is_some() && !geometry_cache::certified_simple_contour(&mark.points)).then(|| {
+                    rune::Area::new(&rune::Path::new().polygon(mark.points.to_vec()),rune::FillRule::EvenOdd)
+                })
+            })}else{None};
             // A retained filled contour must own its prepared Area. A contour
             // first observed with transparent paint waits for an opaque fill.
             if !was_retained&&world.is_some()&&(!closed||p.fill.is_none()||area.is_some()){
@@ -322,7 +369,7 @@ pub fn render(spec:&GraphicsSpec,scope:Scope,path:&str,vars:&dyn VarRead,state:&
     let focus_id=format!("scene-key-{}-{}-{path}",scope.message,scope.block);
     // Native layout read is tracked by Rune even inside a memoized scene. Intrinsic
     // flow sizing uses the outer available width, not the resulting canvas.
-    let label_scale=if dag_viewport.is_some()||spec.all_labels().next().is_none(){1.}else{rune::memo::layout_with(&focus_id,move |rect|((rect[2]/w).clamp(0.1,1.)*100.).round()/100.).unwrap_or(1.)};
+    let label_scale=if dag_viewport.is_some()||spec.all_labels().next().is_none(){1.}else{rune::memo::layout_with(&focus_id,move |rect|(rect[2]/w).clamp(0.,1.)).unwrap_or(1.)};
     let intrinsic=spec.intrinsic_tile_label().is_some()||spec.dag.is_some();
     let mut names=HashMap::new();
     let mut body=if dag_viewport.is_some(){col().size(w,h).min_w(w).min_h(h)}else{col().w_full().max_w(w).aspect_ratio(w/h)}.clip_rounded(8.);if !spec.transparent{body=body.fill(c(BG));}body=body.child(canvas(shape.view_box(w,h)).absolute(0.,0.).w_full().h_full());for (l,transform,local,keys) in leaves.labels{
@@ -548,7 +595,23 @@ mod repeated_shapes_tests {
 
     #[test]
     fn native_simple_moving_cold_fills_match_compound_pixels_v107(){
-        fn pixels(shape:Shape,scale:f32)->Vec<u8>{let mut rt=rune::Runtime::new(shape,|s:&Shape,_|canvas(s.clone()).size(220.,180.).key("oracle"),(220.,180.),rune::Env::new(true,scale));rt.frame(0.);let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"oracle").unwrap().with_rgba(|_,_,rgba|rgba.to_vec()).unwrap()}
+        fn pixels(shape:Shape,scale:f32)->Vec<Vec<u8>>{
+            let mut rt=rune::Runtime::new(shape,|s:&Shape,_|col().w_full().h_full()
+                .key("oracle").scroll(rune::ScrollSpec { stick_bottom:false })
+                .child(canvas(s.clone()).w_full().h(180.).min_h(180.)),
+                (220.,120.),rune::Env::new(true,scale));
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            let mut frames=vec![];
+            for (width,offset) in [(220.,0.),(220.,19.),(220.,43.),(183.,23.),(220.,0.)] {
+                rt.set_viewport((width,120.),scale);
+                rt.update(|_,tx|tx.scroll_to_instant("oracle",0.,offset));
+                rt.frame(0.016);
+                frames.push(painter.capture_subtree(&mut rt,"oracle").unwrap()
+                    .with_rgba(|_,_,rgba|rgba.to_vec()).unwrap());
+            }
+            assert_ne!(frames[0],frames[1],"native scroll must actually change the visible raster");
+            frames
+        }
         let spec:GraphicsSpec=serde_json::from_str(r##"{"width":220,"height":180,"nodes":[{"type":"group","rotation":{"var":"angle"},"translate":[{"var":"x"},12],"nodes":[{"type":"shape","id":"circle","geometry":{"kind":"circle","center":[55,48],"radius":32},"fill":"#628caebf","stroke":"#d3dce6","selectable":true},{"type":"shape","id":"rect","geometry":{"kind":"rounded_rect","at":[50,42],"size":[75,48],"radius":8},"fill":"#c38553aa","stroke":"#124567","dash":[4,2]},{"type":"shape","id":"cross","geometry":{"kind":"polygon","points":[[20,70],[130,145],[20,145],[130,70],[80,150]]},"fill":"#43c5a180"}]}]}"##).unwrap();
         let mut cache=GeometryCache::default();let selected="circle".to_owned();
         for (x,angle) in [(0.,0.),(2.5,0.03),(13.,0.17),(-7.25,-0.05)]{
@@ -556,12 +619,99 @@ mod repeated_shapes_tests {
             let build=|cache:Option<&mut GeometryCache>|{let mut shape=Shape::new();let mut hits=Vec::new();let mut budget=4096;let mut outline=None;visit_shapes(spec.resolve_leaves(&vars).unwrap().shapes,&vars,true,cache,None,|p|{if let Some(h)=paint_shape(&mut shape,p,Some(&selected),None,&spec,&mut budget,&mut outline).unwrap(){hits.push(h);}}).unwrap();(shape.view_box(spec.width,spec.height),hits,budget)};
             let (expected,expected_hits,expected_budget)=build(None);let (actual,hits,budget)=build(Some(&mut cache));
             assert!(actual.ops.iter().any(|op|matches!(op,rune::shape::Op::Fill{points,..} if geometry_cache::certified_simple_contour(points))));
+            assert!(actual.ops.iter().any(|op|matches!(op,rune::shape::Op::FillArea{..})));
+            assert!(!actual.ops.iter().any(|op|matches!(op,rune::shape::Op::FillCompound{..})));
             assert_eq!(budget,expected_budget);assert_eq!(hits.len(),expected_hits.len());for (a,b) in hits.iter().zip(&expected_hits){assert_eq!(a.id,b.id);assert_eq!(a.points,b.points);}
             for scale in [1.,2.]{assert_eq!(pixels(expected.clone(),scale),pixels(actual.clone(),scale),"cold native fill differs at x={x} angle={angle} scale={scale}");}
         }
     }
     #[test]fn dash_and_arrow_geometry(){let p=[[0.,0.],[10.,0.],[10.,10.]];let mut budget=30;let d=dashed(&p,false,[4.,2.],&mut budget).unwrap();assert_eq!(d[0],vec![[0.,0.],[4.,0.]]);assert_eq!(d[1],vec![[6.,0.],[10.,0.]]);assert_eq!(arrow(&p,2.).unwrap()[0],[10.,10.]);assert!(dashed(&p,false,[2.,2.],&mut 0).is_err());}
     #[test]fn rounded_rect_is_bounded(){let g:Geometry=serde_json::from_str(r#"{"kind":"rounded_rect","at":[4,7],"size":[40,20],"radius":5}"#).unwrap();let (p,closed)=geometry(&g,&Vars::new()).unwrap();assert!(closed);assert!(p.iter().all(|q|q[0]>=3.999&&q[0]<=44.001&&q[1]>=6.999&&q[1]<=27.001));}
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_scene_labels_keep_whole_lines_at_two_native_widths(){
+    use crate::{presentation::{Presentation,kit},ui::State};
+    thread_local!{static DOC:Presentation=Presentation::parse(concat!(
+        "```agent-ui\nui;<Graphics width={880} height={535}>",
+        "<SceneBlock at={[633,90]} size={[225,35]} inset={8} fontSize={16} labelColor='#ffffff' fill='#172c42'>01 · Теплораспределительная крышка</SceneBlock>",
+        "<SceneBlock at={[633,222]} size={[225,35]} inset={8} fontSize={16} labelColor='#ffffff' fill='#172c42'>03 · Вычислительные кристаллы</SceneBlock>",
+        "<SceneBlock at={[633,277]} size={[225,35]} inset={8} fontSize={16} labelColor='#ffffff' fill='#172c42'>04 · Кристалл ввода-вывода</SceneBlock>",
+        "<SceneBlock at={[633,380]} size={[225,52]} inset={6} fontSize={16} labelColor='#ffffff' fill='#172c42'>Обычная строка</SceneBlock>",
+        "<SceneBlock at={[633,440]} size={[225,65]} inset={6} fontSize={16} labelColor='#ffffff' fill='#172c42'>Первая строка с пояснением Вторая строка остаётся целой</SceneBlock>",
+        "</Graphics>\n```")); }
+    let names=["01 · Теплораспределительная крышка","03 · Вычислительные кристаллы",
+        "04 · Кристалл ввода-вывода","Обычная строка","Первая строка с пояснением Вторая строка остаётся целой"];
+    let mut bounds=vec![];
+    for width in [854.,500.]{
+        let state=State::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),"test".into());
+        let mut rt=rune::Runtime::new(state,|s:&State,_|col().key("scene-test").w_full().child(DOC.with(|p|p.render(64,s,&kit(),"test"))),(width,600.),rune::Env::new(true,1.));
+        for _ in 0..8{rt.frame(0.016);}
+        let text_bounds=names.map(|name|{
+            let text=rt.elements().into_iter().find(|e|e.text.as_deref()==Some(name)).expect(name);
+            (text.rect,text.text_style.expect("font").size)
+        });
+        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+        let frame=painter.capture_subtree(&mut rt,"scene-test").unwrap();
+        frame.with_rgba(|w,h,rgba|{
+            for (i,([x,y,rw,rh],font)) in text_bounds.into_iter().enumerate(){
+                let x0=x.floor().max(0.) as usize;
+                let x1=((x+rw).ceil() as usize).min(w as usize);
+                let y0=y.floor().max(0.) as usize;
+                let y1=((y+rh).ceil() as usize).min(h as usize);
+                let rows:Vec<_>=(y0..y1).filter(|yy|(x0..x1).any(|xx|{
+                    let at=(yy*w as usize+xx)*4;
+                    rgba[at..at+3].iter().all(|c|*c>210)&&rgba[at+3]>210
+                })).collect();
+                let first=*rows.first().expect(names[i]);let last=*rows.last().unwrap();
+                let span=(last-first+1) as f32;
+                assert!(first>y0&&last+1<y1,"ink touches the clip: width={width}, label={}, ink={first}..{last}, box={y0}..{y1}",names[i]);
+                if i<4{assert!(span<=font.ceil()+1.,"partial extra line: width={width}, label={}, span={span}, font={font}",names[i]);}
+                else{assert!(span>font,"roomy label should still wrap to multiple lines: width={width}, span={span}, font={font}");}
+            }
+        }).unwrap();
+        bounds.push(text_bounds[0].0);
+    }
+    assert!(bounds[1][0]<bounds[0][0]&&bounds[1][2]<bounds[0][2]);
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_scene_label_tooltip_is_conditional_and_does_not_consume_clicks(){
+    use crate::{presentation::{Presentation,kit},ui::State};
+    const JSX:&str=concat!(
+        "state picked='';<Graphics width={880} height={535} selection='picked'>",
+        "<SceneBlock id='long' selectable={true} at={[633,500]} size={[225,35]} inset={8}>01 · Теплораспределительная крышка</SceneBlock>",
+        "<SceneBlock at={[633,430]} size={[225,35]} inset={8}>Коротко</SceneBlock></Graphics>");
+    thread_local!{static DOC:Presentation=Presentation::parse(&format!("```agent-ui\n{JSX}\n```"));}
+    let crate::dsl::Node::Document{state:defaults,..}=crate::dsl::parse(JSX).unwrap() else{panic!()};
+    let scope=Scope{message:65,block:0};
+    for width in [854.,500.]{
+        let state=State::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),"test".into());
+        let mut rt=rune::Runtime::new(state,|s:&State,_|DOC.with(|p|p.render(65,s,&kit(),"test")),(width,750.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..50{rt.frame(0.016);}};
+        settle(&mut rt);
+        let caption="01 · Теплораспределительная крышка";
+        let find=|rt:&rune::Runtime<State>,text:&str|rt.elements().into_iter().find(|e|e.text.as_deref()==Some(text)).expect(text);
+        let long=find(&rt,caption);
+        let short=find(&rt,"Коротко");
+        assert!(long.text_cut&&long.help.as_deref()==Some(caption));
+        assert!(!short.text_cut&&short.help.is_none());
+        let center=|[x,y,w,h]:[f32;4]|(x+w/2.,y+h/2.);
+        let (sx,sy)=center(short.rect);rt.pointer_move(sx,sy);settle(&mut rt);
+        // Interactive diagrams may advertise general keyboard help, but complete
+        // captions must not receive their own expansion popup.
+        assert!(!rt.help_tooltip().is_some_and(|(text,_)|text=="Коротко"||text==caption));
+        let (lx,ly)=center(long.rect);rt.pointer_move(lx,ly);settle(&mut rt);
+        let (shown,[x,y,w,h])=rt.help_tooltip().expect("native expansion tooltip");
+        assert_eq!(shown,caption);
+        assert!(x>=0.&&x+w<=width+0.5&&y>=0.&&y+h<=750.5,"tooltip outside window: {width} {x} {y} {w} {h}");
+        let scene=rt.elements().into_iter().find(|e|e.key.as_deref().is_some_and(|k|k.starts_with("scene-key-65-0-"))).unwrap().rect;
+        assert!(y+h>scene[1]+scene[3],"tooltip must be able to paint beyond the scene clip");
+        rt.pointer_down(lx,ly);rt.pointer_up(lx,ly);settle(&mut rt);
+        assert_eq!(rt.state.visual.vars(scope,&defaults)["picked"],RuntimeValue::Text("long".into()));
+    }
 }
 
 #[cfg(test)]

@@ -6,43 +6,27 @@ use crate::{
     dsl::{self, Action, ButtonTone, Expr, Mark, Node, RuntimeValue, Vars, Datasets, StatusTone},
     ui::State,
 };
-use crate::message_format::{self, CodeFile, Part};
+use crate::message_format::CodeFile;
+use agent_chat_presentation::CompiledPart;
 use crate::collection::{CollectionOverrides, CollectionSpec, Dataset, ResolvedEdit, RowSnapshot};
 use rune::{El, LineCap, Shape, TextEdit, TextStyle, canvas, col, row, text, text_input};
-use rune_kit::{BarChart, Kit, Markdown, MarkdownStyle, PaletteSeed, SegmentedControl};
+use rune_kit::{Kit, MarkdownStyle, SegmentedControl};
 use std::{collections::BTreeMap, rc::Rc};
 
-pub(crate) fn c(hex: &str) -> rune::Color {
-    rune::color::hex(hex).unwrap()
+pub(crate) use agent_chat_presentation::{c, label, kit, ACCENT, BG, EDGE, INK, MUTED, PANEL, SURFACE};
+use agent_chat_presentation::{code_fence, prepare_markdown_style};
+
+impl agent_chat_presentation::Host for State {
+    fn navigate(&mut self, url:&str, tx:&mut rune::Tx) { State::navigate(self,url,tx); }
+    fn copy(&mut self, tx:&mut rune::Tx, text:&str) {tx.copy(text.to_owned());}
+    fn code_open(&self,key:agent_chat_presentation::CodeKey)->bool {self.visual.open_code.contains(&key)}
+    fn toggle_code(&mut self,key:agent_chat_presentation::CodeKey) {
+        if !self.visual.open_code.remove(&key) {self.visual.open_code.insert(key);}
+    }
 }
-// Neutral graphite chrome. Hue is reserved for actual status and content.
-pub(crate) const BG: &str = "#191919";
-pub(crate) const SURFACE: &str = "#111111";
-pub(crate) const PANEL: &str = "#232323";
-pub(crate) const EDGE: &str = "#373737";
-pub(crate) const INK: &str = "#ededed";
-pub(crate) const MUTED: &str = "#bcbcbc";
-pub(crate) const ACCENT: &str = "#d8d8d8";
+
 fn status_colors(tone: StatusTone) -> (&'static str,&'static str) {
     match tone {StatusTone::Neutral=>(MUTED,PANEL),StatusTone::Info=>(ACCENT,"#101d2b"),StatusTone::Success=>("#91d5b3","#10241c"),StatusTone::Warning=>("#e4bf87","#2a2115"),StatusTone::Danger=>("#f0a3ab","#2b171b")}
-}
-pub(crate) fn kit() -> Kit {
-    let mut k = Kit::from_palette(PaletteSeed {
-        bg: c(BG),
-        fg: c(INK),
-        accent: c(ACCENT),
-    });
-    k.c.bg_contrast = c(ACCENT);
-    k.c.text_contrast = c(BG);
-    k.c.bg_button_neutral = c(PANEL);
-    k.c.bg_icon_button_contrast = c(ACCENT);
-    k.c.border_base = c(EDGE);
-    k.c.border_muted = c(EDGE);
-    k.c.layer_01 = c(SURFACE);
-    k.c.layer_02 = c(PANEL);
-    k.radius.sm = 7.;
-    k.radius.md = 10.;
-    k
 }
 const MESSAGE_POPUP_LAYER:&str="message-popups";
 
@@ -51,121 +35,9 @@ pub(crate) fn message_popup_host()->El {
         .overlay_target(MESSAGE_POPUP_LAYER)
 }
 
-fn visual_text(text:String,tone:Option<&str>)->El {
-    let ink=match tone {
-        Some("muted")=>MUTED,Some("accent"|"info"|"blue")=>ACCENT,
-        Some("success"|"green")=>"#83d6a5",Some("danger"|"red")=>"#f28a92",
-        Some("signed")=>tone_color(Some(dsl::TextTone::Signed),&text),
-        Some("warning"|"yellow")=>"#e4bf87",_=>INK,
-    };
-    let heading=tone==Some("heading");
-    label(text,if heading{17.}else{14.},if heading{650.}else{400.},ink).selectable(true)
-}
-pub(crate) fn label(s: impl Into<String>, size: f32, weight: f32, ink: &str) -> El {
-    text(s)
-        .font(TextStyle::new(size, weight).lh(size * 1.45))
-        .color(c(ink))
-        .wrap()
-}
-pub(crate) fn tone_color(tone: Option<dsl::TextTone>, value: &str) -> &'static str {
-    use dsl::TextTone::*;
-    match tone {
-        Some(Info) => ACCENT, Some(Success) => "#83d6a5", Some(Danger) => "#f28a92", Some(Warning) => "#e4bf87", Some(Muted) => MUTED,
-        Some(Signed) => {let n=value.trim().trim_end_matches('%').trim().parse::<f64>(); match n {Ok(n) if n>0.=>"#83d6a5",Ok(n) if n<0.=>"#f28a92",_=>INK}},
-        _ => INK,
-    }
-}
-/// Render logical source lines with independent gutters; copy actions preserve the original bytes.
-fn numbered_code(source:&str,lang:&str)->El{
-    use rune_kit::syntax::{self,Syntax,SyntaxTheme};
-    let theme=SyntaxTheme::from_kit(&kit()).with(Syntax::Keyword,c("#a7b9f1")).with(Syntax::String,c("#90cfa8")).with(Syntax::Number,c("#e4bc85")).with(Syntax::Function,c("#89c6ee")).with(Syntax::Type,c("#88d0ca"));
-    let highlights=syntax::Highlighter::builtin().highlight(Some(lang),source);
-    let font=TextStyle::new(12.,400.).mono().lh(18.);
-    let line_count=source.lines().count();let gutter=(line_count.max(1).to_string().len() as f32)*8.+14.;
-    let mut result=col().w_full().gap(0.).py(7.).fill(c("#0d1218"));let mut offset=0;
-    for (i,raw) in source.split_terminator('\n').take(1000).enumerate(){
-        let line=raw.strip_suffix('\r').unwrap_or(raw);let end=offset+line.len();
-        let start=highlights.partition_point(|(range,_)|range.end<=offset);
-        let spans=highlights[start..].iter().take_while(|(range,_)|range.start<end).filter_map(|(range,paint)|{let a=range.start.max(offset);let b=range.end.min(end);(a<b).then(||rune::Span::new(a-offset,b-offset).color(theme.paint(*paint)))}).collect();
-        let body=rune::rich(if line.is_empty(){" "}else{line},spans).font(font).color(c(INK)).wrap_anywhere().wrap_greedy().selectable(true).grow(1.).min_w(0.);
-        result=result.child(row().key(format!("code-line-{i}")).w_full().items_start().gap(9.).px(9.).child(text((i+1).to_string()).font(font).color(c(MUTED)).align(rune::Align::End).w(gutter).shrink()).child(body));offset+=raw.len()+1;
-    }
-    if line_count>1000{result=result.child(col().px(12.).py(6.).child(label(format!("{} additional lines · use Copy for complete source",line_count-1000),11.,400.,MUTED)));}result
-}
-// The by-value Rune-kit style is large. Stage the fluent builders outside the
-// recursive renderer and borrow one result per visual block (including quiz text).
-#[inline(never)]
-fn prepare_markdown_style(k: &Kit) -> MarkdownStyle {
-    let typography = markdown_typography(k);
-    let highlighted = markdown_colors(typography);
-    markdown_spacing(highlighted)
-}
-#[inline(never)]
-fn markdown_typography(k: &Kit) -> MarkdownStyle {
-    MarkdownStyle::from_kit(k)
-        .text(c(INK))
-        .muted(c(MUTED))
-        .link(c(ACCENT))
-        .body_font(TextStyle::new(14., 400.).lh(21.))
-        .heading_font(1, TextStyle::new(20., 650.).lh(27.))
-        .heading_font(2, TextStyle::new(18., 650.).lh(24.))
-        .heading_font(3, TextStyle::new(16., 600.).lh(23.))
-}
-#[inline(never)]
-fn markdown_colors(style: MarkdownStyle) -> MarkdownStyle {
-    use rune_kit::syntax::Syntax;
-    style
-        .code_block(c("#0d1218"), c(EDGE))
-        .inline_code_bg(c(PANEL))
-        .inline_code_text(c("#c4d9f1"))
-        .syntax_highlight(true)
-        .syntax(Syntax::Keyword, c("#a7b9f1"))
-        .syntax(Syntax::String, c("#90cfa8"))
-        .syntax(Syntax::Number, c("#e4bc85"))
-        .syntax(Syntax::Function, c("#89c6ee"))
-        .syntax(Syntax::Type, c("#88d0ca"))
-}
-#[inline(never)]
-fn markdown_spacing(style: MarkdownStyle) -> MarkdownStyle {
-    style.code_block_radius(8.).math_scale(1.35).paragraph_margin(0., 9.)
-}
-#[inline(never)]
-fn markdown_links(src: &str) -> Markdown {
-    Markdown::new(crate::navigation::link_prose(src))
-        .on_link_tx(|s: &mut State, url, tx| s.navigate(url,tx))
-        .code_link(c(ACCENT), crate::navigation::inline_target)
-        .link_help(|url| match crate::navigation::target(url) { Some(crate::navigation::Target::Reveal(p))=>Some(format!("Reveal in file manager: {p}")),Some(crate::navigation::Target::Web(u))=>Some(u),Some(crate::navigation::Target::Relative(p))=>Some(format!("Reveal in current project: {p}")),None=>Some("Unsupported destination".into()) })
-}
-#[inline(never)]
-fn markdown_controls(markdown: Markdown) -> Markdown {
-    markdown.selectable(true)
-        .copy_source(true)
-        .scroll_wide(true)
-        .wrap_code(true)
-        .tasks_read_only()
-        .images(crate::inline_image::load)
-}
-#[inline(never)]
-fn render_markdown(src: &str, style: &MarkdownStyle) -> El {
-    markdown_controls(markdown_links(src))
-        .code_frame(|_card,frame| {
-            let code=frame.source.to_owned();
-            let language=frame.language.unwrap_or("text").chars().take(40).collect::<String>();
-            let lines=code.lines().count();
-            let body=numbered_code(&code,&language);
-            col().w_full().gap(0.).radius(10.).fill(c(SURFACE)).border(1.,c(EDGE))
-                .child(row().w_full().items_center().justify_between().px(10.).py(5.)
-                    .child(label(format!("{language} · {lines} lines"),11.,550.,MUTED))
-                    .child(row().padding(6.).radius(6.).hover(c(PANEL)).role("button").label("Copy code").child(label("Copy",12.,550.,ACCENT)).on_press(move |_:&mut State,tx: &mut rune::Tx|tx.copy(code.clone()))))
-                .child(body)
-        })
-        .code_frame_key("agent-chat-code-v20")
-        .render(style)
-}
-fn md(src: &str, k: &Kit) -> El {
-    let style = prepare_markdown_style(k);
-    render_markdown(src, &style)
-}
+pub(crate) use agent_chat_presentation::visual_core::{visual_text,tone_color};
+fn md(src: &str, k:&Kit)->El {agent_chat_presentation::md::<State>(src,k)}
+fn render_markdown(src: &str, style:&MarkdownStyle)->El {agent_chat_presentation::render_markdown::<State>(src,style)}
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Scope {
     pub message: i64,
@@ -397,8 +269,8 @@ enum Segment {
 #[derive(Clone)]
 struct CompiledVisual { defaults:Rc<Vars>, render_plan: crate::render_plan::RenderPlan, plan: crate::data_ui::DerivedPlan, cache: Rc<std::cell::RefCell<crate::data_ui::DerivedCache>>, lexical_cache: Rc<std::cell::RefCell<crate::data_ui::ScopedDerivedCache>> }
 impl CompiledVisual {
-    fn parse(source: &str, closed:bool, top_level:bool) -> Result<Self,String> {
-        let root=message_format::compile_visual(source,closed,top_level)?;
+    fn parse(source: &str) -> Result<Self,String> {
+        let root=dsl::parse(source)?;
         let plan=match &root {Node::Document{state,derived,datasets,..} => crate::data_ui::DerivedPlan::compile_in(crate::data_ui::document_names(state,datasets)?,derived)?,_=>Default::default()};
         let defaults=Rc::new(match &root{Node::Document{state,..}=>state.clone(),_=>Vars::new()});
         let budget=std::sync::Arc::new(crate::cache_budget::CacheBudget::child(2*1024*1024,crate::cache_budget::global()));
@@ -432,10 +304,10 @@ impl Presentation {
         !self.segments.is_empty() && self.segments.iter().all(|seg|matches!(seg,Segment::Markdown(src) if static_markdown(src)))
     }
     pub fn parse(src: &str) -> Self {
-        let segments:Vec<Segment>=message_format::parse(src).into_iter().map(|p|match p {
-            Part::Markdown(s)=>Segment::Markdown(s),
-            Part::Code(files)=>Segment::Code(files),
-            Part::Visual{source,closed,top_level,legacy_block,..}=>Segment::Visual(CompiledVisual::parse(&source,closed,top_level),source,legacy_block),
+        let segments:Vec<Segment>=agent_chat_presentation::compile(src,CompiledVisual::parse).into_iter().map(|p|match p {
+            CompiledPart::Markdown(s)=>Segment::Markdown(s),
+            CompiledPart::Code(files)=>Segment::Code(files),
+            CompiledPart::Visual{result,source,legacy_block}=>Segment::Visual(result,source,legacy_block),
         }).collect();
         static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let generation=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -551,25 +423,8 @@ impl Presentation {
             }))
     }
 }
-fn code_fence(file:&CodeFile)->String {
-    let n=file.source.split(|c|c!='`').map(str::len).max().unwrap_or(0).max(2)+1;
-    let fence="`".repeat(n);
-    let lang=file.language.chars().filter(|c|c.is_ascii_alphanumeric()||matches!(c,'_'|'+'|'-'|'#')).take(40).collect::<String>();
-    format!("{fence}{lang}\n{}{sep}{fence}",file.source,sep=if file.source.ends_with('\n'){""}else{"\n"})
-}
-fn code_stack(files:&[CodeFile],message:i64,block:usize,s:&State,k:&Kit)->El{
-    if files.len()==1&&files[0].name.is_none(){return md(&code_fence(&files[0]),k);}
-    let mut stack=col().key(format!("file-stack-{block}")).w_full().gap(0.).radius(10.).fill(c(SURFACE)).border(1.,c(EDGE));
-    if files.len()>1{stack=stack.child(row().w_full().px(12.).py(7.).justify_between().child(label(format!("{} files",files.len()),12.,600.,INK)).child(label("Expand to view code",11.,400.,MUTED)));}
-    for (idx,file) in files.iter().enumerate(){
-        let key=(message,block,idx);let open=s.visual.open_code.contains(&key);let name=file.name.clone().unwrap_or_else(||format!("Snippet {}",idx+1));
-        let mut header=row().key(format!("file-{idx}")).w_full().items_center().gap(6.).padding(6.);
-        header=header.child(row().grow(1.).min_w(0.).items_center().gap(7.).padding(6.).radius(6.).hover(c(PANEL)).role("button").focusable(true).label(format!("{} {name}",if open{"Collapse"}else{"Expand"})).child(label(if open{"⌄"}else{"›"},16.,600.,MUTED)).child(col().grow(1.).min_w(0.).gap(2.).child(label(name,13.,550.,INK)).child(label(format!("{} · {} lines",if file.language.is_empty(){"text"}else{&file.language},file.source.lines().count()),10.5,400.,MUTED))).on_press(move|s:&mut State|{if !s.visual.open_code.remove(&key){s.visual.open_code.insert(key);}}));
-        if let Some(path)=file.name.as_ref().and_then(|p|crate::navigation::code_target(p).or_else(||crate::navigation::relative_target(p))){header=header.child(row().padding(6.).radius(6.).hover(c(PANEL)).help("Reveal in file manager").role("button").child(label("Reveal",12.,550.,ACCENT)).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&path,tx)));}
-        let source=file.source.clone();header=header.child(row().padding(8.).radius(6.).hover(c(PANEL)).role("button").focusable(true).help("Copy complete file").child(label("Copy",12.,550.,ACCENT)).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(source.clone())));
-        if idx>0||files.len()>1{stack=stack.child(col().w_full().h(1.).fill(c(EDGE)));}
-        stack=stack.child(header);if open{stack=stack.child(col().w_full().px(6.).pb(6.).child(numbered_code(&file.source,&file.language)));}
-    }stack
+fn code_stack(files:&[CodeFile],message:i64,block:usize,s:&State,k:&Kit)->El {
+    agent_chat_presentation::code_stack(files,message,block,s,k)
 }
 #[cfg(test)]
 thread_local!{
@@ -871,15 +726,7 @@ impl Render<'_, '_> {
     fn error(&self, e: impl Into<String>) -> El {
         label(e, 12., 500., "#e0ad98")
     }
-    fn panel(&self) -> El {
-        col()
-            .w_full()
-            .gap(12.)
-            .padding(14.)
-            .radius(14.)
-            .fill(c(crate::visual_style::SURFACE))
-            .border(1., c(crate::visual_style::EDGE))
-    }
+    fn panel(&self)->El {agent_chat_presentation::visual_core::panel()}
     fn guarded_children(&self,ns:&[Node],path:&str,guard:LexicalFrame)->Vec<El>{
         let mut lexical=self.lexical.clone();
         lexical.push(guard);
@@ -978,13 +825,7 @@ impl Render<'_, '_> {
         if !state.graded{let k=state_key.clone();let spec=spec.clone();let ready=state.complete(&spec);right=right.child(rune_kit::Button::new("Check answers").variant(rune_kit::ButtonVariant::Contrast).disabled(!ready).on_press(move|s:&mut State|{s.visual.touch(k.0);s.visual.quizzes.entry(k.clone()).or_default().grade(&spec)}).build(self.k).radius(18.));}
         controls=controls.child(right);root.child(controls)
     }
-    fn metric(&self, name: &str, value: &str, unit: &str, tone: Option<dsl::TextTone>) -> El {
-        col()
-            .w_full()
-            .gap(3.)
-            .child(label(name, 12., 500., crate::visual_style::MUTED))
-            .child(rune::rich(format!("{value}{unit}"),if unit.is_empty(){vec![]}else{vec![rune::Span::new(value.len(),value.len()+unit.len()).size(13.).weight(450.).color(c(MUTED))]}).font(TextStyle::new(23.,600.).lh(29.).features("'tnum' 1")).color(c(tone_color(tone,value))).wrap().selectable(true))
-    }
+    fn metric(&self,name:&str,value:&str,unit:&str,tone:Option<dsl::TextTone>)->El { agent_chat_presentation::visual_core::metric(name,value,unit,tone) }
     fn point(&self, p: &[Expr; 2]) -> Result<[f32; 2], String> {
         let p = [self.number(&p[0])?, self.number(&p[1])?];
         if p.iter().any(|v| v.abs() > 10000.) {
@@ -1061,6 +902,37 @@ impl Render<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_report_preview_matches_shared_desktop_nodes_at_two_widths() {
+        use agent_chat_presentation::{ReportPreview,ReportPreviewHost};
+        const SOURCE:&str=concat!(
+            "ui;\n",
+            "<Document><Section title='Comparison'>",
+            "<Text>Measured values</Text>",
+            "<Metrics items={[{label:'Previous',value:8},{label:'Candidate',value:12}]}/>",
+            "<Bars title='Elapsed' items={[{label:'Baseline',value:8},{label:'Selected',value:12}]}/>",
+            "</Section></Document>",
+        );
+        thread_local!{
+            static PREVIEW:ReportPreview=ReportPreview::compile(&crate::message_format::frame_jsx_flow(SOURCE).unwrap());
+            static PRODUCTION:Presentation=Presentation::parse(&crate::message_format::frame_jsx_flow(SOURCE).unwrap());
+        }
+        let labels=["Comparison","Measured values","Previous","Candidate","Elapsed"];
+        for width in [310.,720.] {
+            let state=State::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),"test".into());
+            let mut chat=rune::Runtime::new(state,|s:&State,_|PRODUCTION.with(|p|p.render_chat(31,s,&kit(),"fixture")),(width,760.),rune::Env::new(true,1.));
+            let mut headless=rune::Runtime::new(ReportPreviewHost::default(),|s,_|PREVIEW.with(|p|p.render(31,s,&kit()).unwrap()),(width,760.),rune::Env::new(true,1.));
+            chat.frame(0.);chat.settle_all();chat.frame(0.);
+            headless.frame(0.);headless.settle_all();headless.frame(0.);
+            for label in labels {
+                let actual=chat.elements().into_iter().find(|e|e.text.as_deref()==Some(label)).expect(label).rect;
+                let wanted=headless.elements().into_iter().find(|e|e.text.as_deref()==Some(label)).expect(label).rect;
+                assert!(actual.into_iter().zip(wanted).all(|(a,b)|(a-b).abs()<0.75),"{width}: {label}: {actual:?} != {wanted:?}");
+            }
+        }
+    }
+
     #[test]
     fn fences() {
         let p = Presentation::parse(
@@ -1167,7 +1039,7 @@ mod tests {
     }
     #[test]
     fn vector_state_isolated_persistent_and_transactional() {
-        use crate::number_vector::NumberVector;
+        use agent_chat_presentation::number_vector::NumberVector;
         let mut state=VisualState::default();let a=Scope{message:11,block:0};let b=Scope{message:12,block:0};
         let defaults=Vars::from([("samples".into(),RuntimeValue::Vector(NumberVector::new(vec![2.,4.,6.]).unwrap()))]);
         let changed=RuntimeValue::Vector(NumberVector::new(vec![2.,6.,6.]).unwrap());
