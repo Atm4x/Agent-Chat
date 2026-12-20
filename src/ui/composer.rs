@@ -14,15 +14,11 @@ fn reveal(s: &mut State, path: &str, tx: &mut rune::Tx) {
     }
 }
 pub(super) fn files(paths: &[String], draft: bool) -> El {
-    attachment_strip(paths, draft, None)
-}
-pub(super) fn attachment_strip(paths: &[String], draft: bool, image: Option<&DraftImage>) -> El {
     row()
         .w_full()
         .gap(6.)
         .items_start()
         .flex_wrap()
-        .children(image.map(draft_image))
         .children(paths.iter().enumerate().map(|(i, path)| {
             let name = std::path::Path::new(path)
                 .file_name()
@@ -201,102 +197,10 @@ pub(super) fn question(s: &State, agent: &str, q: &crate::store::QuestionRequest
         )
 }
 
-/// An unsent image snapshot; no disk writes or chat publication until Send.
-pub(super) struct DraftImage {
-    pub target: String,
-    pub attachment: crate::attachments::ImageAttachment,
-    pub preview: rune::Image,
-}
-impl DraftImage {
-    pub fn new(target: String, attachment: crate::attachments::ImageAttachment) -> Self {
-        let preview = crate::inline_image::attachment_preview(attachment.bytes.clone());
-        Self {
-            target,
-            attachment,
-            preview,
-        }
-    }
-}
-fn draft_image(d: &DraftImage) -> El {
-    let info = &d.attachment.info;
-    let mut preview = col()
-        .size(48., 34.)
-        .radius(6.)
-        .fill(c(BG))
-        .items_center()
-        .justify_center();
-    if d.preview.is_ready() && d.preview.error().is_none() {
-        preview = preview.pixels_fit(d.preview.pixels(), rune::SurfaceFit::Fit);
-    } else {
-        preview = preview.child(file_icon());
-    }
-    row()
-        .key("draft-image")
-        .w(218.)
-        .max_w(218.)
-        .padding(6.)
-        .gap(7.)
-        .items_center()
-        .radius(10.)
-        .fill(c(SURFACE))
-        .border(1., c(EDGE))
-        .child(
-            row()
-                .grow(1.)
-                .min_w(0.)
-                .gap(7.)
-                .items_center()
-                .radius(5.)
-                .hover(c(PANEL))
-                .role("button")
-                .focusable(true)
-                .label(tr("Preview attached image"))
-                .disabled(!d.preview.is_ready() || d.preview.error().is_some())
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    s.close_controls();
-                    s.image_zoom.reset();
-                    s.image_preview_open = true;
-                    tx.focus(rune_kit::image_zoom::CLOSE_KEY, false);
-                })
-                .child(preview)
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(2.)
-                        .child(l(&info.name, 12.5, 550., INK).truncate())
-                        .child(l(
-                            format!("{} × {}", info.width, info.height),
-                            10.5,
-                            450.,
-                            MUTED,
-                        )),
-                ),
-        )
-        .child(
-            col()
-                .size(22., 26.)
-                .radius(6.)
-                .items_center()
-                .justify_center()
-                .hover(c(EDGE))
-                .role("button")
-                .focusable(true)
-                .label(tr("Remove image attachment"))
-                .child(close_icon())
-                .on_press(|s: &mut State| {
-                    s.image_preview_open = false;
-                    if let Some(id) = &s.active {
-                        s.image_drafts.remove(id);
-                    }
-                }),
-        )
-}
-
 pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&mut Vec<El>)->El {
     use rune_kit::{headless::Popover,Placement,popover};
     use super::{Icon,conversation_controls::menu_item};
-    let allowed=selected.is_some_and(|a|!a.archived) && !s.image_pick_open;
+    let allowed=selected.is_some_and(|a|!a.archived && !s.artifacts.importing(&a.id)) && !s.image_pick_open;
     let trigger=Icon::Plus.button(tr("Attach files")).key("attach-files")
         .help(tr("Attach files or paste a clipboard image")).help_above()
         .disabled(!allowed).press_on_return()
@@ -309,11 +213,12 @@ pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&m
         .placement(Placement::TopEnd).gap(6.).label(tr("Attachments"))
         .on_close(|s:&mut State|s.attachment_menu=false)
         .content_with(||{
-            let menu=col().w(214.).padding(5.).gap(2.)
+            let menu=col().w(230.).padding(5.).gap(2.)
                 .child(menu_item(Icon::File,tr("Attach files")).key("browse-attachment-files").press_on_return()
+                    .on_press(|s:&mut State,tx:&mut rune::Tx|{s.attachment_menu=false;s.pick_artifact_files(tx);}))
+                .child(menu_item(Icon::Folder,tr("Attach path")).key("browse-attachment-path").press_on_return()
+                    .help(tr("Attach a path reference, not a file snapshot"))
                     .on_press(|s:&mut State,tx:&mut rune::Tx|{s.attachment_menu=false;s.pick_files(tx);}))
-                .child(menu_item(Icon::File,tr("Attach image snapshot")).key("browse-attachment-image").press_on_return()
-                    .on_press(|s:&mut State,tx:&mut rune::Tx|{s.attachment_menu=false;s.pick_image(tx);}))
                 .child(menu_item(Icon::Copy,tr("Paste clipboard image")).key("paste-clipboard-image").press_on_return()
                     .help(tr("Reads only the current clipboard item after you choose this action."))
                     .on_press(|s:&mut State,tx:&mut rune::Tx|s.paste_current_clipboard_image(tx)));

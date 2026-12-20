@@ -47,6 +47,8 @@ impl ToolEntry {
             Some(Operation::Coding{tool})=>match tool {
                 Tool::ExecCommand{..}=>"exec_command".into(),
                 Tool::ReadFile{..}=>"read_file".into(),
+                Tool::ReadFiles{..}=>"read_file".into(),
+                Tool::Search{..}=>"search_files".into(),
                 Tool::ListDir{..}=>"list_dir".into(),
                 Tool::ApplyPatch{..}=>"apply_patch".into(),
                 Tool::ViewImage{..}=>"view_image".into(),

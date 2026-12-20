@@ -12,35 +12,44 @@ const PRIOR_CHAT_BYTES:usize=2048;
 
 /// This projection exports visible message text only. Credentials and private
 /// attachment metadata embedded in known handoff formats are never replayed.
-fn prior_public_text(raw:&[u8])->(String,bool) {
-    let mut end=raw.len().min(PRIOR_CHAT_BYTES);
+fn prior_public_text(raw:&[u8],byte_limit:usize)->(String,bool) {
+    let mut end=raw.len().min(byte_limit);
     while end<raw.len()&&raw[end]&0xc0==0x80{end-=1;}
     let source=String::from_utf8_lossy(&raw[..end]);
     let mut out=String::new();
-    let mut altered=end<raw.len();
-    let mut private_block=false;
+    let mut altered=false;
+    enum Hidden { Fence(u8,usize), PrivateKey }
+    let mut hidden=None;
     for line in source.split_inclusive('\n') {
         let lower=line.to_ascii_lowercase();
-        let lower=lower.trim_start();
-        let graphical=lower.starts_with("```agent-ui")||lower.starts_with("~~~agent-ui");
+        let lower=lower.trim();
+        let fence=lower.as_bytes().first().copied().filter(|c|matches!(c,b'`'|b'~'))
+            .map(|c|(c,lower.as_bytes().iter().take_while(|x|**x==c).count()));
+        if let Some(block)=&hidden {
+            let closed=match block{
+                Hidden::Fence(c,n)=>fence.is_some_and(|(ch,len)|ch==*c&&len>=*n&&len==lower.len()),
+                Hidden::PrivateKey=>lower.starts_with("-----end")&&lower.contains("private key-----"),
+            };
+            if closed{hidden=None;}
+            continue;
+        }
+        let graphical=fence.filter(|(_,n)|*n>=3&&lower[*n..].trim_start().starts_with("agent-ui"));
         let pkey=lower.contains("-----begin")&&lower.contains("private key-----");
-        if graphical||pkey{private_block=true;}
-        let close=private_block&&!graphical&&!pkey&&
-            ((lower.starts_with("```")||lower.starts_with("~~~"))||
-                (lower.contains("-----end")&&lower.contains("private key-----")));
+        if let Some((c,n))=graphical{hidden=Some(Hidden::Fence(c,n));}
+        if pkey{hidden=Some(Hidden::PrivateKey);}
         let secret=lower.contains("authorization: bearer ")||lower.contains("ac_read_v1_")||
             lower.contains("owner_host_launch")||lower.contains("owner_host_read")||
             ["controller_token","runtime_token","session_token","host_read_token","setup_invitation",
              "change_invitation","invitation","owner_signature","signed_owner_receipt","private_key"].iter()
                 .any(|key|lower.contains(&format!("\"{key}\""))||lower.starts_with(&format!("{key}:"))||
                     lower.starts_with(&format!("{key}=")));
-        if private_block||secret||lower.starts_with("local path:") {
-            if !private_block||graphical||pkey {
-                out.push_str("[private handoff, attachment metadata or interactive block omitted]");
-                if line.ends_with('\n'){out.push('\n');}
-            }
+        if hidden.is_some()||secret||lower.starts_with("local path:") {
+            out.push_str(match hidden{
+                Some(Hidden::Fence(..))=>"[interactive block omitted]",
+                Some(Hidden::PrivateKey)|None=>"[private content omitted]",
+            });
+            if line.ends_with('\n'){out.push('\n');}
             altered=true;
-            if close{private_block=false;}
             continue;
         }
         let length=out.len();
@@ -50,6 +59,50 @@ fn prior_public_text(raw:&[u8])->(String,bool) {
     (out,altered)
 }
 
+
+
+// Return a canonical, bounded projection of published static scenes only.
+// Historical action/resource handles, inline assets and executable bindings
+// are deliberately ineligible; this result can never be used as task authority.
+fn prior_static_visuals(raw:&[u8])->Vec<Value>{
+    use crate::message_format::{Part,compile_visual};
+    use agent_chat_presentation::ui_source::Source;
+    const TYPES:&[&str]=&["document","section","text","rich_text","typography","row","column","grid","box",
+        "metrics","bars","table","graphics","label","shape","group","rect","block","line","circle","curve","polyline","polygon"];
+    fn safe(src:&Source)->bool{
+        match src{
+            Source::Text(text)=>{
+                let lower=text.to_ascii_lowercase();
+                !text.contains("{{")&&!lower.contains("://")&&!lower.contains("data:")
+                    &&!lower.contains("private")&&!lower.contains("token")&&!lower.contains("secret")
+                    &&!lower.contains("signature")&&!lower.contains("invitation")
+                    &&!prior_public_text(text.as_bytes(),65536).1
+            }
+            Source::Array(items)=>items.iter().all(safe),
+            Source::Object(fields)=>fields.iter().all(|(key,value)|match key.as_str(){
+                "type"=>value.as_str().is_some_and(|kind|TYPES.contains(&kind)),
+                "state"|"derived"|"datasets"|"components"|"local_state"|"collections"|
+                "on_click"|"on_change"|"simulation"|"timeline"|"selection"|"events"|"actions"=>
+                    matches!(value,Source::Object(o) if o.is_empty())||matches!(value,Source::Array(a) if a.is_empty())||matches!(value,Source::Null),
+                "var"|"op"|"snapshot_id"|"before_message_id"|"after_message_id"|"url"|"href"|"src"|"path"=>false,
+                _=>safe(value),
+            }),
+            _=>true,
+        }
+    }
+    let Ok(text)=std::str::from_utf8(raw) else{return vec![]};
+    let mut budget=32768;
+    crate::message_format::parse(text).into_iter().filter_map(|part|{
+        let Part::Visual{source,closed:true,top_level:true,..}=part else{return None};
+        compile_visual(&source,true,true).ok()?;
+        let source=crate::dsl::authoring_source(&source).ok()?;
+        if !safe(&source){return None;}
+        let size=source.encoded_size().ok()?;
+        if size>budget{return None;}
+        budget-=size;
+        serde_json::to_value(source).ok()
+    }).take(4).collect()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocumentInfo {
@@ -522,14 +575,14 @@ impl Store {
         Ok(
             json!({"assignment_id":a.id,"chat_id":a.chat_id,"messages":page,
            "next_before_id":if more {cursor}else{None},"has_more":more,
-           "history_before_assignment_hidden":true,"affects_delivery_receipts":false}),
+           "history_before_assignment_hidden":true,"conveys_authorization":false,"affects_delivery_receipts":false}),
         )
     }
 
     /// Prior same-chat public context is distinct from the current assignment
     /// transcript, inbox receipts, author signatures, and operation history.
     pub(crate) fn managed_prior_chat_history(
-        &self,run:&str,token:&str,assignment:&str,before:Option<i64>,limit:Option<usize>,
+        &self,run:&str,token:&str,assignment:&str,before:Option<i64>,limit:Option<usize>,exact:Option<i64>,include_visuals:bool,include_document:bool,
     )->Result<Value> {
         self.require_app_running()?;
         let limit=limit.unwrap_or(8);
@@ -552,17 +605,18 @@ impl Store {
                  AND t.finished_through>=o.message_id))",params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !read {return Err("Read and acknowledge the current instruction first".into());}
         Self::require_dot_project_task_live(&db,&a.id)?;
+        let byte_limit=if exact.is_some(){65536}else{PRIOR_CHAT_BYTES};
         let mut stmt=db.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?5),k.kind,o.source,
                  length(CAST(m.text AS BLOB))>?6
           FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
             LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
-          WHERE m.agent=?1 AND m.id<=?2 AND m.id<?3 AND m.role IN ('user','agent')
+          WHERE m.agent=?1 AND m.id<=?2 AND m.id<?3 AND (?7 IS NULL OR m.id=?7) AND m.role IN ('user','agent')
             AND (e.kind IS NULL OR e.kind IN ('message','dot_delegated'))
             AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed q WHERE q.message_id=m.id)
             AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
           ORDER BY m.id DESC LIMIT ?4").map_err(err)?;
         let mut rows=stmt.query(params![a.chat_id,a.after_id,before.unwrap_or(i64::MAX),(limit+1) as i64,
-            (PRIOR_CHAT_BYTES+4) as i64,PRIOR_CHAT_BYTES as i64]).map_err(err)?;
+            (byte_limit+4) as i64,byte_limit as i64,exact]).map_err(err)?;
         let mut messages=Vec::new();
         let mut cursor=None;
         let mut more=false;
@@ -574,11 +628,28 @@ impl Store {
             let kind=row.get::<_,Option<String>>(3).map_err(err)?;
             let source=row.get::<_,Option<String>>(4).map_err(err)?;
             let cropped=row.get::<_,bool>(5).map_err(err)?;
-            let (text,trimmed)=prior_public_text(&raw);
+            let (text,trimmed)=prior_public_text(&raw,byte_limit);
             let author=if source.as_deref()==Some("dot_delegated"){"dot"}else if role=="user"{"owner"}else{"agent"};
+            let published=exact.is_some()&&!cropped&&role=="agent"&&source.as_deref()==Some("managed_mcp")
+                &&kind.as_deref()==Some("final")&&!text.contains("[private content omitted]");
+            let document=if include_document&&published {
+                let content:Option<(String,Vec<u8>)>=db.query_row(
+                    "SELECT info,content FROM pool_chat_documents WHERE message_id=?1 AND length(content)<=?2",
+                    params![id,DOCUMENT_BYTES as i64],|r|Ok((r.get(0)?,r.get(1)?)))
+                    .optional().map_err(err)?;
+                content.and_then(|(info,bytes)|{
+                    let meta=from_json::<DocumentInfo>(&info).ok()?;
+                    let exact=std::str::from_utf8(&bytes).ok()?;
+                    let (public,redacted)=prior_public_text(exact.as_bytes(),DOCUMENT_BYTES);
+                    if redacted||public!=exact{return None;}
+                    Some(json!({"info":meta,"markdown":public}))
+                })
+            }else{None};
             messages.push(json!({"id":id,"author":author,
               "kind":if kind.as_deref()==Some("intermediate"){"intermediate"}else{"message"},
-              "text":text,"omitted_or_truncated":cropped||trimmed}));
+              "text":text,
+              "truncated":cropped,"filtered":trimmed,"authority":"context_only",
+              "document":document,"static_visuals":if include_visuals&&published{prior_static_visuals(&raw)}else{Vec::new()}}));
             cursor=Some(id);
         }
         Ok(json!({"view":"prior_public_chat_context","chat_id":a.chat_id,"assignment_id":a.id,
@@ -758,6 +829,27 @@ mod prior_chat_tests {
     use super::*;
 
     #[test]
+    fn published_visual_projection_only_returns_static_source(){
+        let plain=crate::message_format::frame_jsx_flow("ui;<Document><Graphics width={340} height={180}><SceneBlock at={[10,10]} size={[140,32]}>Public label</SceneBlock></Graphics></Document>").unwrap();
+        assert_eq!(prior_static_visuals(plain.as_bytes()).len(),1);
+        let dynamic=crate::message_format::frame_jsx_flow("state show=true;<Document><Graphics width={340} height={180}><SceneBlock at={[10,10]} size={[140,32]} visible={show}>Conditional label</SceneBlock></Graphics></Document>").unwrap();
+        assert!(prior_static_visuals(dynamic.as_bytes()).is_empty());
+        let marked=crate::message_format::frame_jsx_flow("ui;<Document><Text>Private test marker</Text></Document>").unwrap();
+        assert!(prior_static_visuals(marked.as_bytes()).is_empty());
+    }
+    #[test]
+    fn history_projection_uses_distinct_complete_block_delimiters(){
+        let text=concat!("first\n", "````agent-ui jsx-flow-v1\n", "```text\n",
+            "visual contents\n", "```\n", "````\n", "last\n");
+        let (shown,filtered)=prior_public_text(text.as_bytes(),PRIOR_CHAT_BYTES);
+        assert!(filtered);
+        assert_eq!(shown,"first\n[interactive block omitted]\nlast\n");
+        let (shown,filtered)=prior_public_text(b"first\n-----BEGIN PRIVATE KEY-----\nplaceholder\n-----END PRIVATE KEY-----\nlast",PRIOR_CHAT_BYTES);
+        assert!(filtered);
+        assert_eq!(shown,"first\n[private content omitted]\nlast");
+    }
+
+    #[test]
     fn managed_prior_history_requires_current_ack_and_never_promotes_old_authority() {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic chat",true).unwrap();
@@ -775,7 +867,7 @@ mod prior_chat_tests {
             seed(&foreign,"agent","outside","Cross-chat canary");
             let notice=seed(&chat,"user","past-notice","Fixture private authorization");
             db.execute("UPDATE inbox_entries SET kind='permission_decision' WHERE message_id=?1",[notice]).unwrap();
-            let last=seed(&chat,"agent","old-reply","Public reply\nruntime_token: synthetic secret");
+            let last=seed(&chat,"agent","old-reply",&format!("Public reply\nruntime_token: synthetic secret\n{}\nEnd of long public note","a".repeat(3000)));
             (first,last)
         };
         s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
@@ -784,9 +876,9 @@ mod prior_chat_tests {
         let connection=s.connect_pool_runtime_with_consent(&run,invitation,Some("worker")).unwrap();
         let auth=&connection.runtime_token;
         assert!(connection.assignment.is_none());
-        assert!(s.managed_prior_chat_history(&run,auth,"not-assigned",None,None).is_err(),"an idle reserved Worker cannot read history");
+        assert!(s.managed_prior_chat_history(&run,auth,"not-assigned",None,None,None,false,false).is_err(),"an idle reserved Worker cannot read history");
         let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
-        let prior=|b,limit|s.managed_prior_chat_history(&run,auth,&assignment.id,b,limit);
+        let prior=|b,limit|s.managed_prior_chat_history(&run,auth,&assignment.id,b,limit,None,false,false);
         assert!(prior(None,None).is_err(),"assignment without an active task cannot read history");
         let sender=|text|s.send_user_composed_to(&chat,Some(&assignment.id),text,&[],None).unwrap();
         let now=sender("Current exact task");
@@ -794,18 +886,24 @@ mod prior_chat_tests {
         s.managed_inbox(&run,auth,&assignment.id).unwrap();
         assert!(prior(None,None).is_err(),"delivery is not an ACK");
         s.ack_managed_message(&run,auth,&assignment.id,now).unwrap();
-        assert!(s.managed_prior_chat_history(&run,"wrong",&assignment.id,None,None).is_err());
-        assert!(s.managed_prior_chat_history(&run,auth,"other-assignment",None,None).is_err());
+        assert!(s.managed_prior_chat_history(&run,"wrong",&assignment.id,None,None,None,false,false).is_err());
+        assert!(s.managed_prior_chat_history(&run,auth,"other-assignment",None,None,None,false,false).is_err());
         let next=prior(None,Some(1)).unwrap();
         assert_eq!(next["messages"][0]["id"],last);
         assert_eq!(next["next_before_id"],last);
         assert_eq!(next["conveys_authorization"],false);
         assert_eq!(next["affects_delivery_receipts"],false);
-        assert_eq!(next["messages"][0]["omitted_or_truncated"],true);
+        assert_eq!(next["messages"][0]["filtered"],true);
+        assert_eq!(next["messages"][0]["truncated"],true);
         let all=prior(None,None).unwrap().to_string();
         assert!(all.contains("Earlier ordinary question"));
         assert!(!all.contains("synthetic secret")&&!all.contains("Current exact task")
             &&!all.contains("Fixture tool data")&&!all.contains("Cross-chat canary")&&!all.contains("Fixture private authorization"));
+        let exact=|id|s.managed_prior_chat_history(&run,auth,&assignment.id,None,Some(1),Some(id),false,false).unwrap();
+        assert_eq!(exact(last)["messages"][0]["id"],last);
+        assert!(exact(last)["messages"][0]["text"].as_str().unwrap().ends_with("End of long public note"));
+        assert!(!exact(last).to_string().contains("synthetic secret"));
+        assert!(exact(now)["messages"].as_array().unwrap().is_empty());
         let tail=prior(Some(last),Some(1)).unwrap();
         assert_eq!(tail["messages"][0]["id"],first);
         assert_eq!(tail["has_more"],false);

@@ -1193,7 +1193,8 @@ mod tests {
         let dir=std::env::temp_dir().join(Uuid::new_v4().to_string());std::fs::create_dir(&dir).unwrap();let path=dir.join("chat.sqlite");
         // A pre-projection database: no revision table and no dirty row index.
         let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE agents(id TEXT PRIMARY KEY,name TEXT NOT NULL,resume TEXT NOT NULL,session TEXT,seen INTEGER NOT NULL DEFAULT 0); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,agent TEXT NOT NULL REFERENCES agents(id),role TEXT NOT NULL,text TEXT NOT NULL,request_id TEXT NOT NULL,UNIQUE(agent,role,request_id)); INSERT INTO agents VALUES('old','Old','resume',NULL,0); INSERT INTO messages(agent,role,text,request_id) VALUES('old','agent','saved message','old-msg');").unwrap();drop(db);
-        let s=Store::open_with_desktop(&path,true).unwrap();let a=s.connect("old","Old",Some("resume")).unwrap();let req=HistoryRequest::Latest;
+        let s=Store::open_with_desktop(&path,true).unwrap();let req=HistoryRequest::Latest;
+        assert!(s.connect("old","Old",Some("resume")).is_err(),"reopen must not revive the fixed-chat route");
         let mut p=HistoryProjection::default();p.refresh(&s,"old",req,&[],None).unwrap();assert_eq!(p.rows[0].text,"saved message");let mid=p.rows[0].id;
         assert_eq!(s.0.lock().unwrap().query_row("SELECT count(*) FROM history_changed_rows",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         let info=crate::attachments::ImageInfo{name:"fixture.png".into(),mime:"image/png".into(),width:1,height:1,size_bytes:0,sha256:"fixture".into(),local_path:None};
@@ -1201,7 +1202,7 @@ mod tests {
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert_eq!(p.rows[0].image.as_ref(),Some(&info));
         {let db=s.0.lock().unwrap();db.execute("DELETE FROM message_images WHERE message_id=?1",[mid]).unwrap();}
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert!(p.rows[0].image.is_none());
-        s.set_project_root("old",Some(&dir)).unwrap();let(call_id,_)=s.fixture_local_tool("old",&a.session_token,"managed",Operation::DeleteFile{path:"x".into()}).unwrap();
+        let call_id={let db=s.0.lock().unwrap();let mid=add(&db,"old","tool",&tool_text(2),2);db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,'fixture','succeeded',0)",[mid]).unwrap();mid};
         p.refresh(&s,"old",req,&[],None).unwrap();
         {let db=s.0.lock().unwrap();db.execute("INSERT INTO file_checkpoint_steps(operation_id,ordinal,path,state) VALUES(?1,0,'x','planned')",[call_id]).unwrap();}
         let HistoryChange::Delta{modified,loaded,..}=p.refresh(&s,"old",req,&[],None).unwrap() else{panic!()};assert_eq!(loaded,1);assert!(modified.is_empty());

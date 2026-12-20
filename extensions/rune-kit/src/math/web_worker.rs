@@ -121,7 +121,7 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                     let rendered = bytes
                         .as_deref()
                         .and_then(wire::decode)
-                        .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale));
+                        .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale, job.key.inline_ink));
                     finish_job(job.key, rendered);
                 }
             }

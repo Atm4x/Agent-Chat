@@ -42,14 +42,15 @@ struct MathKey {
     em_bits: u32,
     ink: [u8; 4],
     scale_bits: u32,
+    inline_ink: bool,
 }
 
 impl MathKey {
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
         let ink_rgba = [
-            (ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            raster::theme_channel(ink.r),
+            raster::theme_channel(ink.g),
+            raster::theme_channel(ink.b),
             (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
         ];
         Self {
@@ -57,6 +58,7 @@ impl MathKey {
             em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
             ink: ink_rgba,
             scale_bits: scale.clamp(0.5, 3.0).to_bits(),
+            inline_ink: false,
         }
     }
 }
@@ -284,7 +286,10 @@ fn inline_tex(raw: &str) -> Option<String> {
 /// [`poll_or_enqueue`] for inline math as written (`raw`, delimiters and all) at `body_pt`.
 pub(crate) fn poll_inline(raw: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
     match inline_tex(raw) {
-        Some(tex) => poll_or_enqueue(&tex, body_pt, ink, scale),
+        // Inline math shares a baseline with native glyphs. Rasterize at the
+        // host's device scale so thin strokes do not first become a larger
+        // bitmap and get filtered down again beside ordinary text.
+        Some(tex) => poll_math(&tex, body_pt, ink, FLOW_SCALE.get().unwrap_or(scale), true),
         None => MathStatus::Failed,
     }
 }
@@ -308,12 +313,17 @@ pub(crate) fn is_rendered(source: &str) -> bool {
 /// background render on the first miss. A source still rendering is noted for the row being
 /// built ([`collect`]).
 pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
+    poll_math(source,body_pt,ink,scale,false)
+}
+
+fn poll_math(source: &str, body_pt: f32, ink: Color, scale: f32, inline_ink:bool) -> MathStatus {
     let trimmed = source.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INPUT_BYTES {
         return MathStatus::Failed;
     }
     pump_waiting();
-    let key = MathKey::new(trimmed, body_pt, ink, scale);
+    let mut key = MathKey::new(trimmed, body_pt, ink, scale);
+    key.inline_ink=inline_ink;
     let commit = rune::commit_generation();
     let (status, seen) = {
         let Ok(mut guard) = cache().lock() else {
@@ -417,5 +427,34 @@ pub fn scene_formula(source: &str, body_pt: f32, ink: Color) -> El {
         MathStatus::Ready(r) => col().w_full().h_full().center().child(el().w_full().h_full().max_w(r.width_pt).max_h(r.height_pt).pixels_fit(&r.pixels,rune::SurfaceFit::Fit).role("img").label(source.to_owned())),
         MathStatus::Pending => col().w_full().h_full().center().child(rune::text("…").font(rune::TextStyle::new(body_pt,400.)).color(ink)),
         MathStatus::Failed => col().w_full().h_full().center().child(rune::text("Invalid formula").font(rune::TextStyle::new(11.,400.)).color(ink).wrap()),
+    }
+}
+
+thread_local! { static FLOW_SCALE: std::cell::Cell<Option<f32>> = const {std::cell::Cell::new(None)}; }
+
+/// Set the drawing scale on the current render thread before building views.
+pub fn set_flow_scale(scale:f32) {
+    FLOW_SCALE.set(scale.is_finite().then(||scale.clamp(0.5,3.0)));
+}
+
+/// A standalone literal TeX block; the same bounded worker serves Markdown.
+pub fn flow_formula(source: &str, body_pt: f32, ink: Color) -> El {
+    let block = col().w_full().min_w(0.).py(8.);
+    // Rasterize at the actual window scale, not a fractional fixed 1.15x
+    // texture that always needs another filter pass on standard displays.
+    let scale=FLOW_SCALE.get().unwrap_or(1.);
+    match poll_or_enqueue(source, body_pt, ink, scale) {
+        MathStatus::Ready(r) => block.center().child(
+            el().key("math").min_w(0.).max_w(r.width_pt).max_h(r.height_pt)
+                .aspect_fit(r.width_pt/r.height_pt)
+                .pixels_fit(&r.pixels,rune::SurfaceFit::Fill).role("img").label(source.to_owned()),
+        ),
+        MathStatus::Pending => block.center().child(
+            rune::text(source).font(rune::TextStyle::new(body_pt,400.)).color(ink).wrap(),
+        ),
+        MathStatus::Failed => block.center().child(
+            rune::text(source).font(rune::TextStyle::new(body_pt,400.)).color(ink).wrap()
+                .label(format!("Invalid formula: {source}")),
+        ),
     }
 }

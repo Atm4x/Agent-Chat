@@ -320,13 +320,21 @@ mod tests {
             .call("managed_list_dir", extras(&auth, json!({"path":"."})))
             .await;
         assert_eq!(empty["directory_listing"], "no_visible_entries");
-        assert_eq!(empty["stdout"], "");
+        assert_eq!(empty["directory_entries"],json!([]));
         fs::write(root.join("visible.txt"), "fixture data").unwrap();
         let list = client
             .call("managed_list_dir", extras(&auth, json!({"path":"."})))
             .await;
         assert_eq!(list["directory_listing"], "entries");
-        assert_eq!(list["stdout"], "visible.txt");
+        assert_eq!(list["directory_entries"],json!(["visible.txt"]));
+        fs::write(root.join("z-second.txt"), "fixture data").unwrap();
+        let first=client.call("managed_list_dir",extras(&auth,json!({"path":".","limit":1}))).await;
+        assert_eq!(first["directory_entries"],json!(["visible.txt"]));
+        assert_eq!(first["next_offset"],2);
+        let second=client.call("managed_list_dir",extras(&auth,json!({"path":".","offset":first["next_offset"]}))).await;
+        assert_eq!(second["directory_entries"],json!(["z-second.txt"]));
+        assert!(second["next_offset"].is_null());
+        fs::remove_file(root.join("z-second.txt")).unwrap();
         let missing = client
             .call(
                 "managed_list_dir",
@@ -499,7 +507,7 @@ mod tests {
         mid
     }
     async fn fixture_finish(s:&mut crate::mcp::TestMcpClient,auth:&serde_json::Value,mid:i64) {
-        let out=s.call("managed_finish_task",extras(auth,serde_json::json!({"message_id":mid}))).await;
+        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","reply_to_message_id":mid}))).await;
         assert_eq!(out["assignment_released"],true,"{out}");
     }
     fn fixture_access_runtime(s:&Store,chat:&str)->rune::Runtime<State> {

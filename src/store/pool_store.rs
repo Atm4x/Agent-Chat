@@ -672,7 +672,7 @@ impl Store {
         let self_accept=phase=="pending"&&accept_role.is_some();
         if phase!="accepted"&&!self_accept {
             return Err(if phase=="pending" {
-                "This invitation is pending; the intended runtime must explicitly accept its role or use the legacy controller approval"
+                "This invitation is pending; the intended runtime must explicitly accept its role"
             }else{
                 "Launch request is no longer open"
             }.into());
@@ -1294,7 +1294,7 @@ impl Store {
                 Ok(Slot {
                     slot: r.get(0)?,
                     run_id: format!("legacy:{chat}"),
-                    model: "Legacy MCP".into(),
+                    model: "Agent".into(),
                     role: "fixed chat".into(),
                     phase: "legacy".into(),
                     requested_chat: None,
@@ -1414,13 +1414,36 @@ impl Store {
                 && waits.get(&format!("leader:{run}")).is_some_and(|t| *t > Instant::now()));
         let working=idle.as_ref().is_some_and(|v|v.state=="working")
             && self.4.lock().unwrap().get(&wait_key).is_some_and(Activity::current);
+        // A task frontier is not a heartbeat. Expose identifiers only for
+        // instructions attributable to this exact currently bound assignment.
+        let task=if let Some(a)=assignment.as_ref().filter(|_|session.role==pool::WORKER) {
+            let (claimed,finished)=db.query_row(
+                "SELECT w.claimed_through,w.finished_through FROM pool_worker_idle w
+                 WHERE w.run_id=?1", [run],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))
+                .optional().map_err(err)?.unwrap_or_default();
+            let bound=|mid:Option<i64>|->Result<Option<i64>> {
+                let Some(mid)=mid.filter(|mid|*mid>a.after_id) else{return Ok(None);};
+                let valid=db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pool_message_origin o JOIN agent_receipts r ON r.message_id=o.message_id
+                     WHERE o.run_id=?1 AND o.assignment_id=?2 AND o.message_id=?3 AND r.acknowledged=1
+                     AND o.source IN ('desktop','dot_delegated') AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed WHERE message_id=o.message_id))",
+                    params![run,a.id,mid],|r|r.get::<_,bool>(0)).map_err(err)?;
+                Ok(valid.then_some(mid))
+            };
+            let finished=bound(finished)?;
+            let claimed=bound(claimed)?.filter(|mid|Some(*mid)>finished);
+            let has_pending=idle.as_ref().is_some_and(|v|v.unfinished);
+            Some(serde_json::json!({"state":if claimed.is_some(){"active"}else if has_pending{"awaiting_ack"}else if finished.is_some(){"settled"}else{"awaiting_instruction"},
+                "assignment_id":a.id,"owner_message_id":claimed,"finished_through_message_id":finished,
+                "operations_pending":control::operations_pending(&db,&a.id)?}))
+        }else{None};
 
         Ok(serde_json::json!({
             "state":if assignment.is_some(){"assigned"}else{"available"},"assignment":assignment,
             "model_requested":session.model,"role":session.role,"device_id":self.device_id(),"app_instance_id":self.instance_id(),
             "observed":if listening{"listening"}else if working{"working"}else{"connected"},
             "last_contact_unix":seen,"lease_expires_at":expires,"stale_after_seconds":pool::HEARTBEAT_SECONDS,
-            "idle":idle,"working_means_fresh_agent_report_not_host_inference":true
+            "idle":idle,"task":task,"working_means_fresh_agent_report_not_host_inference":true
         }))
     }
 
@@ -1588,7 +1611,9 @@ impl Store {
         let signer = self.3.signing.lock().unwrap();
         let now = approval::now();
         for (id,text,attachments,image,kind,revision,answer) in rows {
-            bytes += text.len() + attachments.len() + image.as_ref().map_or(0, |i| i.len()) + answer.as_ref().map_or(0,|v|v.len());
+            let artifacts=Self::artifact_message_rows(&tx,&a.chat_id,id)?;
+            bytes += text.len() + attachments.len() + image.as_ref().map_or(0, |i| i.len()) + answer.as_ref().map_or(0,|v|v.len())
+                + artifacts.iter().map(|a|a.name.len()+a.mime.len()+a.sha256.len()+a.id.len()+96).sum::<usize>();
             if !out.is_empty() && bytes > 192 * 1024 {
                 break;
             }
@@ -1609,6 +1634,7 @@ impl Store {
                 revision,
                 text,
                 attachments: from_json(&attachments)?,
+                artifacts,
                 question_answer: answer.as_deref().map(from_json).transpose()?,
                 image: image.as_deref().map(from_json).transpose()?,
             });
@@ -1724,6 +1750,13 @@ impl Store {
         &self,run:&str,token:&str,assignment:&str,text:&str,request_id:&str,kind:&str,
         document:Option<&DocumentPayload>,reply_to:Option<i64>,
     )->Result<(i64,Option<i64>)>{
+        self.send_pool_composed_bound_with_artifacts(run,token,assignment,text,request_id,kind,document,reply_to,&[])
+    }
+
+    pub(crate) fn send_pool_composed_bound_with_artifacts(
+        &self,run:&str,token:&str,assignment:&str,text:&str,request_id:&str,kind:&str,
+        document:Option<&DocumentPayload>,reply_to:Option<i64>,artifact_ids:&[String],
+    )->Result<(i64,Option<i64>)>{
         if reply_to.is_some() && kind!="final" {
             return Err("reply_to_message_id is only valid for a final Worker reply".into());
         }
@@ -1755,6 +1788,7 @@ impl Store {
                 ).optional().map_err(err)? else{return Err(e);};
                 if original!=text || asked!=reply_to {return Err("request_id collision (completed reply)".into());}
                 Self::persist_pool_document(&tx,&chat,mid,document,true)?;
+                Self::persist_reply_artifacts(&tx,&chat,mid,run,assignment,artifact_ids,true)?;
                 tx.commit().map_err(err)?;
                 return Ok((mid,done));
             }
@@ -1783,6 +1817,7 @@ impl Store {
                 return Err("request_id collision (message kind)".into());
             }
         } else {
+            Self::guard_managed_artifact_images(&tx,&a.chat_id,run,assignment,text)?;
             tx.execute(
                 "INSERT INTO message_kinds(message_id,kind) VALUES(?1,?2)",
                 params![mid, kind],
@@ -1791,6 +1826,7 @@ impl Store {
             Self::pool_message_origin(&tx, mid, &r, &a, "managed_mcp")?;
         }
         Self::persist_pool_document(&tx,&a.chat_id,mid,document,existed)?;
+        Self::persist_reply_artifacts(&tx,&a.chat_id,mid,run,assignment,artifact_ids,existed)?;
         let finished=if kind=="final" {
             if existed {
                 let prior:Option<(Option<i64>,Option<i64>)>=tx.query_row(
@@ -3035,13 +3071,8 @@ mod tests {
         );
         assert_eq!(s.history(&old.agent_id).unwrap()[0].id, old_mid);
         assert!(s.history(&old.agent_id).unwrap()[0].origin.is_none());
-        let resumed = s
-            .connect(&old.agent_id, "Legacy chat", Some(&old.resume_token))
-            .unwrap();
-        assert!(
-            s.check_session(&resumed.agent_id, &resumed.session_token)
-                .is_ok()
-        );
+        assert_eq!(s.connect(&old.agent_id,"Legacy chat",Some(&old.resume_token)).err().as_deref(),
+            Some("This conversation requires a managed assignment"));
     }
 
     pub(super) fn authorize_fixture(s: &Store) -> (DeviceChallenge, approval::Assertion) {
@@ -3529,6 +3560,19 @@ mod tests {
         assert!(!p.0.join("obsolete.txt").exists());
         assert_eq!(request("apply",Some(task)).unwrap().0,mid);
 
+        let move_file=|key,task,from:&str,to:&str|s.request_pool_project_operation(
+            &run.run_id,&run.runtime_token,&a.id,key,
+            Operation::ApplyPatch{patch:format!("*** Begin Patch\n*** Update File: {from}\n*** Move to: {to}\n*** End Patch")},Some(task));
+        assert!(move_file("move-no-declaration",task,"new.rs","renamed.rs").unwrap_err().contains("both exact paths"));
+        let move_task=send_and_ack(&s,&run,a,"Move project file: new.rs -> renamed.rs");
+        assert!(move_file("move-wrong-destination",move_task,"new.rs","different.rs").is_err());
+        assert!(move_file("move-outside",move_task,"new.rs","../escaped.rs").is_err());
+        let (move_id,_)=move_file("move-exact",move_task,"new.rs","renamed.rs").unwrap();
+        let moved=settle_operation(&s,&run,&a.id,move_id);
+        assert_eq!(moved.status,"succeeded","{}",moved.stderr);
+        assert!(!p.0.join("new.rs").exists());
+        assert_eq!(std::fs::read_to_string(p.0.join("renamed.rs")).unwrap(),"fn foo() {}\n");
+
         // A second project or a newer lease cannot reuse a signed task.
         let next=send_and_ack(&s,&run,a,instruction);
         s.set_project_root(&chat,Some(&other_project.0)).unwrap();
@@ -3923,10 +3967,10 @@ impl Store {
         let existing:Option<String>=tx.query_row("SELECT a.session FROM agents a JOIN pool_legacy_slots l ON l.agent=a.id WHERE a.id=?1",[id],|r|r.get(0))
             .optional().map_err(err)?;
         let Some(token) = existing else {
-            return Err("Legacy session already disconnected".into());
+            return Err("Connection already closed".into());
         };
         // Keep the lock across revocation. A reconnect cannot slip between observation and teardown.
-        Self::revoke_agent(&tx, id, "Legacy session disconnected by local owner")?;
+        Self::revoke_agent(&tx, id, "Connection closed by local owner")?;
         Self::revoke_proxy(&tx, id)?;
         Self::expire_connection_permissions(&tx, id)?;
         Self::expire_questions(&tx, id)?;

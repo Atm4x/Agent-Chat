@@ -45,29 +45,40 @@ fn parse(raw:&str)->Result<Vec<Edit<'_>>>{
     }Ok(edits)
 }
 pub fn validate(raw:&str)->Result<()>{parse(raw).map(|_|())}
-/// Managed work uses the bounded native patch parser. Moving a file, touching
-/// hidden/service paths, and deleting undeclared existing files are not allowed.
+/// Managed work uses the bounded native patch parser. Both sides of moves
+/// must meet the same path rules; signed intent is checked separately.
 pub(crate) fn validate_managed_update(raw:&str)->Result<()> {
     let edits=parse(raw)?;
     if edits.len()>12 { return Err("Managed patches support at most 12 files".into()); }
     const ALLOWED:&[&str]=&["rs","md","txt","toml","json","yaml","yml","py","cs","c","h","cpp","hpp","js","ts","tsx","html","css","sql","go","java","kt","swift","vue","svelte","sh","ps1"];
-    for edit in edits {
-        let path=match edit {
-            Edit::Update{path,dest:None,..}|Edit::Add{path,..}|Edit::Delete{path}=>path,
-            _=>return Err("Managed patches do not move files".into()),
-        };
+    let validate_path=|path:&str|->Result<()>{
         crate::managed_path::relative_source(path)?;
         if path.split('/').any(|p|p.starts_with('.')) ||
             !Path::new(path).extension().and_then(|e|e.to_str())
                 .is_some_and(|e|ALLOWED.contains(&e.to_ascii_lowercase().as_str())){
             return Err("Managed patch requires a supported regular source or document filename".into());
         }
+        Ok(())
+    };
+    for edit in edits {
+        match edit {
+            Edit::Update{path,dest,..}=>{
+                validate_path(path)?;
+                if let Some(dest)=dest{validate_path(dest)?;}
+            }
+            Edit::Add{path,..}|Edit::Delete{path}=>validate_path(path)?,
+        }
     }
     Ok(())
 }
 
-pub(crate) fn managed_delete_paths(raw:&str)->Result<Vec<&str>>{
-    Ok(parse(raw)?.into_iter().filter_map(|e|if let Edit::Delete{path}=e{Some(path)}else{None}).collect())
+pub(crate) enum RemovedPath<'a>{Delete(&'a str),Move(&'a str,&'a str)}
+pub(crate) fn managed_removed_paths(raw:&str)->Result<Vec<RemovedPath<'_>>>{
+    Ok(parse(raw)?.into_iter().filter_map(|edit|match edit{
+        Edit::Delete{path}=>Some(RemovedPath::Delete(path)),
+        Edit::Update{path,dest:Some(dest),..}=>Some(RemovedPath::Move(path,dest)),
+        _=>None,
+    }).collect())
 }
 
 pub(crate) fn managed_plan_hash(steps:&[Step])->Result<String>{

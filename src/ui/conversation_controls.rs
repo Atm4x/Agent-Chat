@@ -390,7 +390,8 @@ pub(super) fn header(
             .child(spacer().grow(1.))
             .children(status)
     };
-    base.child(agent_pool::pool_toggle(s))
+    base.children(selected.map(|a|artifacts::header_button(s,&a.id,k,layer)))
+        .child(agent_pool::pool_toggle(s))
 }
 
 fn action_row(icon: Icon, label: &str, key: &str) -> MenuItem {
@@ -992,12 +993,12 @@ fn settings(s: &State) -> El {
             s.active
                 .as_ref()
                 .and_then(|id| s.agents.iter().find(|a| &a.id == id && !a.archived))
-                .map(|_| {
-                    action(tr("Attach image snapshot"))
-                        .disabled(s.image_pick_open || s.image_job.is_some())
+                .map(|a| {
+                    action(tr("Attach files"))
+                        .disabled(s.image_pick_open || s.artifacts.importing(&a.id))
                         .on_press(|s: &mut State, tx: &mut rune::Tx| {
                             s.close_controls();
-                            s.pick_image(tx);
+                            s.pick_artifact_files(tx);
                         })
                 }),
         )

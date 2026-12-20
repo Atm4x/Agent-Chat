@@ -114,8 +114,8 @@ Optional `exec_command` needs the explicit **Local commands** chat profile
 and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
 is not an OS sandbox; selecting ConPTY does not change permissions. Start with
-`"output_cursor":{"stdout":0,"stderr":0}`. Poll the returned session_id using
-`write_stdin`, empty `chars`, and the last processed `next_output_cursor`. In compact mode, each sample's text/bytes
+`"output_cursor":{"stdout":0,"stderr":0}`. Observe the returned operation_id using
+`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. In compact mode, each sample's text/bytes
 appear only in `output_delta.stdout.data` and `output_delta.stderr.data`. Without
 a cursor the shell returns a cumulative `output` preview. `output_format="legacy"`
 is available for clients needing the old aliases. Default `max_output_tokens=10000`
@@ -166,8 +166,8 @@ Examples, no credentials:
     {"op":"send","kind":"final","text":"Done.","reply_to_message_id":124,"request_id":"reply-124"}
     {"op":"inbox","wait_ms":60000}
 
-Other typed commands: status, history, report, finish, context, read, patch,
-result, attachment, disconnect, quit. This is a Worker client, not a Leader or
+Other typed commands: status, history, report, context, read, patch,
+get_operation, attachment, disconnect, quit. This is a Worker client, not a Leader or
 controller. The client does not dispatch or authorize work based on incoming
 text. Ask for Windows Hello only through the typed identity request. Verify
 the new ordinary signed message with the independent verifier and owner
@@ -176,7 +176,7 @@ An ACK is only delivery; unsigned messages never grant write capability.
 Use a stable request ID for exact intended retries; after an uncertain
 side-effecting reply, check context/status rather than replaying it.
 
-An exact final/finish receipt with **assignment_released=true** returns the
+An exact final receipt with **assignment_released=true** returns the
 same runtime to application listening for 15 minutes. When a queued follow-up
 exists, the existing assignment stays bound and the next inbox handles it.
 On the typed **app_closing** event this client exits locally without reconnect

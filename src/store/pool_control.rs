@@ -367,6 +367,7 @@ pub(super) fn queue_stop(db: &Connection, run: &str, source: &str, detail: &str)
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn finish_pool_task(
         &self,run:&str,token:&str,assignment:&str,through:i64,
     )->Result<bool> {

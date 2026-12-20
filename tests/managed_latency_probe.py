@@ -90,11 +90,16 @@ def run():
                 aid = assignment_id(result_content(call("managed_status", **auth),"managed_status"))
                 assert aid
         aid, page = poll_worker_inbox(call, auth, aid, wait_ms=opts.mcp_wait_ms)
+        if opts.bootstrap_route == "available" and aid and not page["messages"]:
+            # This fixture attaches the Worker before publishing its message.
+            # The first poll returns that exact route; the second waits on it
+            # without an intermediate managed_status call.
+            aid, page = poll_worker_inbox(call, auth, aid, wait_ms=opts.mcp_wait_ms)
         received = now_ms()
         expected = {
             "connected": ["managed_read_inbox"],
             "assigned": ["managed_connect", "managed_status", "managed_read_inbox"],
-            "available": ["managed_connect", "managed_read_inbox", "managed_status", "managed_read_inbox"],
+            "available": ["managed_connect", "managed_read_inbox", "managed_read_inbox"],
         }
         assert calls == expected[opts.bootstrap_route]
         assert aid and page["assignment_id"] == aid

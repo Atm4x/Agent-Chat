@@ -126,6 +126,45 @@ impl Store {
     }
     pub fn open_with_desktop(path: &Path, desktop: bool) -> Result<Self> {
         let db = Connection::open(path).map_err(err)?;
+        Self::open_connection(db, path, desktop)
+    }
+
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    pub(crate) fn open_ui_turn_snapshot(path: &Path) -> Result<Self> {
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let _read_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ: reject overlap with an active writable SQLite connection.
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).map_err(|e| e.to_string())?
+        };
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        match std::fs::metadata(wal) {
+            Ok(meta) if meta.len() != 0 => return Err("Snapshot refused: close and checkpoint the stock database first".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let absolute = path.to_str().ok_or("Snapshot path is not representable")?;
+        let absolute = absolute.strip_prefix(r"\\?\").unwrap_or(absolute);
+        let filename = absolute.replace('\\', "/").replace('%', "%25").replace('#', "%23").replace('?', "%3f");
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        // Immutable read of a checkpointed closed file avoids opening or creating SHM/WAL.
+        let source = Connection::open_with_flags(format!("file:{filename}?immutable=1"), flags).map_err(err)?;
+        let mut snapshot = Connection::open_in_memory().map_err(err)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut snapshot).map_err(err)?;
+            // This diagnostic expects a closed stock app and an uncontended snapshot.
+            if backup.step(-1).map_err(err)? != rusqlite::backup::StepResult::Done {
+                return Err("Diagnostic source busy; no snapshot opened".into());
+            }
+        }
+        drop(source);
+        Self::open_connection(snapshot, Path::new(":memory:"), true)
+    }
+
+    fn open_connection(db: Connection, path: &Path, desktop: bool) -> Result<Self> {
         let old_schema: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agents') AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_config')",[],|r|r.get(0)).map_err(err)?;
         if old_schema && path != Path::new(":memory:") {
             let backup = path.with_extension(format!("pre-v05-{}.sqlite3",Uuid::new_v4()));
@@ -156,6 +195,7 @@ impl Store {
         Self::init_history_projection(&db)?;
         Self::init_pool(&db)?;
         Self::init_agent_passes(&db)?;
+        Self::init_artifacts(&db)?;
         Self::init_dot_delegation(&db)?;
         Self::init_dot_lifecycle(&db)?;
         Self::init_dot_access(&db)?;
@@ -486,8 +526,14 @@ impl Store {
     pub fn incoming_head(&self)->Result<i64> {
         self.0.lock().unwrap().query_row("SELECT coalesce(max(id),0) FROM messages WHERE role='agent'",[],|r|r.get(0)).map_err(err)
     }
-    pub fn incoming_since(&self,after:i64)->Result<(i64,i64)> {
-        self.0.lock().unwrap().query_row("SELECT coalesce(max(id),?1), count(*) FROM messages WHERE role='agent' AND id>?1",[after],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)
+    pub fn incoming_since(&self,after:i64)->Result<(i64,i64,i64)> {
+        // Only a committed final reply is a production end-of-turn signal.
+        // The cursor still covers intermediate replies for their animation.
+        self.0.lock().unwrap().query_row(
+            "SELECT coalesce(max(m.id),?1), count(*), count(CASE WHEN k.kind='final' THEN 1 END)
+             FROM messages m LEFT JOIN message_kinds k ON k.message_id=m.id
+             WHERE m.role='agent' AND m.id>?1",[after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).map_err(err)
     }
     pub fn send_user(&self, id: &str, text: &str) -> Result<i64> {self.send_user_kind(id,text,None)}
     #[cfg(any(feature="desktop",test))]
@@ -660,6 +706,8 @@ impl Store {
     }
 }
 mod composer_store;
+mod artifact_store;
+pub(crate) use artifact_store::{ArtifactDraft,ArtifactKind,ArtifactSource,ChatArtifact};
 mod history_projection;
 #[cfg(feature="desktop")]
 pub(crate) use composer_store::{merge_paths, OutboundRecipient, QuestionRequest};

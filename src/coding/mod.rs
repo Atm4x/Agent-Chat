@@ -1,6 +1,7 @@
 mod file_update;
 mod parser;
 mod seek_sequence;
+mod search;
 mod streaming_parser;
 mod text_file;
 
@@ -31,6 +32,8 @@ pub enum Tool {
         offset: u64,
         limit: usize,
     },
+    ReadFiles { files: Vec<crate::file_read::ReadSpec> },
+    Search { path:String, query:String, scope:String, limit:usize },
     ListDir {
         path: String,
         offset: usize,
@@ -51,7 +54,7 @@ impl Tool {
         if let Self::Mcp{request}=self{return request.read_only()}
         matches!(
             self,
-            Self::ReadFile { .. } | Self::ListDir { .. } | Self::ViewImage { .. }
+            Self::ReadFile { .. } | Self::ReadFiles { .. } | Self::Search { .. } | Self::ListDir { .. } | Self::ViewImage { .. }
         )
     }
     pub fn label(&self) -> String {
@@ -66,6 +69,8 @@ impl Tool {
                     .take(120)
                     .collect::<String>()
             ),
+            Self::Search { path,.. }=>format!("search_files · {path}"),
+            Self::ReadFiles { files }=>format!("read_file · {} files",files.len()),
             Self::ReadFile { path, .. } => format!("read_file · {path}"),
             Self::ListDir { path, .. } => format!("list_dir · {path}"),
             Self::ApplyPatch { patch } => format!("apply_patch · {} bytes", patch.len()),
@@ -80,6 +85,8 @@ impl Tool {
         admit()?;
         match self {
             Self::Mcp{..}|Self::ExecCommand { .. } => Err("Use process runner".into()),
+            Self::ReadFiles { files }=>crate::file_read::execute_scoped(root,files,admit),
+            Self::Search {path,query,scope,limit}=>search::run(root,path,query,scope,*limit,admit),
             Self::ReadFile {
                 path,
                 offset,

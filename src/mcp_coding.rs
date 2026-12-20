@@ -97,10 +97,26 @@ fn operation(name: &str, v: &Value) -> StoreResult<Coding> {
         number(v,"cols",80,10,400)? as u16,number(v,"rows",24,3,160)? as u16,
     )?)}else{None};
     Ok(match name {
+        "managed_read_file" if v.get("files").is_some()=>{
+            if ["path","offset","limit"].iter().any(|k|v.get(*k).is_some()){
+                return Err("files cannot be combined with path, offset or limit".into());
+            }
+            let files:Vec<crate::file_read::ReadSpec>=serde_json::from_value(v["files"].clone())
+                .map_err(|_|"files requires an array of {path, start_line?, end_line?, start_byte?}")?;
+            crate::file_read::validate(&files)?;
+            for item in &files{crate::managed_path::relative_source(&item.path)?;}
+            Coding::ReadFiles{files}
+        },
         "managed_read_file" => Coding::ReadFile {
             path: text("path")?,
             offset,
             limit,
+        },
+        "managed_search_files" => Coding::Search {
+            path: opt("path")?.unwrap_or_else(|| ".".into()),
+            query: text("query")?,
+            scope: opt("scope")?.unwrap_or_else(|| "path".into()),
+            limit: number(v,"limit",30,1,100)? as usize,
         },
         "managed_list_dir" => Coding::ListDir {
             path: opt("path")?.unwrap_or_else(|| ".".into()),
@@ -165,7 +181,8 @@ async fn execute(
     pending: bool,
 ) -> StoreResult<Value> {
     let started=Instant::now();
-    let polling = name == "managed_write_stdin";
+    let writing = name == "managed_write_stdin";
+    let polling = writing || name == "managed_get_operation";
     let ms = number(
         v,
         "yield_time_ms",
@@ -179,7 +196,7 @@ async fn execute(
         Some(value) if name=="managed_exec_command" && value=="exit"=>true,
         Some(_)=>return Err("wait_until must be output or exit and applies only to managed_exec_command".into()),
     };
-    let shell_request = matches!(name,"managed_exec_command"|"managed_write_stdin");
+    let shell_request = name == "managed_exec_command" || polling;
     let legacy = match v.get("output_format") {
         None => false,
         Some(value) if value == "compact" => false,
@@ -201,11 +218,11 @@ async fn execute(
     let max_bytes=(budget*4).min(MAX_SHELL_OUTPUT_BYTES as usize);
     let limit=(number(v,"output_window_bytes",max_bytes as u64,1,MAX_SHELL_OUTPUT_BYTES)? as usize).min(max_bytes);
     let mid = if polling {
-        let id = number(v, "session_id", 0, 1, i64::MAX as u64)? as i64;
+        let id = number(v, if writing{"session_id"}else{"operation_id"}, 0, 1, i64::MAX as u64)? as i64;
         if !matches!(route.get(id)?.operation,Operation::Coding{tool:Coding::ExecCommand{..}}) {
             return Err("Not a process session".into());
         }
-        let chars = string(v, "chars")?;
+        let chars = if writing{string(v,"chars")?}else{""};
         if !chars.is_empty() {
             if pending {
                 return Err("STEERING_REQUIRED: input not sent".into());
@@ -324,6 +341,32 @@ async fn execute(
         .map_err(|e| e.to_string())??;
         result["preview"] = preview;
         result["_image_data"] = Value::String(data);
+    } else if let Operation::Coding{tool:Coding::ListDir{offset,limit:requested,..}}=&call.operation
+        && call.status=="succeeded"
+    {
+        let bytes=(budget*4).max(1024);
+        let mut rows=Vec::new();
+        let mut remaining=bytes;
+        for row in call.stdout.lines(){
+            let need=row.len()+usize::from(!rows.is_empty());
+            if need>remaining{break;}
+            remaining-=need;
+            rows.push(row);
+        }
+        let truncated=rows.len()<call.stdout.lines().count();
+        let maybe_more=truncated||rows.len()==*requested;
+        result["directory_entries"]=json!(rows);
+        result["truncated"]=json!(truncated);
+        result["next_offset"]=json!(if maybe_more&&!rows.is_empty(){Some(offset.saturating_add(rows.len()))}else{None});
+    } else if !in_flight && call.status=="succeeded"
+        && matches!(call.operation,Operation::Coding{tool:Coding::ReadFiles{..}|Coding::Search{..}})
+    {
+        let payload:Value=serde_json::from_str(&call.stdout).map_err(|_|"Invalid structured workspace result")?;
+        if matches!(call.operation,Operation::Coding{tool:Coding::ReadFiles{..}}){
+            result["files"]=payload;
+        }else{
+            result["search"]=payload;
+        }
     } else if cursor.is_none() && shell_request && !legacy {
         // One combined compatibility preview without duplicating its streams.
         // Leave exact split output and binary data to the explicit byte cursor.
@@ -333,7 +376,7 @@ async fn execute(
         let (text,cut)=shell_preview(&call.stdout,err,limit);
         result["output"]=json!(text);
         result["truncated"]=json!(cut||call.stdout.contains("[output truncated;")||call.stderr.contains("[output truncated;"));
-        result["output_replay"]=json!("Use output_cursor={stdout:0,stderr:0} on managed_write_stdin with this operation_id to page captured bytes.");
+        result["output_replay"]=json!("Use managed_get_operation with this operation_id and output_cursor={stdout:0,stderr:0} to page captured bytes.");
     } else if cursor.is_none() {
         let (stdout,cut_out)=bounded(&call.stdout,budget*4);
         let (stderr,cut_err)=bounded(&call.stderr,budget*4);

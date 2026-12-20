@@ -51,7 +51,7 @@ async fn coding_roundtrip_and_steering() {
     let listing = client
         .call("managed_list_dir", with(&base, json!({"path":"."})))
         .await;
-    assert!(listing["output"].as_str().unwrap().contains("code.txt"));
+    assert!(listing["directory_entries"].as_array().unwrap().iter().any(|entry|entry=="code.txt"));
     let body="*** Begin Patch\n*** Update File: code.txt\n@@\n first\n-second\n+changed\n*** End Patch";
     let unsigned=s.send_user_composed_to(&chat,Some(&id),"unsigned fixture",&[],None).unwrap();
     client.call("managed_read_inbox",base.clone()).await;
@@ -113,7 +113,7 @@ async fn coding_roundtrip_and_steering() {
     // still be launching after the hardcoded steering delay below.
     tokio::time::timeout(Duration::from_secs(8),async{
         loop {
-            let view=client.call("managed_project_operation_result",with(&base,json!({"operation_id":sid}))).await;
+            let view=client.call("managed_get_operation",with(&base,json!({"operation_id":sid}))).await;
             if view["execution_phase"]=="running"{break;}
             assert_ne!(view["finished"],true,"process ended before the steering fixture was ready");
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -131,6 +131,8 @@ async fn coding_roundtrip_and_steering() {
     let blocked=client.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":with(&patch,json!({"request_id":"stale","patch":"*** Begin Patch\n*** Delete File: code.txt\n*** End Patch"}))}),false).await;
     assert_eq!(blocked["isError"],true,"{blocked}");
     assert!(blocked.to_string().contains("STEERING_REQUIRED"));
+    assert_eq!(blocked["structuredContent"]["error"]["code"],"steering_required");
+    assert_eq!(blocked["structuredContent"]["steering"]["pending_message_id"],msg);
     assert!(source.exists());
     let inbox = client.call("managed_read_inbox", base.clone()).await;
     assert_eq!(inbox["messages"][0]["id"], msg, "{inbox}");
@@ -316,6 +318,14 @@ sys.exit(7)
     assert_eq!(held["wait_reason"],"deadline","{held}");
     assert_eq!(held["next_output_cursor"],zero);
     assert!(held["poll_wall_time_seconds"].as_f64().unwrap()>=0.05);
+    let read_only=with(&base,json!({"operation_id":mid,"output_cursor":zero,"output_window_bytes":5,"yield_time_ms":15}));
+    let observed=client.call("managed_get_operation",read_only.clone()).await;
+    assert_eq!(observed["operation_id"],mid);
+    assert_eq!(observed["next_output_cursor"],zero);
+    assert_eq!(observed["wait_reason"],"deadline");
+    let unexpected=client.rpc("tools/call",json!({"name":"managed_get_operation","arguments":
+        with(&read_only,json!({"chars":"should-not-reach-process\n"}))}),false).await;
+    assert_eq!(unexpected["isError"],true);
     assert!(gate.entered());
     gate.release();
     let deadline=tokio::time::Instant::now()+Duration::from_secs(8);
@@ -389,6 +399,13 @@ sys.exit(7)
     let again=writer.call("managed_write_stdin",with(&poll,json!({"output_cursor":zero,"output_window_bytes":32768,"output_format":"legacy"}))).await;
     assert_eq!(again["stdout"],"first|extraSECOND");
     assert_eq!(again["status"],"failed");
+    let read_args=with(&base,json!({"operation_id":mid,"output_cursor":zero,"output_window_bytes":32768}));
+    let recorded=client.call("managed_get_operation",read_args.clone()).await;
+    assert_eq!(recorded["output_delta"]["stdout"]["data"],"first|extraSECOND");
+    assert_eq!(recorded["output_delta"]["stderr"]["data"],"/0U=");
+    assert_eq!(recorded["exit_code"],7);
+    let same=writer.call("managed_get_operation",read_args).await;
+    assert_eq!(same["output_delta"],recorded["output_delta"]);
     fs::write(root.join("long.py"),"import sys\nsys.stdout.buffer.write(b'x'*(3*1024*1024)+b'FINAL')\nsys.stdout.buffer.flush()\n").unwrap();
     let long=client.call("managed_exec_command",with(&base,json!({"cmd":"python -u long.py",
         "owner_message_id":signed,"yield_time_ms":5000,"max_output_tokens":16}))).await;
@@ -685,7 +702,7 @@ async fn coding_nested_read_signed_patch_and_actual_failed_cargo_build(){
     let root=target.join(&fixture);
     fs::create_dir(&root).unwrap();
     fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("Cargo.toml"),b"[package]\nname=\"tool_observe_fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+    fs::write(root.join("Cargo.toml"),b"[package]\nname=\"tool_observe_fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n").unwrap();
     fs::write(root.join("Cargo.lock"),b"version = 4\n\n[[package]]\nname = \"tool_observe_fixture\"\nversion = \"0.1.0\"\n").unwrap();
     fs::write(root.join("src/main.rs"),b"fn main() { let _n = 1; }\n").unwrap();
     s.set_project_root(&chat,Some(&root)).unwrap();
@@ -720,7 +737,7 @@ return {{before:before.status,patch:patch.status,exit:build.exit_code,kind:build
     assert_eq!(out["exit"],101,"{out}");
     assert_eq!(out["kind"],"process_exit");
     let errors=out["diagnostics"].as_array().unwrap();
-    let error=errors.iter().find(|e|e["code"]=="E0425").expect("machine diagnostic");
+    let error=errors.iter().find(|e|e["code"]=="E0425").unwrap_or_else(||panic!("missing synthetic E0425: {out}"));
     assert_eq!(error["level"],"error");
     assert_eq!(error["line"],1);
     assert!(error["column"].as_u64().unwrap()>1);
@@ -747,23 +764,25 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     let (s,mut client,base,chat,server)=coding_fixture().await;
     assert_eq!(client.call("managed_get_plan",base.clone()).await["revision"],0);
     let steps=json!([{"step":"Inspect source","status":"in_progress"},{"step":"Verify result","status":"pending"}]);
-    let update=with(&base,json!({"expected_revision":0,"request_id":"initial","steps":steps}));
+    let update=with(&base,json!({"expected_revision":0,"request_id":"initial","plan":steps}));
     let refused=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":update}),false).await;
     assert_eq!(refused["isError"],true,"A launch alone is not a task");
     let aid=base["assignment_id"].as_str().unwrap();
     let msg=s.send_user_composed_to(&chat,Some(aid),"plan fixture",&[],None).unwrap();
     client.call("managed_read_inbox",base.clone()).await;
     client.call("managed_ack_message",with(&base,json!({"message_id":msg}))).await;
+    let retired=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":with(&base,json!({"expected_revision":0,"request_id":"old","steps":steps}))}),false).await;
+    assert_eq!(retired["isError"],true,"the retired steps spelling must not be accepted");
     let initial=client.call("managed_update_plan",update.clone()).await;
     assert_eq!(initial["revision"],1);
     assert_eq!(initial,client.call("managed_update_plan",update).await);
     let invalid=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":with(&base,json!({
-        "expected_revision":1,"request_id":"invalid","steps":[{"step":"One","status":"in_progress"},{"step":"Two","status":"in_progress"}]}))}),false).await;
+        "expected_revision":1,"request_id":"invalid","plan":[{"step":"One","status":"in_progress"},{"step":"Two","status":"in_progress"}]}))}),false).await;
     assert_eq!(invalid["isError"],true);
     let alien=client.rpc("tools/call",json!({"name":"managed_get_plan","arguments":with(&base,json!({"assignment_id":uuid::Uuid::new_v4().to_string()}))}),false).await;
     assert_eq!(alien["isError"],true);
     let mut other=Client::connect(client.url.clone()).await;
-    let next=|key:&str|with(&base,json!({"expected_revision":1,"request_id":key,"steps":[{"step":key,"status":"completed"}]}));
+    let next=|key:&str|with(&base,json!({"expected_revision":1,"request_id":key,"plan":[{"step":key,"status":"completed"}]}));
     let attempt=|parameters:Value|json!({"name":"managed_update_plan","arguments":parameters});
     let (a,b)=tokio::join!(client.rpc("tools/call",attempt(next("A")),false),
         other.rpc("tools/call",attempt(next("B")),false));
@@ -786,8 +805,8 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(alias["revision"],3);
     assert_eq!(alias["owner_message_id"],follow);
     assert_eq!(alias["task_state"],"active");
-    let finish=client.call("managed_finish_task",with(&base,json!({"message_id":follow}))).await;
-    assert_eq!(finish["finished"],true,"{finish}");
+    let finish=client.call("managed_send_message",with(&base,json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","reply_to_message_id":follow}))).await;
+    assert_eq!(finish["finished_through_message_id"],follow,"{finish}");
     let final_plan=s.local_plan(&chat).unwrap();
     assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Finished));
     assert_eq!(final_plan.steps[0].status,crate::task_plan::Status::InProgress,

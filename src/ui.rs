@@ -4,6 +4,8 @@ mod pass_ui;
 mod developer_tools;
 mod conversation_controls;
 mod composer;
+mod artifacts;
+mod user_message_fold;
 mod history_motion;
 mod agent_pool;
 mod icons;
@@ -11,7 +13,6 @@ mod i18n;
 mod codex_mcp_settings;
 mod dot_access_ui;
 use i18n::{UiLanguage, tr};
-use composer::DraftImage;
 use icons::Icon;
 use conversation_controls::Tab as ControlTab;
 use crate::{
@@ -53,12 +54,14 @@ pub(crate) struct State {
     drafts: HashMap<String, String>,
     draft_attachments: Vec<String>,
     attachment_drafts: HashMap<String,Vec<String>>,
+    artifacts: artifacts::Artifacts,
     questions: Vec<crate::store::QuestionRequest>,
     question_draft: TextEdit,
     question_draft_id: Option<String>,
     question_drafts: HashMap<String,(String,String)>,
     error: String,
     parsed: HashMap<i64, Presentation>,
+    expanded_user_messages: HashSet<i64>,
     image_previews: HashMap<i64, rune::Image>,
     expanded_image: Option<i64>,
     expanded_tools: HashMap<i64,i64>,
@@ -69,6 +72,7 @@ pub(crate) struct State {
     pass_by_row:HashMap<i64,crate::store::AgentPass>,
     quiet_passes:HashMap<i64,crate::store::AgentPass>,
     collapsed_passes:HashSet<i64>,
+    expanded_completed_passes:HashSet<i64>,
     pass_clocks:pass_ui::PassClocks,
     pass_generation:u64,
     task_plan:crate::task_plan::Plan,
@@ -96,10 +100,6 @@ pub(crate) struct State {
     tool_viewport: tool_viewport::ToolViewport,
     image_pick_open: bool,
     attachment_menu: bool,
-    image_job: Option<(String,std::sync::mpsc::Receiver<crate::store::Result<(String,String,crate::attachments::ImageAttachment)>>)>,
-    image_drafts: HashMap<String,DraftImage>,
-    image_preview_open:bool,
-    image_zoom:rune_kit::ImageZoom,
     pub(crate) visual: VisualState,
     #[cfg(test)]
     pub(crate) visual_submission_attempts: Vec<String>,
@@ -180,6 +180,7 @@ impl State {
     }
     pub(crate) fn review_store(&self) -> Store { self.store.clone() }
     pub(crate) fn review_file(&self,message:i64,key:&str,index:usize)->Result<crate::workspace_model::DiffFile,String>{self.store.message_diff_file(message,key,index)}
+    pub(crate) fn artifact_store(&self) -> &Store { &self.store }
     pub(crate) fn copy_review_hunks(&mut self,message:i64,key:&str,index:usize,tx:&mut rune::Tx){match self.review_file(message,key,index){Ok(f)=>tx.copy(f.patch),Err(e)=>self.error=e}}
     pub(crate) fn navigate(&mut self, url:&str,tx:&mut rune::Tx) {
         use crate::navigation::{target,Target};
@@ -235,16 +236,17 @@ impl State {
             active_message_ids: HashSet::new(),
             draft: TextEdit::new(""),
             drafts: HashMap::new(),
-            draft_attachments:vec![],attachment_drafts:HashMap::new(),questions:vec![],question_draft:TextEdit::new(""),question_draft_id:None,question_drafts:HashMap::new(),
+            draft_attachments:vec![],attachment_drafts:HashMap::new(),artifacts:artifacts::Artifacts::default(),questions:vec![],question_draft:TextEdit::new(""),question_draft_id:None,question_drafts:HashMap::new(),
             error: String::new(),
             parsed: HashMap::new(),
+            expanded_user_messages: HashSet::new(),
             image_previews: HashMap::new(),
             expanded_image: None,
             expanded_tools: HashMap::new(),
             tool_output_pages: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
             expanded_runtime_notices: HashSet::new(),
-            pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),pass_clocks:Default::default(),pass_generation:0,
+            pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),expanded_completed_passes:HashSet::new(),pass_clocks:Default::default(),pass_generation:0,
             tool_timeline: Vec::new(),
             task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,
             diagnostic_preview:None,
@@ -263,9 +265,6 @@ impl State {
             search_lane:None, search_pending:None, search_scope:None,
             tool_viewport: Default::default(),
             image_pick_open: false,attachment_menu:false,
-            image_job: None,
-            image_drafts:HashMap::new(),
-            image_preview_open:false,image_zoom:rune_kit::ImageZoom::new(),
             visual: VisualState::default(),
             #[cfg(test)]
             visual_submission_attempts: Vec::new(),
@@ -274,11 +273,12 @@ impl State {
             pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,managed_sign_request:None,managed_write_forbidden:None,hello_job:crate::owner_worker::Worker::new(),
         };
         s.refresh();
+        s.refresh_artifact_browser();
         s
     }
     fn begin_reply_reveals(&mut self,after:i64,through:i64,now:std::time::Instant){
         let after=after.max(self.reply_history_floor);
-        if !self.visible||self.image_preview_open||self.history_visibility.preserve_window()||self.history.bounds.has_newer||through<=after{return;}
+        if !self.visible||self.history_visibility.preserve_window()||self.history.bounds.has_newer||through<=after{return;}
         for m in self.history.rows.iter().rev().take_while(|m|m.id>after)
             .filter(|m|m.id<=through&&m.role=="agent"&&m.image.is_none()&&m.document.is_none()
                 &&m.attachments.is_empty()&&m.text.len()>=8&&m.text.len()<=16_384&&plain_user_text(&m.text)).take(4){
@@ -303,9 +303,11 @@ impl State {
             Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;self.reconcile_pool_handoff();true},
             Ok(_)=>false,Err(e)=>{self.error=e;true},
         };
-        self.image_drafts.retain(|id,_|self.agents.iter().any(|a|&a.id==id));
         if self.active.as_ref().is_some_and(|id| !self.agents.iter().any(|a| &a.id == id)) {
-            self.active = None; self.image_preview_open=false; self.close_controls(); self.reset_history(); self.draft.replace_text(""); self.draft_attachments.clear();
+            if let Some(id)=&self.active {self.artifacts.clear_draft(id);}
+            self.artifacts.close();
+            self.artifacts.invalidate();
+            self.active = None; self.close_controls(); self.reset_history(); self.draft.replace_text(""); self.draft_attachments.clear();
         }
         if self.active.is_none() {
             self.active = self.agents.iter().find(|a|!a.archived).map(|a| a.id.clone());
@@ -330,10 +332,10 @@ impl State {
         let mut history_change=HistoryChange::Unchanged;
         let mut history_error=false;
         if let Some(id) = &self.active {
-            let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.collapsed_passes.contains(&p.id))).then_some(*id)).collect::<Vec<_>>();
+            let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.pass_is_closed(p))).then_some(*id)).collect::<Vec<_>>();
             self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
             let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
-            let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&!self.image_preview_open&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
+            let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
             let policy=if !force_follow&&(self.history_visibility.preserve_window()
                 ||(self.continuous_history&&self.live_history()&&self.history.bounds.has_newer)) {LiveWindowPolicy::Preserve}else{LiveWindowPolicy::FollowTail};
             // The observed outer edge is consumed once per refresh, never inside layout feedback.
@@ -470,8 +472,12 @@ impl State {
             let _presentation_profile=crate::history_profile::phase("presentation");
             self.refresh_images();
             for m in &self.history.rows {
-                if m.role!="tool" && !self.parsed.contains_key(&m.id){
-                    self.parsed.insert(m.id,Presentation::parse_for_message(&m.text,m.id,&self.store));
+                if m.role!="tool" && !self.parsed.contains_key(&m.id)
+                    && (!user_message_fold::long_user(m)||self.expanded_user_messages.contains(&m.id)){
+                    let display=if let Some(chat)=self.active.as_deref().filter(|_|m.role=="user") {
+                        artifacts::owner_display_text(&self.store,chat,m.id,&m.text)
+                    }else{&m.text};
+                    self.parsed.insert(m.id,Presentation::parse_for_message(display,m.id,&self.store));
                     if let Ok(Some(state))=self.store.load_visual(m.id){self.visual.restore(m.id,&state);}
                 }
             }
@@ -511,7 +517,7 @@ impl State {
     fn live_history(&self)->bool {self.history_request==HistoryRequest::Latest}
     fn history_motion_allowed(&self)->bool {
         self.continuous_history&&self.focused&&self.visible&&self.active.is_some()
-            &&self.controls.is_none()&&!self.image_preview_open&&self.visual.comparison.is_none()&&self.visual.active_popup.is_none()
+            &&self.controls.is_none()&&self.visual.comparison.is_none()&&self.visual.active_popup.is_none()
     }
     #[cfg(feature="rune-wheel-exhaustion-preview")]
     fn window_selected_message(&self,tx:Option<&rune::Tx>)->Option<(i64,rune::VirtualDocumentCopyRange)> {
@@ -549,6 +555,14 @@ impl State {
         if self.continuous_history {format!("history-{agent}-continuous-{}",self.history_view_epoch)}
         else {format!("history-{agent}-{}",if self.live_history(){"live"}else{"archive"})}
     }
+    fn parse_expanded_user_message(&mut self,mid:i64) {
+        if !self.expanded_user_messages.contains(&mid)||self.parsed.contains_key(&mid){return;}
+        let Some(m)=self.history.rows.iter().find(|m|m.id==mid && user_message_fold::long_user(m))else{return;};
+        let display=self.active.as_deref().map_or(m.text.as_str(),|chat|
+            artifacts::owner_display_text(&self.store,chat,mid,&m.text));
+        self.parsed.insert(mid,Presentation::parse_for_message(display,mid,&self.store));
+        if let Ok(Some(state))=self.store.load_visual(mid){self.visual.restore(mid,&state);}
+    }
     fn change_history(&mut self,request:HistoryRequest,tx:&mut rune::Tx) {
         let _op=matches!(request,HistoryRequest::Around(_)).then(||crate::history_profile::operation("reveal"));
         let Some(agent)=self.active.clone() else{return;};
@@ -568,7 +582,11 @@ impl State {
         match request {
             HistoryRequest::After(_)=>tx.scroll_to_instant(key,0.,0.),
             HistoryRequest::Around(mid)=>{
-                if let Some(pass)=self.pass_by_row.get(&mid){self.collapsed_passes.remove(&pass.id);}
+                if let Some(pass)=self.pass_by_row.get(&mid)
+                    && pass.final_message_id!=Some(mid) {
+                    if pass.ended_ms.is_some(){self.expanded_completed_passes.insert(pass.id);}
+                    else{self.collapsed_passes.remove(&pass.id);}
+                }
                 let mut target=format!("history-rows/entry-{mid}");
                 for entry in &self.tool_timeline {
                     if let crate::tool_timeline::Entry::Tools(group)=entry && group.calls.iter().any(|call|call.id==mid) {
@@ -645,7 +663,11 @@ impl State {
         if !self.history_search||self.search_pending.is_some()||!self.search_results.iter().any(|h|h.id==mid){return;}
         let valid=self.active.as_deref().is_some_and(|agent|self.store.history_search_scope(agent).is_ok_and(|scope|scope.is_some()&&scope==self.search_scope));
         self.close_history_search();
-        if valid {self.change_history(HistoryRequest::Around(mid),tx);}else{self.error="Conversation history changed; search again".into();}
+        if valid {
+            self.expanded_user_messages.insert(mid);
+            self.parse_expanded_user_message(mid);
+            self.change_history(HistoryRequest::Around(mid),tx);
+        }else{self.error="Conversation history changed; search again".into();}
     }
     fn search_submit(&mut self,tx:&mut rune::Tx) {
         self.search_page(self.search_input.text.trim().to_owned(),vec![None]);
@@ -691,33 +713,22 @@ impl State {
         if self.image_pick_open{return;}
         let Some(agent)=self.active.clone() else{return;};
         self.image_pick_open=true;
-        let options=rune::FileDialogOptions{title:"Attach local file paths".into(),..Default::default()}.add_to_recent(false);
+        let options=rune::FileDialogOptions{title:tr("Attach path").into(),..Default::default()}.add_to_recent(false);
         tx.open_files(options,move|s:&mut State,result,_|{
             s.image_pick_open=false;
             if s.active.as_deref()!=Some(&agent){return;}
             match result{Ok(Some(paths))=>s.append_file_paths(&paths),Ok(None)=>{},Err(e)=>s.error=e.to_string()}
         });
     }
-    fn preparing_image(&self)->bool{self.image_job.as_ref().is_some_and(|(agent,_)|self.active.as_ref()==Some(agent))}
-    fn image_draft(&self)->Option<&DraftImage>{self.active.as_ref().and_then(|id|self.image_drafts.get(id))}
-    fn image_slot(&mut self,agent:&str)->bool{
-        if self.image_job.is_some(){self.error="An image is being prepared".into();return false;}
-        if self.image_drafts.contains_key(agent){self.error="One image snapshot per message. Remove the current image or send it first.".into();return false;}
-        if self.image_drafts.len()>=4{self.error="At most four unsent image snapshots across chats".into();return false;}
-        true
-    }
     fn paste_attachment(&mut self,content:&rune::ClipboardContent)->bool{
-        if !content.files().is_empty(){self.append_file_paths(content.files());return true;}
+        if !content.files().is_empty(){self.attach_artifact_files(content.files());return true;}
         let Some(image)=content.image() else{return false;};
         self.paste_image_payload(image)
     }
     fn paste_image_payload(&mut self,image:&rune::clipboard::ClipboardImage)->bool {
-        let Some(agent)=self.active.clone() else{return true;};
-        if !self.image_slot(&agent){return true;}
-        if image.png().len()>crate::attachments::MAX_BYTES{self.error="Clipboard image exceeds 16 MiB".into();return true;}
-        let target=match self.store.image_target(&agent){Ok(t)=>t,Err(e)=>{self.error=e;return true;}};
-        let bytes=image.png().to_vec();
-        self.start_image_import(agent,target,move||crate::attachments::decode("Clipboard image.png",bytes));true
+        if image.png().len()>4*1024*1024{self.error="Clipboard image exceeds 4 MiB".into();return true;}
+        self.attach_artifact_clipboard_png(image.png().to_vec());
+        true
     }
     fn paste_current_clipboard_image(&mut self,tx:&mut rune::Tx) {
         self.attachment_menu=false;
@@ -733,42 +744,12 @@ impl State {
             else{s.error=tr("No image in the current clipboard selection.").into();}
         });
     }
-    fn pick_image(&mut self, tx:&mut rune::Tx) {
-        if self.image_pick_open || self.image_job.is_some(){return;}
-        let Some(agent)=self.active.clone() else{return;};
-        if !self.image_slot(&agent){return;}
-        let target=match self.store.image_target(&agent){Ok(t)=>t,Err(e)=>{self.error=e;return;}};
-        self.image_pick_open=true;
-        let options=rune::FileDialogOptions{title:tr("Attach image snapshot").into(),..Default::default()}.filter("Images", &["png","jpg","jpeg","webp"]).add_to_recent(false);
-        tx.open_file(options, move |s:&mut State,result,_| {
-            s.image_pick_open=false;
-            match result {
-                Ok(Some(path)) if s.image_slot(&agent)=>s.start_image_import(agent,target,move||crate::attachments::load(&path,true)),
-                Ok(_)=>{},Err(e)=>s.error=e.to_string(),
-            }
-        });
-    }
-    fn start_image_import(&mut self,agent:String,target:String,work:impl FnOnce()->crate::store::Result<crate::attachments::ImageAttachment>+Send+'static){
-        self.capture_pool_draft_target();
-        let (send,recv)=std::sync::mpsc::channel();let owner=agent.clone();
-        match std::thread::Builder::new().name("attachment-import".into()).spawn(move||{let _=send.send(work().map(|image|(agent,target,image)));}) {
-            Ok(_)=>{self.image_job=Some((owner,recv));self.error.clear();}, Err(e)=>self.error=e.to_string(),
-        }
-    }
-    fn poll_image(&mut self)->bool {
-        let result=match self.image_job.as_ref(){None=>return false,Some((_,r))=>match r.try_recv(){Ok(r)=>r,Err(std::sync::mpsc::TryRecvError::Empty)=>return false,Err(_)=>Err("Image import worker stopped".into())}};
-        self.image_job=None;
-        match result{
-            Ok((agent,target,image)) if self.store.image_target(&agent).ok().as_deref()==Some(&target)=>{self.image_drafts.insert(agent,DraftImage::new(target,image));},
-            Ok(_)=>self.error="Chat was replaced before image import".into(),Err(e)=>self.error=e,
-        }
-        true
-    }
     fn select(&mut self, id: String) {
         if self.active.as_ref() == Some(&id) {
             return;
         }
         self.close_controls();
+        self.artifacts.close();
         self.pool_ui.chat_list=false;
         self.attachment_menu=false;
         if let Some(root)=self.agents.iter().find(|a|a.id==id).and_then(|a|a.project_root.as_deref()) {
@@ -779,7 +760,6 @@ impl State {
         self.pool_ui.sidebar_menu=false;
         self.pool_ui.row_menu=None;
         self.pool_ui.slot_menu=None;
-        self.image_preview_open=false;
         self.drop_over=false;
         self.expanded_image=None;
         if let Some(old) = self.active.take() {
@@ -792,6 +772,8 @@ impl State {
             .replace_text(self.drafts.remove(&id).unwrap_or_default());
         self.draft_attachments=self.attachment_drafts.remove(&id).unwrap_or_default();
         self.active = Some(id.clone());
+        self.artifacts.invalidate();
+        self.refresh_artifact_browser();
         self.reply_reveals.clear();
         self.reply_history_floor=self.store.incoming_head().unwrap_or(self.last_incoming);
         self.reset_history();
@@ -848,8 +830,10 @@ impl State {
         });
     }
     fn send(&mut self) {
-        if self.preparing_image() || self.image_pick_open{return;}
-        if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.image_draft().is_none(){return;}
+        if self.image_pick_open{return;}
+        let active=self.active.as_deref().unwrap_or("");
+        if self.artifacts.importing(active){return;}
+        if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.artifacts.draft(active).is_empty(){return;}
         self.capture_pool_draft_target();
         if let Some(id) = &self.active {
             if !self.agents.iter().find(|a|&a.id==id).is_some_and(|a|self.can_send_chat(a)) {
@@ -857,17 +841,19 @@ impl State {
             }
             let expected=self.outbound_recipient(id);
             let worker=expected.and_then(crate::store::OutboundRecipient::worker_run).map(str::to_owned);
-            let image=self.image_draft().map(|d|(d.target.as_str(),&d.attachment));
-            let result=self.store.send_user_to_recipient(id,expected,&self.draft.text,&self.draft_attachments,image);
+            let result=self.store.send_user_to_recipient_with_artifacts(id,expected,&self.draft.text,&self.draft_attachments,None,self.artifacts.draft(id));
             match result {
                 Ok(_) => {
                     self.draft.replace_text("");
                     self.draft_attachments.clear();
-                    self.image_drafts.remove(id);self.pool_ui.draft_recipient.remove(id);self.image_preview_open=false;
+                    self.artifacts.clear_draft(id);
+                    self.artifacts.invalidate();
+                    self.pool_ui.draft_recipient.remove(id);
                     if let Some(run)=worker{self.pool_ui.preferred_worker.insert(id.clone(),run);}
                     self.error.clear();
                     self.set_history_request(HistoryRequest::Latest);
                     self.refresh();
+                    self.refresh_artifact_browser();
                 }
                 Err(e) => self.error = tr(&e).into(),
             }
@@ -889,7 +875,7 @@ impl State {
         self.visual_submission_attempts.push(_message.to_owned());
         self.error=if self.agents.iter().any(|a|a.id==id&&a.managed){
             tr("Use the composer to send to the current managed recipient.").into()
-        }else{tr("This conversation uses a retired connection; its history is still available.").into()};
+        }else{tr("Sending is unavailable in this conversation.").into()};
     }
 }
 fn transcript_agent_icon(name: &str, leader: bool) -> El {
@@ -980,11 +966,50 @@ fn message_receipt_footer(m:&Message)->El {
     row().key("message-receipt-footer").w_full().min_w(0.).items_center().justify_end().child(receipt(m))
 }
 fn user_message_bubble(m:&Message,content:El,compact:bool)->El {
+    user_message_bubble_with_footer(m,content,compact,message_receipt_footer(m))
+}
+fn user_message_bubble_with_footer(m:&Message,content:El,compact:bool,footer:El)->El {
     let bubble=col().key("outgoing-message-bubble").min_w(0.).max_w(590.).shrink().gap(3.)
         .px(13.).pt(8.).pb(6.).radius(15.).fill(c(BUBBLE));
     let bubble=if compact {bubble}else{bubble.w_full()};
-    bubble.child(col().key("outgoing-message-body").min_w(0.).w_full().child(content))
-        .child(message_receipt_footer(m))
+    bubble.children(user_message_fold::long_user(m).then(||col().key(format!("user-message-start-{}",m.id)).min_w(0.).w_full().h(1.)))
+        .child(col().key("outgoing-message-body").min_w(0.).w_full().child(content))
+        .child(footer)
+}
+fn outgoing_path_chip(path:&str)->El {
+    let name=std::path::Path::new(path).file_name().and_then(|n|n.to_str()).unwrap_or(path).to_owned();
+    let target=path.to_owned();
+    row().key(format!("outgoing-path-{path}")).max_w(210.).min_w(0.).px(8.).py(5.)
+        .gap(6.).items_center().radius(7.).fill(c(SURFACE)).hover(c(PANEL))
+        .role("button").focusable(true).press_on_return().label(format!("{}: {name}",tr("Path")))
+        .help(path).child(Icon::File.draw(14.,MUTED))
+        .child(l(name,12.,550.,INK).truncate().min_w(0.))
+        .on_press(move|s:&mut State,tx:&mut rune::Tx|{if let Err(e)=tx.reveal_path(&target){s.error=e.to_string();}})
+}
+fn outgoing_user(m:&Message,s:&State,agent:&str,body:El,compact:bool,long:bool,expanded:bool)->El {
+    let files=s.artifacts.for_message(agent,m.id).collect::<Vec<_>>();
+    let native_image=m.image.as_ref().filter(|i|!files.iter().any(|a|a.sha256==i.sha256));
+    let chips=(!files.is_empty()||!m.attachments.is_empty()).then(||row().w_full().min_w(0.)
+        .key(format!("outgoing-chips-{}",m.id)).flex_wrap().justify_end().items_center().gap(6.)
+        .children(files.into_iter().map(|a|artifacts::message_link(agent,a)))
+        .children(m.attachments.iter().map(|p|outgoing_path_chip(p))));
+    let content=col().min_w(0.).w_full().gap(3.)
+        .child(col().key("outgoing-text").w_full().min_w(0.).child(body))
+        .children((long&&!expanded).then(||row().key("outgoing-expand-row").w_full().min_w(0.)
+            .justify_center().child(user_message_fold::disclosure(m,false))));
+    let footer=if expanded{
+        row().key("message-receipt-footer").w_full().min_w(0.).items_center().gap(6.)
+            .child(spacer().w(0.).min_w(0.).grow(1.))
+            .child(user_message_fold::disclosure(m,true))
+            .child(row().w(0.).min_w(0.).grow(1.).items_center().justify_end().child(receipt(m)))
+    }else{message_receipt_footer(m)};
+    let column=col().min_w(0.).max_w(590.).items_end().gap(5.);
+    let column=if compact {column}else{column.w_full()};
+    row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
+        .child(column.children(chips)
+            .children(native_image.map(|info|attachment_card(m.id,info,s)))
+            .child(user_message_bubble_with_footer(m,content,compact,footer))
+            .children(long.then(||user_message_fold::copy_control(m))))
 }
 fn plain_user_text(text:&str)->bool {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -1014,17 +1039,22 @@ fn reply_copy_button(m:&Message,language:UiLanguage)->Option<El>{
 }
 fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool) -> El {
     let user = m.role == "user";
+    let long=user_message_fold::long_user(m);
+    let expanded=long&&s.expanded_user_messages.contains(&m.id);
     if user && m.kind=="dot_delegated" && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated") {
         let content=col().w_full().min_w(0.).gap(4.)
             .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
                 .help(tr("Message from Dot. Not signed by the owner.")))
-            .child(l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere());
-        return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
-            .child(user_message_bubble(m,content,false));
+            .child(if long&&!expanded {user_message_fold::excerpt(m,k)} else {
+                l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere()
+            });
+        return outgoing_user(m,s,agent,content,false,long,expanded);
     }
     let runtime = user && matches!(m.kind.as_str(),"workspace_change"|"permission_decision");
-    let choice = user.then(||crate::choice_ui::response_summary(&m.text)).flatten();
-    let body = if let Some(reveal)=s.reply_reveals.get(&m.id).filter(|_|!user) {
+    let choice = (user&&!long).then(||crate::choice_ui::response_summary(&m.text)).flatten();
+    let body = if long&&!expanded {
+        user_message_fold::excerpt(m,k)
+    }else if let Some(reveal)=s.reply_reveals.get(&m.id).filter(|_|!user) {
         l("",14.,400.,INK).live_text_reflow(&reveal.live).key(format!("reply-reveal-{}",m.id)).wrap_anywhere().selectable(true).min_w(0.)
     } else if let Some(answer)=m.question_answer.as_ref() {
         col().gap(4.).child(l(&answer.question,11.5,450.,MUTED).wrap()).child(l(&answer.answer,14.,450.,INK).wrap().selectable(true))
@@ -1047,35 +1077,41 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
                 .child(l(&m.text,12.,400.,MUTED).selectable(true))));
     }
     if user {
-        let compact=choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(&m.text);
-        let content=if compact {
+        let compact=!long&&choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(&m.text)
+            &&s.artifacts.for_message(agent,m.id).next().is_none();
+        let body=if compact {
             l(&m.text,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
+        }else if !long && (m.text.trim().is_empty()||m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
+            .is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256)))) {
+            col()
         }else{
-            col().min_w(0.).gap(3.)
-                .children((!m.attachments.is_empty()).then(||composer::files(&m.attachments,false)))
-                .children((!m.text.trim().is_empty()&&!m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
-                    .is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256))))
-                    .then_some(body))
-                .children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
+            body
         };
-        return row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
-            .child(user_message_bubble(m,content,compact));
+        return outgoing_user(m,s,agent,body,compact,long,expanded);
     }
+    let response_files=s.artifacts.for_message(agent,m.id).collect::<Vec<_>>();
+    let legacy_image=m.image.as_ref().filter(|i|!response_files.iter().any(|a|a.sha256==i.sha256));
+    let legacy_document=m.document.as_ref().filter(|d|!response_files.iter().any(|a|a.sha256==d.sha256));
+    let response_chips=(!response_files.is_empty()).then(||row().min_w(0.).w_full()
+        .key(format!("response-chips-{}",m.id)).gap(6.).items_center().flex_wrap()
+        .children(response_files.into_iter().map(|a|artifacts::message_link(agent,a))));
     if in_pass {
         return row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
             .child(col().size(27.,1.).shrink())
             .child(col().grow(1.).min_w(0.).gap(5.)
                 .child(body)
-                .children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
-                .children(m.document.as_ref().map(|info|document_card(m.id,agent,info)))
+                .children(response_chips)
+                .children(legacy_image.map(|info|attachment_card(m.id,info,s)))
+                .children(legacy_document.map(|info|document_card(m.id,agent,info)))
                 .children(reply_copy_button(m,s.language).map(|button|row().child(button))));
     }
     row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
         .child(col().grow(1.).min_w(0.).gap(6.)
             .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,crate::pool::role_label(&o.role)),11.5,650.,ACCENT)))
-            .child(body).children(m.image.as_ref().map(|info|attachment_card(m.id,info,s)))
-            .children(m.document.as_ref().map(|info|document_card(m.id,agent,info)))
+            .child(body).children(response_chips)
+            .children(legacy_image.map(|info|attachment_card(m.id,info,s)))
+            .children(legacy_document.map(|info|document_card(m.id,agent,info)))
             .children(message_time(m))
             .children(reply_copy_button(m,s.language).map(|button|row().child(button))))
 }
@@ -1175,31 +1211,13 @@ fn local_button(text: &str, primary: bool) -> El {
     col().padding(10.).radius(9.).fill(c(if primary { ACCENT } else { PANEL })).hover(c(if primary { "#a4cafa" } else { EDGE })).child(l(text,13.,600.,if primary { BG } else { INK }))
 }
 fn chat_identity_settings(s:&State)->El {
-    let mut panel=col().w_full().gap(7.)
-        .child(l(tr("Chat identity and signing"),13.,600.,INK));
-    if let Some(agent)=&s.active {
-        if s.agents.iter().any(|a|a.id==*agent&&a.managed) {
-            let status = if s.owner_signing_remaining>0 {
-                tr("Owner messages are signed in the active device session.")
-            } else {
-                tr("Owner messages are unsigned without device authorization.")
-            };
-            return panel.child(l(status,12.,500.,if s.owner_signing_remaining>0 {ACCENT}else{MUTED}))
-                .child(local_button(tr("Windows Hello in app settings"),false)
-                    .on_press(|s:&mut State|s.open_pool_form(agent_pool::Form::Preferences)));
-        }
-        if s.owner_signing_remaining>0 {
-            let agent=agent.clone();
-            panel=panel.child(l(format!("Signing active · {:02}:{:02} remaining",s.owner_signing_remaining/60,s.owner_signing_remaining%60),12.,500.,ACCENT)).child(local_button("Stop signing messages",false).on_press(move |s:&mut State|{s.store.local_stop_message_signing(&agent);s.refresh();}));
-        } else {panel=panel.child(l("Message signing inactive for this chat",12.,400.,MUTED));}
-        if let Some(a)=s.approval.as_ref().filter(|a|a.status!="pending"){panel=panel.child(approval_panel(s,agent,a));}
-    }
-    if let Some(r)=&s.identity {
-        panel=panel.child(l(format!("Verifier: {}",r.request.audience),11.,400.,MUTED).selectable(true))
-            .child(l(format!("Challenge: {}",r.request.verifier_challenge),11.,400.,MUTED).selectable(true));
-    }
-    if let Some(r)=&s.identity { if r.status!="pending" && !matches!(&r.request.kind, crate::identity::Kind::DelegateMessages{..}) { if let Some(agent)=&s.active {panel=panel.child(identity_card(s,agent,r,false));} } }
-    panel
+    let managed=s.active.as_ref().is_some_and(|id|s.agents.iter().any(|a|&a.id==id&&a.managed&&!a.archived));
+    if !managed {return l(tr("History only"),12.,500.,MUTED);}
+    let signing=s.owner_signing_remaining>0;
+    col().w_full().gap(7.)
+        .child(l(tr("Chat identity and signing"),13.,600.,INK))
+        .child(l(tr(if signing{"Owner messages are signed in the active device session."}
+            else{"Owner messages are unsigned without device authorization."}),12.,500.,if signing{ACCENT}else{MUTED}))
 }
 fn approval_panel(s:&State,agent:&str,a:&crate::approval::Approval)->El {
     let id=a.request.request_id.clone();let who=agent.to_owned();let deny_id=id.clone();let deny_who=who.clone();
@@ -1396,8 +1414,13 @@ fn history_row(s:&State,index:usize,k:&Kit)->El {
 fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToken,range:std::ops::Range<usize>)->bool {
     let rows=&s.history.rows;
     let entries=s.tool_timeline.get(range).unwrap_or_default();
+    let pass_by_row=&s.pass_by_row;
+    let collapsed_passes=&s.collapsed_passes;
+    let expanded_completed_passes=&s.expanded_completed_passes;
     let contains=|mid|crate::tool_timeline::contains_message(entries,rows,mid)
-        &&!s.pass_by_row.get(&mid).is_some_and(|p|s.collapsed_passes.contains(&p.id)&&p.final_message_id!=Some(mid));
+        &&!pass_by_row.get(&mid).is_some_and(|p|
+            (if p.ended_ms.is_some(){!expanded_completed_passes.contains(&p.id)}else{collapsed_passes.contains(&p.id)})
+                &&p.final_message_id!=Some(mid));
     if !s.history_visibility.retain_in_view(token,s.timeline_epoch,contains){return false;}
     s.tool_viewport.retain(|surface|crate::tool_timeline::find_group(entries,rows,surface.group).is_some());
     if s.continuous_history {s.history_motion.observe_range(token,entries,rows);}
@@ -1429,7 +1452,7 @@ impl FlatHistoryRows {
                 if seen.insert(p.id){overlay.head=Some(id);}
                 let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
                 if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id==Some(last){overlay.tail=Some(id);}
-                overlay.hidden=s.collapsed_passes.contains(&p.id)&&p.final_message_id!=Some(id);
+                overlay.hidden=s.pass_is_closed(p)&&p.final_message_id!=Some(id);
             }
             overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
             end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+2*usize::from(overlay.quiet.is_some());
@@ -1561,7 +1584,7 @@ fn history_rows(s:&State,k:&Kit)->El {
             .child(l(tr("No messages yet"), 17.,600.,INK))
             .child(l(if s.active.as_deref().is_some_and(|id|s.agents.iter().any(|a|a.id==id&&a.managed)) {
                 tr("Choose a worker in the composer to get started.")
-            } else {tr("New chats and local MCP sessions appear on the left.")}, 13.,400.,MUTED).wrap()));
+            } else {tr("Conversations are listed in the sidebar.")}, 13.,400.,MUTED).wrap()));
     }
     if s.continuous_history{return continuous_history_rows(s,k,body);}
     if !s.pass_by_row.is_empty()||!s.quiet_passes.is_empty(){
@@ -1588,6 +1611,7 @@ fn history_rows(s:&State,k:&Kit)->El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let _language = i18n::enter(s.language);
+    math::set_flow_scale(cx.env().scale);
     use crate::frame_profile::{ViewPart,view_part};
     let phase=view_part(ViewPart::Kit);
     let k = presentation::kit();
@@ -1645,15 +1669,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 false
             }
         });
-    let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.image_pick_open && !s.preparing_image()
-        && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || s.image_draft().is_some());
+    let artifact_drafts=s.artifacts.draft(agent);
+    let importing_artifacts=s.artifacts.importing(agent);
+    let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.image_pick_open && !importing_artifacts
+        && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || !artifact_drafts.is_empty());
     let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
     let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).px(11.).py(8.).gap(3.).radius(14.)
         .fill(c(PANEL)).border(1., c(if s.drop_over { ACCENT } else { EDGE }))
         .child(col().min_h(33.).min_w(0.).px(2.).pt(3.).child(rune::auto_grow(input, 1, 6)))
-        .children((!s.draft_attachments.is_empty()||s.image_draft().is_some()||s.preparing_image()).then(||col().w_full().max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
-            .children(s.preparing_image().then(||l(tr("Preparing image…"),11.,400.,MUTED)))
-            .child(composer::attachment_strip(&s.draft_attachments,true,s.image_draft()))))
+        .children((!s.draft_attachments.is_empty()||!artifact_drafts.is_empty()||importing_artifacts).then(||col().w_full().max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
+            .children(importing_artifacts.then(||l(tr("Preparing attachments"),11.,400.,MUTED)))
+            .children((!artifact_drafts.is_empty()).then(||artifacts::draft_strip(agent,artifact_drafts)))
+            .child(composer::files(&s.draft_attachments,true))))
         .child(row().key("composer-actions").w_full().min_w(0.).h(34.).px(2.).items_center().gap(2.)
             .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
             .child(spacer().grow(1.))
@@ -1679,34 +1706,36 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(s.history_search.then(||history_search_panel(s)))
             .children(((s.continuous_history&&s.active.is_some()) || s.history.bounds.has_older || !s.live_history()).then(||history_toolbar(s)))
             .child(history).child(composer)
-            .on_drop_files(|s:&mut State,paths,_|s.append_file_paths(paths))
+            .on_drop_files(|s:&mut State,paths,_|s.attach_artifact_files(paths))
             .on_drop_hover(|s:&mut State,over,_|s.drop_over=over&&s.active.is_some()));
 
 
-    if s.image_preview_open {
-        if let Some(d)=s.image_draft().filter(|d|d.preview.is_ready()&&d.preview.error().is_none()) {
-            let (w,h)=cx.window_size();
-            overlays.push(rune_kit::Preview::new(|s:&mut State|&mut s.image_zoom,[d.attachment.info.width as f32,d.attachment.info.height as f32],col().pixels_fit(d.preview.pixels(),rune::SurfaceFit::Fit))
-                .on_close(|s:&mut State,tx|{s.image_preview_open=false;if let Some(agent)=&s.active{tx.focus(format!("composer-{agent}"),false);}}).build(&s.image_zoom,&k,[w,h],cx.is_reduced_motion()).fill(c(BG)));
-        }
-    }
     rune_kit::root(base,std::iter::once(presentation::message_popup_host()).chain(overlays)).on_paste_content(|s:&mut State,content,_|{if s.controls.is_none(){s.paste_attachment(content);}})
 }
 
-fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
-    let zoom_animate=s.image_preview_open&&s.image_zoom.poll(frame_time,tx);
+fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    if std::env::args().any(|a| a=="--ui-turn-snapshot") {
+        thread_local! { static ANCHORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        if s.active.is_some() && !ANCHORED.with(|done|done.replace(true)) {
+            if let Some(mid)=std::env::var("AGENT_CHAT_TURN_SCENE").ok().and_then(|v|v.parse::<i64>().ok()) {
+                s.change_history(HistoryRequest::Around(mid),tx);
+                return true;
+            }
+        }
+    }
     let visual_animate=s.visual.graphics.active(s.visible,&s.active_message_ids);
-    let animate=visual_animate||zoom_animate;
+    let animate=visual_animate;
     let search_changed=s.poll_history_search(tx);
     let now=std::time::Instant::now();
-    s.pass_clocks.tick(s.visible&&!s.image_preview_open);
+    s.pass_clocks.tick(s.visible);
     const REPLY_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f52504c59);
-    let show=s.visible&&!s.image_preview_open&&!s.history_visibility.preserve_window();
+    let show=s.visible&&!s.history_visibility.preserve_window();
     s.reply_reveals.retain(|id,r|r.advance(now,show&&s.active_message_ids.contains(id)));
     if s.reply_reveals.is_empty(){tx.cancel_wake(REPLY_WAKE);}
     else{tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
     const TOOL_CLOCK_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f54494d45);
-    if let Some(after)=s.tool_viewport.tick(now,s.visible&&!s.image_preview_open) {
+    if let Some(after)=s.tool_viewport.tick(now,s.visible) {
         tx.wake_after_key(TOOL_CLOCK_WAKE,after);
     }else{tx.cancel_wake(TOOL_CLOCK_WAKE);}
     // Tool wakes can interleave with data refreshes, but cannot pull a data
@@ -1719,13 +1748,13 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
     if !data_in.is_zero(){return animate||search_changed;}
     s.last_tick=Some(now);
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
-    let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.image_job.is_some()||!s.image_drafts.is_empty();
+    let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.artifacts.unsaved();
     match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
     let prior_incoming=s.last_incoming;
     let prior_chat=s.active.clone();
-    let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0));
+    let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
     s.last_incoming=incoming.0;
-    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_image() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if prior_chat.is_some() && prior_chat==s.active {
             let prior_reveals=s.reply_reveals.len();
@@ -1733,8 +1762,11 @@ fn poll_ui(s:&mut State,frame_time:f64,tx:&mut rune::Tx)->bool {
             changed|=prior_reveals!=s.reply_reveals.len();
             if !s.reply_reveals.is_empty(){tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
         }
+    }
+    // Coalesce turns arriving in the same poll, never replay historical alerts.
+    if incoming.2>0 {
         if s.store.desktop_sound() {crate::notifications::sound();}
-        if !s.focused || !s.visible || s.unread_total>0 {crate::notifications::attention(true);}
+        if !s.focused || !s.visible {crate::notifications::attention(true);}
     }
     if s.title_unread!=Some(s.unread_total) {
         s.title_unread=Some(s.unread_total);
@@ -2114,6 +2146,160 @@ mod owner_card_tests {
         }
     }
     #[test]
+    fn native_chat_artifacts_drop_preview_and_reopen() {
+        let dir=std::env::current_dir().unwrap().join("target").join(format!("artifact-ui-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path=dir.join("result.png");
+        let md_path=dir.join("notes.md");
+        let txt_path=dir.join("log.txt");
+        let opaque_path=dir.join("data.bin");
+        let opaque_bytes=b"\x00\xffhidden-binary-fixture";
+        let mut png=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(40,24,image::Rgba([0,217,129,255])))
+            .write_to(&mut png,image::ImageFormat::Png).unwrap();
+        std::fs::write(&png_path,png.get_ref()).unwrap();
+        std::fs::write(&md_path,b"# Artifact test\n\nMarkdown snapshot.\n").unwrap();
+        std::fs::write(&txt_path,b"Plain TXT snapshot.\n").unwrap();
+        std::fs::write(&opaque_path,opaque_bytes).unwrap();
+        let db=dir.join("artifact-test.sqlite");
+        let store=Store::open_with_desktop(&db,true).unwrap();
+        let chat=store.create_pool_chat("Artifact fixture",true).unwrap();
+        let foreign=store.create_pool_chat("Other fixture",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        store.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();
+        let invitation=handoff["invitation"].as_str().unwrap();
+        store.ack_pool_launch(&run,invitation,true).unwrap();
+        let worker=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
+
+        let click=|rt:&mut rune::Runtime<State>,key:&str|{
+            let e=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("Missing UI key: {key}"));
+            let [x,y,w,h]=e.rect;rt.pointer_move(x+w/2.,y+h/2.);
+            rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
+            rt.settle_all();rt.frame(0.016);
+        };
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"fixture".into()),view,(1100.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|s.select(chat.clone()));
+        rt.frame(0.016);
+        let composer=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("composer-frame")).unwrap().rect;
+        rt.drop_files(vec![png_path.clone(),md_path.clone(),txt_path.clone(),opaque_path.clone()],Some((composer[0]+4.,composer[1]+4.)));
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        while rt.state.artifacts.draft(&chat).is_empty() {
+            rt.update(|s,_|{s.poll_artifact_import();});rt.frame(0.016);
+            assert!(std::time::Instant::now()<deadline,"Artifact drop did not stage files: {}",rt.state.error);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        assert_eq!(rt.state.artifacts.draft(&chat).len(),4);
+        assert!(rt.state.draft_attachments.is_empty(),"snapshots are not path references");
+        assert!(store.list_chat_artifacts(&chat).unwrap().is_empty(),"drafts must not publish");
+        for path in [&png_path,&md_path,&txt_path,&opaque_path] {std::fs::remove_file(path).unwrap();}
+        rt.update(|s,_|{s.draft.replace_text("Persist these snapshots.");s.send();});
+        let entries=store.list_chat_artifacts(&chat).unwrap();
+        assert_eq!(entries.len(),4,"{}",rt.state.error);
+        assert!(entries.iter().all(|e|e.message_id.is_some()));
+        let id=entries.iter().find(|e|e.mime=="image/png").unwrap().id.clone();
+        let opaque_id=entries.iter().find(|e|e.name=="data.bin").unwrap().id.clone();
+        let assignment=worker.assignment.as_ref().unwrap();
+        store.managed_inbox(&run,&worker.runtime_token,&assignment.id).unwrap();
+        let owner=entries[0].message_id.unwrap();
+        store.ack_managed_message(&run,&worker.runtime_token,&assignment.id,owner).unwrap();
+        let doc=crate::store::DocumentPayload{name:"report.md".into(),markdown:"# Exact report\r\n\r\nТест.\r\n".into()};
+        store.send_pool_composed_bound(&run,&worker.runtime_token,&assignment.id,
+            "Report with existing attachment","docs-only","intermediate",Some(&doc),None).unwrap();
+        let projected=store.list_chat_artifacts(&chat).unwrap().into_iter().find(|a|a.name=="report.md").unwrap();
+        // Same name and digest through the explicit publish route do not create
+        // another visible row. Preserve this separately published ID.
+        let duplicate=store.publish_managed_artifact(&run,&worker.runtime_token,&assignment.id,
+            "duplicate.md",b"# Duplicate fixture\n".to_vec()).unwrap();
+        let also_delivered=crate::store::DocumentPayload{name:"duplicate.md".into(),markdown:"# Duplicate fixture\n".into()};
+        store.send_pool_composed_bound(&run,&worker.runtime_token,&assignment.id,
+            "Same file attached to another reply","docs-duplicate","intermediate",Some(&also_delivered),None).unwrap();
+        let target=store.image_target(&chat).unwrap();
+        let persisted=crate::attachments::decode("clipboard.png",png.get_ref().clone()).unwrap();
+        let image_mid=store.send_user_composed_to(&chat,Some(&assignment.id),"Clipboard fixture",
+            &[],Some((&target,&persisted))).unwrap();
+        let image_id=format!("message-image:{image_mid}");
+        let dup_image=crate::attachments::decode("result.png",png.get_ref().clone()).unwrap();
+        store.send_user_composed_to(&chat,Some(&assignment.id),"Duplicate native image",
+            &[],Some((&target,&dup_image))).unwrap();
+        drop(rt);drop(store);
+
+        let store=Store::open_with_desktop(&db,true).unwrap();
+        let reopened=store.list_chat_artifacts(&chat).unwrap();
+        assert!(reopened.iter().any(|a|a.id==projected.id));
+        assert_eq!(store.chat_artifact_blob(&chat,&projected.id).unwrap().1,doc.markdown.as_bytes());
+        assert!(store.chat_artifact_blob(&foreign,&projected.id).is_err());
+        assert_eq!(reopened.iter().filter(|a|a.name=="duplicate.md").count(),1);
+        assert!(reopened.iter().any(|a|a.id==duplicate.id));
+        assert_eq!(reopened.iter().filter(|a|a.name=="result.png").count(),1);
+        assert!(reopened.iter().any(|a|a.id==image_id));
+        let native_export=dir.join("native-export.png");
+        let (_,native_bytes)=store.chat_artifact_blob(&chat,&image_id).unwrap();
+        artifacts::export_new_file(&native_export,&native_bytes).unwrap();
+        assert_eq!(&std::fs::read(&native_export).unwrap(),png.get_ref());
+        std::fs::remove_file(native_export).unwrap();
+        assert!(store.chat_artifact_blob(&foreign,&image_id).is_err());
+        assert_eq!(&store.chat_artifact_blob(&chat,&id).unwrap().1,png.get_ref());
+        assert!(store.chat_artifact_blob(&foreign,&id).is_err());
+        let (opaque,bytes)=store.chat_artifact_blob(&chat,&opaque_id).unwrap();
+        assert_eq!(opaque.kind,crate::store::ArtifactKind::Opaque);
+        assert_eq!(bytes,opaque_bytes);
+        let binary_export=dir.join("export-data.bin");
+        artifacts::export_new_file(&binary_export,&bytes).unwrap();
+        assert_eq!(std::fs::read(&binary_export).unwrap(),opaque_bytes);
+        std::fs::remove_file(binary_export).unwrap();
+        assert!(store.chat_artifact_blob(&foreign,&opaque_id).is_err());
+        for (name,expected) in [("notes.md",b"# Artifact test\n\nMarkdown snapshot.\n".as_slice()),("log.txt",b"Plain TXT snapshot.\n".as_slice())] {
+            let id=&entries.iter().find(|e|e.name==name).unwrap().id;
+            let (_,original)=store.chat_artifact_blob(&chat,id).unwrap();
+            let export=dir.join(format!("export-{name}"));
+            artifacts::export_new_file(&export,&original).unwrap();
+            assert_eq!(std::fs::read(&export).unwrap(),expected);
+            assert!(artifacts::export_new_file(&export,b"do not replace").is_err());
+            assert_eq!(std::fs::read(&export).unwrap(),expected);
+            std::fs::remove_file(export).unwrap();
+        }
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"fixture".into()),view,(1100.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+        rt.frame(0.016);
+        let trigger=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("chat-artifacts")).unwrap();
+        assert!(trigger.rect[2]<=36.,"artifact trigger must be an icon, not a text button");
+        click(&mut rt,"chat-artifacts");
+        click(&mut rt,&format!("preview-artifact-{opaque_id}"));
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("artifact-opaque-preview")));
+        assert!(!rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("hidden-binary-fixture"))));
+        click(&mut rt,&format!("preview-artifact-{opaque_id}"));
+        rt.update(|_,tx|tx.scroll_into_view(format!("preview-artifact-{}",projected.id)));rt.settle_all();rt.frame(0.016);
+        click(&mut rt,&format!("preview-artifact-{}",projected.id));
+        assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("Exact report"))));
+        // Close the text preview before switching to the older projected
+        // snapshot in the scrollable library.
+        click(&mut rt,&format!("preview-artifact-{}",projected.id));
+        rt.update(|_,tx|tx.scroll_into_view(format!("preview-artifact-{image_id}")));rt.settle_all();rt.frame(0.016);
+        click(&mut rt,&format!("preview-artifact-{image_id}"));
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        while !rt.elements().iter().any(|e|e.key.as_deref()==Some("artifact-image-preview")) {
+            rt.update(|_,_|{});
+            rt.frame(0.016);
+            assert!(std::time::Instant::now()<deadline,"PNG artifact did not reach native Rune preview: {}",rt.state.error);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        rt.settle_all();rt.frame(0.20);
+        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+        let panel_key=rune_kit::headless::content_key("chat-artifact-browser");
+        painter.capture_subtree(&mut rt,&panel_key).unwrap().with_rgba(|w,h,rgba|{
+            if let Some(path)=std::env::var_os("AGENT_CHAT_ARTIFACT_UI_PNG") {
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap();
+            }
+            let witness=rgba.chunks_exact(4).filter(|p|p[1]>180&&p[0]<32&&p[2]>100).count();
+            assert!(witness>100,"Expected green bitmap pixels, not placeholder; panel {w}×{h}, witness={witness}");
+        }).unwrap();
+        rt.update(|s,_|s.select(foreign.clone()));
+        rt.frame(0.016);
+        assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("artifact-image-preview")));
+    }
+
+    #[test]
     fn paste_routes_file_paths_and_image_without_sending_or_replacing_text(){
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
         let a=store.create_pool_chat("A",true).unwrap();
@@ -2126,22 +2312,36 @@ mod owner_card_tests {
         let worker=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
         let assignment=worker.assignment.as_ref().unwrap().id.as_str();
         let mut s=State::new(store.clone(),"fixture".into());s.select(a.clone());s.draft.replace_text("draft");
-        let fixture=crate::attachments::fixture();let path=std::env::temp_dir().join("copied image.png");
+        let fixture=crate::attachments::fixture();
+        let path=std::env::current_dir().unwrap().join("target").join(format!("clipboard-{}.bin",uuid::Uuid::new_v4()));
+        std::fs::write(&path,[0u8,31,255]).unwrap();
         let photo=rune::clipboard::ClipboardImage::from_png(fixture.bytes.clone()).unwrap();
+        let wait=|s:&mut State|{
+            let deadline=std::time::Instant::now()+Duration::from_secs(5);
+            while !s.poll_artifact_import(){assert!(std::time::Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+        };
         assert!(!s.paste_attachment(&rune::ClipboardContent::new("ordinary text")));
         assert!(s.paste_attachment(&rune::ClipboardContent::new("file manager text").with_files([path.clone()]).with_image(photo.clone())));
-        assert_eq!(s.draft.text,"draft");assert_eq!(s.draft_attachments,vec![path.to_str().unwrap()]);assert!(s.image_draft().is_none());
-        assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo.clone())));
-        s.select(b.clone());assert!(!s.preparing_image());
-        let deadline=std::time::Instant::now()+Duration::from_secs(5);while !s.poll_image(){assert!(std::time::Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
-        assert!(s.image_draft().is_none());assert!(store.history(&a).unwrap().is_empty());
-        s.select(a.clone());assert_eq!(s.draft.text,"draft");assert_eq!(s.image_draft().unwrap().attachment.bytes,fixture.bytes);
-        assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));assert!(s.image_job.is_none());
-        s.send();assert!(s.image_draft().is_none());assert!(s.draft_attachments.is_empty());
+        wait(&mut s);
+        assert!(s.draft_attachments.is_empty(),"file manager paste takes a snapshot, not a path grant");
+        assert_eq!(s.artifacts.draft(&a).len(),1);
+        assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));
+        s.select(b.clone());wait(&mut s);
+        assert!(s.artifacts.draft(&b).is_empty());assert!(store.history(&a).unwrap().is_empty());
+        s.select(a.clone());assert_eq!(s.draft.text,"draft");assert_eq!(s.artifacts.draft(&a).len(),2);
+        // The user explicitly requests a path reference through the separate operation.
+        s.append_file_paths(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        s.send();assert!(s.artifacts.draft(&a).is_empty());assert!(s.draft_attachments.is_empty());
         let page=store.managed_inbox(&run,&worker.runtime_token,assignment).unwrap();
-        let msg=&page[0];assert_eq!(msg.text,"draft");
+        let msg=&page[0];assert!(msg.text.starts_with("draft"));
         assert_eq!(msg.attachments,vec![path.to_str().unwrap()]);
-        assert!(msg.image.as_ref().is_some_and(|image|image.local_path.is_none()));
+        assert!(msg.image.is_none(),"clipboard must not write the retired image-specific route");
+        assert_eq!(msg.artifacts.len(),2);
+        let img=msg.artifacts.iter().find(|f| f.mime=="image/png").unwrap();
+        let opaque=msg.artifacts.iter().find(|f| f.mime=="application/octet-stream").unwrap();
+        assert_eq!(store.chat_artifact_blob(&a,&img.id).unwrap().1,fixture.bytes);
+        assert_eq!(store.chat_artifact_blob(&a,&opaque.id).unwrap().1,vec![0,31,255]);
         assert!(store.history(&b).unwrap().is_empty());
     }
     #[test]
@@ -2160,26 +2360,26 @@ mod owner_card_tests {
         rt.frame(0.016);
         let await_image=|rt:&mut rune::Runtime<State>|{
             let end=std::time::Instant::now()+Duration::from_secs(5);
-            while rt.state.image_draft().is_none(){
-                rt.update(|st,_|{st.poll_image();});rt.frame(0.016);
+            while rt.state.artifacts.draft("a").is_empty(){
+                rt.update(|st,_|{st.poll_artifact_import();});rt.frame(0.016);
                 assert!(std::time::Instant::now()<end,"clipboard image not attached");
                 std::thread::sleep(Duration::from_millis(6));
             }
         };
         rt.key(rune::KeyEvent {key:rune::Key::Command('v'),mods:rune::Mods{cmd:true,ctrl:true,..Default::default()}});
         await_image(&mut rt);
-        assert_eq!(rt.state.image_draft().unwrap().attachment.bytes,image.bytes);
+        assert_eq!(rt.state.artifacts.draft("a")[0].size(),image.bytes.len());
         assert_eq!(rt.state.draft.text,"Keep the draft");
         assert!(s.history("a").unwrap().is_empty());
 
         // Simulate what the OS leaves as the current item after a user selection.
         // No OS clipboard/history access is made; never attach on focus alone.
-        rt.update(|st,_|{st.image_drafts.remove("a");});
+        rt.update(|st,_|{st.artifacts.clear_draft("a");});
         rt.window_focus(false);
         board.set_content(rune::ClipboardContent::new("other format ignored").with_image(photo));
         rt.window_focus(true);
         rt.frame(0.016);
-        assert!(rt.state.image_draft().is_none());
+        assert!(rt.state.artifacts.draft("a").is_empty());
         let click=|rt:&mut rune::Runtime<State>,key:&str|{
             let e=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap();
             let [x,y,w,h]=e.rect;rt.pointer_move(x+w/2.,y+h/2.);
@@ -2189,7 +2389,7 @@ mod owner_card_tests {
         click(&mut rt,"attach-files");
         click(&mut rt,"paste-clipboard-image");
         await_image(&mut rt);
-        assert_eq!(rt.state.image_draft().unwrap().attachment.bytes,image.bytes);
+        assert_eq!(rt.state.artifacts.draft("a")[0].size(),image.bytes.len());
         assert_eq!(rt.state.draft.text,"Keep the draft");
         assert!(s.history("a").unwrap().is_empty());
     }
@@ -2207,6 +2407,219 @@ mod owner_card_tests {
 mod history_ui_tests {
     use super::*;
     use crate::{local_tool::{Call,Operation},tool_timeline};
+
+    #[test]
+    #[ignore = "explicit synthetic benchmark; outputs aggregate metrics only"]
+    fn native_long_fence_replay() {
+        use std::{time::Instant,fmt::Write};
+        let token=char::from(96).to_string().repeat(3);
+        let fixture:Vec<(String,String,bool)>={
+            let mut t=format!("Fixture prose.\n\n{token}text\n");
+            for i in 0..1275 {if i%3==0{let _=writeln!(t,"{i} The quick brown fox, кириллица; non-ASCII and normal wrapping, {i}.");}else{t.push('\n');}}
+            t.push_str(&format!("{token}\n"));
+            vec![("agent".into(),"Short neighbour.".into(),false),("user".into(),t,true),("agent".into(),"Another neighbour.".into(),false)]
+        };
+        assert_eq!(fixture.iter().filter(|x|x.2).count(),1);
+        let stats=|xs:&mut Vec<f64>|{xs.sort_by(f64::total_cmp);[xs[xs.len()/2],xs[((xs.len() as f64*0.95).ceil() as usize).min(xs.len())-1]]};
+        for plain in [false,true] {
+            if plain&&std::env::var_os("AGENT_CHAT_FENCE_ORIGINAL_ONLY").is_some(){continue;}
+            let (mut cold,mut expand,mut scroll,mut paint)=(Vec::new(),Vec::new(),Vec::new(),Vec::new());
+            let mut counters=[0;4];let mut transitions=0;let mut frames=Vec::new();let mut expand_first=Vec::new();
+            let repeat=std::env::var("AGENT_CHAT_FENCE_REPEATS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(9).clamp(3,30);
+            for _ in 0..repeat {
+                let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+                let fixture_credential=store.connect("fixture","Private replay",None).unwrap();
+                let mut target=0;
+                for (role,source,is_target) in &fixture {
+                    if *is_target{
+                        let transformed;
+                        let source=if plain {transformed=source.lines().filter(|ln|!ln.trim_start().starts_with(&token)).collect::<Vec<_>>().join("\n");&transformed}else{source};
+                        target=store.send_user("fixture",source).unwrap();
+                    }else if role=="user"{store.send_user("fixture",source).unwrap();}
+                    else if role=="agent"{store.send_agent("fixture",&fixture_credential.session_token,source,&uuid::Uuid::new_v4().to_string()).unwrap();}
+                }
+                let mut s=State::new(store,"probe".into());s.language=UiLanguage::Russian;
+                let start=Instant::now();
+                s.select("fixture".into());
+                let mut rt=rune::Runtime::new(s,view,(1159.,760.),rune::Env::new(true,1.));
+                rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+                cold.push(start.elapsed().as_secs_f64()*1000.);
+                counters[0]=rt.elements().iter().filter(|e|e.key.as_deref().is_some_and(|k|k.starts_with("entry-"))).count();
+                assert!(!rt.state.parsed.contains_key(&target));
+                let key=format!("user-message-toggle-{target}");
+                rt.update(|_,tx|tx.scroll_into_view(key.clone()));rt.settle_all();rt.frame(0.016);
+                let [x,y,w,h]=rt.elements().iter().find(|e|e.key.as_deref()==Some(key.as_str())).expect("fold control").rect;
+                let start=Instant::now();
+                rt.pointer_move(x+w/2.,y+h/2.);rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
+                rt.frame(0.016);expand_first.push(start.elapsed().as_secs_f64()*1000.);
+                rt.settle_all();rt.frame(0.016);expand.push(start.elapsed().as_secs_f64()*1000.);
+                assert!(rt.state.expanded_user_messages.contains(&target));
+                let es=rt.elements();
+                counters[1]=es.len();
+                counters[2]=es.iter().filter(|e|e.key.as_deref().is_some_and(|k|k.starts_with("code-line-"))).count();
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                for i in 0..12 {
+                    let start=Instant::now();
+                    let before=rt.elements().iter().find(|e|e.key.as_deref()==Some("outgoing-message-body")).map(|e|e.rect[1]);
+                    let frames_at=Instant::now();
+                    rt.update(|s,tx|tx.scroll_to_instant(s.history_key(),0.,(96*(i%7)) as f32));rt.frame(0.016);
+                    frames.push(frames_at.elapsed().as_secs_f64()*1000.);
+                    scroll.push(start.elapsed().as_secs_f64()*1000.);
+                    transitions+=usize::from(before!=rt.elements().iter().find(|e|e.key.as_deref()==Some("outgoing-message-body")).map(|e|e.rect[1]));
+                    if i%3==0 {
+                        let start=Instant::now();
+                        let result=painter.capture_subtree(&mut rt,"chat-shell");
+                        if result.is_ok(){paint.push(start.elapsed().as_secs_f64()*1000.);counters[3]+=1;}
+                    }
+                }
+            }
+            eprintln!("frames_without_inspection={:?} first_expand={:?}",stats(&mut frames),stats(&mut expand_first));
+            eprintln!("mode={} cold={:?} expand={:?} scroll_with_probe={:?} cpu_raster={:?} counts={counters:?} scroll_changes={transitions}",if plain{"plain"}else{"fence"},stats(&mut cold),stats(&mut expand),stats(&mut scroll),if paint.is_empty(){[0.,0.]}else{stats(&mut paint)});
+        }
+    }
+
+    #[test]
+    fn native_numbered_fence_keeps_tail_and_exact_copy() {
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        store.connect("code","Code",None).unwrap();
+        let data=(1..=1215).map(|i|format!("Line {i}: native wrapped UTF-8 test\n")).collect::<String>();
+        let fence=char::from(96).to_string().repeat(3);
+        let source=format!("Prose before the code.\n\n{fence}text\n{data}{fence}\n");
+        let id=store.send_user("code",&source).unwrap();
+        let mut s=State::new(store,"probe".into());s.select("code".into());
+        let mut rt=rune::Runtime::new(s,view,(600.,810.),rune::Env::new(true,1.));
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        fn click(rt:&mut rune::Runtime<State>,r:[f32;4]) {
+            let (x,y)=(r[0]+r[2]/2.,r[1]+r[3]/2.);
+            rt.pointer_move(x,y);rt.pointer_down(x,y);rt.pointer_up(x,y);rt.settle_all();rt.frame(0.016);
+        }
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let toggle=format!("user-message-toggle-{id}");
+        let r=rt.elements().iter().find(|e|e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
+        click(&mut rt,r);
+        let es=rt.elements();
+        assert!(es.iter().any(|e|e.key.as_deref()==Some("gutter-numbers")&&e.text.as_deref().is_some_and(|t|t.lines().any(|l|l=="1215"))));
+        let code=es.iter().find(|e|e.key.as_deref()==Some("code")&&e.text.as_deref().is_some_and(|t|t.contains("Line 1215:"))).unwrap();
+        assert!(code.rect[3]>1215.*14.,"the tail must contribute to natural scroll height");
+        assert!(!es.iter().any(|e|e.key.as_deref().is_some_and(|k|k.starts_with("code-line-"))));
+        let r=es.iter().find(|e|e.text.as_deref()==Some("Copy")).unwrap().rect;
+        click(&mut rt,r);
+        assert!(clipboard.text().as_deref().is_some_and(|t|t==data.strip_suffix('\n').unwrap()));
+    }
+
+    #[test]
+    fn native_long_user_message_is_lazy_copyable_and_search_reveals_it() {
+        let db=std::env::current_dir().unwrap().join("target").join(format!("user-fold-{}.sqlite",uuid::Uuid::new_v4()));
+        let store=Store::open_with_desktop(&db,true).unwrap();
+        store.connect("fold","Fold fixture",None).unwrap();
+        let short=store.send_user("fold","Short fixture message").unwrap();
+        let whole=format!("**Длинное сообщение**\n\n{}\n\nTailWitnessQXZ",
+            "Строка для проверки длинного текста 👩‍🔬\n".repeat(165));
+        let snapshots=[
+            crate::store::ArtifactDraft::new("diagram.png",crate::attachments::fixture().bytes).unwrap(),
+            crate::store::ArtifactDraft::new("data.bin",vec![0,255,1,7]).unwrap(),
+        ];
+        let mid=store.send_user_composed_with_artifacts("fold",None,&whole,&[],None,&snapshots).unwrap();
+        let medium=format!("**Длинное сообщение**\n\n{}\n\nЕсть ещё один абзац после превью.",
+            "Строка для проверки длинного текста.\n\n".repeat(7));
+        let medium_mid=store.send_user_composed_with_artifacts("fold",None,&medium,&[],None,&snapshots).unwrap();
+        for i in 0..18 {store.send_user("fold",&format!("Later fixture {i}")).unwrap();}
+        let mut s=State::new(store.clone(),"fixture".into());
+        s.language=UiLanguage::Russian;
+        s.select("fold".into());
+        let narrow_fixture=std::env::var_os("AGENT_CHAT_USER_FOLD_NARROW").is_some();
+        let viewport=if narrow_fixture{(420.,740.)}else{(1040.,740.)};
+        let mut rt=rune::Runtime::new(s,view,viewport,rune::Env::new(true,1.));
+        let clip=rune::clipboard::memory();rt.use_clipboard(&clip);
+        let settle=|rt:&mut rune::Runtime<State>| {rt.settle_all();rt.frame(0.016);};
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).map(|e|e.rect);
+        let click=|rt:&mut rune::Runtime<State>,key:&str| {
+            let [x,y,w,h]=rect(rt,key).unwrap_or_else(||panic!("missing {key}"));
+            rt.pointer_move(x+w/2.,y+h/2.);
+            rt.pointer_down(x+w/2.,y+h/2.);
+            rt.pointer_up(x+w/2.,y+h/2.);
+            settle(rt);
+        };
+        settle(&mut rt);
+        rt.update(|s,tx|s.change_history(HistoryRequest::Around(mid),tx));settle(&mut rt);
+        assert!(!rt.state.parsed.contains_key(&mid),"no full parse for a collapsed long message");
+        assert!(rect(&rt,&format!("user-message-toggle-{short}")).is_none());
+        assert!(rect(&rt,&format!("user-message-preview-{mid}")).is_some());
+        assert!(!rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("TailWitnessQXZ"))));
+        let attachments=store.list_message_artifacts("fold",mid).unwrap();
+        assert_eq!(attachments.len(),2);
+        let [a,b]=[0,1].map(|i|rect(&rt,&format!("message-artifact-{}",attachments[i].id)).unwrap());
+        assert!((a[1]-b[1]).abs()<1.,"attachments must share a row when they fit");
+        let bubble=rect(&rt,"outgoing-message-bubble").unwrap();
+        let toggle=format!("user-message-toggle-{mid}");
+        let disclosure=rect(&rt,&toggle).unwrap();
+        assert!(a[1]+a[3]<=disclosure[1]);
+        let top=format!("user-message-start-{mid}");
+        let start=rect(&rt,&top).unwrap();
+        assert!(a[1]+a[3]<=start[1],"chips belong above the bubble");
+        assert!((disclosure[0]+disclosure[2]/2.-(start[0]+start[2]/2.)).abs()<2.);
+        assert!(bubble[2]>0.);
+        if let Some(output)=std::env::var_os("AGENT_CHAT_USER_FOLD_CAPTURE") {
+            let key=format!("history-rows/entry-{mid}");
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,&key).unwrap().with_rgba(|w,h,bytes|
+                image::save_buffer(output,bytes,w as u32,h as u32,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        if narrow_fixture {
+            rt.update(|s,tx|s.change_history(HistoryRequest::Around(medium_mid),tx));settle(&mut rt);
+            let narrow_toggle=format!("user-message-toggle-{medium_mid}");
+            click(&mut rt,&narrow_toggle);
+            rt.update(|_,tx|tx.scroll_into_view(narrow_toggle.clone()));settle(&mut rt);
+            let collapse=rect(&rt,&narrow_toggle).unwrap();
+            let key=format!("history-rows/entry-{medium_mid}/");
+            let metadata=rt.elements().into_iter().find(|e|e.path.contains(&key)&&e.key.as_deref()==Some("message-receipt-metadata")).unwrap().rect;
+            assert!((collapse[1]+collapse[3]*0.5-metadata[1]-metadata[3]*0.5).abs()<1.);
+            assert!(collapse[0]+collapse[2]<=metadata[0] && metadata[2]>85.);
+            drop(rt);drop(store);std::fs::remove_file(db).unwrap();
+            return;
+        }
+        let y=start[1];
+        click(&mut rt,&format!("copy-user-message-{mid}"));
+        assert_eq!(clip.text().as_deref().map(String::as_str),Some(whole.as_str()));
+        click(&mut rt,&toggle);
+        assert!(rt.state.parsed.contains_key(&mid));
+        assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("TailWitnessQXZ"))));
+        assert!((rect(&rt,&top).unwrap()[1]-y).abs()<2.,"expansion moved the visible start");
+        rt.update(|_,tx|tx.scroll_into_view(toggle.clone()));settle(&mut rt);
+        let collapse=rect(&rt,&toggle).unwrap();
+        let key=format!("history-rows/entry-{mid}/");
+        let metadata=rt.elements().into_iter().find(|e|e.path.contains(&key)&&e.key.as_deref()==Some("message-receipt-metadata")).unwrap().rect;
+        assert!((collapse[1]+collapse[3]*0.5-metadata[1]-metadata[3]*0.5).abs()<1.);
+        assert!(collapse[0]+collapse[2]<=metadata[0]);
+        assert!((collapse[2]-disclosure[2]).abs()<25. && collapse[3]>=24.);
+        click(&mut rt,&toggle);
+        assert!(!rt.state.parsed.contains_key(&mid));
+        rt.update(|s,tx|{s.history_search=true;s.search_input.replace_text("TailWitnessQXZ");s.search_submit(tx);});
+        wait_search(&mut rt);
+        assert!(rt.state.search_results.iter().any(|h|h.id==mid));
+        rt.update(|s,tx|s.reveal_search_hit(mid,tx));settle(&mut rt);
+        assert!(rt.state.expanded_user_messages.contains(&mid));
+        assert!(rt.state.parsed.contains_key(&mid));
+        let stored=store.history("fold").unwrap().into_iter().find(|m|m.id==mid).unwrap().text;
+        assert_eq!(artifacts::owner_display_text(&store,"fold",mid,&stored),whole);
+        if let Some(output)=std::env::var_os("AGENT_CHAT_USER_EXPANDED_CAPTURE") {
+            rt.update(|s,tx|s.change_history(HistoryRequest::Around(medium_mid),tx));settle(&mut rt);
+            click(&mut rt,&format!("user-message-toggle-{medium_mid}"));
+            let key=format!("history-rows/entry-{medium_mid}");
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,&key).unwrap().with_rgba(|w,h,bytes|
+                image::save_buffer(output,bytes,w as u32,h as u32,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        drop(rt);drop(store);
+        let reopened=Store::open_with_desktop(&db,true).unwrap();
+        let mut s=State::new(reopened,"reopened".into());
+        s.select("fold".into());
+        assert!(!s.expanded_user_messages.contains(&mid));
+        assert!(!s.parsed.contains_key(&mid));
+        drop(s);
+        std::fs::remove_file(db).unwrap();
+    }
 
     fn wait_search(rt:&mut rune::Runtime<State>){
         let deadline=std::time::Instant::now()+Duration::from_secs(10);

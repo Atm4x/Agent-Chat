@@ -47,21 +47,24 @@ impl Store{
         self.require_app_running()?;
         let selected=v.get("chat_id").map(|value|value.as_str().ok_or("Invalid chat_id")).transpose()?;
         let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore"|"request_local_stop"|"release_assignment"|"cancel_session_change"|"request_session_change"|"free_slot");
-        let chat=selected.unwrap_or(&scope.chat_id);
+        let scoped_chat=scope.chat_id.as_deref();
+        let destination=selected.or(scoped_chat);
+        let chat=destination.unwrap_or_default();
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let grant_sql=if lifecycle {"SELECT EXISTS(SELECT 1 FROM pool_dot_access_grants WHERE id=?1 AND chat=?2 AND revoked_at IS NULL AND expires_at>unixepoch())"} else {"SELECT EXISTS(SELECT 1 FROM pool_dot_access_grants_live WHERE id=?1 AND chat=?2)"};
+        let grant_sql=if lifecycle {"SELECT EXISTS(SELECT 1 FROM pool_dot_access_grants WHERE id=?1 AND chat IS ?2 AND revoked_at IS NULL AND expires_at>unixepoch())"} else {"SELECT EXISTS(SELECT 1 FROM pool_dot_access_grants_live WHERE id=?1 AND chat IS ?2)"};
         let in_scope=|tx:&Connection| tx.query_row(grant_sql,
             params![scope.grant_id,scope.chat_id],|r|r.get::<_,bool>(0)).map_err(err);
-        if !in_scope(&tx)?{return Err("Dot access was revoked, expired, or its selected chat changed".into());}
+        if !in_scope(&tx)?{return Err("The signed Dot grant is no longer active".into());}
         let admin=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_app_admin WHERE id=?1)",
             [&scope.grant_id],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if admin!=scoped_chat.is_none(){return Err("Dot grant has an invalid authority scope".into());}
         if admin&&!lifecycle&&!matches!(action,"list_chats"|"archive_chat"|"delete_chat")&&!tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1
             AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id))",
             [chat],|r|r.get::<_,bool>(0)).map_err(err)? && selected.is_some(){
             return Err("The requested chat is not active".into());
         }
-        if !admin && !lifecycle && chat!=scope.chat_id && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_chats d
+        if !admin && !lifecycle && Some(chat)!=scoped_chat && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_chats d
             JOIN pool_chats c ON c.id=d.chat AND c.archived=0 LEFT JOIN chat_projects p ON p.agent=d.chat
             WHERE d.grant_id=?1 AND d.chat=?2 AND (p.root IS ?3 OR p.root IS NULL) AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=d.chat))",
             params![scope.grant_id,chat,scope.workspace_root],|r|r.get::<_,bool>(0)).map_err(err)?{
@@ -76,6 +79,7 @@ impl Store{
         }
         if action=="find_repository"{
             limit_keys(v,&["chat_id","name"])?;
+            if admin {string(v,"chat_id")?;}
             let name=string(v,"name")?;
             let enrolled=Self::enrolled_workspace_db(&tx,chat)?.or(Self::shared_workspace_db(&tx)?);
             let project=if admin{Self::project_binding(&tx,chat)?}else{scope.workspace_root.clone()};
@@ -125,7 +129,7 @@ impl Store{
             return Ok(json!({"chats":chats,"next_before_chat_id":cursor,"has_more":more}));
         }
         if action=="snapshot"||action=="history"{
-            if action=="snapshot"{limit_keys(v,&[])?;}else{limit_keys(v,&["chat_id","before_id","limit"])?;}
+            if action=="snapshot"{limit_keys(v,&[])?;}else{limit_keys(v,&["chat_id","before_id","limit"])?;string(v,"chat_id")?;}
             let mut view=Self::scoped_host_read_in(&tx,(chat.to_owned(),scope.expires_at),action,
                 v.get("chat_id").and_then(Value::as_str),
                 v.get("before_id").map(|i|i.as_i64().ok_or("Invalid before_id")).transpose()?,
@@ -140,7 +144,8 @@ impl Store{
                     "phase":r.get::<_,String>(3)?,"claim_id":r.get::<_,String>(4)?,"host_state":r.get::<_,String>(5)?,
                     "host_ref_recorded":r.get::<_,bool>(6)?,"role":r.get::<_,String>(7)?
                 }))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
-                view["chat_id"]=json!(chat);
+                view["chat_id"]=json!(scoped_chat);
+                view["authority_scope"]=json!(if admin{"application_admin"}else{"chat"});
                 view["controlled_runs"]=json!(rows);
                 if admin {
                     view["orchestrator_enabled"]=json!(control::orchestrator_preference(&tx)?);
@@ -161,8 +166,10 @@ impl Store{
                     }))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?);
                 }
 
-                view["next_revision"]=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
-                    [chat],|r|r.get::<_,i64>(0)).map_err(err)?.into();
+                if let Some(chat)=scoped_chat {
+                    view["next_revision"]=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
+                        [chat],|r|r.get::<_,i64>(0)).map_err(err)?.into();
+                }
             }
             return Ok(view)
         }
@@ -187,7 +194,8 @@ impl Store{
             _=>return Err("Unknown signed Dot action".into()),
         };
         limit_keys(v,keys)?;
-        if !matches!(action,"create_chat"|"set_orchestrator"|"choose_leader"|"update_app_settings") && !lifecycle {string(v,"chat_id")?;}
+        if !matches!(action,"create_chat"|"set_orchestrator"|"choose_leader"|"update_app_settings")
+            && !(admin&&action=="reserve") && !lifecycle {string(v,"chat_id")?;}
         let request=string(v,"request_id")?;
         if Uuid::parse_str(request).is_err(){return Err("Provide a unique request UUID".into());}
         let digest=control::hash(&json(&(action,v))?);
@@ -344,7 +352,7 @@ impl Store{
                 Self::set_admin_command_profile_in(&tx,chat,profile)?;
             }
             Self::audit(&tx,chat,"dot.chat_settings_updated",None,None,"signed_dot")?;
-            json!({"settings":Self::native_dot_settings(&tx,chat)?,"scope_change_may_require_new_configure":!admin&&change_binding&&chat==scope.chat_id})
+            json!({"settings":Self::native_dot_settings(&tx,chat)?,"scope_change_may_require_new_configure":!admin&&change_binding&&Some(chat)==scoped_chat})
         }else if action=="create_chat"{
             let title=string(v,"title")?.trim();
             if title.is_empty()||title.len()>160||title.chars().any(char::is_control){return Err("Use a chat title of 1–160 UTF-8 bytes".into());}
@@ -364,7 +372,7 @@ impl Store{
             Self::delete_pool_chat_in(&tx,chat)?;
             json!({"chat_id":chat,"removed_from_active_chats":true,"history_preserved":false,"mode":"delete"})
         }else if action=="delete_chat"{
-            if !admin&&chat==scope.chat_id{return Err("The approved anchor chat cannot be removed by Dot".into());}
+            if !admin&&Some(chat)==scoped_chat{return Err("Chat-only access cannot remove its authorized chat".into());}
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_leader_chat WHERE chat_id=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("The Leader chat cannot be removed here".into());}
             let busy=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL)
                 OR EXISTS(SELECT 1 FROM pool_runs WHERE requested_chat=?1 AND phase IN ('pending','accepted','connected','reconcile'))
@@ -425,7 +433,7 @@ impl Store{
             if !pool::MODELS.iter().any(|m|m.0==model){return Err("Select a model from the local Worker catalog".into());}
             let slot=v.get("slot").map(|s|s.as_i64().filter(|s|(1..=pool::SLOT_COUNT as i64).contains(s))
                 .ok_or("Invalid exact slot")).transpose()?;
-            Self::reserve_native_dot_in(&tx,scope,Some(chat),slot,model,None,pool::WORKER)?
+            Self::reserve_native_dot_in(&tx,scope,destination,slot,model,None,pool::WORKER)?
         }else{
             let run=string(v,"run_id")?;
             let reference=string(v,"host_ref")?;

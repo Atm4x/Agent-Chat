@@ -157,7 +157,18 @@ impl Store {
         patch:&str,
     ) -> Result<()> {
         let text=self.verify_signed_managed_instruction(db,chat,run,assignment,mid,root)?;
-        for path in crate::patch::managed_delete_paths(patch)? {
+        for removal in crate::patch::managed_removed_paths(patch)? {
+            let path=match removal{
+                crate::patch::RemovedPath::Delete(path)=>path,
+                crate::patch::RemovedPath::Move(from,to)=>{
+                    let en=format!("Move project file: {from} -> {to}");
+                    let ru=format!("Переместить файл проекта: {from} -> {to}");
+                    if !text.lines().any(|line|line==en||line==ru){
+                        return Err("Move requires both exact paths in the current signed task: Move project file: source -> destination".into());
+                    }
+                    continue;
+                }
+            };
             if !text.lines().any(|line|line.strip_prefix("Delete project file: ")==Some(path)
                 || line.strip_prefix("Удалить файл проекта: ")==Some(path)) {
                 return Err("Deletion needs the exact project-relative file path explicitly declared in the signed owner task".into());

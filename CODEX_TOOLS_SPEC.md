@@ -50,7 +50,7 @@
 
 В текущем AgentChat отдельного управляемого объекта Goal, аналогичного Codex, в каталоге и коде приложения не обнаружено. Для плана он не требуется. В Codex обработчик `update_plan` разбирает `plan` и необязательное `explanation` и отправляет `PlanUpdate`. Статусы шага — `pending`, `in_progress` и `completed`. Спецификация допускает максимум один активный шаг. В специальном режиме Plan сам вызов отключён.
 
-Configure включает `managed_get_plan` и `managed_update_plan`. План хранится в чате с оптимистическим контролем ревизии; операции привязаны к текущему назначению и подтверждённому inbox. Завершение всех шагов не вызывает `managed_finish_task` и не меняет права.
+Configure включает `managed_get_plan` и `managed_update_plan`. План хранится в чате с оптимистическим контролем ревизии; операции привязаны к текущему назначению и подтверждённому inbox. Завершение всех шагов не завершает назначение и не меняет права.
 
 ## 5. Code Mode, exec и wait
 
@@ -184,20 +184,17 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | `managed_status` | `run_id`, `runtime_token` |
 | `managed_read_inbox` | `run_id`, `runtime_token`, `assignment_id?`, `wait_ms?` |
 | `managed_ack_message` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_conversation` | `run_id`, `runtime_token`, `assignment_id`, `before_id?`, `limit?` |
+| `managed_search_files` | `run_id`, `runtime_token`, `assignment_id`, `query`, `path?`, `scope?`, `limit?`, `request_id?` |
+| `managed_preview_ui` | `run_id`, `runtime_token`, `assignment_id`, `jsx`, `width?`, `height?` |
+| `managed_read_history` | `run_id`, `runtime_token`, `assignment_id`, `before_id?`, `limit?`, `scope?`, `message_id?`, `include_visuals?`, `include_document?` |
 | `managed_get_project_context` | `run_id`, `runtime_token`, `assignment_id` |
 | `managed_report_activity` | `run_id`, `runtime_token`, `detail`, `assignment_id?` |
 | `managed_send_message` | `run_id`, `runtime_token`, `assignment_id`, `text`, `request_id`, `kind?`, `document?`, `reply_to_message_id?` |
-| `managed_finish_task` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
 | `managed_disconnect` | `run_id`, `runtime_token`, `disconnect_reason`, `assignment_id?` |
 | `managed_request_owner_authorization` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `message_id` |
 | `managed_verify_owner_message` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_project_file` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `path`, `owner_message_id?` |
-| `managed_project_read_result` | `run_id`, `runtime_token`, `assignment_id`, `operation_id` |
-| `managed_request_patch` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `owner_message_id`, `patch` |
-| `managed_project_operation_result` | `run_id`, `runtime_token`, `assignment_id`, `operation_id` |
+| `managed_get_operation` | `run_id`, `runtime_token`, `assignment_id`, `operation_id`, `output_cursor?`, `output_window_bytes?`, `yield_time_ms?`, `max_output_tokens?` |
 | `managed_read_markdown_attachment` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_image` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
 
 ### Дополнение Configure · 6 имён
 
@@ -206,9 +203,9 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | `managed_exec_command` | `run_id`, `runtime_token`, `assignment_id`, `owner_message_id`, `cmd`, `workdir?`, `shell?`, `login?`, `tty?`, `pipe_input?`, `cols?`, `rows?`, `yield_time_ms?`, `timeout_ms?`, `max_output_tokens?`, `request_id?`, `output_cursor?`, `output_window_bytes?` |
 | `managed_write_stdin` | `run_id`, `runtime_token`, `assignment_id`, `session_id`, `chars`, `yield_time_ms?`, `max_output_tokens?`, `output_cursor?`, `output_window_bytes?` |
 | `managed_apply_patch` | `run_id`, `runtime_token`, `assignment_id`, `patch`, `owner_message_id`, `yield_time_ms?`, `request_id?` |
-| `managed_read_file` | `run_id`, `runtime_token`, `assignment_id`, `path`, `offset?`, `limit?`, `request_id?` |
+| `managed_read_file` | `run_id`, `runtime_token`, `assignment_id`, (`path`, `offset?`, `limit?`) or `files?`, `request_id?` |
 | `managed_list_dir` | `run_id`, `runtime_token`, `assignment_id`, `path?`, `offset?`, `limit?`, `request_id?` |
-| `managed_view_image` | `run_id`, `runtime_token`, `assignment_id`, `path`, `request_id?` |
+| `managed_view_image` | `run_id`, `runtime_token`, `assignment_id`, `path` or `message_id`, `request_id?` (path only) |
 
 ### Code Mode и MCP Bridge · 9 имён
 

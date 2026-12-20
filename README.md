@@ -51,6 +51,18 @@ You can use Workers without an orchestrator. An optional **Leader** can listen f
 
 See [Dot lifecycle](DOT_LIFECYCLE.md) for owner opt-in, exact host routing, and the difference between requests and verified results.
 
+## Chat artifacts
+
+Use **Attach files**, drop files, or paste files/a raster image into the
+composer to take immutable snapshots. Files up to 4 MiB can be attached,
+including formats without an in-app preview. Send the message to put the originals in the chat's
+**Artifacts** menu. Preview or save it from that menu even after removing the
+source file. **Attach path** is a separate reference to a working file and does
+not copy it or grant the agent filesystem access. Markdown documents attached
+to agent replies and saved image attachments also appear in that chat's
+library, including earlier messages. This does not grant agents access to
+other assignments' files.
+
 ## Older conversations
 
 Existing fixed-chat transcripts and their saved content are still available locally, but the retired fixed-chat MCP route can no longer connect or send. Start new agent work in a managed conversation; old threads are not automatically converted or routed to a Worker.

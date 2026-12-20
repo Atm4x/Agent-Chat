@@ -185,24 +185,48 @@ impl Store {
         self.send_user_composed_to(id,None,text,paths,image)
     }
     pub(crate) fn send_user_composed_to(&self,id:&str,assignment:Option<&str>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64>{
-        self.append_owner_composed(id,assignment.map(OutboundRecipient::Assignment),text,paths,image,false)
+        self.append_owner_composed(id,assignment.map(OutboundRecipient::Assignment),text,paths,image,&[],false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_user_composed_with_artifacts(&self,id:&str,assignment:Option<&str>,text:&str,
+        paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,artifacts:&[ArtifactDraft])->Result<i64>{
+        self.append_owner_composed(id,assignment.map(OutboundRecipient::Assignment),text,paths,image,artifacts,false)
     }
 
     pub(crate) fn send_user_to_recipient(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>)->Result<i64> {
-        self.require_app_running()?;
-        if recipient.is_some() {self.require_pool_owner()?;}
-        self.append_owner_composed(id,recipient,text,paths,image,true)
+        self.send_user_to_recipient_with_artifacts(id,recipient,text,paths,image,&[])
     }
 
-    fn append_owner_composed(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,lease:bool)->Result<i64>{
+    pub(crate) fn send_user_to_recipient_with_artifacts(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,
+        paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,artifacts:&[ArtifactDraft])->Result<i64>{
+        self.require_app_running()?;
+        if recipient.is_some() {self.require_pool_owner()?;}
+        self.append_owner_composed(id,recipient,text,paths,image,artifacts,true)
+    }
+
+    fn append_owner_composed(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,artifacts:&[ArtifactDraft],lease:bool)->Result<i64>{
         let paths = merge_paths(
             &[],
             &paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
         )?;
-        if paths.is_empty() && image.is_none() {
+        if paths.is_empty() && image.is_none() && artifacts.is_empty() {
             if recipient.is_none() { return self.send_user(id,text); }
             if text.trim().is_empty() { return Err("Message cannot be empty".into()); }
         }
+        if artifacts.len()>super::artifact_store::MESSAGE_COUNT ||
+            artifacts.iter().map(ArtifactDraft::size).sum::<usize>()>super::artifact_store::MESSAGE_BYTES {
+            return Err("Attach at most 8 snapshots / 8 MiB per message".into());
+        }
+        let mut records:Vec<_>=artifacts.iter().map(ArtifactDraft::record).collect();
+        // Existing signing protocol covers the complete text, including this canonical
+        // immutable ID/content digest manifest. No new unsigned authority field.
+        let manifest;
+        let text=if records.is_empty(){text}else{
+            let signed_entries=records.iter().map(|a|serde_json::json!({"id":a.id,"sha256":a.sha256})).collect::<Vec<_>>();
+            manifest=format!("{text}\n\n```agent-chat-artifacts\n{}\n```",json(&signed_entries)?);
+            &manifest
+        };
         if text.len() > 65536 {
             return Err("Invalid message size".into());
         }
@@ -219,7 +243,7 @@ impl Store {
         if lease && let Some(a)=assignment {Self::mark_owner_task_lease(&db,a)?;}
         let (resume,session):(String,Option<String>)=db.query_row("SELECT resume,session FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         if image.is_some_and(|(target,_)|target!=resume){return Err("Chat was replaced before sending image".into());}
-        // Attachment-only messages are legitimate; do not fabricate body text.
+        // Attachment-only messages are legitimate.
         db.execute(
             "INSERT INTO messages(agent,role,text,request_id) VALUES(?1,'user',?2,?3)",
             params![id, text, Uuid::new_v4().to_string()],
@@ -233,6 +257,10 @@ impl Store {
         )
         .map_err(err)?;
         if let Some((_,image))=image{Self::insert_image(&db,mid,image.info.local_path.as_deref().unwrap_or(""),image)?;}
+        for (record,draft) in records.iter_mut().zip(artifacts) {
+            record.message_id=Some(mid);
+            Self::insert_chat_artifact(&db,id,record,draft,None)?;
+        }
         Self::invalidate_steered_mutations(&db, id)?;
         self.commit_local_message(db, id, session.as_deref(), mid, text)?;
         Ok(mid)

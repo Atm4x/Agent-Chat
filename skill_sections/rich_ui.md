@@ -14,9 +14,11 @@ explanations that only need text in ordinary Markdown.
   Pass the same assignment, request ID and other
   reply fields as usual. Do not send both `text` and `jsx`.
 - Use `Markdown` for formatted prose, links, code or formulas within the
-  document; use native views for graphics and interactive controls. Put the key
+  document. Use `<Math>…</Math>` for a standalone equation; use native views
+  for graphics and interactive controls. Put the key
   result in readable prose as well as an accessible label where appropriate;
   copying a visual reply extracts its readable content, not widget state.
+- Optional: use `managed_preview_ui` with that same raw `jsx` to inspect a native PNG for dense layouts. The preview is static at the requested dimensions, has no chat resources, and counts elided labels. Preview reports actual source/lowered/expanded size, layout node count, and evaluation cost against production limits.
 - The answer call validates the document before saving it. No separate preview,
   duplicate Markdown answer or extra render call is required. If validation
   fails, fix the diagnostic or send a useful ordinary Markdown answer.
@@ -34,6 +36,34 @@ Add your normal assignment and request fields alongside it. The `ui;` prefix ena
   "jsx": "ui;\n<Document><Markdown text=\"**The candidate passes.**\"/><Section title=\"Comparison\"><Metrics items={[{label:'Previous', value:1.04}, {label:'Candidate', value:1.14}, {label:'Pass threshold', value:1.125}]}/></Section></Document>"
 }
 ```
+
+### A standalone equation in the answer
+
+```jsx
+ui;
+<Document>
+  <Text>The average error decreases as the sample grows.</Text>
+  <Math>
+    \begin{aligned}
+    \bar{x} &= \frac{1}{n}\sum_{i=1}^{n} x_i \\
+    \mathrm{SE}(\bar{x}) &= \frac{s}{\sqrt{n}}
+    \end{aligned}
+  </Math>
+  <Text>Quadrupling the sample size halves the standard error.</Text>
+</Document>
+```
+
+The body is literal TeX: single backslashes, braces, ampersands and
+comparison signs are not JSX expressions or escapes. The JSON wire still
+requires JSON escapes for backslashes and newlines. Interior newlines are
+preserved (CRLF becomes LF); surrounding whitespace is trimmed. The exact
+`</Math>` token terminates the body, so it cannot appear literally inside it.
+Do not add `$`, `$$`, or a `tex` attribute around the body. The block is
+centered and spaced separately from prose; use Markdown for inline math.
+A wide formula fits within the available width without breaking individual
+operators or fractions. For long expressions, author explicit independent
+rows with `\\` (each centered), or use `aligned` to align at a marker such
+as `&=` while centering the whole group.
 
 Agent Chat JSX is **bounded declarative markup**, not React, a browser or
 JavaScript execution. For vector diagrams use native `Graphics`, not raw
@@ -126,7 +156,7 @@ still accepted; prefer the modern examples for new messages.
 | --- | --- |
 | A visual report | Start with one unboxed `Document`. Put prose, visuals, and `Section` headings directly in its flow. Use `Card` only for an individual block that needs a frame. |
 | A responsive set of tiles | `Metrics` or `Box direction="grid" minColumnWidth={150}`. Use a soft status surface such as `success_soft`, `info_soft`, `warning_soft` or `danger_soft` only when grouping adds meaning. Flat `Value` nodes do not need individual frames. |
-| Text and math | `Text`, `Markdown text`, `Math tex` (no delimiters in `tex`), `RichText` for styled runs, `Typography` for report hierarchy, `Badge`/`Callout` for presentation. `signed` colors numbers by sign, not by whether the change is good. |
+| Text and math | `Text`, `Markdown text`, `<Math>…</Math>` for a standalone formula, `RichText` for styled runs, `Typography` for report hierarchy, `Badge`/`Callout` for presentation. `signed` colors numbers by sign, not by whether the change is good. |
 | Group or progressively disclose | `Tabs bind={page}` with `Tab label value`, `Carousel bind={page}` with `Slide label value`, or `Disclosure bind={open} title`. Use stable IDs matching the initial page; only the active/open body displays. |
 | Short help or a small settings overlay | `Tooltip text` wraps ordinary children; `Popover label placement` opens on click and closes on Escape or an outside press. Do not nest popovers. |
 | Input or a decision | `Slider`, `Input`, `Checkbox`, `Switch`, `Radio` for descriptions, `Select` for short labels, `Button` for one clear primary action, `ChoiceCards` for an explicit choice, `Form` for a payload. |

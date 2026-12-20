@@ -87,17 +87,20 @@ class BootstrapContract(unittest.TestCase):
             with self.assertRaises(RouteContractError):
                 assignment_id(invalid)
 
-    def test_disagreeing_status_does_not_repeat_free_poll(self):
-        broker = Mock(side_effect=[
-            result(assignment={"id": "a"}, next_action="poll_exact_assignment"),
-            result(assignment={"id": "replacement"}, state="assigned"),
-        ])
+    def test_inconsistent_route_is_not_replayed(self):
+        broker=Mock(return_value=result(assignment={"id":"a"},assignment_id="replacement",
+            messages=[],next_action="continue_inbox_while_host_permits"))
         with self.assertRaises(RouteContractError):
-            poll_worker_inbox(broker, self.auth, None)
-        self.assertEqual(broker.call_args_list, [
-            call("managed_read_inbox", wait_ms=60_000, **self.auth),
-            call("managed_status", **self.auth),
-        ])
+            poll_worker_inbox(broker,self.auth,None)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
+
+    def test_unassigned_worker_receives_exact_task_in_one_call(self):
+        broker=Mock(return_value=result(assignment={"id":"a"},assignment_id="a",
+            messages=[{"id":1}],next_action="continue_inbox_while_host_permits"))
+        aid,page=poll_worker_inbox(broker,self.auth,None)
+        self.assertEqual(aid,"a")
+        self.assertEqual(page["messages"],[{"id":1}])
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
 
     def test_exact_poll_rejects_wrong_assignment(self):
         broker = Mock(return_value=result(assignment_id="other", messages=[],

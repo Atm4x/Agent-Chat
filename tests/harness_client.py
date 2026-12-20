@@ -25,18 +25,16 @@ TOOLS = {
     "inbox": "managed_read_inbox",
     "wait_leader": "managed_wait_leader",
     "ack": "managed_ack_message",
-    "history": "managed_read_conversation",
+    "history": "managed_read_history",
     "send": "managed_send_message",
     "attachment": "managed_read_markdown_attachment",
     "activity": "managed_report_activity",
-    "read": "managed_read_project_file",
     "read_file": "managed_read_file",
     "exec": "managed_exec",
     "wait": "managed_wait",
-    "patch": "managed_request_patch",
+    "patch": "managed_apply_patch",
     "request_owner": "managed_request_owner_authorization",
-    "result": "managed_project_operation_result",
-    "finish": "managed_finish_task",
+    "result": "managed_get_operation",
     "disconnect":"managed_disconnect",
     "project_context":"managed_get_project_context",
     "propose": "managed_propose_allocation",
@@ -134,7 +132,7 @@ def main():
                 candidate = cmd.get("assignment_id", str(uuid.uuid4()))
                 if candidate == aid:
                     raise ValueError("Expected a distinct assignment")
-                result = client.call("managed_read_conversation", **auth, assignment_id=candidate, limit=1)
+                result = client.call("managed_read_history", **auth, assignment_id=candidate, limit=1)
                 emit({"cross_assignment_rejected": result.get("isError", False)})
                 continue
             if op == "verify_owner":
@@ -165,7 +163,7 @@ def main():
                 continue
             if set(cmd) & {"runtime_token", "invitation", "controller_token", "run_id", "assignment_id"}:
                 raise ValueError("Do not supply credentials in commands")
-            if op in {"patch", "read", "read_file", "exec", "send", "propose", "request_owner"}:
+            if op in {"patch", "read_file", "exec", "send", "propose", "request_owner"}:
                 cmd.setdefault("request_id", str(uuid.uuid4()))
             scope = dict(auth, **({"assignment_id":aid} if aid and op!="status" else {}))
             # A status read may get one backed-off transport attempt. Do not

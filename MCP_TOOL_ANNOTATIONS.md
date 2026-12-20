@@ -58,7 +58,6 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_host_bind_sender` | false | true | false | false | Binds a trusted signer to a launch claim; mutates authority state. |
 | `managed_host_send_signed` | false | false | false | false | Adds a verified message and provenance to the exact chat. |
 | `managed_verify_dot_message` | false | false | false | false | Reads signature proof but checks runtime and may update its heartbeat. |
-| `managed_finish_task` | false | false | false | false | Settles the exact acknowledged task prefix only after operations settle. May release its own assignment; follow-ups and history remain. |
 | `managed_ack_launch` | false | true | false | false | Records disposition of an invitation and changes the pending run state. |
 | `managed_update_stop` | false | true | false | false | Changes local stop-request state; does not establish that the external host stopped. |
 | `managed_connect` | false | false | false | false | Consumes its own exact role-bounded invitation and establishes the authorized runtime. It does not change owner policy or take another agent’s slot. |
@@ -71,18 +70,18 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_ack_message` | false | false | false | false | Marks the exact delivered receipt read and advances the local task/pass frontier; does not change author proof, policy or chat content. |
 | `managed_report_signature_check` | false | false | false | false | Updates display-only signature check progress for this exact delivered revision; no ACK, proof verification or authorization effect. |
 | `managed_send_message` | false | false | false | false | Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply. |
-| `managed_read_prior_history` | false | false | false | false | Pages eligible prior messages after authenticated assignment and can refresh heartbeat. |
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
-| `managed_read_conversation` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
+| `managed_read_history` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
+| `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |
+| `managed_search_files` | false | false | false | false | Searches a bounded authorized workspace and records the managed operation. |
 | `managed_read_markdown_attachment` | false | false | false | false | Reads a bound local attachment after live runtime validation. |
+| `managed_list_artifacts` | false | false | false | false | Lists scoped immutable chat artifacts after live runtime validation. |
+| `managed_read_artifact` | false | false | false | false | Reads a scoped immutable chat artifact after live runtime validation. |
+| `managed_publish_artifact` | false | false | false | false | Adds immutable supplied bytes to the current assignment's chat library; never reads any path. |
 | `managed_wait_leader` | false | false | false | false | Polls the dedicated Leader inbox and control feed, records delivery, heartbeat and wait presence; does not ACK, change grants, or act on a control request. |
 | `managed_propose_allocation` | false | false | false | false | Adds an allocation proposal to the app control lane; does not launch a host. |
 | `managed_read_leader_advice` | true | false | true | false | Reads an advice page after paired token lookup without runtime heartbeat. |
 | `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls. |
-| `managed_read_image` | false | false | false | false | Reads a delivered local image with runtime validation. |
-| `managed_read_project_file` | false | false | false | false | Schedules a managed local file read and records operation state. |
-| `managed_request_patch` | false | true | false | false | Schedules an authorized patch that can remove or replace existing files. |
-| `managed_project_operation_result` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
-| `managed_project_read_result` | false | false | false | false | Reads a recorded local read result with runtime validation. |
+| `managed_get_operation` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
 | `managed_dot_chat_action` | false | false | false | false | Reads scoped chat state or creates a new chat through the existing signed admin grant. Cannot delete, archive, or change permissions. |
 | `managed_dot_slot_action` | false | false | false | false | Reserves or reports an exact host, settles a disconnected run, restores a settled run, releases idle assignments, or frees an unexported reservation. No forced cleanup or host termination. |

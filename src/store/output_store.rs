@@ -168,7 +168,7 @@ impl Store {
         }else{
             // Legacy captures did not retain raw bytes. Preserve existing small
             // text imports but reject their explicit incompleteness markers.
-            if call.stdout.contains("[output truncated")||call.stdout.contains("[output incomplete")||call.stdout.contains("[output read error]")||call.stdout.contains('\u{fffd}'){return Err("Legacy output is incomplete or lossy; use a patch file".into())}
+            if call.stdout.contains("[output truncated")||call.stdout.contains("[output incomplete")||call.stdout.contains("[output read error]")||call.stdout.contains('\u{fffd}'){return Err("The saved output is incomplete or contains invalid text. Use a patch file.".into())}
             call.stdout
         };
         Ok((stdout,call.root))

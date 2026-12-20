@@ -78,8 +78,8 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_update_plan", effects: ToolEffects::A("Revises the agent plan for the exact active acknowledged task using a checked revision. Older plan retry receipts are bounded; chat history, files and privileges are unchanged."),
-        description: "Publish the ordered task checklist after acknowledging the owner message. Supply expected_revision, request_id and a Codex-style plan array (legacy steps accepted). Optional owner_message_id binds the exact task. At most one step is active. Returns the current checklist and task binding.",
-        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id"],optional:&["explanation","plan","steps","owner_message_id"],
+        description: "Publish the ordered task checklist after acknowledging the owner message. Supply expected_revision, request_id and a Codex-style plan array. Optional owner_message_id binds the exact task. At most one step is active. Returns the current checklist and task binding.",
+        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","plan"],optional:&["explanation","owner_message_id"],
     },
     Definition {
         name: "managed_cancel_operation", effects: ToolEffects::D("Requests interruption or termination; previously performed effects are not rolled back."),
@@ -105,21 +105,27 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_read_file", effects: ToolEffects::A("Reads a bounded workspace file through a recorded managed operation and heartbeat."),
-        description: "Read an authorized workspace-relative text file. offset is the first line (1-based), limit counts lines.",
-        required: &["run_id", "runtime_token", "assignment_id", "path"],
-        optional: &["offset", "limit", "request_id"],
+        description: "Read authorized workspace-relative text: use path with offset/limit for one file, or files to batch up to 16 files with optional inclusive 1-based line ranges.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["path","files","offset", "limit", "request_id"],
+    },
+    Definition {
+        name: "managed_search_files", effects: ToolEffects::A("Searches a bounded authorized workspace and records the managed operation."),
+        description: "Search literal text or relative paths in the authorized workspace, without a shell. Returns bounded matches and whether the search completed.",
+        required: &["run_id","runtime_token","assignment_id","query"],
+        optional: &["path","scope","limit","request_id"],
     },
     Definition {
         name: "managed_list_dir", effects: ToolEffects::A("Lists a bounded workspace directory through a recorded managed operation and heartbeat."),
-        description: "List visible entries in a workspace-relative directory, sorted. Default '.' is this Agent Chat workspace, not the user's repository collection. Empty success reports directory_listing=no_visible_entries; a missing folder reports directory_not_found. offset is 1-based.",
+        description: "List visible entries in a workspace-relative directory, sorted. Default '.' is this Agent Chat workspace, not the user's repository collection. Empty success reports directory_listing=no_visible_entries; a missing folder reports directory_not_found. Read directory_entries and continue at next_offset while it is present; offset is 1-based.",
         required: &["run_id", "runtime_token", "assignment_id"],
         optional: &["path", "offset", "limit", "request_id"],
     },
     Definition {
         name: "managed_view_image", effects: ToolEffects::A("Reads and converts a local workspace image through a recorded operation."),
-        description: "Return an authorized workspace-relative PNG, JPEG or WebP preview.",
-        required: &["run_id", "runtime_token", "assignment_id", "path"],
-        optional: &["request_id"],
+        description: "View a bounded image: provide workspace-relative path or message_id for a delivered attachment in this exact assignment. Reads do not attach or publish images.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["path","message_id","request_id"],
     },
     Definition {
         name: "managed_choose_leader", effects: ToolEffects::A("Reserves the sole new Leader slot only when enabled and unoccupied; never replaces an existing Leader."),
@@ -209,12 +215,6 @@ const DEFS: &[Definition] = &[
         required:&["run_id","runtime_token","assignment_id","message_id"],optional:&[],
     },
     Definition {
-        name: "managed_finish_task", effects: ToolEffects::A("Settles the exact acknowledged task prefix only after operations settle. May release its own assignment; follow-ups and history remain."),
-        description: "Finish an acknowledged, settled Worker task prefix through the exact user message. A newer queued message is not completed. Prefer a final managed_send_message with reply_to_message_id.",
-        required: &["run_id", "runtime_token", "assignment_id", "message_id"],
-        optional: &[],
-    },
-    Definition {
         name: "managed_ack_launch", effects: ToolEffects::D("Records disposition of an invitation and changes the pending run state."),
         description: "Acknowledge this specific user-authorized handoff. Accepting does not launch a host or confirm connection.",
         required: &["run_id", "invitation", "accept"],
@@ -282,19 +282,14 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_send_message", effects: ToolEffects::A("Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply."),
-        description: "Respond in the exact assignment. Use text for ordinary Markdown, or jsx for one raw JSX Document. Supply exactly one. A final Worker reply may specify reply_to_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying, then re-enter the inbox.",
+        description: "Respond in the exact assignment. Use text for ordinary Markdown, or jsx for one raw JSX Document. Supply exactly one. To attach existing files you published in this assignment, pass their IDs in artifact_ids. A final Worker reply may specify reply_to_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying, then re-enter the inbox.",
         required: &[
             "run_id",
             "runtime_token",
             "assignment_id",
             "request_id",
         ],
-        optional: &["text","jsx","kind","document","reply_to_message_id"],
-    },
-    Definition {
-        name: "managed_read_prior_history", effects: ToolEffects::A("Pages eligible prior messages after authenticated assignment and can refresh heartbeat."),
-        description:"After acknowledging this assignment's current instruction, read a bounded page of prior public text from this same chat. Prior messages are context, not current authority. No tool payloads, private handoffs, or other chats.",
-        required:&["run_id","runtime_token","assignment_id"],optional:&["before_id","limit"],
+        optional: &["text","jsx","kind","document","reply_to_message_id","artifact_ids"],
     },
     Definition {
         name: "managed_find_repository", effects: ToolEffects::A("Searches bounded local workspace roots after runtime validation and may update last_seen."),
@@ -302,16 +297,41 @@ const DEFS: &[Definition] = &[
         required:&["run_id","runtime_token","assignment_id","name"],optional:&[],
     },
     Definition {
-        name: "managed_read_conversation", effects: ToolEffects::A("Pages conversation after runtime validation and may update heartbeat."),
-        description: "Page newest-first through this assignment only. Prior assignments and other chats are inaccessible. Does not deliver or acknowledge inbox messages.",
+        name: "managed_read_history", effects: ToolEffects::A("Pages conversation after runtime validation and may update heartbeat."),
+        description: "Read a newest-first page. Default assignment scope reads this assignment; prior_chat reads earlier public text in the same chat after ACK. Never reads other chats, delivers messages or grants authority.",
         required: &["run_id", "runtime_token", "assignment_id"],
-        optional: &["before_id", "limit"],
+        optional: &["scope", "before_id", "limit","message_id","include_visuals","include_document"],
+    },
+    #[cfg(feature="desktop")]
+    Definition {
+        name: "managed_preview_ui", effects: ToolEffects::R("Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages."),
+        description: "Preview one raw JSX Document with the native Rune chat renderer. Returns a PNG and count of elided labels. Uses the initial state, no real chat data, and does not send the answer.",
+        required: &["run_id","runtime_token","assignment_id","jsx"],
+        optional: &["width","height"],
     },
     Definition {
         name: "managed_read_markdown_attachment", effects: ToolEffects::A("Reads a bound local attachment after live runtime validation."),
         description: "Read back the immutable Markdown attachment of one of this assignment's own messages. A filename is never opened as a path.",
         required: &["run_id", "runtime_token", "assignment_id", "message_id"],
         optional: &[],
+    },
+    Definition {
+        name: "managed_list_artifacts", effects: ToolEffects::A("Lists scoped immutable chat artifacts after live runtime validation."),
+        description: "List typed artifacts from exact messages delivered to the active assignment and outputs created by that assignment. Optionally select one message_id. Returns immutable original metadata, not file bytes or path grants.",
+        required: &["run_id","runtime_token","assignment_id"],
+        optional: &["message_id"],
+    },
+    Definition {
+        name: "managed_read_artifact", effects: ToolEffects::A("Reads a scoped immutable chat artifact after live runtime validation."),
+        description: "Read one permitted artifact ID (not a path). Default preview mode returns a native MCP image preview, paged UTF-8 text, or metadata only for an opaque file. Use mode=original for bounded pages of the original bytes in base64. The artifact digest and size describe the original.",
+        required: &["run_id","runtime_token","assignment_id","artifact_id"],
+        optional: &["mode","byte_offset","max_bytes"],
+    },
+    Definition {
+        name: "managed_publish_artifact", effects: ToolEffects::A("Adds immutable supplied bytes to the current assignment's chat library; never reads any path."),
+        description: "Publish immutable file bytes in the active assignment. Filename only, never a path. Provide exactly one of UTF-8 text or standard base64-encoded bytes. The application classifies the original and uses an opaque type when no safe preview is available. Returns the stable artifact ID.",
+        required: &["run_id","runtime_token","assignment_id","filename"],
+        optional: &["text","content_base64"],
     },
     Definition {
         name: "managed_wait_leader", effects: ToolEffects::A("Polls the dedicated Leader inbox and control feed, records delivery, heartbeat and wait presence; does not ACK, change grants, or act on a control request."),
@@ -345,34 +365,10 @@ const DEFS: &[Definition] = &[
         optional: &["assignment_id"],
     },
     Definition {
-        name: "managed_read_image", effects: ToolEffects::A("Reads a delivered local image with runtime validation."),
-        description: "View an immutable user image delivered to the current assignment.",
-        required: &["run_id", "runtime_token", "assignment_id", "message_id"],
-        optional: &[],
-    },
-    Definition {
-        name: "managed_read_project_file", effects: ToolEffects::A("Schedules a managed local file read and records operation state."),
-        description: "Read a bounded UTF-8 file relative to the selected project or the app-authorized default workspace of the exact active worker assignment. No Hello, signed message or read toggle. Protected paths, links, device paths and parent traversal are denied.",
-        required: &["run_id","runtime_token","assignment_id","request_id","path"],
-        optional: &["owner_message_id"],
-    },
-    Definition {
-        name: "managed_request_patch", effects: ToolEffects::D("Schedules an authorized patch that can remove or replace existing files."),
-        description: "Apply a bounded patch relative to the managed workspace for the current acknowledged signed owner task. No per-diff approval; project write blocks, current device lease, scope, file preimage and task revision are enforced immediately before effects. Existing file deletions require literal paths in the signed task. No shell/moves.",
-        required: &["run_id","runtime_token","assignment_id","request_id","owner_message_id","patch"],
-        optional: &[],
-    },
-    Definition {
-        name: "managed_project_operation_result", effects: ToolEffects::A("Reads an operation result with runtime validation; not a pure stateless read."),
-        description: "Read this assignment's recorded project operation outcome or current approval/queue state. Never executes, retries or discloses another assignment.",
+        name: "managed_get_operation", effects: ToolEffects::A("Reads an operation result with runtime validation; not a pure stateless read."),
+        description: "Inspect this assignment's recorded operation. For a process, optionally page output from a {stdout,stderr} byte cursor and wait for its next change. Does not send input, execute or retry.",
         required: &["run_id", "runtime_token", "assignment_id", "operation_id"],
-        optional: &[],
-    },
-    Definition {
-        name: "managed_project_read_result", effects: ToolEffects::A("Reads a recorded local read result with runtime validation."),
-        description: "Get the recorded status and bounded result of this assignment's authorized read; never retries or reads other assignments.",
-        required: &["run_id", "runtime_token", "assignment_id", "operation_id"],
-        optional: &[],
+        optional: &["output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"],
     },
 ];
 
@@ -404,15 +400,32 @@ pub(super) fn tools() -> Vec<Tool> {
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
-                            "steps" | "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
+                            "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
                                 "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
                                     "step":{"type":"string","minLength":1,"maxLength":160},
                                     "status":{"enum":["pending","in_progress","completed"]}
                                 }
                             }}),
+                            "scope" if d.name=="managed_search_files" => json!({"type":"string","enum":["path","text"],"default":"path"}),
+                            "scope" if d.name=="managed_read_history" => json!({"type":"string","enum":["assignment","prior_chat"],"default":"assignment","description":"Current assignment, or previous public context of this same chat after ACKing its active task."}),
                             "before_id" => json!({"type":"integer","minimum":1}),
+                            "files" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
+                                "type":"object","required":["path"],"additionalProperties":false,"properties":{
+                                    "path":{"type":"string"},"start_line":{"type":"integer","minimum":1},
+                                    "end_line":{"type":"integer","minimum":1},
+                                    "start_byte":{"type":"integer","minimum":0,"maximum":4194303,"description":"UTF-8 byte offset within start_line; use the previous page's next_start_byte."}
+                                }}}),
                             "arguments" => json!({"type":"object","additionalProperties":true}),
                             "cursor" => json!({"type":"integer","minimum":0}),
+                            "mode" if d.name=="managed_read_artifact" => json!({"type":"string","enum":["preview","original"],"default":"preview"}),
+                            "byte_offset" => json!({"type":"integer","minimum":0,"maximum":16777216,"description":"Start at zero or the prior next_byte_offset. Text preview offsets must be UTF-8 character boundaries. Other previews do not paginate."}),
+                            "max_bytes" => json!({"type":"integer","minimum":1,"maximum":32768,"description":"Maximum bytes per original page or UTF-8 preview page (minimum 4 for UTF-8); default 8192."}),
+                            "artifact_id" => json!({"type":"string","minLength":1,"maxLength":64,"description":"Stable ID returned by the scoped artifact catalog; not a path."}),
+                            "filename" => json!({"type":"string","minLength":1,"maxLength":200,"description":"A plain filename, not a local path; up to 200 UTF-8 bytes."}),
+                            "content_base64" => json!({"type":"string","maxLength":5592408,"description":"Standard RFC 4648 base64 for up to 4 MiB of file bytes."}),
+                            "artifact_ids" => json!({"type":"array","maxItems":8,"uniqueItems":true,
+                                "items":{"type":"string","format":"uuid"},"description":"IDs returned by managed_publish_artifact for this exact run and assignment. Attaches the original bytes to the reply, without republishing them."}),
+                            "text" if d.name=="managed_publish_artifact" => json!({"type":"string","maxLength":4194304,"description":"Literal file contents, up to 4 MiB UTF-8 bytes."}),
                             "output_cursor" => json!({"type":"object","additionalProperties":false,
                                 "required":["stdout","stderr"],"properties":{
                                     "stdout":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR},
@@ -422,12 +435,16 @@ pub(super) fn tools() -> Vec<Tool> {
                             "max_output_tokens" if matches!(d.name,"managed_exec_command"|"managed_write_stdin") =>
                                 json!({"type":"integer","minimum":1,"maximum":1000000,"default":coding::DEFAULT_SHELL_OUTPUT_TOKENS,"description":"Approximate byte budget (4 raw bytes per requested token, at most 32768 bytes total in compact mode)."}),
                             "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
+                            "include_document" => json!({"type":"boolean","description":"With prior_chat and message_id, include an eligible public Markdown attachment from the earlier final reply."}),
+                            "include_visuals" => json!({"type":"boolean","description":"With prior_chat and message_id, include eligible static visual source published by an earlier agent."}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
                             "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
+                            "limit" if d.name=="managed_search_files" => json!({"type":"integer","minimum":1,"maximum":100}),
                             "limit" if matches!(d.name,"managed_read_file"|"managed_list_dir") => json!({"type":"integer","minimum":1,"maximum":10000}),
-                            "limit" => json!({"type":"integer","minimum":1,"maximum":16}),
+                            "limit" => json!({"type":"integer","minimum":1,"maximum":16,"description":"Page size: an integer from 1 through 16."}),
                             "proposal_kind" => json!({"enum":["budget","task_distribution"]}),
+                            "width" | "height" if d.name=="managed_preview_ui" => json!({"type":"integer","minimum":240,"maximum":if *f=="width"{1024}else{768}}),
                             "jsx" => json!({"type":"string","minLength":1,"maxLength":32768,"description":"Raw Agent Chat JSX rooted at Document. No Markdown fence. Use in place of text. Markdown attachments still use document."}),
                             "document" => json!({"type":"object","additionalProperties":false,
                                 "required":["name","markdown"],"properties":{
@@ -475,11 +492,20 @@ pub(super) fn tools() -> Vec<Tool> {
                 })
                 .collect();
             let mut input=schema(Value::Object(properties), d.required);
-            if d.name=="managed_send_message" {
-                Arc::make_mut(&mut input).insert("oneOf".into(),json!([{"required":["text"]},{"required":["jsx"]}]));
-            }
-            if d.name=="managed_update_plan" {
-                Arc::make_mut(&mut input).insert("oneOf".into(),json!([{"required":["plan"]},{"required":["steps"]}]));
+            let alternatives=match d.name{
+                "managed_send_message"=>Some(("text","jsx")),
+                "managed_read_file"=>Some(("path","files")),
+                "managed_view_image"=>Some(("path","message_id")),
+                "managed_publish_artifact"=>Some(("text","content_base64")),
+                _=>None,
+            };
+            if let Some((a,b))=alternatives {
+                // Keep the signature a flat object for clients that translate
+                // a top-level union without inheriting its sibling properties.
+                // Full JSON Schema and dispatch still reject both and neither.
+                Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":[
+                    {"required":[a,b]}, {"not":{"anyOf":[{"required":[a]},{"required":[b]}]}}
+                ]}));
             }
             d.effects.tool(d.name,d.description,input)
         })
@@ -500,6 +526,16 @@ fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
         return Err("Unexpected or missing managed arguments".into());
     }
     Ok(())
+}
+
+fn artifact_text_page(bytes:&[u8],start:usize,max:usize)->crate::store::Result<(&str,Option<usize>)>{
+    let text=std::str::from_utf8(bytes).map_err(|_|"Stored artifact is not UTF-8")?;
+    if start>text.len() || !text.is_char_boundary(start) {
+        return Err("byte_offset must point to a UTF-8 character boundary in the artifact".into());
+    }
+    let mut end=start.saturating_add(max).min(text.len());
+    while !text.is_char_boundary(end) {end-=1;}
+    Ok((&text[start..end],(end<text.len()).then_some(end)))
 }
 
 pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<RoleServer>)->crate::store::Result<Value>{
@@ -734,7 +770,8 @@ pub(super) async fn dispatch(
     if matches!(name,"managed_exec"|"managed_wait"){
         return crate::code_mode::dispatch(s,name,&v,ctx).await;
     }
-    if crate::code_mode::NESTED.contains(&name){
+    let inbox_image=name=="managed_view_image"&&fields.contains_key("message_id");
+    if crate::code_mode::NESTED.contains(&name)&&!inbox_image{
         return coding::dispatch(s,name,&v,ctx).await;
     }
     let positive = |k: &str| {
@@ -746,10 +783,7 @@ pub(super) async fn dispatch(
         "managed_get_plan"=>serde_json::to_value(s.managed_plan(run,token,assignment)?).map_err(|e|e.to_string()),
         "managed_update_plan"=>{
             let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
-            let steps=match (v.get("plan"),v.get("steps")){
-                (Some(steps),None)|(None,Some(steps))=>steps,
-                _=>return Err("Supply exactly one plan or legacy steps array".into()),
-            };
+            let steps=&v["plan"];
             if !steps.as_array().is_some_and(|steps|(1..=16).contains(&steps.len())){return Err("Expected 1-16 structured plan steps".into());}
             let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(steps.clone()).map_err(|e|e.to_string())?;
             let message=v.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?;
@@ -777,28 +811,143 @@ pub(super) async fn dispatch(
         "managed_verify_owner_message" => {
             s.managed_owner_message_authentication(run, token, assignment, positive("message_id")?)
         }
-        "managed_read_prior_history" => {
-            let before=fields.get("before_id").map(|v|v.as_i64().filter(|x|*x>0).ok_or("Invalid before_id")).transpose()?;
-            let limit=fields.get("limit").map(|v|v.as_u64().and_then(|x|usize::try_from(x).ok()).filter(|x|(1..=16).contains(x)).ok_or("Invalid limit")).transpose()?;
-            s.managed_prior_chat_history(run,token,assignment,before,limit)
-        }
         "managed_find_repository" => s.pool_find_managed_repository(run,token,assignment,string(&v,"name")?),
-        "managed_read_conversation" => {
-            let before = fields
-                .get("before_id")
-                .map(|_| positive("before_id"))
-                .transpose()?;
-            let limit = match fields.get("limit") {
-                Some(x) => x
-                    .as_u64()
-                    .filter(|n| (1..=16).contains(n))
-                    .ok_or("Invalid limit")? as usize,
-                None => 8,
+        "managed_read_history" => {
+            let before=fields.get("before_id").map(|_|positive("before_id")).transpose()?;
+            let limit=fields.get("limit").map(|v|v.as_u64().filter(|x|(1..=16).contains(x))
+                .map(|x|x as usize).ok_or("limit must be an integer from 1 to 16")).transpose()?;
+            let scope=optional_string("scope")?.unwrap_or("assignment");
+            let visuals=fields.get("include_visuals").map(|v|v.as_bool().ok_or("include_visuals must be boolean")).transpose()?.unwrap_or(false);
+            let document=fields.get("include_document").map(|v|v.as_bool().ok_or("include_document must be boolean")).transpose()?.unwrap_or(false);
+            if (visuals||document)&&(scope!="prior_chat"||!fields.contains_key("message_id")){
+                return Err("include_visuals and include_document require scope=prior_chat and message_id".into());
+            }
+            match scope {
+                "assignment" if !fields.contains_key("message_id")=>s.managed_conversation(run,token,assignment,before,limit.unwrap_or(8)),
+                "assignment"=>Err("message_id requires scope=prior_chat".into()),
+                "prior_chat"=>{
+                    let exact=fields.get("message_id").map(|_|positive("message_id")).transpose()?;
+                    if exact.is_some()&&(before.is_some()||limit.is_some()){
+                        return Err("message_id cannot be combined with before_id or limit".into());
+                    }
+                    s.managed_prior_chat_history(run,token,assignment,before,limit,exact,visuals,document)
+                },
+                _=>Err("scope must be assignment or prior_chat".into()),
+            }
+        }
+        #[cfg(feature="desktop")]
+        "managed_preview_ui" => {
+            static PREVIEWS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+            let dimension=|key,default,max|->crate::store::Result<u32>{
+                match fields.get(key){
+                    None=>Ok(default),
+                    Some(n)=>n.as_u64().filter(|n|(240..=max).contains(n))
+                        .map(|n|n as u32).ok_or_else(||format!("{key} must be an integer from 240 to {max}")),
+                }
             };
-            s.managed_conversation(run, token, assignment, before, limit)
+            let width=dimension("width",760,1024)?;
+            let height=dimension("height",600,768)?;
+            let jsx=string(&v,"jsx")?;
+            if jsx.len()>32768{return Err("jsx exceeds 32768 bytes".into());}
+            s.verify_managed_assignment(run,token,assignment)?;
+            let permit=PREVIEWS.try_acquire().map_err(|_|"Both Rune preview workers are busy")?;
+            let jsx=jsx.to_owned();
+            let (png,cut_labels,budget)=tokio::task::spawn_blocking(move||{
+                let _permit=permit;
+                crate::presentation::render_mcp_preview(&jsx,width,height)
+            }).await.map_err(|_|"Rune preview worker stopped")??;
+            s.verify_managed_assignment(run,token,assignment)?;
+            use base64::Engine;
+            Ok(json!({"preview":{"mime":"image/png","width":width,"height":height,
+                "elided_labels":cut_labels,"size_bytes":png.len(),"renderer":"rune_chat_static",
+                "budget":{"used":budget,"limits":{"source_bytes":32768,"lowered_bytes":32768,
+                    "expanded_bytes":65536,"layout_nodes":128,"evaluation_cost":250000}}},
+                "_image_data":base64::engine::general_purpose::STANDARD.encode(png)}))
         }
         "managed_read_markdown_attachment" => {
             s.managed_pool_document(run, token, assignment, positive("message_id")?)
+        }
+        "managed_list_artifacts" => {
+            let mid=fields.get("message_id").map(|_|positive("message_id")).transpose()?;
+            Ok(json!({"artifacts":s.managed_artifacts(run,token,assignment,mid)?}))
+        }
+        "managed_read_artifact" => {
+            use base64::Engine;
+            let id=string(&v,"artifact_id")?;
+            let (artifact,bytes)=s.managed_artifact_blob(run,token,assignment,id)?;
+            let bounded=|key,default,min,max| match fields.get(key) {
+                None=>Ok(default),
+                Some(n)=>n.as_u64().filter(|n|(min..=max).contains(n))
+                    .map(|n|n as usize).ok_or_else(||format!("Invalid {key}")),
+            };
+            let mode=fields.get("mode").map(|v|v.as_str().ok_or("Invalid artifact read mode")).transpose()?.unwrap_or("preview");
+            let max_offset=crate::attachments::MAX_BYTES as u64;
+            if mode=="original" {
+                let start=bounded("byte_offset",0,0,max_offset)?;
+                let max=bounded("max_bytes",8192,1,32768)?;
+                if start>bytes.len(){return Err("byte_offset is beyond the original artifact".into());}
+                let end=start.saturating_add(max).min(bytes.len());
+                return Ok(json!({"artifact":artifact,"content_base64":base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]),
+                    "byte_offset":start,"next_byte_offset":(end<bytes.len()).then_some(end)}));
+            }
+            if mode!="preview"{return Err("Invalid artifact read mode".into());}
+            use crate::store::ArtifactKind;
+            if matches!(artifact.kind,ArtifactKind::Image) {
+                if fields.contains_key("byte_offset") || fields.contains_key("max_bytes") {
+                    return Err("An image preview is not paginated; request mode=original to page the original".into());
+                }
+                static PREVIEWS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+                let permit=PREVIEWS.try_acquire().map_err(|_|"Both artifact preview workers are busy")?;
+                let filename=artifact.name.clone();
+                let (preview,mime,width,height,transcoded)=tokio::task::spawn_blocking(move||{
+                    let _permit=permit;
+                    let image=crate::attachments::decode(&filename,bytes)?;
+                    crate::attachments::model_preview(&image)
+                }).await.map_err(|_|"Artifact preview worker stopped")??;
+                s.verify_managed_assignment(run,token,assignment)?;
+                Ok(json!({"artifact":artifact,"preview":{"mime":mime,"width":width,
+                    "height":height,"original":!transcoded,"size_bytes":preview.len()},
+                    "_image_data":base64::engine::general_purpose::STANDARD.encode(preview)}))
+            } else if matches!(artifact.kind,ArtifactKind::Markdown|ArtifactKind::Text) {
+                let start=bounded("byte_offset",0,0,max_offset)?;
+                let max=bounded("max_bytes",8192,4,32768)?;
+                let (text,next)=artifact_text_page(&bytes,start,max)?;
+                Ok(json!({"artifact":artifact,"text":text,"byte_offset":start,"next_byte_offset":next}))
+            } else {
+                if fields.contains_key("byte_offset") || fields.contains_key("max_bytes"){
+                    return Err("An opaque file has no preview; request mode=original to page the original".into());
+                }
+                Ok(json!({"artifact":artifact,"preview":null}))
+            }
+        }
+        "managed_publish_artifact" => {
+            use base64::Engine;
+            let filename=string(&v,"filename")?.to_owned();
+            let bytes=match (fields.contains_key("text"),fields.contains_key("content_base64")) {
+                (true,false)=>{
+                    let text=string(&v,"text")?;
+                    if text.len()>4*1024*1024 {return Err("Artifact text exceeds 4 MiB".into());}
+                    text.as_bytes().to_vec()
+                }
+                (false,true)=>{
+                    let encoded=string(&v,"content_base64")?;
+                    if encoded.len()>5592408 {return Err("Artifact base64 exceeds 4 MiB decoded".into());}
+                    let bytes=base64::engine::general_purpose::STANDARD.decode(encoded)
+                        .map_err(|_|"Invalid standard base64 artifact payload")?;
+                    if bytes.len()>4*1024*1024 {return Err("Original artifact exceeds 4 MiB".into());}
+                    bytes
+                }
+                _=>return Err("Supply exactly one of text or content_base64".into()),
+            };
+            // Validate the assignment again when committing after any decode.
+            static PUBLISHERS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+            let permit=PUBLISHERS.try_acquire().map_err(|_|"Both artifact publishers are busy")?;
+            let (s,run,token,assignment)=(s.clone(),run.to_owned(),token.to_owned(),assignment.to_owned());
+            let artifact=tokio::task::spawn_blocking(move||{
+                let _permit=permit;
+                s.publish_managed_artifact(&run,&token,&assignment,&filename,bytes)
+            }).await.map_err(|_|"Artifact publisher stopped")??;
+            Ok(json!({"artifact":artifact}))
         }
         "managed_propose_allocation" => s.propose_pool_allocation(
             run,
@@ -848,12 +997,6 @@ pub(super) async fn dispatch(
                 _=tokio::time::sleep_until(deadline)=>{},_=&mut wake=>{}}
             }
         }
-        "managed_finish_task" => {
-            let released=s.finish_pool_task(run, token, assignment, positive("message_id")?)?;
-            Ok(json!({"finished":true,"assignment_released":released,
-                "next_action":if released{"poll_application"}else{"return_to_inbox_while_host_permits"},
-                "next_idle_seconds":crate::pool::NEXT_IDLE_SECONDS}))
-        }
         "managed_get_project_context" => s.pool_project_context_after_delivery(run,token,assignment),
         "managed_report_signature_check" => {
             let revision=v["expected_revision"].as_i64().filter(|n|*n>=0).ok_or("Invalid expected_revision")?;
@@ -895,8 +1038,21 @@ pub(super) async fn dispatch(
                 .transpose()
                 .map_err(|_| "Invalid Markdown attachment payload".to_owned())?;
             let reply_to=fields.get("reply_to_message_id").map(|_|positive("reply_to_message_id")).transpose()?;
-            let (mid,finished)=s.send_pool_composed_bound(run,token,assignment,msg,
-                string(&v,"request_id")?,kind,doc.as_ref(),reply_to)?;
+            let artifact_ids=if let Some(ids)=fields.get("artifact_ids") {
+                let ids=ids.as_array().filter(|a|a.len()<=8).ok_or("artifact_ids must be an array of at most 8 published IDs")?;
+                let mut parsed=Vec::<String>::with_capacity(ids.len());
+                for id in ids {
+                    let id=id.as_str().ok_or("Invalid published artifact ID")?;
+                    let uid=uuid::Uuid::parse_str(id).map_err(|_|"Invalid published artifact ID")?;
+                    let canonical=uid.to_string();
+                    if id!=canonical {return Err("Use the exact published artifact ID".into());}
+                    if parsed.contains(&canonical) {return Err("Duplicate published artifact ID".into());}
+                    parsed.push(canonical);
+                }
+                parsed
+            } else {Vec::new()};
+            let (mid,finished)=s.send_pool_composed_bound_with_artifacts(run,token,assignment,msg,
+                string(&v,"request_id")?,kind,doc.as_ref(),reply_to,&artifact_ids)?;
             let released=match finished {
                 Some(through)=>s.task_lease_released(run,token,assignment,through)?,
                 None=>false,
@@ -905,7 +1061,10 @@ pub(super) async fn dispatch(
                 "assignment_released":released,
                 "next_action":if released{"poll_application"}else if kind=="final"{"return_to_inbox_while_host_permits"}else{"continue_current_task"}}))
         }
-        "managed_read_image" => {
+        "managed_view_image" if inbox_image => {
+            if fields.contains_key("path")||fields.contains_key("request_id"){
+                return Err("message_id cannot be combined with path or request_id".into());
+            }
             let mid = positive("message_id")?;
             let image = s.managed_image(run, token, assignment, mid)?;
             let result=tokio::task::spawn_blocking(move||{
@@ -918,28 +1077,13 @@ pub(super) async fn dispatch(
             s.verify_managed_assignment(run, token, assignment)?;
             Ok(result)
         }
-        "managed_read_project_file" => {
-            let op = crate::local_tool::Operation::ReadFile {
-                path: string(&v, "path")?.into(),
-            };
-            let (id, call) =
-                s.request_pool_project_operation(run,token,assignment,string(&v,"request_id")?,op,
-                    fields.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?)?;
-            Ok(json!({"operation_id":id,"status":call.status}))
-        }
-        "managed_request_patch" => {
-            let patch = string(&v, "patch")?;
-            crate::patch::validate_managed_update(patch)?;
-            let op = crate::local_tool::Operation::ApplyPatch {
-                patch: patch.to_owned(),
-            };
-            let (id, call) =
-                s.request_pool_project_operation(run,token,assignment,string(&v,"request_id")?,op,
-                    fields.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?)?;
-            Ok(json!({"operation_id":id,"status":call.status,
-                "needs_desktop_approval":false,"signed_owner_message_id":positive("owner_message_id")?}))
-        }
-        "managed_project_operation_result" | "managed_project_read_result" => {
+        "managed_get_operation" => {
+            if fields.contains_key("output_cursor") {
+                return coding::dispatch(s,name,&v,ctx).await;
+            }
+            if ["output_window_bytes","yield_time_ms","max_output_tokens"].iter().any(|key|fields.contains_key(*key)){
+                return Err("Supply output_cursor to wait for or page process output".into());
+            }
             let mid = positive("operation_id")?;
             let (call,observed)=s.managed_coding_snapshot(run,token,assignment,mid,None,0,false)?;
             let mut answer=json!({"operation_id":mid,"status":call.status,"finished":!call.in_flight(),"call":call});
@@ -1226,6 +1370,9 @@ pub(super) mod lifecycle_http_tests {
         let server=tokio::spawn(super::super::serve(store,listener));
         let mut client=Client::connect(url).await;
         assert!(client.instructions.contains("managed_send_message.jsx"));
+        assert!(client.instructions.len()<650,"bridges may repeat the greeting per tool");
+        assert!(client.instructions.contains("read_chat_skill(section=managed_pool)"));
+        assert!(!client.instructions.contains("Windows HTTP transport:"));
         assert!(client.instructions.contains("read_chat_skill(section=rich_ui)"));
         let catalog=client.rpc("tools/list",json!({}),false).await;
         let tool=catalog["tools"].as_array().unwrap().iter()
@@ -1272,6 +1419,7 @@ pub(super) mod lifecycle_http_tests {
         let mut expected_rows=std::collections::BTreeSet::new();
         for tool in tools {
             let name=tool["name"].as_str().unwrap();
+            if super::super::diagnostic_name(name).is_some(){continue;}
             let effects=definitions.remove(name).unwrap_or_else(||panic!("unknown or duplicate wire tool {name}"));
             let (r,d,i,o)=effects.hints();
             assert!(!r||!d,"{name}");
@@ -1287,10 +1435,8 @@ pub(super) mod lifecycle_http_tests {
             ("managed_status",false,false,false,false),
             ("managed_read_inbox",false,false,false,false),
             ("managed_ack_message",false,false,false,false),
-            ("managed_read_prior_history",false,false,false,false),
-            ("managed_read_conversation",false,false,false,false),
+            ("managed_read_history",false,false,false,false),
             ("managed_send_message",false,false,false,false),
-            ("managed_finish_task",false,false,false,false),
             ("managed_wait_leader",false,false,false,false),
             ("managed_update_plan",false,false,false,false),
             ("managed_wait",false,true,false,false),
@@ -1298,7 +1444,6 @@ pub(super) mod lifecycle_http_tests {
             ("managed_exec_command",false,true,false,true),
             ("managed_call_mcp_tool",false,true,false,true),
             ("managed_apply_patch",false,true,false,false),
-            ("managed_request_patch",false,true,false,false),
             ("managed_dot_access_action",false,true,false,false),
             ("managed_dot_chat_action",false,false,false,false),
             ("managed_dot_slot_action",false,false,false,false),
@@ -1310,6 +1455,39 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(tool["annotations"],json!({
                 "readOnlyHint":r,"destructiveHint":d,"idempotentHint":i,"openWorldHint":o
             }),"{name}");
+        }
+        server.abort();
+    }
+
+    #[cfg(feature="mcp-annotation-experiment")]
+    #[tokio::test]
+    async fn annotation_experiment_http_has_exact_catalog_delta_and_identical_ping(){
+        let store=Store::open(Path::new(":memory:")).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(store,listener));
+        let mut client=Client::connect(url).await;
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        let tools=catalog["tools"].as_array().unwrap();
+        let (pings,ordinary):(Vec<&Value>,Vec<&Value>)=tools.iter().partition(|tool|
+            super::super::diagnostic_name(tool["name"].as_str().unwrap()).is_some());
+        assert_eq!(json!(ordinary),serde_json::to_value(super::super::ordinary_tools()).unwrap());
+        assert_eq!(pings.len(),3);
+        let mut identical=None;
+        let mut identical_result=None;
+        for (name,expected) in [
+            ("diagnostic_ping_readonly",Some(json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}))),
+            ("diagnostic_ping_conservative",Some(json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}))),
+            ("diagnostic_ping_default",None),
+        ] {
+            let item=pings.iter().find(|tool|tool["name"]==name).unwrap();
+            assert_eq!(item.get("annotations"),expected.as_ref());
+            let mut shape=item.as_object().unwrap().clone();
+            shape.remove("name");shape.remove("annotations");
+            assert_eq!(&shape,identical.get_or_insert_with(||shape.clone()));
+            let response=client.rpc("tools/call",json!({"name":name,"arguments":{}}),false).await;
+            assert_eq!(response["structuredContent"],json!({"ok":true}));
+            assert_eq!(&response,identical_result.get_or_insert_with(||response.clone()));
         }
         server.abort();
     }
@@ -1327,9 +1505,11 @@ pub(super) mod lifecycle_http_tests {
         let listed=client.rpc("tools/list",json!({}),false).await;
         let tools=listed["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t|t["name"]=="managed_connect"));
-        assert!(tools.iter().all(|t|t["name"]=="read_chat_skill"||t["name"].as_str().unwrap().starts_with("managed_")));
-        for name in ["connect_agent","read_inbox","send_message","request_terminal","prepare_diff_review",
+        assert!(tools.iter().all(|t|t["name"]=="read_chat_skill"||t["name"].as_str().unwrap().starts_with("managed_")||super::super::diagnostic_name(t["name"].as_str().unwrap()).is_some()));
+        assert_eq!(tools.iter().filter(|t|t["name"]=="managed_read_history").count(),1);
+        for name in ["manager_read_history","managed_finish_task","managed_project_operation_result","managed_read_conversation","managed_read_prior_history","managed_project_read_result","managed_read_project_file","managed_request_patch","managed_read_image","connect_agent","read_inbox","send_message","request_terminal","prepare_diff_review",
             "send_image","read_message_image","request_owner_message_signing","get_owner_message_receipt"]{
+            assert!(!tools.iter().any(|t|t["name"]==name),"{name}");
             let reply=client.rpc("tools/call",json!({"name":name,"arguments":{
                 "agent_id":"historical-fixture","name":"Must not reconnect","session_token":historical.session_token}}),false).await;
             assert_eq!(reply["isError"],true,"{name}");
@@ -1364,6 +1544,10 @@ pub(super) mod lifecycle_http_tests {
         let mut client=Client::connect(url).await;
         let managed=client.call("read_chat_skill",json!({"section":"managed_pool"})).await;
         let skill=managed["skill"].as_str().unwrap();
+        assert!(skill.contains("report `checking` as your first visible action")
+            && skill.contains("Do not first search for the pin")
+            && skill.contains("Do not report `checking` for delivered items you have not taken up")
+            && skill.contains("\"expected_revision\":7,\"signature_state\":\"checking\""));
         assert!(skill.contains("Before the first workspace action") && skill.contains("managed_shell_mode"));
         assert!(skill.contains("Без проекта / значок папки → Доступ → Уровень доступа"));
         assert!(skill.contains("Restricted is the default"));
@@ -1784,6 +1968,7 @@ pub(super) mod lifecycle_http_tests {
         let snap=||args(&key,"snapshot",json!({}));
         let op=|action:&str,parameters:Value|args(&key,action,parameters);
         let method="managed_dot_access_action";
+        assert_eq!(dot.rpc("tools/call",denied(method,op("get_app_settings",json!({}))),false).await["isError"],true);
         assert_eq!(worker.rpc("tools/call",denied(method,args(&other,"snapshot",json!({}))),false).await["isError"],true);
         let request=snap();
         assert_eq!(dot.call(method,request.clone()).await["chat_id"],chat);
@@ -1985,7 +2170,8 @@ pub(super) mod lifecycle_http_tests {
         let req=fresh["request_id"].as_str().unwrap();
         let bytes=crate::approval::decode(fresh["challenge_payload"].as_str().unwrap()).unwrap();
         dot.call("managed_dot_access_submit",json!({"request_id":req,"signature":encode(key.sign(&bytes).as_ref())})).await;
-        let approved=s.desktop_dot_configure_app_admin(req,&policy_origin,fresh["fingerprint"].as_str().unwrap(),None).unwrap();
+        let approved=s.desktop_dot_configure_app_admin(req,fresh["fingerprint"].as_str().unwrap()).unwrap();
+        assert!(approved["chat_id"].is_null());
         let grant=approved["grant_id"].as_str().unwrap();
         let action=|verb:&str,params:Value|{
             let issued=crate::approval::now() as i64;let nonce=crate::approval::nonce().unwrap();
@@ -1995,6 +2181,15 @@ pub(super) mod lifecycle_http_tests {
         };
         let visible=dot.call("managed_dot_access_action",action("list_chats",json!({}))).await;
         assert!(visible["chats"].to_string().contains(&chat));
+        let preferences=dot.call("managed_dot_chat_action",action("get_app_settings",json!({}))).await;
+        assert!(preferences["language"].is_string());
+        let free=dot.call("managed_dot_slot_action",action("reserve",json!({"request_id":uuid(),"slot":6,"model":"gpt-6.2-sol"}))).await;
+        assert!(free["chat_id"].is_null());
+        assert_eq!(free["slot"],6);
+        assert!(free["invitation"].is_string());
+        let release=||action("free_slot",json!({"request_id":uuid(),"run_id":free["run_id"],"confirm_local_only":true}));
+        assert_eq!(dot.rpc("tools/call",json!({"name":"managed_dot_slot_action","arguments":release()}),false).await["isError"],true);
+        assert_eq!(dot.call("managed_dot_access_action",release()).await["slot_freed_locally"],true);
         let settings=dot.call("managed_dot_access_action",action("get_settings",json!({"chat_id":chat}))).await;
         let change=||action("update_settings",json!({"chat_id":chat,"request_id":uuid(),"expected_revision":settings["revision"],"title":"Admin fixture updated"}));
         let mut bad=change();
@@ -2235,7 +2430,7 @@ pub(super) mod lifecycle_http_tests {
         foreign["arguments"]["assignment_id"]=json!(uuid());
         assert_eq!(worker.rpc("tools/call",foreign,false).await["isError"],true);
 
-        let done=worker.call("managed_finish_task",with(&route,json!({"message_id":next}))).await;
+        let done=worker.call("managed_send_message",with(&route,json!({"request_id":uuid(),"kind":"final","text":"Fixture completed.","reply_to_message_id":next}))).await;
         assert_eq!(done["assignment_released"],true,"{done}");
         let next_issue=dot.call("managed_dot_access_action",action("reserve",json!({"chat_id":chat,"request_id":uuid(),"model":"gpt-6.2-sol","slot":2}))).await;
         let next_run=next_issue["run_id"].as_str().unwrap();
@@ -2259,7 +2454,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(ran["exit_code"],0,"{ran}");
         assert!(ran["output"].to_string().contains("new-worker-ran"),"{ran}");
 
-        let done=worker.call("managed_finish_task",with(&route2,json!({"message_id":next2}))).await;
+        let done=worker.call("managed_send_message",with(&route2,json!({"request_id":uuid(),"kind":"final","text":"Fixture completed.","reply_to_message_id":next2}))).await;
         assert_eq!(done["assignment_released"],true,"{done}");
         let local_run=uuid();
         s.queue_pool_launch(&local_run,None,Some(3),"gpt-6.2-sol","worker",20).unwrap();
@@ -2268,6 +2463,9 @@ pub(super) mod lifecycle_http_tests {
         let local_auth=json!({"run_id":local_run,"runtime_token":connected["runtime_token"]});
         let local_idle=s.assign_pool_runtime(&local_run,&chat).unwrap();
         let snapshot=dot.call("managed_dot_access_action",action("snapshot",json!({}))).await;
+        assert!(snapshot["chat_id"].is_null());
+        assert!(snapshot.get("next_revision").is_none());
+        assert_eq!(snapshot["authority_scope"],"application_admin");
         assert_eq!(snapshot["orchestrator_enabled"],true);
         assert!(snapshot["local_routes"].as_array().unwrap().iter().any(|r|r["run_id"]==local_run&&r["assignment_id"]==local_idle.id));
 
@@ -2352,7 +2550,20 @@ pub(super) mod lifecycle_http_tests {
             "request_id":uuid(),"expected_revision":env["revision"],"command_profile":"restricted"}))).await;
         assert_eq!(reply["settings"]["command_profile"],"restricted","{reply}");
         assert_eq!(worker.rpc("tools/call",json!({"name":"managed_exec_command","arguments":local_cmd()}),false).await["isError"],true);
+        s.fixture_expire_dot_admin().unwrap();
+        assert_eq!(dot.rpc("tools/call",json!({"name":"managed_dot_chat_action","arguments":
+            action("get_app_settings",json!({}))}),false).await["isError"],true);
+        let renew=dot.call("managed_dot_access_challenge",json!({"public_key":encode(key.public_key().as_ref())})).await;
+        let proof=crate::approval::decode(renew["challenge_payload"].as_str().unwrap()).unwrap();
+        let refreshed=dot.call("managed_dot_access_submit",json!({"request_id":renew["request_id"],
+            "signature":encode(key.sign(&proof).as_ref())})).await;
+        assert_eq!(refreshed["authority_scope"],"application_admin");
+        assert_eq!(refreshed["grant_id"],grant);
+        assert!(refreshed["chat_id"].is_null());
+        assert!(dot.call("managed_dot_chat_action",action("get_app_settings",json!({}))).await["language"].is_string());
         s.desktop_dot_access_revoke(grant).unwrap();
+        assert_eq!(dot.rpc("tools/call",json!({"name":"managed_dot_chat_action","arguments":
+            action("get_app_settings",json!({}))}),false).await["isError"],true);
         assert_eq!(worker.rpc("tools/call",json!({"name":"managed_exec_command","arguments":local_cmd()}),false).await["isError"],true);
         worker.close().await;dot.close().await;server.abort();
         }
@@ -2372,6 +2583,7 @@ pub(super) mod lifecycle_http_tests {
         impl Drop for Cleanup {fn drop(&mut self){
             let path=self.0.join("fixture-repo");
             let _=std::fs::remove_file(path.join("check.txt"));
+            let _=std::fs::remove_file(path.join("renamed.txt"));
             let _=std::fs::remove_dir(path.join(".git"));
             let _=std::fs::remove_dir(path);
             let _=std::fs::remove_dir(&self.0);
@@ -2409,7 +2621,7 @@ pub(super) mod lifecycle_http_tests {
         let connected=worker.call("managed_connect",json!({"run_id":run,"invitation":issue["invitation"],"accept_role":"worker"})).await;
         let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
         let state=dot.call("managed_dot_access_action",action("snapshot",json!({}))).await;
-        let task="Change before to after in fixture-repo/check.txt, then verify the file.";
+        let task="Change before to after in fixture-repo/check.txt, then verify and move the file.\nMove project file: fixture-repo/check.txt -> fixture-repo/renamed.txt";
         let envelope=crate::dot_signature::Envelope{
             device_id:s.device_id().into(),chat_id:chat.clone(),run_id:run.into(),claim_id:issue["claim_id"].as_str().unwrap().into(),
             request_id:uuid(),revision:state["next_revision"].as_i64().unwrap(),nonce:crate::approval::nonce().unwrap(),
@@ -2425,7 +2637,14 @@ pub(super) mod lifecycle_http_tests {
         let patch_args=||with(&route,json!({"patch":patch,"owner_message_id":mid,"request_id":uuid(),"yield_time_ms":5000}));
         let tool=|name:&str,args:Value|json!({"name":name,"arguments":args});
         assert_eq!(worker.rpc("tools/call",tool("managed_apply_patch",patch_args()),false).await["isError"],true,"no write before ACK");
+        let task_state=worker.call("managed_status",auth.clone()).await;
+        assert_eq!(task_state["task"]["state"],"awaiting_ack");
+        assert!(task_state["task"]["owner_message_id"].is_null());
         worker.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
+        let task_state=worker.call("managed_status",auth.clone()).await;
+        assert_eq!(task_state["task"]["state"],"active");
+        assert_eq!(task_state["task"]["owner_message_id"],mid);
+        assert_eq!(task_state["task"]["assignment_id"],route["assignment_id"]);
         let context=worker.call("managed_get_project_context",route.clone()).await;
         assert_eq!(context["project_selected"],false);
         assert_eq!(context["workspace_source"],"owner_workspace");
@@ -2437,6 +2656,44 @@ pub(super) mod lifecycle_http_tests {
         let proof=worker.call("managed_verify_dot_message",with(&route,json!({"message_id":mid}))).await;
         crate::dot_signature::verify(&encode(key.public_key().as_ref()),proof["signature"].as_str().unwrap(),&envelope,task).unwrap();
         assert_eq!(worker.rpc("tools/call",tool("managed_exec_command",with(&route,json!({"cmd":"Write-Output 'fixture'", "owner_message_id":mid}))),false).await["isError"],true);
+        let batch=worker.call("managed_read_file",with(&route,json!({"files":[
+            {"path":"fixture-repo/check.txt","start_line":1,"end_line":1},
+            {"path":"fixture-repo/absent.txt"}]}))).await;
+        assert_eq!(batch["status"],"succeeded","{batch}");
+        let entries=&batch["files"];
+        assert!(batch.get("output").is_none());
+        assert_eq!(entries[0]["text"].as_str().unwrap().trim(),"before");
+        assert_eq!(entries[1]["status"],"error");
+        let line = "ж\t\"".repeat(9000);
+        std::fs::write(input.with_file_name("long.txt"),&line).unwrap();
+        let mut read_back=String::new();
+        loop {
+            let part=worker.call("managed_read_file",with(&route,json!({"files":[{
+                "path":"fixture-repo/long.txt","start_line":1,"end_line":1,"start_byte":read_back.len()
+            }]}))).await;
+            assert_eq!(part["status"],"succeeded","{part}");
+            let page=&part["files"][0];
+            assert_eq!(page["status"],"ok");
+            let fragment=page["text"].as_str().unwrap();
+            assert!(!fragment.is_empty());
+            read_back.push_str(fragment);
+            let Some(cursor)=page["next_start_byte"].as_u64() else { break; };
+            assert_eq!(cursor,read_back.len() as u64);
+            assert!(read_back.len()<line.len());
+        }
+        assert_eq!(read_back,line);
+        let search=worker.call("managed_search_files",with(&route,json!({"query":"before","scope":"text"}))).await;
+        assert_eq!(search["status"],"succeeded","{search}");
+        let hits=&search["search"];
+        assert!(search.get("output").is_none());
+        assert_eq!(hits["matches"][0]["path"],"fixture-repo/check.txt");
+        assert_eq!(hits["matches"][0]["line"],1);
+        let escaped_search=worker.call("managed_search_files",with(&route,json!({"query":"before","path":".."}))).await;
+        assert_eq!(escaped_search["status"],"failed","{escaped_search}");
+        let bad_batch=tool("managed_read_file",with(&route,json!({"files":[{"path":"../outside.txt"}]})));
+        let refused=worker.rpc("tools/call",bad_batch,false).await;
+        assert_eq!(refused["isError"],true);
+        assert_eq!(refused["structuredContent"]["error"]["code"],"request_refused");
         let result=worker.call("managed_apply_patch",patch_args()).await;
         assert_eq!(result["status"],"succeeded","{result}");
         assert_eq!(std::fs::read_to_string(&input).unwrap(),"after\n");
@@ -2445,6 +2702,12 @@ pub(super) mod lifecycle_http_tests {
         let escaped=tool("managed_read_file",with(&route,json!({"path":"../outside.txt"})));
         let denied_path=worker.rpc("tools/call",escaped,false).await;
         assert!(denied_path["isError"]==true || denied_path["structuredContent"]["status"]=="failed","{denied_path}");
+        let move_request=|dest:&str|with(&route,json!({"patch":format!("*** Begin Patch\n*** Update File: fixture-repo/check.txt\n*** Move to: {dest}\n*** End Patch"),"owner_message_id":mid,"request_id":uuid(),"yield_time_ms":5000}));
+        assert_eq!(worker.rpc("tools/call",tool("managed_apply_patch",move_request("fixture-repo/wrong.txt")),false).await["isError"],true);
+        let moved=worker.call("managed_apply_patch",move_request("fixture-repo/renamed.txt")).await;
+        assert_eq!(moved["status"],"succeeded","{moved}");
+        assert!(!input.exists());
+        assert_eq!(std::fs::read_to_string(repo.join("renamed.txt")).unwrap(),"after\n");
         s.set_shared_workspace(None,root.to_str()).unwrap();
         let no_enrollment=worker.call("managed_get_project_context",route.clone()).await;
         assert_eq!(no_enrollment["project_selected"],false);
@@ -2641,6 +2904,310 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn previous_worker_published_visual_is_exact_and_context_only_over_http(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic public visual",false).unwrap();
+        let foreign=s.create_pool_chat("Different fixture chat",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let mut previous=None;
+        for (i,current_chat) in [&chat,&chat,&chat,&foreign].into_iter().enumerate(){
+            let run=uuid::Uuid::new_v4().to_string();
+            s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+            let handoff=s.pool_handoff(&run).unwrap();
+            let invite=handoff["invitation"].as_str().unwrap();
+            s.ack_pool_launch(&run,invite,true).unwrap();
+            let credential=client.call("managed_connect",json!({"run_id":run,"invitation":invite})).await;
+            let bound=s.assign_pool_runtime(&run,current_chat).unwrap();
+            let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":bound.id});
+            let instruction=s.send_user_composed_to(current_chat,Some(&bound.id),"Fixture request",&[],None).unwrap();
+            client.call("managed_read_inbox",route.clone()).await;
+            if let Some(mid)=previous{
+                let args=with(&route,json!({"scope":"prior_chat","message_id":mid,"include_visuals":true,"include_document":true}));
+                let reply=client.rpc("tools/call",json!({"name":"managed_read_history","arguments":args}),false).await;
+                assert_eq!(reply["isError"],true,"no historical fetch before ACK");
+            }
+            client.call("managed_ack_message",with(&route,json!({"message_id":instruction}))).await;
+            if let Some(mid)=previous{
+                let read=client.call("managed_read_history",with(&route,json!({"scope":"prior_chat","message_id":mid,"include_visuals":true,"include_document":true}))).await;
+                assert_eq!(read["conveys_authorization"],false);
+                if i==1{
+                    assert_eq!(read["messages"][0]["id"],mid);
+                    assert_eq!(read["messages"][0]["authority"],"context_only");
+                    assert_eq!(read["messages"][0]["static_visuals"][0]["type"],"document");
+                    assert_eq!(read["messages"][0]["document"]["markdown"],"Public fixture source notes.");
+                }else if i==2{
+                    assert_eq!(read["messages"][0]["id"],mid);
+                    assert!(read["messages"][0]["document"].is_null());
+                }else{assert!(read["messages"].as_array().unwrap().is_empty());}
+            }
+            let answer=client.call("managed_send_message",with(&route,json!({"jsx":"ui;<Document><Graphics width={340} height={180}><SceneBlock at={[10,10]} size={[140,32]}>Public test scene</SceneBlock></Graphics></Document>",
+                "kind":"final","document":{"name":"fixture.md","markdown":if i==1{"runtime_token: synthetic excluded marker"}else{"Public fixture source notes."}},"request_id":format!("final-{i}"),"reply_to_message_id":instruction}))).await;
+            if i==0 {
+                let rows=s.list_chat_artifacts(current_chat).unwrap();
+                assert_eq!(rows.len(),1,"document-only MCP response is in the desktop artifact library");
+                assert_eq!(rows[0].name,"fixture.md");
+                assert_eq!(rows[0].message_id,answer["message_id"].as_i64());
+                assert_eq!(s.chat_artifact_blob(current_chat,&rows[0].id).unwrap().1,b"Public fixture source notes.");
+                assert!(s.chat_artifact_blob(&foreign,&rows[0].id).is_err());
+            }
+            if i<=1{previous=answer["message_id"].as_i64();}
+            assert_eq!(client.call("managed_disconnect",with(&route,json!({"disconnect_reason":"host_ending"}))).await["local_session"],"disconnected");
+        }
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn artifact_library_http_respects_delivery_paging_and_exact_chat_scope() {
+        use base64::Engine;
+        use image::ImageEncoder;
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic artifacts",false).unwrap();
+        let foreign=s.create_pool_chat("Unrelated chat",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url.clone()).await;
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        let tools=catalog["tools"].as_array().unwrap();
+        for name in ["managed_list_artifacts","managed_read_artifact","managed_publish_artifact"] {
+            let tool=tools.iter().find(|t|t["name"]==name).unwrap();
+            assert_eq!(tool["annotations"]["destructiveHint"],false);
+            assert_eq!(tool["annotations"]["openWorldHint"],false);
+        }
+        let reply_tool=tools.iter().find(|t|t["name"]=="managed_send_message").unwrap();
+        let ids_schema=&reply_tool["inputSchema"]["properties"]["artifact_ids"];
+        assert_eq!(ids_schema["type"],"array");
+        assert_eq!(ids_schema["maxItems"],8);
+        assert_eq!(ids_schema["uniqueItems"],true);
+        assert_eq!(ids_schema["items"]["format"],"uuid");
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        let credential=client.call("managed_connect",json!({"run_id":run,"invitation":invite})).await;
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":assignment.id});
+        let mut png=Vec::new();
+        let rgba=[255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255];
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba,2,2,image::ExtendedColorType::Rgba8).unwrap();
+        let input="# Notes\nфайл🙂\r\n";
+        let opaque=b"\0\xffSynthetic ZIP-like file\r\n\x01";
+        let fixture=std::env::current_dir().unwrap().join("target").join(format!("artifact-http-{}.zip",uuid::Uuid::new_v4()));
+        std::fs::write(&fixture,opaque).unwrap();
+        let picked=crate::store::ArtifactDraft::from_path(&fixture).unwrap();
+        std::fs::remove_file(&fixture).unwrap();
+        let artifacts=[
+            crate::store::ArtifactDraft::new("evidence.png",png.clone()).unwrap(),
+            crate::store::ArtifactDraft::new("notes.md",input.as_bytes().to_vec()).unwrap(),
+            picked,
+        ];
+        let mid=s.send_user_to_recipient_with_artifacts(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),
+            "Explain the observation",&[],None,&artifacts).unwrap();
+        let before=client.rpc("tools/call",json!({"name":"managed_list_artifacts","arguments":with(&route,json!({"message_id":mid}))}),false).await;
+        assert!(before["isError"]==true || before["structuredContent"]["artifacts"].as_array().is_some_and(Vec::is_empty));
+        let inbox=client.call("managed_read_inbox",route.clone()).await;
+        let item=inbox["messages"].as_array().unwrap().iter().find(|m|m["message_id"]==mid || m["id"]==mid).unwrap();
+        assert_eq!(item["artifacts"].as_array().unwrap().len(),3);
+        let listed=client.call("managed_list_artifacts",with(&route,json!({"message_id":mid}))).await;
+        let listed=listed["artifacts"].as_array().unwrap();
+        assert_eq!(listed.len(),3);
+        let from_picker=listed.iter().find(|a|a["kind"]=="opaque").unwrap();
+        assert_eq!(from_picker["mime"],"application/octet-stream");
+        assert_eq!(from_picker["source"],"attached_file");
+        let opaque_id=from_picker["id"].as_str().unwrap();
+        let metadata=client.call("managed_read_artifact",with(&route,json!({"artifact_id":opaque_id}))).await;
+        assert_eq!(metadata["preview"],Value::Null);
+        assert!(metadata.get("text").is_none() && metadata.get("content_base64").is_none());
+        let mut original=Vec::new();
+        let mut offset=0;
+        loop {
+            let page=client.call("managed_read_artifact",with(&route,json!({"artifact_id":opaque_id,
+                "mode":"original","byte_offset":offset,"max_bytes":5}))).await;
+            original.extend(base64::engine::general_purpose::STANDARD.decode(page["content_base64"].as_str().unwrap()).unwrap());
+            let Some(next)=page["next_byte_offset"].as_u64() else{break;};
+            assert!(next>offset);
+            offset=next;
+        }
+        assert_eq!(original.as_slice(),opaque);
+        assert_eq!(from_picker["sha256"],crate::approval::hash(opaque).iter().map(|b|format!("{b:02x}")).collect::<String>());
+        let artifact_id=|name:&str|listed.iter().find(|a|a["name"]==name).unwrap()["id"].as_str().unwrap();
+        let image_id=artifact_id("evidence.png");
+        let read_png=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":image_id}))}),false).await;
+        assert_ne!(read_png["isError"],true,"{read_png}");
+        let image=read_png["content"].as_array().unwrap().iter().find(|c|c["type"]=="image").unwrap();
+        assert_eq!(image["mimeType"],"image/png");
+        let raw=base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+        assert_eq!(raw,png);
+        assert_eq!(image::load_from_memory(&raw).unwrap().to_rgba8().as_raw(),&rgba);
+
+        let text_id=artifact_id("notes.md");
+        let mut at=0;
+        let mut copied=String::new();
+        loop {
+            let page=client.call("managed_read_artifact",with(&route,json!({"artifact_id":text_id,"byte_offset":at,"max_bytes":4}))).await;
+            copied.push_str(page["text"].as_str().unwrap());
+            let Some(next)=page["next_byte_offset"].as_u64() else{break;};
+            assert!(next>at);
+            at=next;
+        }
+        assert_eq!(copied,input);
+        let split=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":text_id,"byte_offset":9}))}),false).await;
+        assert_eq!(split["isError"],true);
+        client.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await;
+        let document=client.call("managed_send_message",with(&route,json!({"text":"Attached report",
+            "kind":"intermediate","request_id":"document-without-publish","document":{"name":"direct.md","markdown":"# Exact report\r\n"}
+        }))).await;
+        let document_mid=document["message_id"].as_i64().unwrap();
+        let indexed=client.call("managed_list_artifacts",with(&route,json!({"message_id":document_mid}))).await;
+        let doc=indexed["artifacts"].as_array().unwrap().iter().find(|a|a["name"]=="direct.md").unwrap();
+        assert_eq!(doc["source"],"assistant_document");
+        let doc_id=doc["id"].as_str().unwrap();
+        assert_eq!(client.call("managed_read_artifact",with(&route,json!({"artifact_id":doc_id}))).await["text"],"# Exact report\r\n");
+        let publish=with(&route,json!({"filename":"report.txt","text":"exact final text\n"}));
+        let result=client.call("managed_publish_artifact",publish.clone()).await;
+        let output_id=result["artifact"]["id"].as_str().unwrap();
+        assert_eq!(client.call("managed_publish_artifact",publish).await["artifact"]["id"],output_id);
+        assert_eq!(client.call("managed_read_artifact",with(&route,json!({"artifact_id":output_id}))).await["text"],"exact final text\n");
+        let invalid=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":with(&route,json!({"filename":"../escape.md","text":"no"}))}),false).await;
+        assert_eq!(invalid["isError"],true);
+        let generated=client.call("managed_publish_artifact",with(&route,json!({
+            "filename":"plot.png","content_base64":base64::engine::general_purpose::STANDARD.encode(&png)
+        }))).await;
+        assert!(generated["artifact"]["id"].is_string());
+        let binary=client.call("managed_publish_artifact",with(&route,json!({"filename":"generated.bin",
+            "content_base64":base64::engine::general_purpose::STANDARD.encode(opaque)
+        }))).await;
+        assert_eq!(binary["artifact"]["kind"],"opaque");
+        assert_eq!(binary["artifact"]["source"],"assistant_publish");
+        let binary_id=binary["artifact"]["id"].as_str().unwrap();
+        assert_eq!(client.call("managed_read_artifact",with(&route,json!({"artifact_id":binary_id,"mode":"original"}))).await["content_base64"],
+            base64::engine::general_purpose::STANDARD.encode(opaque));
+
+        let mut other=Client::connect(url).await;
+        let other_run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&other_run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&other_run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&other_run,invite,true).unwrap();
+        let credential=other.call("managed_connect",json!({"run_id":other_run,"invitation":invite})).await;
+        let scope=s.assign_pool_runtime(&other_run,&foreign).unwrap();
+        let wrong=json!({"run_id":other_run,"runtime_token":credential["runtime_token"],"assignment_id":scope.id});
+        let other_mid=s.send_user_composed_to(&foreign,Some(&scope.id),"Separate legitimate task",&[],None).unwrap();
+        other.call("managed_read_inbox",wrong.clone()).await;
+        other.call("managed_ack_message",with(&wrong,json!({"message_id":other_mid}))).await;
+        for id in [image_id,text_id,opaque_id,doc_id,output_id,binary_id,generated["artifact"]["id"].as_str().unwrap()] {
+            let rejected=other.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&wrong,json!({"artifact_id":id}))}),false).await;
+            assert_eq!(rejected["isError"],true);
+        }
+        let foreign_attach=other.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&wrong,json!({
+            "text":"Must not attach.","artifact_ids":[binary_id],"request_id":"rejected-file","kind":"intermediate"
+        }))}),false).await;
+        assert_eq!(foreign_attach["isError"],true);
+        for ids in [json!([binary_id,binary_id]),json!(["reply-document:123"]),json!([opaque_id])] {
+            let rejected=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,json!({
+                "text":"Must not attach.","artifact_ids":ids,"request_id":"rejected-file","kind":"intermediate"
+            }))}),false).await;
+            assert_eq!(rejected["isError"],true);
+        }
+        let tag=|id:&str|format!(r#"<Document><ArtifactImage artifactId="{id}"/></Document>"#);
+        for (c,scope,id) in [(&mut other,&wrong,image_id),(&mut client,&route,text_id)] {
+            let rejected=c.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(scope,json!({
+                "jsx":tag(id),"request_id":"rejected-inline","kind":"intermediate"
+            }))}),false).await;
+            assert_eq!(rejected["isError"],true);
+        }
+        let published_png=generated["artifact"]["id"].as_str().unwrap();
+        let final_args=with(&route,json!({
+            "jsx":tag(published_png),"artifact_ids":[binary_id],"request_id":"inline-artifact",
+            "kind":"final","reply_to_message_id":mid
+        }));
+        let reply=client.call("managed_send_message",final_args.clone()).await;
+        assert_eq!(reply["finished_through_message_id"],mid);
+        assert_eq!(reply["assignment_released"],true);
+        let reply_mid=reply["message_id"].as_i64().unwrap();
+        assert_eq!(client.call("managed_send_message",final_args.clone()).await["message_id"],reply_mid);
+        let changed_retry=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":
+            with(&final_args,json!({"artifact_ids":[output_id]}))
+        }),false).await;
+        assert_eq!(changed_retry["isError"],true);
+        let references=s.list_chat_artifact_references(&chat).unwrap();
+        assert_eq!(references.iter().filter(|a|a.id==binary_id&&a.message_id==Some(reply_mid)).count(),1);
+        let next=s.assign_pool_runtime(&run,&chat).unwrap();
+        let renewed=with(&route,json!({"assignment_id":next.id}));
+        let now=client.call("managed_list_artifacts",renewed.clone()).await;
+        assert_eq!(now["artifacts"],json!([]));
+        for id in [image_id,opaque_id,published_png,doc_id,binary_id] {
+            let refused=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":
+                with(&renewed,json!({"artifact_id":id}))}),false).await;
+            assert_eq!(refused["isError"],true);
+        }
+        let stale=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&renewed,json!({
+            "text":"Old file.","artifact_ids":[binary_id],"request_id":"attach-stale","kind":"intermediate"
+        }))}),false).await;
+        assert_eq!(stale["isError"],true);
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn literal_math_and_end_of_turn_alert_on_the_managed_http_route() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic formula",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let credential=client.call("managed_connect",json!({"run_id":run,"invitation":invite})).await;
+        let bound=s.assign_pool_runtime(&run,&chat).unwrap();
+        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":bound.id});
+        let instruction=s.send_user_composed_to(&chat,Some(&bound.id),"Fixture request",&[],None).unwrap();
+        client.call("managed_read_inbox",route.clone()).await;
+        client.call("managed_ack_message",with(&route,json!({"message_id":instruction}))).await;
+        let before=s.incoming_head().unwrap();
+        let interm=client.call("managed_send_message",with(&route,json!({
+            "text":"Still working","kind":"intermediate","request_id":"progress"
+        }))).await["message_id"].as_i64().unwrap();
+        assert_eq!(s.incoming_since(before).unwrap(),(interm,1,0));
+        let invalid=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,json!({
+            "jsx":"<Document><Math tex='x'>y</Math></Document>","kind":"final","request_id":"invalid"
+        }))}),false).await;
+        assert_eq!(invalid["isError"],true);
+        assert_eq!(s.incoming_since(interm).unwrap(),(interm,0,0));
+        let tex=r"\begin{aligned}
+\frac{1}{n}\sum_{i=1}^{n} x_i &< 5 \\
+\mathrm{SE}(\bar{x}) &= \frac{s}{\sqrt{n}}
+\end{aligned}".replace('\n',"\r\n");
+        let jsx=format!("ui;\r\n<Document><Text>Before</Text><Math>\r\n{tex}\r\n</Math><Text>After</Text></Document>");
+        #[cfg(feature="desktop")]
+        {
+            let preview=client.rpc("tools/call",json!({"name":"managed_preview_ui","arguments":
+                with(&route,json!({"jsx":jsx,"width":500,"height":300}))}),false).await;
+            assert_ne!(preview["isError"],true,"{preview}");
+            let image=preview["content"].as_array().unwrap().iter().find(|c|c["type"]=="image").unwrap();
+            use base64::Engine;
+            let png=base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+            assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().dimensions(),(500,300));
+        }
+        let final_args=with(&route,json!({"jsx":jsx,"kind":"final","request_id":"result","reply_to_message_id":instruction}));
+        let answer=client.call("managed_send_message",final_args.clone()).await;
+        let mid=answer["message_id"].as_i64().unwrap();
+        assert_eq!(answer["finished_through_message_id"],instruction);
+        assert_eq!(s.incoming_since(interm).unwrap(),(mid,1,1));
+        assert_eq!(client.call("managed_send_message",final_args).await["message_id"],mid);
+        assert_eq!(s.incoming_since(mid).unwrap(),(mid,0,0));
+        assert_eq!(s.incoming_since(s.incoming_head().unwrap()).unwrap(),(mid,0,0));
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects() {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let hidden_title="private project sentinel";
@@ -2687,7 +3254,15 @@ pub(super) mod lifecycle_http_tests {
         let catalog=client.rpc("tools/list",json!({}),false).await;
         let tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_send_message").unwrap();
         assert_eq!(tool["inputSchema"]["properties"]["jsx"]["type"],"string");
-        assert_eq!(tool["inputSchema"]["oneOf"],json!([{"required":["text"]},{"required":["jsx"]}]));
+        assert!(tool["inputSchema"].get("oneOf").is_none());
+        assert_eq!(tool["inputSchema"]["not"]["anyOf"][0]["required"],json!(["text","jsx"]));
+        assert_eq!(tool["inputSchema"]["not"]["anyOf"][1]["not"]["anyOf"],
+            json!([{"required":["text"]},{"required":["jsx"]}]));
+        let plan=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_update_plan").unwrap();
+        assert!(plan["inputSchema"].get("oneOf").is_none());
+        assert_eq!(plan["inputSchema"]["properties"]["plan"]["type"],"array");
+        assert!(plan["inputSchema"]["properties"].get("steps").is_none());
+        assert!(plan["inputSchema"]["required"].as_array().unwrap().iter().any(|r|r=="plan"));
         let exercise=[
             ("First fixture request","**First answer**","first"),
             ("Unrelated follow-up question","Second answer","second"),
@@ -2703,13 +3278,26 @@ pub(super) mod lifecycle_http_tests {
                         }
                     }).await.expect("client entered a real inbox wait");
                     let began=std::time::Instant::now();
-                    let mid=s.send_user_composed_to(&chat,Some(&assignment.id),request,&[],None).unwrap();
+                    let image=crate::attachments::fixture();
+                    let target=s.image_target(&chat).unwrap();
+                    let image=(key=="second").then_some((target.as_str(),&image));
+                    let mid=s.send_user_composed_to(&chat,Some(&assignment.id),request,&[],image).unwrap();
                     (mid,began,std::time::Instant::now())
                 }
             );
             let page_returned=std::time::Instant::now();
             assert_eq!(page["messages"][0]["id"],mid);
             assert_eq!(page["messages"][0]["text"],request);
+            if key=="second"{
+                let args=with(&route,json!({"message_id":mid}));
+                let preview=client.rpc("tools/call",json!({"name":"managed_view_image","arguments":args.clone()}),false).await;
+                assert_ne!(preview["isError"],true,"{preview}");
+                assert!(preview["content"].as_array().unwrap().iter().any(|c|c["type"]=="image"));
+                for bad in [json!({"path":"any.png"}),json!({"assignment_id":"foreign"})]{
+                    let denied=client.rpc("tools/call",json!({"name":"managed_view_image","arguments":with(&args,bad)}),false).await;
+                    assert_eq!(denied["isError"],true);
+                }
+            }
             let received=s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap();
             assert!(received.delivered&&!received.read);
             assert_eq!(page["messages"][0]["signature_present"],false);
@@ -2732,9 +3320,41 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(status.signature_check.as_deref(),Some(terminal));
             assert!(!status.read);
             assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Waiting to be read");
+            let args=with(&route,json!({"scope":"prior_chat"}));
+            let refused=client.rpc("tools/call",json!({"name":"managed_read_history","arguments":args.clone()}),false).await;
+            assert_eq!(refused["isError"],true,"prior context must still require ACK");
             let ack_started=std::time::Instant::now();
             assert_eq!(client.call("managed_ack_message",with(&route,json!({"message_id":mid}))).await["acknowledged"],true);
             let ack_returned=std::time::Instant::now();
+            let prior=client.call("managed_read_history",args).await;
+            if key=="second" {
+                let jsx="ui;<Document><Graphics width={340} height={180}><SceneBlock at={[10,10]} size={[140,32]}>Preview</SceneBlock></Graphics></Document>";
+                let response=client.rpc("tools/call",json!({"name":"managed_preview_ui","arguments":
+                    with(&route,json!({"jsx":jsx,"width":500,"height":300}))}),false).await;
+                assert_ne!(response["isError"],true,"{response}");
+                assert_eq!(response["structuredContent"]["preview"]["width"],500);
+                let report=&response["structuredContent"]["preview"]["budget"];
+                assert!(report["used"]["lowered_bytes"].as_u64().unwrap()>0);
+                assert!(report["used"]["layout_nodes"].as_u64().unwrap()>1);
+                assert_eq!(report["limits"]["source_bytes"],32768);
+                let image=response["content"].as_array().unwrap().iter().find(|c|c["type"]=="image").unwrap();
+                use base64::Engine;
+                let png=base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+                let decoded=image::load_from_memory(&png).unwrap().to_rgba8();
+                assert_eq!(decoded.dimensions(),(500,300));
+                assert!(decoded.pixels().any(|p|p!=decoded.get_pixel(0,0)));
+                let refused=client.rpc("tools/call",json!({"name":"managed_preview_ui","arguments":
+                    with(&route,json!({"jsx":jsx,"assignment_id":"other","width":500,"height":300}))}),false).await;
+                assert_eq!(refused["isError"],true);
+            }
+            assert_eq!(prior["conveys_authorization"],false);
+            assert_eq!(prior["affects_delivery_receipts"],false);
+            assert!(client.call("managed_read_history",route.clone()).await["messages"].is_array());
+            for old in ["manager_read_history","managed_read_conversation","managed_read_prior_history"] {
+                let stale=client.rpc("tools/call",json!({"name":old,"arguments":route.clone()}),false).await;
+                assert_eq!(stale["isError"],true,"{old}");
+                assert_eq!(stale["structuredContent"]["error"]["message"],"Unknown tool","{old}");
+            }
             assert!(s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().read);
             assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
             assert_eq!(client.call("managed_report_activity",with(&route,json!({"detail":"Checking this task"}))).await["recorded"],true);

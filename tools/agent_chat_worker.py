@@ -67,37 +67,28 @@ def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
     if type(wait_ms) is not int or not 0 <= wait_ms <= 60_000:
         raise RouteContractError("Inbox wait_ms must be 0..60000")
 
-    def read(bound_id):
-        scope = {"assignment_id": bound_id} if bound_id is not None else {}
-        page = result_content(call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms),
-                              "managed_read_inbox")
-        action = page.get("next_action")
-        if action == "stop_local_wait":
-            event = page.get("server_event")
-            if (not isinstance(event, dict) or event.get("kind") != "app_closing"
-                    or event.get("retry_same_instance") is not False):
-                raise RouteContractError("Unrecognized shutdown event; reconcile with Dot")
-        elif action != "poll_exact_assignment":
-            if action not in {"managed_disconnect", "continue_inbox_while_host_permits"}:
-                raise RouteContractError("Unrecognized inbox response action")
-            if "assignment_id" not in page or page["assignment_id"] != bound_id:
-                raise RouteContractError("Inbox response does not match the requested assignment")
-        return page
-
-    page = read(aid)
-    if page.get("next_action") != "poll_exact_assignment":
-        return aid, page
-    if aid is not None:
-        raise RouteContractError("An exact inbox poll did not honor its binding")
-    proposed = assignment_id(page)
-    status = result_content(call("managed_status", **auth), "managed_status")
-    current = assignment_id(status)
-    if proposed is None or current != proposed:
-        raise RouteContractError("Assignment changed during handoff; reconcile status, do not loop")
-    exact_page = read(current)
-    if exact_page.get("next_action") == "poll_exact_assignment":
-        raise RouteContractError("Exact assignment needs reconciliation")
-    return current, exact_page
+    scope = {"assignment_id":aid} if aid is not None else {"bind_on_assignment":True}
+    page = result_content(call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms),
+                          "managed_read_inbox")
+    action = page.get("next_action")
+    if action == "stop_local_wait":
+        event=page.get("server_event")
+        if (not isinstance(event,dict) or event.get("kind")!="app_closing"
+                or event.get("retry_same_instance") is not False):
+            raise RouteContractError("Unrecognized shutdown event; reconcile with Dot")
+        return aid,page
+    if action not in {"managed_disconnect","continue_inbox_while_host_permits"}:
+        raise RouteContractError("Unrecognized inbox response action; reconcile with Dot")
+    if "assignment_id" not in page:
+        raise RouteContractError("Inbox response has no assignment binding")
+    actual=page["assignment_id"]
+    if aid is None and actual is not None:
+        if not isinstance(actual,str) or not actual or assignment_id(page)!=actual:
+            raise RouteContractError("Inconsistent exact inbox assignment; reconcile with Dot")
+        return actual,page
+    if actual!=aid:
+        raise RouteContractError("Inbox response does not match the requested assignment")
+    return aid,page
 
 
 # The CLI below is a local, synchronous stdlib transport, not a host launcher.
@@ -130,14 +121,15 @@ CODING_SPECS = {
     "cancel": ("managed_cancel_operation", {"operation_id"}, set()),
     "resize": ("managed_resize_terminal", {"session_id", "cols", "rows"}, set()),
     "get_plan": ("managed_get_plan", set(), set()),
-    "update_plan": ("managed_update_plan", {"request_id", "expected_revision"}, {"explanation", "plan", "steps", "owner_message_id"}),
+    "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "plan"}, {"explanation", "owner_message_id"}),
     "wait": ("managed_wait", {"cell_id"}, {"yield_time_ms", "max_tokens", "terminate", "cursor"}),
-    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
+    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
     "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
     "apply_patch": ("managed_apply_patch", {"patch", "owner_message_id"}, {"request_id", "yield_time_ms"}),
-    "read_file": ("managed_read_file", {"path"}, {"request_id", "offset", "limit"}),
+    "search_files": ("managed_search_files", {"query"}, {"path", "scope", "limit", "request_id"}),
+    "read_file": ("managed_read_file", set(), {"path","files","request_id", "offset", "limit"}),
     "list_dir": ("managed_list_dir", set(), {"request_id", "path", "offset", "limit"}),
-    "view_image": ("managed_view_image", {"path"}, {"request_id"}),
+    "view_image": ("managed_view_image", set(), {"path","message_id","request_id"}),
 }
 SPECS = {
     **CODING_SPECS,
@@ -145,14 +137,12 @@ SPECS = {
     "signature_check": ("managed_report_signature_check", {"message_id", "expected_revision", "signature_state"}, set()),
     "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
     "proof": ("managed_verify_owner_message", {"message_id"}, set()),
-    "history": ("managed_read_conversation", set(), {"before_id", "limit"}),
+    "preview_ui": ("managed_preview_ui", {"jsx"}, {"width", "height"}),
+    "history": ("managed_read_history", set(), {"before_id", "limit", "scope", "message_id", "include_visuals", "include_document"}),
     "report": ("managed_report_activity", {"detail"}, set()),
-    "send": ("managed_send_message", {"text"}, {"request_id", "kind", "reply_to_message_id", "document"}),
-    "finish": ("managed_finish_task", {"message_id"}, set()),
+    "send": ("managed_send_message", set(), {"text", "jsx", "request_id", "kind", "reply_to_message_id", "document"}),
     "context": ("managed_get_project_context", set(), set()),
-    "read": ("managed_read_project_file", {"path"}, {"request_id", "owner_message_id"}),
-    "patch": ("managed_request_patch", {"owner_message_id", "patch"}, {"request_id"}),
-    "result": ("managed_project_operation_result", {"operation_id"}, set()),
+    "get_operation": ("managed_get_operation", {"operation_id"}, {"output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"}),
     "attachment": ("managed_read_markdown_attachment", {"message_id"}, set()),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
@@ -497,19 +487,21 @@ def serve_commands(link, auth, aid, verifier=None):
                 method,required,optional = SPECS[op]
                 if not required<=command.keys() or not command.keys()<=required|optional:
                     raise ValueError("Unexpected command parameters")
-                if op in NEW_REQUEST:
+                if op=="send" and (("text" in command)==("jsx" in command)):
+                    raise ValueError("Supply exactly one reply body")
+                if op in NEW_REQUEST and not (op=="view_image" and "message_id" in command):
                     command.setdefault("request_id",str(uuid.uuid4()))
                 scope={"assignment_id":aid} if aid is not None else {}
                 if aid is None and op!="disconnect":
                     raise RouteContractError("Not assigned. Poll the application inbox first.")
                 response = link.call(method, **auth, **scope, **command)
                 if op in CODING_SPECS and response.get("isError"):
-                    text = next((part["text"] for part in response.get("content", []) if part.get("type") == "text"), "")
-                    if "STEERING_REQUIRED" in text or '"steering"' in text:
+                    error = (response.get("structuredContent") or {}).get("error") or {}
+                    if error.get("code") == "steering_required":
                         emit({"error": {"code": "STEERING_REQUIRED", "message": "Read the current inbox before further operations."}})
                         continue
                 page = result_content(response, method)
-                if op in {"view_image", "write_stdin"}:
+                if op in {"view_image", "write_stdin", "preview_ui"}:
                     for part in response.get("content", []):
                         if part.get("type") == "image":
                             page["image"] = part

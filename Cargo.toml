@@ -5,9 +5,11 @@ edition = "2024"
 default-run = "agent-chat"
 
 [features]
+mcp-annotation-experiment = []
 default = ["desktop"]
 # Requires the separately verified Rune candidate; stock builds remain unchanged.
 rune-wheel-exhaustion-preview = ["desktop"]
+ui-turn-diagnostic-snapshot = ["desktop", "rusqlite/backup"]
 desktop = ["agent-chat-presentation/desktop", "dep:rune", "dep:rune-kit", "dep:ratex-parser", "dep:ratex-layout", "dep:ratex-types"]
 
 [dependencies]

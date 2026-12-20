@@ -24,9 +24,9 @@ mod platform {
     pub fn sound() {unsafe{MessageBeep(0x00000040);}}
     pub fn attention(active:bool){
         if let Some(hwnd)=main_window(){
-            let flags=if active {FLASHW_TRAY|FLASHW_TIMERNOFG}else{FLASHW_STOP};
+            let flags=if active {FLASHW_TRAY}else{FLASHW_STOP};
             let info=FLASHWINFO{cbSize:std::mem::size_of::<FLASHWINFO>() as u32,hwnd,dwFlags:flags,uCount:3,dwTimeout:0};
-            unsafe{FlashWindowEx(&info);}
+            unsafe{let _=FlashWindowEx(&info);}
         }
     }
 }

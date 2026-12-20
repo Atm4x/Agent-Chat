@@ -13,7 +13,7 @@ Agent Chat carries tasks, steering, tool execution and results. Use the managed 
 
 Use Intelligent UI when layout makes a substantial answer easier to understand. Author one flat JSX Document with prose, headings, and useful visuals in reading order, not a Card around the whole reply. Send raw JSX in the managed reply tool’s `jsx` field; simple answers stay in `text` (Markdown). Fetch `read_chat_skill({"section":"rich_ui"})` for the format and examples. The renderer does not execute arbitrary code or read files or the network; a visual selection is not identity or action authority.
 
-User attachments may be path references or immutable image snapshots. Use managed_read_image for received snapshots; local links are opened only by the reader. Use managed_status for the observed runtime and assignment.
+User attachments may be path references or immutable image snapshots. Use managed_view_image(message_id) for received snapshots; local links are opened only by the reader. Use managed_status for the observed runtime and assignment.
 
 ## Optional skill sections
 

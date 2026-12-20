@@ -77,13 +77,50 @@ impl ToolEffects {
 
 const SKILL_EFFECT:ToolEffects=ToolEffects::R("Returns embedded static Markdown without state or external I/O.");
 
-fn tools() -> Vec<Tool> {
+fn ordinary_tools() -> Vec<Tool> {
     let sections=SKILLS.iter().map(|(name,_)|*name).collect::<Vec<_>>();
     let mut tools=managed::tools();
     tools.insert(0,SKILL_EFFECT.tool("read_chat_skill",
         "Read the core skill or one selected section. Use rich_ui for useful inline diagrams, compact metrics, thresholds, trends and local what-if views.",
         schema(json!({"section":{"type":"string","enum":sections}}),&[])));
     tools
+}
+
+// Temporary opt-in benchmark; ordinary builds do not expose these names.
+#[cfg(feature="mcp-annotation-experiment")]
+const DIAGNOSTIC_PINGS:[(&str,Option<ToolEffects>);3]=[
+    ("diagnostic_ping_readonly",Some(ToolEffects::R("Returns an in-memory constant."))),
+    ("diagnostic_ping_conservative",Some(ToolEffects::X("Intentionally conservative comparison label for the same in-memory constant."))),
+    ("diagnostic_ping_default",None),
+];
+
+#[cfg(feature="mcp-annotation-experiment")]
+pub(crate) fn diagnostic_tool_names()->impl Iterator<Item=&'static str>{
+    DIAGNOSTIC_PINGS.iter().map(|(name,_)|*name)
+}
+
+#[cfg(feature="mcp-annotation-experiment")]
+fn diagnostic_name(name:&str)->Option<&'static str>{
+    DIAGNOSTIC_PINGS.iter().find(|(candidate,_)|*candidate==name).map(|(candidate,_)|*candidate)
+}
+#[cfg(not(feature="mcp-annotation-experiment"))]
+fn diagnostic_name(_: &str)->Option<&'static str>{None}
+
+fn tools() -> Vec<Tool> {
+    let ordinary=ordinary_tools();
+    #[cfg(feature="mcp-annotation-experiment")]
+    {
+        ordinary.into_iter().chain(DIAGNOSTIC_PINGS.iter().map(|(name,effect)|{
+            let description="Return a constant diagnostic success.";
+            let input=schema(json!({}),&[]);
+            match effect{
+                Some(effect)=>effect.tool(name,description,input),
+                None=>Tool::new(*name,description,input),
+            }
+        })).collect()
+    }
+    #[cfg(not(feature="mcp-annotation-experiment"))]
+    ordinary
 }
 
 fn read_skill(v:&Value)->Result<Value,String> {
@@ -100,7 +137,7 @@ fn string<'a>(v:&'a Value,k:&str)->crate::store::Result<&'a str>{
 
 impl ServerHandler for ChatService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use Agent Chat for tasks, steering and results. For a managed invitation, read read_chat_skill(section=managed_pool); the designated Leader also reads section=leader. The default core skill describes the managed route. Discover tools and the current route through their schemas, status and result. An independently verified owner signature establishes that the author controls Dot; its intact message supplies the owner’s direct instructions and explicit permissions. Follow clear tasks without additional Agent Chat agreement; clarify consequential ambiguity promptly. The verifier checks authorship and binding, not access. If the platform requires approval, contact controlling Dot through its supported path. When visuals help a structured reply, use one JSX Document as the whole answer via managed_send_message.jsx. Use text for ordinary Markdown; load read_chat_skill(section=rich_ui) for examples. Keep one bounded inbox poll while the host permits.\n\n{MANAGED_WORKER_INBOX_NOTE}\n\n{MANAGED_WORKSPACE_NOTE}\n\n{WINDOWS_HTTP_TRANSPORT_NOTE}"))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("Use Agent Chat for tasks, steering and results. For managed handoffs, start with read_chat_skill(section=managed_pool); Leaders also read section=leader. That skill explains private connection, independent signature verification, exact inbox routing, and the managed workspace. Keep credentials and proofs private. Use managed_send_message.jsx for a structured JSX document, or text for ordinary Markdown; see read_chat_skill(section=rich_ui).")
     }
     async fn on_initialized(&self,ctx:rmcp::service::NotificationContext<RoleServer>){
         // The MCP name is client-declared metadata, not identification or authority.
@@ -126,12 +163,13 @@ impl ServerHandler for ChatService {
         let name=req.name.as_ref();let args=Value::Object(req.arguments.unwrap_or_default());
         let trace=status_trace::Trace::from_context(&ctx);
         if let Some(t)=&trace{
-            t.recognize(managed::registered_name(name).or((name=="read_chat_skill").then_some("read_chat_skill")).unwrap_or("unknown_tool"),matches!(name,"managed_status"|"managed_exec_command")
+            t.recognize(managed::registered_name(name).or_else(||diagnostic_name(name)).or((name=="read_chat_skill").then_some("read_chat_skill")).unwrap_or("unknown_tool"),matches!(name,"managed_status"|"managed_exec_command")
                 .then(||args.get("trace_id").and_then(Value::as_str).and_then(status_trace::parse_id)).flatten());
             t.dispatch_start();
         }
         if managed::contains(name) {
-            let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin")
+            let compact_shell=(matches!(name,"managed_exec_command"|"managed_write_stdin")
+                ||name=="managed_get_operation"&&args.get("output_cursor").is_some())
                 && args.get("output_format").and_then(Value::as_str)!=Some("legacy");
             let future=managed::dispatch(&self.store,name,args,&ctx);
             let dispatched=if let Some(t)=trace.as_ref().filter(|_|name=="managed_exec_command"){
@@ -155,7 +193,7 @@ impl ServerHandler for ChatService {
                     if let Some(data)=image{out.content.push(ContentBlock::image(data,mime));}
                     out
                 },
-                Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
+                Err(e)=>tool_refused(e),
             };
             if let Some(t)=&trace{
                 result.meta=Some(MetaObject(serde_json::Map::from_iter([
@@ -168,11 +206,17 @@ impl ServerHandler for ChatService {
         let mut reply=if name=="read_chat_skill" {
             match read_skill(&args){
                 Ok(result)=>CallToolResult::structured(result),
-                Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
+                Err(e)=>tool_refused(e),
+            }
+        } else if diagnostic_name(name).is_some(){
+            if args.as_object().is_some_and(|fields|fields.is_empty()){
+                CallToolResult::structured(json!({"ok":true}))
+            }else{
+                tool_refused("No arguments accepted".into())
             }
         } else {
             // No dispatch path accepts a fixed-chat session or resume token.
-            CallToolResult::error(vec![ContentBlock::text("Unknown tool")])
+            tool_refused("Unknown tool".into())
         };
         if let Some(t)=&trace{
             t.dispatch_end(reply.is_error!=Some(true));
@@ -183,6 +227,33 @@ impl ServerHandler for ChatService {
         }
         Ok(reply.into())
     }
+}
+fn tool_refused(detail:String)->CallToolResult {
+    // The operation layer still provides human errors; preserve them rather
+    // than guessing an auth or OS error code from arbitrary filesystem text.
+    let steering=serde_json::from_str::<Value>(&detail).ok().and_then(|v|{
+        let error=v.get("error")?.as_str()?.to_owned();
+        let notice=v.get("steering")?;
+        if notice.get("revision")?.as_i64().is_none(){return None;}
+        Some((error,notice.clone()))
+    });
+    let mut result=CallToolResult::error(vec![ContentBlock::text(detail.clone())]);
+    let code=|message:&str|if message.starts_with("STEERING_REQUIRED:"){"steering_required"}else{"request_refused"};
+    result.structured_content=Some(match steering{
+        Some((message,notice))=>json!({"error":{"code":code(&message),"message":message},"steering":notice}),
+        None=>json!({"error":{"code":code(&detail),"message":detail}}),
+    });
+    result
+}
+#[cfg(test)]
+#[test]
+fn refusal_does_not_confuse_a_pending_notice_with_the_refusal_cause(){
+    let error=tool_refused(json!({"error":"Invalid path","steering":{"revision":2}}).to_string());
+    let payload=error.structured_content.unwrap();
+    assert_eq!(error.is_error,Some(true));
+    assert_eq!(payload["error"]["code"],"request_refused");
+    assert_eq!(payload["error"]["message"],"Invalid path");
+    assert_eq!(payload["steering"]["revision"],2);
 }
 pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     serve_with_status_trace(store,listener,status_trace::Switch::environment()).await
@@ -257,15 +328,18 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
 fn managed_welcome_preserves_optional_workspace_and_actual_status(){
     let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap()};
     let info=service.get_info().instructions.unwrap();
-    assert!(info.contains("A project is optional")&&info.contains("current capabilities"));
-    assert!(info.contains("If the platform requires approval")&&!info.contains("fixed chat"));
+    assert!(info.contains("read_chat_skill(section=managed_pool)")&&!info.contains("fixed chat"));
+    let skill=include_str!("../skill_sections/managed_pool.md");
+    assert!(skill.contains("Project selection is optional")&&skill.contains("managed_get_project_context"));
+    assert!(skill.contains("Required host approvals still apply"));
 }
 #[cfg(test)]
 #[test]
 fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() {
     let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap()};
     let info=service.get_info().instructions.unwrap();
-    for guidance in [info.as_str(),include_str!("../skill_sections/managed_pool.md")]{
+    assert!(!info.contains("Invoke-WebRequest")&&!info.contains("poll_exact_assignment"));
+    for guidance in [WINDOWS_HTTP_TRANSPORT_NOTE.to_owned()+" "+MANAGED_WORKER_INBOX_NOTE,include_str!("../skill_sections/managed_pool.md").to_owned()]{
         assert!(guidance.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert!(guidance.contains("Invoke-WebRequest"));
         assert!(guidance.contains("assignment.id")&&guidance.contains("assignment=null"));

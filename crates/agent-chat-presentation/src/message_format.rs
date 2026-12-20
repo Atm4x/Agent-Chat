@@ -27,7 +27,58 @@ pub fn validate(src:&str)->Validation{
     else{for part in parse(src){if let Part::Visual{source,line,closed,top_level,..}=part{out.visual_blocks+=1;if let Err(message)=compile_visual(&source,closed,top_level){out.diagnostics.push(Diagnostic{line,message});}}}}
     out.valid=out.diagnostics.is_empty();out
 }
+/// Collect exactly the static artifact image references the chat can render.
+/// The source is the stored reply (after framing/validating raw JSX).
+pub fn artifact_image_references(src:&str)->Result<Vec<String>,String>{
+    use crate::dsl::Node;
+    use std::collections::BTreeSet;
+    fn walk(node:&Node,out:&mut BTreeSet<String>){
+        use Node::*;
+        let kids=match node{
+            ArtifactImage{artifact_id,..}=>{out.insert(artifact_id.clone());return;},
+            Document{children,..}|Column{children,..}|Row{children,..}|Grid{children,..}|
+            Card{children,..}|Section{children,..}|Callout{children,..}|Popover{children,..}|
+            Tooltip{children,..}|Box{children,..}|Form{children,..}|FieldFeedback{children,..}|
+            Disclosure{children,..}|LocalScope{children,..}|Repeat{children,..}=>children,
+            If{then,otherwise,..}=>{
+                for child in then.iter().chain(otherwise){walk(child,out);}
+                return;
+            }
+            Tabs{tabs,..}|Carousel{slides:tabs,..}=>{
+                for child in tabs.iter().flat_map(|tab| &tab.children){walk(child,out);}
+                return;
+            }
+            _=>return,
+        };
+        for child in kids{walk(child,out);}
+    }
+    let mut ids=BTreeSet::new();
+    for part in parse(src){
+        match part{
+            Part::Markdown(markdown)=>{
+                use pulldown_cmark::{Event,Options,Parser,Tag};
+                for event in Parser::new_ext(&markdown,Options::ENABLE_TABLES|Options::ENABLE_MATH|Options::ENABLE_STRIKETHROUGH){
+                    if let Event::Start(Tag::Image{dest_url,..})=event
+                        && let Some(id)=dest_url.strip_prefix("artifact:"){
+                        if !crate::dsl::valid_artifact_image_id(id){
+                            return Err("Supply a canonical artifact UUID in the image reference".into());
+                        }
+                        ids.insert(id.to_owned());
+                    }
+                }
+            }
+            Part::Visual{source,closed,top_level,..}=>walk(&compile_visual(&source,closed,top_level)?,&mut ids),
+            _=>{}
+        }
+    }
+    if ids.len()>8{return Err("Reference at most 8 distinct artifact images per reply".into());}
+    Ok(ids.into_iter().collect())
+}
 pub fn frame_jsx_flow(src: &str) -> Result<String, String> {
+    frame_jsx_flow_with_budget(src).map(|(framed,_)|framed)
+}
+
+pub fn frame_jsx_flow_with_budget(src: &str) -> Result<(String,crate::dsl::VisualBudget), String> {
     use crate::{dsl, framing::JSX_FLOW_INFO};
     let src = src.trim();
     if src.is_empty() || src.len() > 32768 || !crate::ui_jsx::recognizes(src) {
@@ -41,13 +92,14 @@ pub fn frame_jsx_flow(src: &str) -> Result<String, String> {
     let [Part::Visual { source, closed: true, top_level: true, .. }] = parts.as_slice() else {
         return Err("Could not frame one JSX document".into());
     };
-    if !matches!(dsl::parse(source)?, dsl::Node::Document { .. }) {
+    let (node,budget)=dsl::validated_node_with_budget(source)?;
+    if !matches!(node, dsl::Node::Document { .. }) {
         return Err("jsx expects a Document root".into());
     }
     if stored.len() > 65536 {
         return Err("Framed JSX exceeds the message byte limit".into());
     }
-    Ok(stored)
+    Ok((stored,budget))
 }
 
 /// Plain readable projection of the native flow, not a reconstruction of its
@@ -117,6 +169,10 @@ pub fn jsx_flow_copy_text(stored: &str) -> Option<String> {
                     for row in rows { push(out, row.iter().map(val).collect::<Vec<_>>().join("\t")); }
                 }
                 Node::Math { tex } => push(out, tex.clone()),
+                Node::ArtifactImage { alt, caption, .. } => {
+                    push(out,alt.clone());
+                    if caption!=alt{push(out,caption.clone());}
+                }
                 _ => {}
             }
         }
@@ -128,6 +184,20 @@ pub fn jsx_flow_copy_text(stored: &str) -> Option<String> {
 
 #[cfg(test)]mod tests{
 use super::*;
+
+#[test]
+fn artifact_references_are_typed_and_static(){
+    let id="f11de9f0-768c-41d9-9128-dfadb6691443";
+    let body=format!("<Document><Column><ArtifactImage artifactId='{id}' alt='Fixture'/></Column></Document>");
+    let stored=frame_jsx_flow(&body).unwrap();
+    assert_eq!(artifact_image_references(&stored).unwrap(),[id]);
+    let md=format!("![one](artifact:{id})\n\n![two](artifact:{id})");
+    assert_eq!(artifact_image_references(&md).unwrap(),[id]);
+    let no_images=format!("[a link](artifact:{id})\n\n    ![code](artifact:{id})");
+    assert!(artifact_image_references(&no_images).unwrap().is_empty());
+    assert!(artifact_image_references("![not canonical](artifact:../file.png)").is_err());
+    assert!(frame_jsx_flow("<Document><ArtifactImage artifactId='../file.png'/></Document>").is_err());
+}
 
 #[test]
 fn rich_ui_guide_examples_pass_message_admission() {

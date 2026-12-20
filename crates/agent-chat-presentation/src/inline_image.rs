@@ -84,3 +84,12 @@ pub fn attachment_preview(bytes: Vec<u8>) -> Image {
     let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(|| DIRTY.store(true, Ordering::Release))));
     cache.load_scaled_with_limits(bytes, 1536., 1., ImageLimits::new().with_max_side(8192).with_max_pixels(16 * 1024 * 1024).with_max_alloc(64 * 1024 * 1024))
 }
+
+/// Small thumbnail for a visible attachment row, with the same format and
+/// decompression bounds as the full attachment preview.
+pub fn attachment_thumbnail(bytes: Vec<u8>) -> Image {
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(|| DIRTY.store(true, Ordering::Release))));
+    cache.load_scaled_with_limits(bytes, 64., 1., ImageLimits::new().with_max_side(8192)
+        .with_max_pixels(16 * 1024 * 1024).with_max_alloc(64 * 1024 * 1024))
+}

@@ -14,6 +14,9 @@ pub struct ReadSpec {
     pub start_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
+    /// UTF-8 byte offset within start_line, as returned by the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<u32>,
 }
 
 impl ReadSpec {
@@ -36,6 +39,9 @@ pub(crate) fn validate(files: &[ReadSpec]) -> Result<(), String> {
         if start == 0 || spec.end_line.is_some_and(|end| end < start) {
             return Err("Invalid inclusive 1-based line range".into());
         }
+        if spec.start_byte.is_some_and(|byte| byte as usize >= MAX_SCAN_BYTES) {
+            return Err("File line cursor exceeds the scan limit".into());
+        }
     }
     Ok(())
 }
@@ -50,6 +56,8 @@ struct FilePage<'a> {
     text: &'a str,
     truncated: bool,
     next_start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_start_byte: Option<usize>,
     error: Option<String>,
 }
 
@@ -66,12 +74,19 @@ fn error_page(spec: &ReadSpec, error: String) -> Result<String, String> {
         text: "",
         truncated: false,
         next_start_line: None,
+        next_start_byte: None,
         error: Some(error.chars().take(256).collect()),
     })
 }
-fn load(root: &Path, spec: &ReadSpec) -> Result<String, String> {
-    let target = crate::local_tool::file_target(root, &spec.path)?;
-    let f = std::fs::File::open(target).map_err(|e| e.to_string())?;
+fn load(root: &Path, spec: &ReadSpec, scoped:bool, admit:&mut impl FnMut()->Result<(),String>) -> Result<String, String> {
+    let f=if scoped {
+        let target=crate::managed_path::target_file(root,&spec.path)?;
+        admit()?;
+        crate::managed_path::checked_open(&target)?
+    } else {
+        let target=crate::local_tool::file_target(root,&spec.path)?;
+        std::fs::File::open(target).map_err(|e| e.to_string())?
+    };
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_file() || m.len() > MAX_SCAN_BYTES as u64 {
         return Err("Structured read requires a regular UTF-8 file of at most 4 MiB".into());
@@ -96,6 +111,13 @@ fn page(spec: &ReadSpec, text: &str, budget: usize) -> Result<String, String> {
     let requested = if start <= end { end - start + 1 } else { 0 };
     let mut lines = text.split_inclusive('\n').skip(start.saturating_sub(1));
     let first = if requested != 0 { lines.next() } else { None };
+    if let Some(byte) = spec.start_byte.filter(|&byte| byte != 0) {
+        return match first {
+            Some(line) if (byte as usize) < line.len() && line.is_char_boundary(byte as usize) =>
+                line_fragment(spec, line, byte as usize, start, end, total, budget),
+            _ => error_page(spec, "File line cursor is not a valid UTF-8 boundary on the requested line".into()),
+        };
+    }
     let base = first
         .map(|s| s.as_ptr() as usize - text.as_ptr() as usize)
         .unwrap_or(0);
@@ -113,10 +135,14 @@ fn page(spec: &ReadSpec, text: &str, budget: usize) -> Result<String, String> {
         start_line: (n != 0).then_some(start), end_line: if n == 0 { None } else { Some(start + n - 1) },
         total_lines: Some(total), text: &text[base..base + ends[n]],
         truncated: n < requested, next_start_line: (n < requested).then_some(start + n),
+        next_start_byte: None,
         error: (n == 0 && requested > 0).then(|| "Next whole line does not fit the result budget; retry with fewer files or a different range".into()),
     })
     };
     let full = render(ends.len() - 1)?;
+    if ends.len() == 1 && first.is_some() {
+        return line_fragment(spec, first.unwrap(), 0, start, end, total, budget);
+    }
     if full.len() <= budget {
         return Ok(full);
     }
@@ -133,24 +159,66 @@ fn page(spec: &ReadSpec, text: &str, budget: usize) -> Result<String, String> {
             hi = mid - 1;
         }
     }
+    if lo == 1 && first.is_some() {
+        return line_fragment(spec, first.unwrap(), 0, start, end, total, budget);
+    }
     if best.len() > budget {
         return Err("File result metadata exceeds budget".into());
     }
     Ok(best)
 }
+fn line_fragment(spec: &ReadSpec, line: &str, from: usize, start: usize, end: usize, total: usize, budget: usize) -> Result<String, String> {
+    let remaining = &line[from..];
+    let mut consumed = 0;
+    let mut encoded = 0;
+    let mut best = None;
+    // Account for escaped controls before rendering the bounded candidate.
+    for ch in remaining.chars() {
+        encoded += match ch {
+            '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
+            c if c < '\u{20}' => 6,
+            c => c.len_utf8(),
+        };
+        if encoded > budget { break; }
+        consumed += ch.len_utf8();
+    }
+    let mut candidate = consumed;
+    while candidate > 0 {
+        let next_byte = (from + candidate < line.len()).then_some(from + candidate);
+        let next_line = if next_byte.is_some() { Some(start) } else { (start < end).then_some(start + 1) };
+        let raw = encode(&FilePage {
+            path: &spec.path, status: "ok", start_line: Some(start), end_line: Some(start), total_lines: Some(total),
+            text: &remaining[..candidate], truncated: next_line.is_some(),
+            next_start_line: next_line, next_start_byte: next_byte, error: None,
+        })?;
+        if raw.len() <= budget { best = Some(raw); break; }
+        candidate = candidate.saturating_sub(raw.len() - budget);
+        while !remaining.is_char_boundary(candidate) { candidate -= 1; }
+    }
+    best.map(Ok).unwrap_or_else(|| error_page(spec, "No UTF-8 text fits this file's result budget; retry with fewer files".into()))
+}
 pub(crate) fn execute(
     root: &Path,
     files: &[ReadSpec],
-    mut admit: impl FnMut() -> Result<(), String>,
+    admit: impl FnMut() -> Result<(), String>,
 ) -> Result<String, String> {
+    execute_inner(root,files,false,admit)
+}
+pub(crate) fn execute_scoped(root:&Path,files:&[ReadSpec],admit:impl FnMut()->Result<(),String>)->Result<String,String>{
+    validate(files)?;
+    for item in files{crate::managed_path::relative_source(&item.path)?;}
+    execute_inner(root,files,true,admit)
+}
+fn execute_inner(root:&Path,files:&[ReadSpec],scoped:bool,mut admit:impl FnMut()->Result<(),String>)->Result<String,String>{
     validate(files)?;
     let mut output = String::from("[");
     // Reserve delimiters and allocate a fair share of the remaining budget.
-    let mut remaining = MAX_RESULT_BYTES - files.len() - 1;
+    let max_result_bytes=if scoped{32*1024}else{MAX_RESULT_BYTES};
+    let mut remaining = max_result_bytes - files.len() - 1;
     for (i, spec) in files.iter().enumerate() {
         admit()?;
         let budget = remaining / (files.len() - i);
-        let item = match load(root, spec) {
+        let item = match load(root, spec,scoped,&mut admit) {
             Ok(text) => page(spec, &text, budget)?,
             Err(e) => error_page(spec, e)?,
         };
@@ -177,6 +245,7 @@ mod tests {
             path: path.into(),
             start_line: start,
             end_line: end,
+            start_byte: None,
         }
     }
     fn fixture() -> std::path::PathBuf {
@@ -245,7 +314,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn rejects_invalid_scope_binary_and_overlong_lines() {
+    fn rejects_invalid_scope_and_binary_and_resumes_overlong_lines() {
         let root = fixture();
         for p in ["../x", ".git/config", "/etc/passwd"] {
             assert!(validate(&[spec(p, None, None)]).is_err());
@@ -254,7 +323,8 @@ mod tests {
         assert!(validate(&[spec("x", Some(4), Some(3))]).is_err());
         assert!(validate(&vec![spec("x", None, None); 17]).is_err());
         std::fs::write(root.join("binary"), b"x\0y").unwrap();
-        std::fs::write(root.join("long"), "x".repeat(MAX_RESULT_BYTES + 1)).unwrap();
+        let exact = "ц\t\"".repeat(MAX_RESULT_BYTES);
+        std::fs::write(root.join("long"), &exact).unwrap();
         let raw = execute(
             &root,
             &[spec("binary", None, None), spec("long", None, None)],
@@ -263,8 +333,22 @@ mod tests {
         .unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v[0]["status"], "error");
-        assert_eq!(v[1]["status"], "error");
+        assert_eq!(v[1]["status"], "ok");
         assert_eq!(v[1]["next_start_line"], 1);
+        let mut data = v[1]["text"].as_str().unwrap().to_owned();
+        let mut next = v[1]["next_start_byte"].as_u64();
+        while let Some(cursor) = next {
+            assert_eq!(data.len(), cursor as usize);
+            let mut item = spec("long", Some(1), Some(1));
+            item.start_byte = Some(cursor as u32);
+            let raw = execute(&root, &[item], || Ok(())).unwrap();
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(page[0]["status"], "ok");
+            data.push_str(page[0]["text"].as_str().unwrap());
+            next = page[0]["next_start_byte"].as_u64();
+            assert!(next.is_none_or(|value| value > cursor));
+        }
+        assert_eq!(data, exact);
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("long"), root.join("link")).unwrap();

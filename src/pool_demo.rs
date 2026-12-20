@@ -36,10 +36,9 @@ pub(crate) fn seed(s: &Store) -> Result<()> {
     )?;
     s.managed_inbox(&a.run_id, &a.runtime_token, a_id)?;
     s.ack_managed_message(&a.run_id, &a.runtime_token, a_id, intro)?;
-    s.send_pool_message(&a.run_id,&a.runtime_token,a_id,
+    s.send_pool_composed_bound(&a.run_id,&a.runtime_token,a_id,
         "The release notes are ready. I split out the two checks that need a real run.\n\n1. **Performance:** measure the application peak with a clean profile.\n2. **History:** reopen a conversation, switch workers, then verify the original messages are still there.\n\nI left both checks open in the release checklist so a test run can close them with evidence.",
-        "demo-main-1","final")?;
-    s.finish_pool_task(&a.run_id, &a.runtime_token, a_id, intro)?;
+        "demo-main-1","final",None,Some(intro))?;
     let b = connect(s, None, "gpt-6.2-sol", "worker", 60)?;
     let assignment = s.assign_pool_runtime(&b.run_id, &metrics)?;
     s.send_pool_message(&b.run_id,&b.runtime_token,&assignment.id,

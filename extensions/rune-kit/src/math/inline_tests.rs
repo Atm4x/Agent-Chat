@@ -22,7 +22,7 @@ fn documents_with_any_delimiter_may_have_math() {
 fn raster(tex: &str) -> raster::Rasterized {
     let bytes = eval_wire_for_proof(tex).expect("renders");
     let dl = wire::decode(&bytes).expect("decodes");
-    raster::rasterize(&dl, 14.0, Color::WHITE, 2.0).expect("rasterizes")
+    raster::rasterize(&dl, 14.0, Color::WHITE, 2.0, true).expect("rasterizes")
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -234,7 +234,9 @@ fn layout_multiline(
         }
         vchildren.push(VBoxChild {
             kind: VBoxChildKind::Box(Box::new(row.clone())),
-            shift: 0.0,
+            // Explicit independent rows are centered. Align environments use their
+            // own table layout and keep the author's alignment columns intact.
+            shift: (total_width - row.width) * 0.5,
         });
     }
 

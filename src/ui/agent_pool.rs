@@ -598,14 +598,13 @@ impl State {
                 self.pool_ui.preferred_worker.remove(chat);
                 self.drafts.remove(chat);
                 self.attachment_drafts.remove(chat);
-                self.image_drafts.remove(chat);
+                self.artifacts.clear_draft(chat);
                 self.question_drafts.remove(chat);
                 if self.active.as_deref() == Some(chat) {
                     self.active = None;
                     self.reset_history();
                     self.draft.replace_text("");
                     self.draft_attachments.clear();
-                    self.image_preview_open = false;
                 }
                 self.refresh();
                 if was_main && was_active && let Some(main)=self.agents.iter().find(|a|a.is_main) {
@@ -773,7 +772,7 @@ fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
         return r.status();
     }
     if r.phase == "legacy" {
-        return tr("Legacy · fixed chat");
+        return tr("Unavailable");
     }
     if inactive(r) {
         return tr("Inactive");
@@ -873,7 +872,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
     }
     if !a.managed {
         return l(tr("History only"), 12., 540., MUTED)
-            .help(tr("This conversation uses a retired connection; its history is still available."));
+            .help(tr("Sending is unavailable in this conversation."));
     }
     let assigned = s.pool_slot_for_chat(&chat);
     if s.is_leader_chat(&chat) {
@@ -1209,7 +1208,7 @@ fn launch_inline(s: &State, draft: &LaunchDraft) -> El {
 }
 
 fn short_phase(r: &Slot) -> &'static str {
-    if r.phase=="legacy" && !r.stale { "Legacy MCP" } else {r.status()}
+    r.status()
 }
 
 fn action_run(form: &Form) -> Option<&str> {
@@ -1475,7 +1474,7 @@ pub(super) fn close_panel(s: &mut State) {
 
 fn slot_icon(r: &Slot) -> El {
     let (icon, role) = if r.phase == "legacy" {
-        (Icon::Plug, tr("Legacy MCP"))
+        (Icon::Plug, tr("Connection"))
     } else if r.role == pool::LEADER {
         (Icon::Leader, tr("Leader"))
     } else {
@@ -1609,7 +1608,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
             .content_with(|| {
                 let button = btn(tr("Copy request"), true)
                     .key(format!("slot-copy-request-{slot}"))
-                    .help(tr("Private handoff: one exact Worker; with a selected chat, Dot gets 15 minutes of pool status and that chat history."))
+                    .help(tr("One-time invitation for this agent. Keep it private."))
                     .w_full()
                     .justify_center()
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -2531,6 +2530,14 @@ mod tests {
         let history=store.history(&historical.agent_id).unwrap();
         assert_eq!(history.len(),1);
         assert_eq!(history[0].id,mid);
+        state.virtual_history=false;
+        let mut rt=rune::Runtime::new(state,super::super::view,(1000.,730.),rune::Env::new(true,1.));
+        for (locale,label) in [(super::super::UiLanguage::English,"History only"),(super::super::UiLanguage::Russian,"Только история")] {
+            rt.update(|s,_|s.language=locale);
+            settle(&mut rt);
+            assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some(label)),"{locale:?}");
+            assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some("Keep native history.")));
+        }
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -3455,7 +3462,7 @@ mod tests {
             match action {
                 Action::Inspect=>Report::new(Status::NotConnected,Detail::None),
                 Action::Connect=>Report::new(Status::Configured,Detail::Connected),
-                Action::Verify=>Report::new(Status::Configured,Detail::ToolsVerified),
+                Action::Verify=>Report::new(Status::Configured,Detail::ToolsUnverified),
                 Action::Disconnect=>Report::new(Status::NotConnected,Detail::Disconnected),
             }
         }
@@ -3513,7 +3520,7 @@ mod tests {
         assert!(element(&rt,"codex-mcp-disconnect").is_some());
         click(&mut rt,"codex-mcp-verify");
         await_report(&mut rt);
-        assert_eq!(rt.state.codex_mcp.report.detail,Detail::ToolsVerified);
+        assert_eq!(rt.state.codex_mcp.report.detail,Detail::ToolsUnverified);
         if let Some((gpu,render,target))=&mut renderer {
             capture_fixture_frame(&mut rt,gpu,render,target,"codex-mcp-settings-verified-ru.png");
         }
@@ -3691,10 +3698,11 @@ mod tests {
         assert!(bubbles.iter().all(|e|e.rect[0]>=0.&&e.rect[0]+e.rect[2]<=414.),
             "an entire user bubble overflowed the narrow native screen: {bubbles:?}");
         let lang=super::super::i18n::enter(UiLanguage::Russian);
-        for state in ["Read","Delivered","Queued"] {
+        for state in ["Read","Queued"] {
             let item=receipts.iter().find(|e|e.label.as_deref()==Some(tr(state))).expect("receipt label");
             assert!(item.rect[0]>=0.&&item.rect[0]+item.rect[2]<=414.);
         }
+        assert_eq!(receipts.iter().filter(|e|e.label.as_deref()==Some(tr("Read"))).count(),2);
         drop(lang);
         use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
         if std::env::var("AGENT_CHAT_RECEIPT_RENDER").ok().as_deref()==Some("1") {

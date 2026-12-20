@@ -226,7 +226,7 @@ impl Store{
             "request_restore"=>{
                 exact_host()?;
                 if host_state.is_some()||!matches!(r.phase.as_str(),"completed"|"stopped"|"absent")||r.local!="disconnected"{
-                    return Err("Restore requires the exact prior host's terminal observation and a retired local run".into());
+                    return Err("Restore requires verified completion, stop, or absence of that host and a closed local session.".into());
                 }
                 tx.execute("UPDATE pool_dot_lifecycle_runs SET restore_requested=1 WHERE run=?1",[&r.current]).map_err(err)?;
                 json!({"run_id":r.current,"restore_requested":true,"host_started":false})
