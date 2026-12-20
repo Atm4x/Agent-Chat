@@ -257,6 +257,7 @@ pub struct Markdown {
     #[cfg(feature = "mermaid")]
     diagram_frame_key: Option<u64>,
     code_frame: Option<CodeFrameFn>,
+    code_frame_replacement: bool,
     code_frame_key: Option<u64>,
     diff_frame: Option<DiffFrameFn>,
     code_wrap: Option<CodeWrapFn>,
@@ -310,8 +311,18 @@ impl Markdown {
             diagram_frame: None,
             #[cfg(feature = "mermaid")]
             diagram_frame_key: None,
-            code_frame: None, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
+            code_frame: None, code_frame_replacement: false, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
     }
+    /// Wraps a prebuilt ordinary code card. Diff and diagrams keep their own renderers.
+    pub fn code_frame(mut self, f: impl Fn(El, &CodeFrame<'_>) -> El + 'static) -> Self {
+        self.code_frame=Some(Rc::new(f));self.code_frame_replacement=false;self
+    }
+
+    /// Replaces the ordinary code card without creating the default body.
+    pub fn replace_code_frame(mut self, f: impl Fn(&CodeFrame<'_>) -> El + 'static) -> Self {
+        self.code_frame=Some(Rc::new(move |_,frame|f(frame)));self.code_frame_replacement=true;self
+    }
+
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
     ///
     /// Ranges refer to the source passed to [`Markdown::new`] (as `pulldown_cmark`'s offset
@@ -458,20 +469,6 @@ impl Markdown {
         /// across streaming tokens and rebuild only when the key changes.
         #[cfg(feature = "mermaid")]
         [hash_key] diagram_frame_key(key: impl Hash) => diagram_frame_key;
-        /// Draws `f(card, frame)` in place of each code block's card, so an app can put its own
-        /// controls on it (a Copy button). Diagrams that draw as their source and diff fences don't
-        /// come here (see [`Self::diff_frame`]).
-        ///
-        /// ```
-        /// # use rune::{El, col};
-        /// # use rune_kit::Markdown;
-        /// # fn copy_button(_: &str) -> El { col() }
-        /// # let src = "";
-        /// # let _ =
-        /// Markdown::new(src).code_frame(|card, c| col().key(format!("code-{}", c.index)).child(card).child(copy_button(c.source)))
-        /// # ;
-        /// ```
-        [rc] code_frame(f: impl Fn(El, &CodeFrame<'_>) -> El + 'static) => code_frame;
         /// Cache key for [`Self::code_frame`]: pass everything the frame closure captures beyond
         /// `CodeFrame` itself (palette, active copy ticks, wrap default, device scale) so settled code
         /// blocks stay memoised across streaming tokens and rebuild only when the key changes.
@@ -644,7 +641,7 @@ impl Markdown {
         let dirs = bidi::Dirs::default();
         let root_dir = chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
         let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code).then(|| CodeWire {
-            frame: self.code_frame.clone(), frame_key: self.code_frame_key,
+            frame: self.code_frame.clone(), frame_key: self.code_frame_key.map(|key|crate::syntax::hash_of((key,self.code_frame_replacement))),
             wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
         });
         let r = Renderer {

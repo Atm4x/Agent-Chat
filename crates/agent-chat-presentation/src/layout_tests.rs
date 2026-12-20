@@ -27,3 +27,28 @@ fn no_preview_only_substitute_for_rich_content() {
     let parts=parse("```agent-ui\nui; <Text>Visual</Text>\n```");
     assert!(render_text_preview(&parts,42,&TextPreviewHost::default(),&kit()).is_err());
 }
+
+#[test]
+fn replacing_a_markdown_code_card_skips_its_unused_highlighter() {
+    fn draw(replace:bool)->usize {
+        let calls=std::rc::Rc::new(std::cell::Cell::new(0));
+        let state=(calls.clone(),replace);
+        let mut rt=rune::Runtime::new(state,|state,_|{
+            let calls=state.0.clone();
+            let fence=char::from(96).to_string().repeat(3);
+            let markdown=rune_kit::Markdown::new(format!("{fence}rust\nlet a = 1;\n{fence}"))
+                .highlight(move |_,_| {calls.set(calls.get()+1);Vec::new()});
+            let style=rune_kit::MarkdownStyle::neutral(true).syntax_highlight(true);
+            if state.1{
+                markdown.replace_code_frame(|block|rune::text(block.source)).render(&style)
+            }else{
+                markdown.code_frame(|card,_|card).render(&style)
+            }
+        },(450.,240.),rune::Env::new(true,1.));
+        rt.frame(0.016);
+        assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some("let a = 1;")));
+        calls.get()
+    }
+    assert!(draw(false)>0);
+    assert_eq!(draw(true),0);
+}

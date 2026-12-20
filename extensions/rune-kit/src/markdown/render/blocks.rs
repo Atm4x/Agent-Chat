@@ -658,13 +658,13 @@ impl Renderer<'_> {
                 let wrapped = self.wraps_code(n, code);
                 match self.code_frame.as_ref().and_then(|w| w.frame.as_ref()) {
                     Some(f) => {
-                        let card = match self.settled_code_card_digest(code, source, code_map, wrapped) {
+                        let card = if self.code_frame_replacement {rune::el()} else {match self.settled_code_card_digest(code, source, code_map, wrapped) {
                             Some(digest) => rune::memo::cached(digest, || {
                                 memo::note_block_build();
                                 self.code(code, source, code_map, wrapped).key("card")
                             }),
                             None => self.code(code, source, code_map, wrapped).key("card"),
-                        };
+                        }};
                         f(card, &CodeFrame {
                             index: n,
                             source: code,

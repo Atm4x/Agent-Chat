@@ -60,6 +60,7 @@ pub struct CodeView<'a> {
     line_starts: Option<&'a [usize]>,
     active_line: Option<usize>,
     wrap_width: Option<f32>,
+    wrap_measure_key: Option<u64>,
     selectable: bool,
     by_line: bool,
     text_highlights: Vec<TextHighlight>,
@@ -84,6 +85,7 @@ impl<'a> CodeView<'a> {
             line_starts: None,
             active_line: None,
             wrap_width: None,
+            wrap_measure_key: None,
             selectable: true,
             by_line: false,
             text_highlights: Vec::new(),
@@ -111,6 +113,12 @@ impl<'a> CodeView<'a> {
     /// for a layout measurement pass (useful inside [`El::virtual_rows`]).
     pub fn wrap_width(mut self, width: Option<f32>) -> Self {
         self.wrap_width = width.filter(|&w| w.is_finite() && w > 0.0);
+        self
+    }
+
+    /// Separates measured widths of embedded views created by the same builder call site.
+    pub fn wrap_measure_key(mut self, key: impl std::hash::Hash) -> Self {
+        self.wrap_measure_key=Some(crate::syntax::hash_of(key));
         self
     }
 
@@ -162,7 +170,7 @@ impl<'a> CodeView<'a> {
         let pad_x = self.pad_x;
         let pad_y = self.pad_y;
 
-        let site_key = self.surface.site_key(self.language.as_deref());
+        let site_key = crate::syntax::hash_of((self.surface.site_key(self.language.as_deref()),self.wrap_measure_key));
         let explicit_wrap_width = self.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
