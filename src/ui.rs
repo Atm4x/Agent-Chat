@@ -6,6 +6,8 @@ mod conversation_controls;
 mod composer;
 mod artifacts;
 mod user_message_fold;
+#[cfg(test)]
+mod switch_profile;
 mod history_motion;
 mod agent_pool;
 mod icons;
@@ -1060,7 +1062,14 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         col().gap(4.).child(l(&answer.question,11.5,450.,MUTED).wrap()).child(l(&answer.answer,14.,450.,INK).wrap().selectable(true))
     } else if let Some((id, selected)) = choice.as_ref() {
         l(selected,14.,450.,INK).selectable(true).help(format!("Selection · {id}"))
-    } else { s.parsed.get(&m.id).map(|p|p.render_chat(m.id,s,k,agent)).unwrap_or_else(||l(&m.text,14.,400.,INK).selectable(true)) };
+    } else {
+        s.parsed.get(&m.id).map(|p|{
+            if user&&expanded {
+                let display=artifacts::owner_display_text(&s.store,agent,m.id,&m.text);
+                p.render_long_user(m.id,s,k,agent,display)
+            }else{p.render_chat(m.id,s,k,agent)}
+        }).unwrap_or_else(||l(&m.text,14.,400.,INK).selectable(true))
+    };
     if runtime {
         let mid=m.id;
         let expanded=s.expanded_runtime_notices.contains(&mid);
@@ -2476,6 +2485,41 @@ mod history_ui_tests {
             eprintln!("frames_without_inspection={:?} first_expand={:?}",stats(&mut frames),stats(&mut expand_first));
             eprintln!("mode={} cold={:?} expand={:?} scroll_with_probe={:?} cpu_raster={:?} counts={counters:?} scroll_changes={transitions}",if plain{"plain"}else{"fence"},stats(&mut cold),stats(&mut expand),stats(&mut scroll),if paint.is_empty(){[0.,0.]}else{stats(&mut paint)});
         }
+    }
+
+    #[test]
+    fn native_windowed_user_message_keeps_disclosure_anchor_and_searches_unmounted_tail() {
+        let db=std::env::current_dir().unwrap().join("target").join(format!("windowed-search-{}.sqlite",uuid::Uuid::new_v4()));
+        let store=Store::open_with_desktop(&db,true).unwrap();
+        store.connect("window","Window",None).unwrap();
+        store.send_user("window","Before").unwrap();
+        let body=(0..180).map(|i|format!("Paragraph **{i}**: Windowing does not change the stored source.\n\n"))
+            .collect::<String>()+"WindowedTailWitness";
+        let id=store.send_user("window",&body).unwrap();
+        let mut s=State::new(store,"window".into());s.select("window".into());
+        let mut rt=rune::Runtime::new(s,view,(1040.,740.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>| {rt.settle_all();rt.frame(0.016);};
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
+            .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap().rect;
+        settle(&mut rt);
+        let start=format!("user-message-start-{id}");
+        let y=rect(&rt,&start)[1];
+        let [x,y0,w,h]=rect(&rt,&format!("user-message-toggle-{id}"));
+        let (x,y0)=(x+w/2.,y0+h/2.);
+        rt.pointer_move(x,y0);rt.pointer_down(x,y0);rt.pointer_up(x,y0);settle(&mut rt);
+        assert!(rt.state.expanded_user_messages.contains(&id));
+        assert!(rect(&rt,"markdown-viewport")[3]>2000.);
+        assert!((rect(&rt,&start)[1]-y).abs()<2.,"disclosure moved the visible anchor");
+        assert!(!rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("WindowedTailWitness"))));
+        rt.update(|s,tx|{s.history_search=true;s.search_input.replace_text("WindowedTailWitness");s.search_submit(tx);});
+        wait_search(&mut rt);
+        assert!(rt.state.search_results.iter().any(|h|h.id==id));
+        rt.update(|s,tx|s.reveal_search_hit(id,tx));settle(&mut rt);
+        assert!(rt.state.expanded_user_messages.contains(&id));
+        assert!(rect(&rt,"markdown-viewport")[3]>2000.);
+        rt.update(|s,tx|tx.scroll_to_bottom_instant(s.history_key()));settle(&mut rt);
+        assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("WindowedTailWitness"))));
+        drop(rt);std::fs::remove_file(db).unwrap();
     }
 
     #[test]

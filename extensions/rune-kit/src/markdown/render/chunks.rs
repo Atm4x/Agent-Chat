@@ -41,10 +41,10 @@ fn f32_bits(x: f32) -> u32 {
 /// Carried across adjacent top-level blocks and chunk boundaries so collapsed margins and
 /// inherited paragraph direction match flat rendering pixel-for-pixel.
 #[derive(Clone, Copy)]
-pub(super) struct BlockCursor {
-    pub(super) prev_mb: f32,
-    pub(super) after_heading: bool,
-    pub(super) last_dir: Option<rune::Direction>,
+pub(in crate::markdown) struct BlockCursor {
+    pub(in crate::markdown) prev_mb: f32,
+    pub(in crate::markdown) after_heading: bool,
+    pub(in crate::markdown) last_dir: Option<rune::Direction>,
 }
 
 /// Style-independent summary of a full settled leaf (`32` blocks) or group (`1,024` blocks).

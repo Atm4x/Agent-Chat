@@ -9,7 +9,7 @@ mod code;
 mod inline;
 mod source_copy;
 
-pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
+pub(super) use chunks::{BlockCursor, ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
@@ -186,7 +186,7 @@ fn collapsed_top(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item: bo
     }
 }
 
-fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item: bool) -> f32 {
+pub(super) fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item: bool) -> f32 {
     let mut bot = 0.0f32;
     loop {
         bot = bot.max(own_margins(b, s, i, in_item).1);

@@ -136,11 +136,18 @@ pub fn render_markdown<H: Host>(src: &str, style: &MarkdownStyle) -> El {
 pub fn render_markdown_with_images<H: Host>(
     src: &str, style: &MarkdownStyle, resolve: impl Fn(&str) -> Option<rune::Image> + 'static,
 ) -> El {
+    render_markdown_flow::<H>(src,style,resolve,false)
+}
+
+/// The same native formatter, with top-level block windowing in a timeline scrollport.
+pub fn render_markdown_flow<H:Host>(
+    src:&str, style:&MarkdownStyle, resolve:impl Fn(&str)->Option<rune::Image>+'static, windowed:bool,
+)->El {
     use std::hash::{Hash,Hasher};
     let mut hash=std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut hash);
     let scope=hash.finish();
-    let markdown=markdown_controls(markdown_links::<H>(src)).images(resolve);
+    let markdown=markdown_controls(markdown_links::<H>(src)).images(resolve).virtual_blocks(windowed);
     let replacement=move |frame:&rune_kit::markdown::CodeFrame<'_>| {
             let code=frame.source.to_owned();
             let language=frame.language.unwrap_or("text").chars().take(40).collect::<String>();

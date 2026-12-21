@@ -74,6 +74,7 @@ use crate::Kit;
 
 mod autolink;
 mod bidi;
+mod viewport;
 mod cache;
 mod dialect;
 mod emoji;
@@ -258,6 +259,7 @@ pub struct Markdown {
     diagram_frame_key: Option<u64>,
     code_frame: Option<CodeFrameFn>,
     code_frame_replacement: bool,
+    virtual_blocks: bool,
     code_frame_key: Option<u64>,
     diff_frame: Option<DiffFrameFn>,
     code_wrap: Option<CodeWrapFn>,
@@ -311,7 +313,7 @@ impl Markdown {
             diagram_frame: None,
             #[cfg(feature = "mermaid")]
             diagram_frame_key: None,
-            code_frame: None, code_frame_replacement: false, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
+            code_frame: None, code_frame_replacement: false, virtual_blocks: false, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
     }
     /// Wraps a prebuilt ordinary code card. Diff and diagrams keep their own renderers.
     pub fn code_frame(mut self, f: impl Fn(El, &CodeFrame<'_>) -> El + 'static) -> Self {
@@ -322,6 +324,10 @@ impl Markdown {
     pub fn replace_code_frame(mut self, f: impl Fn(&CodeFrame<'_>) -> El + 'static) -> Self {
         self.code_frame=Some(Rc::new(move |_,frame|f(frame)));self.code_frame_replacement=true;self
     }
+
+    /// Mounts the visible top-level blocks under an enclosing vertical scroll viewport.
+    /// Static documents without special framing are eligible; other modes remain unchanged.
+    pub fn virtual_blocks(mut self, enabled:bool)->Self {self.virtual_blocks=enabled;self}
 
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
     ///
@@ -575,7 +581,7 @@ impl Markdown {
             #[cfg(feature = "math")] { crate::math::may_have_math(s) }
             #[cfg(not(feature = "math"))] { let _ = s; false }
         };
-        let can_cache = !self.streaming && self.stream_key.is_none()
+        let can_cache = !self.virtual_blocks && !self.streaming && self.stream_key.is_none()
             && self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none()
             && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
             && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
@@ -644,6 +650,11 @@ impl Markdown {
             frame: self.code_frame.clone(), frame_key: self.code_frame_key.map(|key|crate::syntax::hash_of((key,self.code_frame_replacement))),
             wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
         });
+        if self.virtual_blocks && !self.streaming && keys.is_empty() && blocks.len()>=32
+            && self.trailing_last_line.is_none() && self.on_task.is_none() {
+            let src=copy_src_string(src_ref);
+            return viewport::build(self,style.clone(),src,blocks,sources,tasks,starts,maps,meta,root_dir,code_frame);
+        }
         let r = Renderer {
             trailing_last_line: RefCell::new(self.trailing_last_line.take()),
             cfg: &self, src: src_ref, s: style, sources,

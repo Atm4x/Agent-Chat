@@ -366,6 +366,26 @@ impl Presentation {
     pub(crate) fn render_chat(&self,message:i64,s:&State,k:&Kit,agent:&str)->El {
         self.render_inner(message,s,k,agent,true)
     }
+    pub(crate) fn render_long_user(&self,message:i64,s:&State,k:&Kit,agent:&str,src:&str)->El {
+        #[cfg(test)]
+        if std::env::var_os("AGENT_CHAT_MARKDOWN_FLAT").is_some(){return self.render_chat(message,s,k,agent);}
+        // Never reinterpret named file stacks, Rich UI, or persisted snapshots as Markdown.
+        if src.len()<4096 || src.contains("![") || src.contains("mermaid")
+            || rune_kit::math::may_have_math(src) || !self.segments.iter().all(|seg|match seg{
+            Segment::Markdown(_)=>true,
+            Segment::Code(files)=>files.len()==1 && files[0].name.is_none(),
+            _=>false,
+        }) { return self.render_chat(message,s,k,agent); }
+        let store=s.artifact_store().clone();
+        let chat=agent.to_owned();
+        rune::memo(format!("message-{message}-user-window"),self.generation,||{
+            col().w_full().child(agent_chat_presentation::render_markdown_flow::<State>(src,&prepare_markdown_style(k),move|source|{
+                if let Some(id)=source.strip_prefix("artifact:"){chat_artifact_image(&store,&chat,id)}
+                else{crate::inline_image::load(source)}
+            },true))
+        })
+    }
+
     fn render_inner(&self,message:i64,s:&State,k:&Kit,agent:&str,retain:bool)->El {
         col()
             .w_full()

@@ -192,6 +192,15 @@ impl Renderer<'_> {
         )
     }
 
+    pub(in crate::markdown) fn render_viewport_range(
+        &self, blocks:&[Block], pre:&[Rc<memo::PreBlock>], maps:&[BlockMap],
+        range:std::ops::Range<usize>, mut cursor:BlockCursor,
+    )->El {
+        let last=range.end==blocks.len();
+        self.render_top_range(blocks,pre,maps,&bidi::Dirs::default(),
+            &mut plain::QuotePlainCache::default(),range,true,last,&mut cursor)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_top_range(&self, blocks: &[Block], pre: &[Rc<memo::PreBlock>], maps: &[BlockMap], dirs: &bidi::Dirs, qpc: &mut plain::QuotePlainCache, range: Range<usize>, allow_memo: bool, is_final: bool, cursor: &mut BlockCursor) -> El {
         let map_slice = maps.get(range.start..range.end.min(maps.len())).unwrap_or(&[]);
