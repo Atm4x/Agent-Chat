@@ -1,4 +1,5 @@
 //! Agent assignment and pool chrome. The transcript remains the existing Rune view.
+use crate::ui::action_style::{ChoiceRole,ChromeControl,HoverSkin};
 use super::*;
 use crate::{pool, pool::Slot};
 use rune_kit::{Dialog, Placement, headless::Popover, popover};
@@ -650,53 +651,8 @@ const OWNER_VERIFICATION_HANDOFF: &str = concat!(
 const GOOD: &str = "#b6d480";
 const OFFLINE: &str = "#df9090";
 const WARN: &str = "#d8b87c";
-const ACTION_TILE: &str = "#323232";
-
-pub(super) fn btn(text: impl Into<String>, primary: bool) -> El {
-    let title = text.into();
-    let title = tr(&title).to_owned();
-    col()
-        .min_h(28.)
-        .items_center()
-        .justify_center()
-        .px(9.)
-        .py(5.)
-        .radius(7.)
-        .fill(c(if primary { ACTION_TILE } else { PANEL }))
-        .hover(c(if primary { "#424242" } else { HOVER }))
-        .press(c(EDGE))
-        .role("button")
-        .focusable(true)
-        .label(title.clone())
-        .child(
-            l(title, 11.5, 600., if primary { ACCENT } else { INK })
-                .truncate()
-                .min_w(0.),
-        )
-}
-fn chip(text: &str, active: bool) -> El {
-    let label = text.to_owned();
-    col()
-        .min_h(33.)
-        .items_center()
-        .justify_center()
-        .grow(1.)
-        .min_w(0.)
-        .px(8.)
-        .py(6.)
-        .radius(8.)
-        .fill(c(if active { ACTION_TILE } else { BG }))
-        .border(1., c(if active { ACCENT } else { EDGE }))
-        .hover(c(PANEL))
-        .role("button")
-        .focusable(true)
-        .label(label.clone())
-        .child(
-            l(label, 12., 600., if active { ACCENT } else { INK })
-                .truncate()
-                .min_w(0.),
-        )
-}
+use super::action_style::{ACTION_TILE, choice_button, text_button as btn};
+fn chip(text:&str,active:bool)->El { choice_button(text,active) }
 fn note(text: impl Into<String>) -> El {
     let text = text.into();
     l(tr(&text), 11.5, 450., MUTED).wrap().min_w(0.)
@@ -831,13 +787,13 @@ pub(super) fn pool_toggle(s: &State) -> El {
         .items_center()
         .justify_center()
         .key("pool-open")
-        .role("button")
+        .chrome_button()
         .focusable(true)
         .label(tr("Agent sessions"))
         .expanded(s.pool_ui.panel)
         .help(hint)
         .fill(c(if s.pool_ui.panel { PANEL } else { BG }))
-        .hover(c(HOVER))
+        .chrome_hover(HoverSkin::Row)
         .press(c(EDGE))
         .child(Icon::Gear.draw(18., if s.pool_ui.panel { INK } else { MUTED }))
         .on_press(|s: &mut State| {
@@ -1142,7 +1098,7 @@ fn orchestration_switch(s: &State) -> El {
     let enabled = orchestration_enabled(&s.pool_ui.snapshot);
     quiet_button(tr("Enable orchestrator"))
         .key("pool-orchestration-switch")
-        .role("checkbox")
+        .chrome_choice(ChoiceRole::Checkbox)
         .checked(enabled)
         .w_full()
         .gap(8.)
@@ -1262,8 +1218,7 @@ fn compact_slot_action(s:&State, form: &Form) -> El {
         matches!(form,Form::Forget{..})&&confirm_unverified_host;
     let form = form.clone();
     let confirm=if destructive {
-        conversation_controls::quiet_button(tr(button))
-            .justify_center().fill(c("#492a2c")).hover(c("#5a3034")).child(l(tr(button),11.5,600.,OFFLINE))
+        super::action_style::danger_surface(conversation_controls::quiet_button(tr(button)).justify_center()).child(l(tr(button),11.5,600.,OFFLINE))
     }else{btn(tr(button),true)};
     col()
         .key("slot-inline-action")
@@ -1631,7 +1586,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(4.)
         .px(5.)
         .radius(6.)
-        .hover(c(PANEL))
+        .chrome_hover(HoverSkin::Soft)
         .child(status)
         .child(menu)
 }
@@ -1829,7 +1784,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         let id=chat.id.clone();
         let target=root.clone();
         body=body.child(conversation_controls::quiet_button(tr("Forbid project writes"))
-             .key("pool-forbid-project-writes").role("checkbox").checked(restricted).w_full().gap(8.)
+             .key("pool-forbid-project-writes").chrome_choice(ChoiceRole::Checkbox).checked(restricted).w_full().gap(8.)
              .disabled(s.managed_write_forbidden.is_none())
              .child(col().size(15.,15.).shrink().radius(4.).items_center().justify_center()
                  .border(1.,c(if restricted{ACCENT}else{EDGE})).fill(c(if restricted{ACCENT}else{PANEL}))
@@ -1862,7 +1817,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
     let full=managed.owner_full;
     let (label,icon)=if full{("Full Access",Icon::ShieldVerified)}else{("Restricted",Icon::Shield)};
     let picker=row().items_center().gap(6.).px(10.).py(7.).radius(7.).fill(c(ACTION_TILE))
-        .hover(c(HOVER)).press(c(EDGE)).role("combobox").label(tr("Access level"))
+        .chrome_hover(HoverSkin::Pressable).chrome_choice(ChoiceRole::ComboBox).label(tr("Access level"))
         .focusable(true).press_on_return().key("managed-access-picker")
         .child(icon.draw(15.,INK)).child(l(tr(label),12.,650.,INK)).child(Icon::Down.draw(13.,MUTED))
         .on_press(|s:&mut State|s.pool_ui.access_picker=!s.pool_ui.access_picker);
@@ -1873,8 +1828,8 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         .content_with(|| {
         let mut list=col().w(310.).padding(6.).gap(3.);
         let option=|name:&str,description:&str,icon:Icon,selected:bool|row().w_full().gap(9.).items_center()
-            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).hover(c(HOVER)).press(c(ACTION_TILE))
-            .role("option").checked(selected).focusable(true).press_on_return().label(tr(name))
+            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).chrome_hover(HoverSkin::Row).press(c(ACTION_TILE))
+            .chrome_choice(ChoiceRole::Option).checked(selected).focusable(true).press_on_return().label(tr(name))
             .child(icon.draw(16.,INK))
             .child(col().grow(1.).min_w(0.).gap(2.)
                 .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()))
@@ -2258,6 +2213,32 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn native_agent_panel_action_style_fixture() {
+        let (store,chat,_,_)=fixture();
+        let mut rt=rune::Runtime::new(State::new(store,"fixture".into()),super::super::view,(1080.,740.),rune::Env::new(true,2.));
+        rt.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+        settle(&mut rt);
+        click(&mut rt,"pool-open");
+        let add=rt.elements().iter().find_map(|e|e.key.as_ref().filter(|k|k.starts_with("pool-add-worker-")).cloned()).unwrap();
+        click(&mut rt,&add);
+        assert!(rt.state.pool_ui.launch_draft.is_some());
+        if let Some(path)=std::env::var_os("AGENT_CHAT_CHROME_CHAT_PNG"){
+            let (store,chat,_,_)=fixture();
+            let mut chat_view=rune::Runtime::new(State::new(store,"fixture".into()),super::super::view,(900.,540.),rune::Env::new(true,1.));
+            chat_view.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+            settle(&mut chat_view);
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut chat_view,"chat-shell").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        if let Some(path)=std::env::var_os("AGENT_CHAT_POOL_STYLE_PNG"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"agent-context-body").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
 
     fn native_type_draft(rt:&mut rune::Runtime<State>,chat:&str,text:&str){
         click(rt,&format!("composer-{chat}"));

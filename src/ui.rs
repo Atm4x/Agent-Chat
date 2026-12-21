@@ -1,3 +1,4 @@
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 mod tool_timeline_ui;
 mod tool_viewport;
 mod pass_ui;
@@ -5,6 +6,8 @@ mod developer_tools;
 mod conversation_controls;
 mod composer;
 mod artifacts;
+mod goal_plan;
+mod action_style;
 mod user_message_fold;
 #[cfg(test)]
 mod switch_profile;
@@ -81,6 +84,9 @@ pub(crate) struct State {
     plan_generation:u64,
     plan_chat:Option<String>,
     plan_open:bool,
+    plan_open_row:Option<(i64,usize)>,
+    plan_keyboard_row:Option<(i64,usize)>,
+    plan_cancel_confirm:Option<(String,i64)>,
     diagnostic_preview:Option<crate::compiler_diagnostics::Preview>,
     timeline_epoch:u64,
     virtual_history:bool,
@@ -250,7 +256,7 @@ impl State {
             expanded_runtime_notices: HashSet::new(),
             pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),expanded_completed_passes:HashSet::new(),pass_clocks:Default::default(),pass_generation:0,
             tool_timeline: Vec::new(),
-            task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,
+            task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,plan_open_row:None,plan_keyboard_row:None,plan_cancel_confirm:None,
             diagnostic_preview:None,
             timeline_epoch:0,
             continuous_history,history_view_epoch:0,history_motion:Default::default(),
@@ -318,7 +324,7 @@ impl State {
         let new_plan_scope=self.plan_chat!=self.active;
         let mut plan_changed=new_plan_scope||self.plan_generation!=plan_generation;
         if plan_changed||self.task_plan.owner_message_id.is_some(){
-            if new_plan_scope{self.plan_open=false;self.diagnostic_preview=None;}
+            if new_plan_scope{self.plan_open=false;self.plan_open_row=None;self.plan_keyboard_row=None;self.plan_cancel_confirm=None;self.diagnostic_preview=None;}
             self.plan_chat=self.active.clone();
             self.plan_generation=plan_generation;
             let plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
@@ -917,7 +923,7 @@ fn tab(s:&State,a:&Agent,active:bool,nested:bool,k:&Kit)->El {
             .key(format!("chat-row-more-{id}")).opacity(if active||open {1.} else {0.64})
             .on_press(move|s:&mut State|conversation_controls::open_row_menu(s,&more,None))).build_trigger(k);
     let main=row().key(format!("agent-{id}")).grow(1.).min_w(0.).h_full().gap(8.).items_center()
-        .pl(if nested {31.} else {7.}).role("button").label(&name).focusable(true).help(&name)
+        .pl(if nested {31.} else {7.}).chrome_button().label(&name).focusable(true).help(&name)
         .children((!nested).then(||Icon::Chat.draw(16.,if active {INK} else {MUTED})))
         .child(l(&name,12.5,if active {560.} else {450.},if active {INK} else {"#d0d0d0"}).truncate().grow(1.).min_w(0.))
         .children((a.unread>0).then(||col().px(5.).py(1.).radius(8.).fill(c("#373737")).child(l(a.unread.to_string(),10.,630.,INK))))
@@ -982,8 +988,8 @@ fn outgoing_path_chip(path:&str)->El {
     let name=std::path::Path::new(path).file_name().and_then(|n|n.to_str()).unwrap_or(path).to_owned();
     let target=path.to_owned();
     row().key(format!("outgoing-path-{path}")).max_w(210.).min_w(0.).px(8.).py(5.)
-        .gap(6.).items_center().radius(7.).fill(c(SURFACE)).hover(c(PANEL))
-        .role("button").focusable(true).press_on_return().label(format!("{}: {name}",tr("Path")))
+        .gap(6.).items_center().radius(7.).fill(c(SURFACE)).chrome_hover(HoverSkin::Soft)
+        .chrome_button().focusable(true).press_on_return().label(format!("{}: {name}",tr("Path")))
         .help(path).child(Icon::File.draw(14.,MUTED))
         .child(l(name,12.,550.,INK).truncate().min_w(0.))
         .on_press(move|s:&mut State,tx:&mut rune::Tx|{if let Err(e)=tx.reveal_path(&target){s.error=e.to_string();}})
@@ -1031,7 +1037,7 @@ fn reply_copy_button(m:&Message,language:UiLanguage)->Option<El>{
 
     let original=m.text.clone();
     Some(row().key(format!("copy-reply-{}",m.id)).gap(5.).items_center().px(7.).py(3.)
-        .radius(5.).hover(c(PANEL)).role("button").focusable(true).press_on_return()
+        .radius(5.).chrome_hover(HoverSkin::Soft).chrome_button().focusable(true).press_on_return()
         .label(tr("Copy reply"))
         .child(Icon::Copy.draw(13.,MUTED)).child(l(if language==UiLanguage::Russian{"Скопировать"}else{"Copy"},11.5,500.,MUTED))
         .on_press(move|_:&mut State,tx:&mut rune::Tx|{
@@ -1075,8 +1081,8 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         let expanded=s.expanded_runtime_notices.contains(&mid);
         let summary=runtime_notice_summary(m);
         return col().key(format!("msg-{}",m.id)).w_full().gap(4.).items_center()
-            .child(col().max_w(650.).min_w(0.).gap(1.).px(7.).py(3.).radius(6.).hover(c(PANEL))
-                .role("button").focusable(true).label(tr("Runtime notice"))
+            .child(col().max_w(650.).min_w(0.).gap(1.).px(7.).py(3.).radius(6.).chrome_hover(HoverSkin::Soft)
+                .chrome_button().focusable(true).label(tr("Runtime notice"))
                 .child(row().w_full().min_w(0.).gap(6.).items_center()
                     .child(l(if expanded{"▾"}else{"›"},13.,500.,MUTED))
                     .child(l(summary,11.5,450.,MUTED).truncate().min_w(0.)))
@@ -1132,7 +1138,7 @@ fn document_card(mid:i64,chat:&str,info:&crate::store::DocumentInfo)->El{
         .child(col().grow(1.).min_w(0.)
             .child(l(&info.name,12.5,600.,INK).truncate().min_w(0.))
             .child(l(format!("Markdown · {} {}",info.size_bytes,tr("bytes")),11.,420.,MUTED)))
-        .child(agent_pool::btn(tr("Save Markdown"),false).key(format!("save-markdown-{mid}")).press_on_return()
+        .child(action_style::text_button(tr("Save Markdown"),false).key(format!("save-markdown-{mid}")).press_on_return()
             .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                 if s.active.as_deref()!=Some(chat.as_str()){return;}
                 let (info,bytes)=match s.store.desktop_pool_document(&chat,mid){
@@ -1163,13 +1169,13 @@ fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
             let height=(info.height as f32 / info.width as f32 * if expanded {800.}else{560.}).clamp(72.,if expanded{560.}else{310.});
             root=root.child(col().w_full().h(height).radius(7.).fill(c(BG)).pixels_fit(image.pixels(),rune::SurfaceFit::Fit).role("image").label(info.name.clone()).on_press(move|s:&mut State|{s.expanded_image=if s.expanded_image==Some(mid){None}else{Some(mid)};s.refresh_images();}));
         }else{root=root.child(l("Loading image…",12.,400.,MUTED));}
-    }else{root=root.child(local_button("Show image",false).on_press(move|s:&mut State|{s.expanded_image=Some(mid);s.refresh_images();}));}
+    }else{root=root.child(action_style::owner_confirmation("Show image",false).on_press(move|s:&mut State|{s.expanded_image=Some(mid);s.refresh_images();}));}
     let size=if info.size_bytes>=1024*1024{format!("{:.1} MiB",info.size_bytes as f64/1048576.)}else{format!("{:.1} KiB",info.size_bytes as f64/1024.)};
     let mut actions=row().items_center().gap(6.);
     if let Some(image)=s.image_previews.get(&mid).filter(|image|image.is_ready()&&image.error().is_none()) {
-        let image=image.clone();actions=actions.child(local_button(if expanded{"Collapse"}else{"Expand"},false).on_press(move|s:&mut State|{s.expanded_image=if s.expanded_image==Some(mid){None}else{Some(mid)};s.refresh_images();})).child(local_button("Copy preview",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy_image(&image)));
+        let image=image.clone();actions=actions.child(action_style::owner_confirmation(if expanded{"Collapse"}else{"Expand"},false).on_press(move|s:&mut State|{s.expanded_image=if s.expanded_image==Some(mid){None}else{Some(mid)};s.refresh_images();})).child(action_style::owner_confirmation("Copy preview",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy_image(&image)));
     }
-    if let Some(path)=&info.local_path{let path=path.clone();let nav=path.clone();actions=actions.child(local_button("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(local_button("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
+    if let Some(path)=&info.local_path{let path=path.clone();let nav=path.clone();actions=actions.child(action_style::owner_confirmation("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(action_style::owner_confirmation("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
     root.child(l(&info.name,13.,550.,INK)).child(l(format!("{} × {} · {} · {}",info.width,info.height,size,info.mime),11.,400.,MUTED)).child(actions)
 }
 fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
@@ -1190,7 +1196,7 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
             .items_center().justify_center().key("composer-hello-badge").a11y_hidden()
             .child(l("!",9.,750.,"#ffffff").a11y_hidden());
         let button=col().size(32.,32.).shrink().radius(7.).items_center().justify_center()
-            .hover(c(HOVER)).press(c(EDGE)).role("button").focusable(true)
+            .chrome_hover(HoverSkin::Pressable).chrome_button().focusable(true)
             .label(format!("{}: {hint}",tr("Message signing")))
             .child(Icon::Shield.draw(17.,"#ff565f")).child(warning);
         (button,hint.to_owned())
@@ -1216,9 +1222,6 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
 
 
 
-fn local_button(text: &str, primary: bool) -> El {
-    col().padding(10.).radius(9.).fill(c(if primary { ACCENT } else { PANEL })).hover(c(if primary { "#a4cafa" } else { EDGE })).child(l(text,13.,600.,if primary { BG } else { INK }))
-}
 fn chat_identity_settings(s:&State)->El {
     let managed=s.active.as_ref().is_some_and(|id|s.agents.iter().any(|a|&a.id==id&&a.managed&&!a.archived));
     if !managed {return l(tr("History only"),12.,500.,MUTED);}
@@ -1237,10 +1240,10 @@ fn approval_panel(s:&State,agent:&str,a:&crate::approval::Approval)->El {
         .child(l(format!("{} · {}",a.status,a.detail),12.,550.,INK));
     if a.status=="pending" {
         panel=panel.child(l(format!("Expires in {} s",a.request.expires_at.saturating_sub(crate::approval::now())),11.,400.,MUTED))
-            .child(row().gap(8.).child(local_button(if !s.store.owner_available(){"Windows Hello unavailable"}else if s.pin.is_none(){"Pair owner first"}else{"Allow once · Windows Hello"},s.pin.is_some()&&s.store.owner_available()).disabled(s.pin.is_none()||!s.store.owner_available()||s.hello_job.busy()).on_press(move |s:&mut State|s.approve_selected(&who,&id)))
-            .child(local_button(tr("Cancel"),false).on_press(move |s:&mut State|{if let Err(e)=s.store.deny_approval(&deny_who,&deny_id){s.error=e;}s.refresh();}))); 
+            .child(row().gap(8.).child(action_style::owner_confirmation(if !s.store.owner_available(){"Windows Hello unavailable"}else if s.pin.is_none(){"Pair owner first"}else{"Allow once · Windows Hello"},s.pin.is_some()&&s.store.owner_available()).disabled(s.pin.is_none()||!s.store.owner_available()||s.hello_job.busy()).on_press(move |s:&mut State|s.approve_selected(&who,&id)))
+            .child(action_style::owner_confirmation(tr("Cancel"),false).on_press(move |s:&mut State|{if let Err(e)=s.store.deny_approval(&deny_who,&deny_id){s.error=e;}s.refresh();})));
     } else if a.status=="authorized" || a.status=="running" {
-        panel=panel.child(local_button("Revoke approval",false).on_press(move |s:&mut State|{if let Err(e)=s.store.deny_approval(&deny_who,&deny_id){s.error=e;}s.refresh();}));
+        panel=panel.child(action_style::owner_confirmation("Revoke approval",false).on_press(move |s:&mut State|{if let Err(e)=s.store.deny_approval(&deny_who,&deny_id){s.error=e;}s.refresh();}));
     }
     panel
 }
@@ -1305,8 +1308,8 @@ fn identity_card(s: &State, agent: &str, r: &crate::identity::Record, show_sourc
         card=card.child(l(format!("Verifier: {}",r.request.audience),12.,500.,MUTED));
     }
     card.child(row().gap(8.).items_center()
-        .child(local_button(allow,true).disabled(s.hello_job.busy()||!s.store.owner_available()).on_press(move |s:&mut State|s.confirm_identity(&who,&id)))
-        .child(local_button(tr("Cancel"),false).on_press(move |s:&mut State| {
+        .child(action_style::owner_confirmation(allow,true).disabled(s.hello_job.busy()||!s.store.owner_available()).on_press(move |s:&mut State|s.confirm_identity(&who,&id)))
+        .child(action_style::owner_confirmation(tr("Cancel"),false).on_press(move |s:&mut State| {
             if let Err(e)=s.store.deny_identity(&cancel_who,&cancel_id) {s.error=e;}
             s.refresh();
         })))
@@ -1318,8 +1321,8 @@ fn sensitive_request_card(agent:&str,r:&crate::store::PermissionRequest)->El {
         .child(l(&r.title,15.,600.,INK).wrap().selectable(true))
         .child(l(&r.reason,13.,400.,MUTED).wrap().selectable(true))
         .child(row().items_center().justify_end().gap(7.)
-            .child(local_button("Decline",false).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&decline_id,&decline_key,"declined"){s.error=e;}else{s.error.clear();}s.refresh();}))
-            .child(local_button(tr("Approve"),true).help(tr("Confirms this action only; does not grant OS or platform permissions")).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&id,&key,"connection"){s.error=e;}else{s.error.clear();}s.refresh();})))
+            .child(action_style::owner_confirmation("Decline",false).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&decline_id,&decline_key,"declined"){s.error=e;}else{s.error.clear();}s.refresh();}))
+            .child(action_style::owner_confirmation(tr("Approve"),true).help(tr("Confirms this action only; does not grant OS or platform permissions")).on_press(move|s:&mut State|{if let Err(e)=s.store.decide_operation_permission(&id,&key,"connection"){s.error=e;}else{s.error.clear();}s.refresh();})))
 }
 fn managed_hello_card(s:&State,agent:&str,request:&crate::store::DeviceSignRequest)->El {
     let chat=agent.to_owned(); let captured=request.clone();
@@ -1331,10 +1334,10 @@ fn managed_hello_card(s:&State,agent:&str,request:&crate::store::DeviceSignReque
         .child(l(tr(if has_lease {"New messages are signed automatically. Previous messages do not change."}
             else {"Verify your identity to sign new messages automatically. This does not approve any task."}),12.,450.,MUTED).wrap())
         .child(row().items_center().justify_end().gap(6.)
-            .child(agent_pool::btn(tr("Dismiss"),false).key("managed-hello-dismiss").on_press(move|s:&mut State|{
+            .child(action_style::text_button(tr("Dismiss"),false).key("managed-hello-dismiss").on_press(move|s:&mut State|{
                 if let Err(e)=s.store.dismiss_managed_sign_request(&chat,&captured){s.error=e;}else{s.refresh();}
             }))
-            .child(agent_pool::btn(tr(action),true).key("managed-hello-action")
+            .child(action_style::text_button(tr(action),true).key("managed-hello-action")
                 .disabled(!has_lease&&(s.hello_job.busy()||!s.store.owner_available()))
                 .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                     if has_lease {tx.focus(target.clone(),true);}
@@ -1353,7 +1356,7 @@ fn composer_requests(s:&State,agent:&str)->Option<El> {
     if cards.is_empty(){None}else{Some(col().w_full().max_w(820.).max_h(300.).gap(6.).scroll(ScrollSpec{stick_bottom:false}).children(cards))}
 }
 fn history_button(title:&str)->El {
-    col().px(9.).py(5.).radius(6.).hover(c(PANEL)).role("button").focusable(true).child(l(title,12.,550.,INK))
+    col().px(9.).py(5.).radius(6.).chrome_hover(HoverSkin::Soft).chrome_button().focusable(true).child(l(title,12.,550.,INK))
 }
 fn history_toolbar(s:&State)->El {
     let b=s.history.bounds;
@@ -1376,7 +1379,7 @@ fn history_search_panel(s:&State)->El {
         if s.search_results.is_empty(){panel=panel.child(l(tr("No matches in this conversation"),12.,400.,MUTED).key("history-search-empty"));}
         for hit in &s.search_results {
             let mid=hit.id;
-            panel=panel.child(row().w_full().min_w(0.).h(26.).px(5.).items_center().gap(7.).radius(5.).hover(c(PANEL)).role("button").focusable(true).label(format!("Search result: {}",hit.excerpt)).key(format!("history-match-{mid}"))
+            panel=panel.child(row().w_full().min_w(0.).h(26.).px(5.).items_center().gap(7.).radius(5.).chrome_hover(HoverSkin::Soft).chrome_button().focusable(true).label(format!("Search result: {}",hit.excerpt)).key(format!("history-match-{mid}"))
                 .child(l(match hit.role.as_str(){"tool"=>"Tool","user"=>"Message",_=>"Agent"},11.,600.,ACCENT).w(50.).shrink())
                 .child(l(&hit.excerpt,12.,400.,INK).truncate().grow(1.).min_w(0.))
                 .child(l("›",15.,500.,MUTED).shrink())
@@ -1632,7 +1635,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut overlays=Vec::new();
     let (width, height)=cx.window_size();
     let narrow=width<870.;
-    let header = conversation_controls::header(s,selected,narrow,&k,&mut overlays);
+    let header = conversation_controls::header(s,selected,narrow,(width,height),&k,&mut overlays);
     drop(phase);
     let phase=view_part(ViewPart::Timeline);
     let generation=s.history_visibility.generation();
@@ -1710,7 +1713,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let base=row().key("chat-shell").w_full().h_full().fill(c(BG)).children(sidebar).child(
         col().key("chat-center").grow(1.).min_w(0.).h_full()
             .child(header)
-            .children(developer_tools::plan(s))
             .children(developer_tools::source(s))
             .children(s.history_search.then(||history_search_panel(s)))
             .children(((s.continuous_history&&s.active.is_some()) || s.history.bounds.has_older || !s.live_history()).then(||history_toolbar(s)))

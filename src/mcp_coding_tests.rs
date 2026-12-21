@@ -763,8 +763,8 @@ return {{before:before.status,patch:patch.status,exit:build.exit_code,kind:build
 async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     let (s,mut client,base,chat,server)=coding_fixture().await;
     assert_eq!(client.call("managed_get_plan",base.clone()).await["revision"],0);
-    let steps=json!([{"step":"Inspect source","status":"in_progress"},{"step":"Verify result","status":"pending"}]);
-    let update=with(&base,json!({"expected_revision":0,"request_id":"initial","plan":steps}));
+    let steps=json!([{"step":"Inspect source","description":"Compare the expected and observed behavior.","status":"in_progress"},{"step":"Verify result","status":"pending"}]);
+    let update=with(&base,json!({"expected_revision":0,"request_id":"initial","plan":steps,"explanation":"Fixture goal","work_context":"Fixture checkout examined"}));
     let refused=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":update}),false).await;
     assert_eq!(refused["isError"],true,"A launch alone is not a task");
     let aid=base["assignment_id"].as_str().unwrap();
@@ -775,6 +775,7 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(retired["isError"],true,"the retired steps spelling must not be accepted");
     let initial=client.call("managed_update_plan",update.clone()).await;
     assert_eq!(initial["revision"],1);
+    assert_eq!(initial["steps"][0]["description"],"Compare the expected and observed behavior.");
     assert_eq!(initial,client.call("managed_update_plan",update).await);
     let invalid=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":with(&base,json!({
         "expected_revision":1,"request_id":"invalid","plan":[{"step":"One","status":"in_progress"},{"step":"Two","status":"in_progress"}]}))}),false).await;
@@ -782,13 +783,16 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     let alien=client.rpc("tools/call",json!({"name":"managed_get_plan","arguments":with(&base,json!({"assignment_id":uuid::Uuid::new_v4().to_string()}))}),false).await;
     assert_eq!(alien["isError"],true);
     let mut other=Client::connect(client.url.clone()).await;
-    let next=|key:&str|with(&base,json!({"expected_revision":1,"request_id":key,"plan":[{"step":key,"status":"completed"}]}));
+    let next=|key:&str|with(&base,json!({"expected_revision":1,"request_id":key,"plan":[{"step":key,"status":"completed"}],"verification_note":"One test passed"}));
     let attempt=|parameters:Value|json!({"name":"managed_update_plan","arguments":parameters});
     let (a,b)=tokio::join!(client.rpc("tools/call",attempt(next("A")),false),
         other.rpc("tools/call",attempt(next("B")),false));
     assert_ne!(a.get("isError").and_then(Value::as_bool).unwrap_or(false),b.get("isError").and_then(Value::as_bool).unwrap_or(false));
     assert_eq!(client.call("managed_get_plan",base.clone()).await["revision"],2);
-    assert_eq!(s.local_plan(&chat).unwrap().revision,2);
+    let saved=s.local_plan(&chat).unwrap();
+    assert_eq!(saved.revision,2);
+    assert_eq!(saved.work_context.as_deref(),Some("Fixture checkout examined"));
+    assert_eq!(saved.verification_note.as_deref(),Some("One test passed"));
     assert_eq!(initial["owner_message_id"],msg);
     assert_eq!(initial["task_state"],"active");
     let follow=s.send_user_composed_to(&chat,Some(aid),"Change the fixture plan.",&[],None).unwrap();
@@ -805,12 +809,45 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(alias["revision"],3);
     assert_eq!(alias["owner_message_id"],follow);
     assert_eq!(alias["task_state"],"active");
+    assert!(alias["verification_note"].is_null(),"A report for the old owner message is not verification of the new revision");
     let finish=client.call("managed_send_message",with(&base,json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","reply_to_message_id":follow}))).await;
     assert_eq!(finish["finished_through_message_id"],follow,"{finish}");
     let final_plan=s.local_plan(&chat).unwrap();
     assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Finished));
     assert_eq!(final_plan.steps[0].status,crate::task_plan::Status::InProgress,
         "finishing conversation does not invent step completion");
+    server.abort();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn task_plan_cancel_is_revision_fenced_and_requires_new_owner_instruction(){
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let aid=base["assignment_id"].as_str().unwrap();
+    let msg=s.send_user_composed_to(&chat,Some(aid),"First task",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":msg}))).await;
+    let args=|key,revision|with(&base,json!({"request_id":key,"expected_revision":revision,
+        "plan":[{"step":"Fixture check","status":"in_progress"}],"verification_note":"Durable evidence"}));
+    let before=client.call("managed_update_plan",args("first",0)).await;
+    assert_eq!(before["revision"],1);
+    let cancel=s.cancel_local_plan(&chat,1).unwrap();
+    assert_eq!(cancel.revision,2);
+    assert!(s.cancel_local_plan(&chat,1).is_err());
+    let after=client.call("managed_get_plan",base.clone()).await;
+    assert_eq!(after["task_state"],"cancelled");
+    assert_eq!(after["verification_note"],"Durable evidence");
+    for update in [args("first",0),args("retry",2)]{
+        let refused=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":update}),false).await;
+        assert_eq!(refused["isError"],true,"cancelled plan cannot be revived by old assignment messages");
+    }
+    let next=s.send_user_composed_to(&chat,Some(aid),"New task",&[],None).unwrap();
+    client.call("managed_read_inbox",base.clone()).await;
+    client.call("managed_ack_message",with(&base,json!({"message_id":next}))).await;
+    let opened=client.call("managed_update_plan",args("new",2)).await;
+    assert_eq!(opened["revision"],3);
+    assert_eq!(opened["owner_message_id"],next);
+    assert_eq!(opened["task_state"],"active");
+    assert!(opened["cancelled_at"].is_null());
     server.abort();
 }
 

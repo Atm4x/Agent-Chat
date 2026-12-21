@@ -1,6 +1,7 @@
 //! Explicitly navigated global app settings page for the local Codex adapter.
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::{El, INK, MUTED, PANEL, State, c, col, i18n::tr, l, row};
-use super::{agent_pool::{Form, btn}, dot_access_ui::{self,Candidate}, icons::Icon};
+use super::{action_style::text_button as btn, agent_pool::Form, dot_access_ui::{self,Candidate}, icons::Icon};
 use crate::codex_mcp::{self, Action, Detail, Report, Status};
 use std::{sync::mpsc::{self, Receiver, TryRecvError},time::{Duration,Instant}};
 
@@ -129,7 +130,7 @@ impl State {
 pub(super) fn entry() -> El {
     row().key("app-settings-codex-mcp").w_full().min_w(0.).min_h(34.)
         .px(9.).py(5.).gap(7.).items_center().radius(7.)
-        .fill(c(PANEL)).hover(c(super::HOVER)).role("button").focusable(true).label("Codex MCP")
+        .fill(c(PANEL)).chrome_hover(HoverSkin::Row).chrome_button().focusable(true).label("Codex MCP")
         .child(Icon::Plug.draw(15.,MUTED))
         .child(l("Codex MCP",12.,570.,INK).grow(1.).truncate().min_w(0.))
         .child(Icon::Go.draw(14.,MUTED))

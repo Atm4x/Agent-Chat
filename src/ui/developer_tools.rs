@@ -1,117 +1,8 @@
-use super::{ACCENT, BG, EDGE, INK, MUTED, PANEL, SURFACE, State, c, history_button, l, tr};
-use crate::{compiler_diagnostics as diag, task_plan::{Status,TaskState}};
-use rune::{El, ScrollSpec, TextStyle, col, row, spacer};
-
-pub(super) fn plan(s: &State) -> Option<El> {
-    let plan = &s.task_plan;
-    if plan.steps.is_empty() {
-        return None;
-    }
-    let done = plan
-        .steps
-        .iter()
-        .filter(|step| step.status == Status::Completed)
-        .count();
-    let mut surface = col()
-        .key("chat-task-plan")
-        .w_full()
-        .min_w(0.)
-        .px(8.)
-        .py(3.)
-        .gap(2.)
-        .radius(7.)
-        .fill(c(PANEL));
-    let head = row()
-        .w_full()
-        .min_w(0.)
-        .items_center()
-        .gap(8.)
-        .h(28.)
-        .child(l(tr("Task plan"), 12., 600., INK).shrink())
-        .child(l(format!("{done}/{}", plan.steps.len()), 11., 500., ACCENT).shrink());
-    let mut head = head;
-    if let Some(label)=match plan.task_state {
-        Some(TaskState::NewerInstruction)=>Some("Newer instruction"),
-        Some(TaskState::Finished)=>Some("Task finished"),
-        Some(TaskState::AssignmentEnded)=>Some("Assignment ended"),
-        _=>None,
-    } {
-        head=head.child(l(tr(label),10.5,500.,MUTED).truncate().min_w(0.).key("task-plan-state"));
-    }
-    if !s.plan_open && !matches!(plan.task_state,Some(TaskState::Finished|TaskState::AssignmentEnded|TaskState::NewerInstruction))
-        && let Some(active) = plan
-            .steps
-            .iter()
-            .find(|step| step.status == Status::InProgress)
-    {
-        head = head.child(
-            l(&active.step, 11., 450., MUTED)
-                .truncate()
-                .grow(1.)
-                .min_w(0.),
-        );
-    } else {
-        head = head.child(spacer().grow(1.));
-    }
-    surface = surface.child(
-        head.child(
-            history_button(tr(if s.plan_open {
-                "Hide plan"
-            } else {
-                "Show plan"
-            }))
-            .key("task-plan-toggle")
-            .on_press(|s: &mut State| {
-                s.plan_open = !s.plan_open;
-            }),
-        ),
-    );
-    if s.plan_open {
-        let body = col()
-            .w_full()
-            .min_w(0.)
-            .gap(4.)
-            .padding(5.)
-            .children(
-                plan.explanation
-                    .as_ref()
-                    .map(|text| l(text, 11., 400., MUTED).wrap()),
-            )
-            .children(plan.steps.iter().enumerate().map(|(i, step)| {
-                let (status, color) = match step.status {
-                    Status::Completed => (tr("Completed"), "#a7c996"),
-                    Status::InProgress => (tr("In progress"), ACCENT),
-                    Status::Pending => (tr("Pending"), MUTED),
-                };
-                row()
-                    .w_full()
-                    .min_w(0.)
-                    .key(format!("task-plan-step-{i}"))
-                    .gap(7.)
-                    .items_start()
-                    .child(l(format!("{}.", i + 1), 11., 500., MUTED).shrink())
-                    .child(l(&step.step, 12., 450., INK).wrap().grow(1.).min_w(0.))
-                    .child(l(status, 10.5, 500., color).shrink())
-            }));
-        surface = surface.child(
-            col()
-                .w_full()
-                .max_h(172.)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(body),
-        );
-    }
-    Some(
-        col()
-            .w_full()
-            .px(14.)
-            .py(3.)
-            .items_center()
-            .child(surface.max_w(super::CONTENT_WIDTH)),
-    )
-}
+use super::{ACCENT, BG, EDGE, INK, MUTED, SURFACE, State, c, history_button, l, tr};
+use crate::compiler_diagnostics as diag;
+#[cfg(test)]
+use crate::task_plan::{Status,TaskState};
+use rune::{El, ScrollSpec, TextStyle, col, row};
 
 pub(super) fn show_diagnostic(
     s: &mut State,
@@ -912,10 +803,12 @@ mod tests {
             Some("Bounded native test".into()),
             vec![
                 crate::task_plan::Step {
+                    description: None,
                     step: "Inspect fixture".into(),
                     status: Status::Completed,
                 },
                 crate::task_plan::Step {
+                    description: None,
                     step: "Verify diagnostic".into(),
                     status: Status::InProgress,
                 },
@@ -967,13 +860,14 @@ mod tests {
             rune::Env::new(true, 1.),
         );
         settle(&mut rt);
-        click(&mut rt, "task-plan-toggle");
+        click(&mut rt, "chat-plan");
         assert!(rt.state.plan_open);
         assert!(
             rt.elements()
                 .iter()
-                .any(|e| e.key.as_deref() == Some("task-plan-step-1"))
+                .any(|e| e.key.as_deref() == Some("chat-plan-step-1"))
         );
+        click(&mut rt, "chat-plan");
         click(&mut rt, &format!("tool-group-header-{cell}"));
         click(&mut rt, &format!("tool-line-{cell}"));
         click(&mut rt, &format!("tool-cancel-{cell}"));
@@ -1019,7 +913,9 @@ mod tests {
         assert!(steering>task);
         rt.update(|s,_|{s.refresh();});
         settle(&mut rt);
-        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("task-plan-state")));
+        click(&mut rt, "chat-plan");
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("chat-plan-state")));
+        click(&mut rt, "chat-plan");
         assert_eq!(rt.state.task_plan.task_state,Some(TaskState::NewerInstruction));
         fs::remove_file(root.join("fixture.rs")).unwrap();
         fs::remove_dir(root).unwrap();

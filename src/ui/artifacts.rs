@@ -1,5 +1,6 @@
 //! Native chat-scoped artifact browser. Preview and export read the stored
 //! snapshot, never the source path or an externally supplied URI.
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::*;
 use crate::store::{ArtifactDraft, ArtifactKind, ChatArtifact};
 use rune_kit::{headless::Popover, popover, Placement};
@@ -293,9 +294,9 @@ fn artifact_row(chat: &str, a: &ChatArtifact, shown: bool, thumbs:&HashMap<Strin
     let (save_chat, save_id) = (chat.to_owned(), a.id.clone());
     let title=tr(if shown{"Close preview"}else{"Open artifact preview"});
     let mut tile=col().size(36.,36.).shrink().radius(7.).items_center().justify_center()
-        .fill(c(if shown{HOVER}else{SURFACE})).hover(c(HOVER)).press(c(EDGE))
+        .fill(c(if shown{HOVER}else{SURFACE})).chrome_hover(HoverSkin::Pressable)
         .focus_ring(1.,-1.,c(MUTED)).focusable(true).press_on_return()
-        .role("button").label(format!("{title}: {}",a.name)).help(title)
+        .chrome_button().label(format!("{title}: {}",a.name)).help(title)
         .key(format!("preview-artifact-{}", a.id))
         .on_press(move |s:&mut State|open_preview(s,&show_chat,&show_id));
     if let Some(img)=thumbs.get(&a.id).filter(|i|i.is_ready()&&i.error().is_none()){
@@ -323,16 +324,16 @@ fn artifact_row(chat: &str, a: &ChatArtifact, shown: bool, thumbs:&HashMap<Strin
         .child(col().grow(1.).min_w(0.)
             .child(l(&a.name, 12.5, 600., INK).truncate())
             .child(l(format!("{} · {}",type_label(a),size_label(a.size as u64)),11.,400.,MUTED)))
-        .child(agent_pool::btn(tr("Save"), false).key(format!("save-artifact-{}", a.id))
+        .child(action_style::text_button(tr("Save"), false).key(format!("save-artifact-{}", a.id))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| save(s, tx, &save_chat, &save_id)))
 }
 
 pub(super) fn message_link(chat: &str, a: &ChatArtifact) -> El {
     let (chat, id) = (chat.to_owned(), a.id.clone());
     row().max_w(240.).min_w(0.).shrink().gap(6.).items_center()
-        .px(8.).py(5.).radius(7.).fill(c(SURFACE)).hover(c(HOVER)).press(c(EDGE))
+        .px(8.).py(5.).radius(7.).fill(c(SURFACE)).chrome_hover(HoverSkin::Pressable)
         .focus_ring(1.,-1.,c(MUTED)).focusable(true).press_on_return()
-        .role("button").label(format!("{}: {}",tr("Open artifact preview"),a.name))
+        .chrome_button().label(format!("{}: {}",tr("Open artifact preview"),a.name))
         .key(format!("message-artifact-{}",a.id))
         .help(tr("Open artifact preview"))
         .child(type_icon(a.kind).draw(16.,MUTED).a11y_hidden())
@@ -349,14 +350,13 @@ pub(super) fn message_link(chat: &str, a: &ChatArtifact) -> El {
 pub(super) fn header_button(s: &State, chat: &str, k: &Kit, overlays: &mut Vec<El>) -> El {
     let open = s.artifacts.owner.as_deref() == Some(chat);
     let target = chat.to_owned();
-    let trigger = Icon::ArtifactLibrary.button(tr("Artifacts")).key("chat-artifacts")
-        .fill(c(if open { HOVER } else { PANEL }))
-        .focus_ring(1.,-1.,c(MUTED)).press_on_return()
+    let trigger = Icon::ArtifactLibrary.header_button(tr("Artifacts"),open).key("chat-artifacts")
         .on_press(move |s: &mut State| {
             if s.active.as_deref() != Some(&target) { return; }
             if s.artifacts.owner.as_deref() == Some(&target) { s.artifacts.close(); }
             else {
                 s.close_controls();
+                goal_plan::close(s);
                 s.artifacts.owner = Some(target.clone());
                 s.artifacts.invalidate();
                 s.refresh_artifact_browser();
@@ -392,7 +392,7 @@ pub(super) fn header_button(s: &State, chat: &str, k: &Kit, overlays: &mut Vec<E
             let detached_save=s.artifacts.preview.as_ref().filter(|(id,_)|!s.artifacts.cached.iter().any(|a|a.id==*id))
                 .map(|(id,_)|{
                     let (id,chat)=(id.clone(),chat.to_owned());
-                    agent_pool::btn(tr("Save"),false).key("save-preview-artifact")
+                    action_style::text_button(tr("Save"),false).key("save-preview-artifact")
                         .on_press(move|s:&mut State,tx:&mut rune::Tx|save(s,tx,&chat,&id))
                 });
             popover::raised(k, col().w(374.).max_w(374.).padding(9.).gap(7.)

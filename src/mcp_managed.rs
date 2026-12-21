@@ -73,13 +73,13 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_plan", effects: ToolEffects::A("Read of the stored plan through live assignment validation with a possible heartbeat update."),
-        description: "Read this exact conversation's latest structured plan and revision. A plan is presentation only, not a workflow or a permission grant.",
+        description: "Read this exact conversation's latest structured plan and revision. Includes work context and verification notes. It is not a permission grant or automatic runner.",
         required: &["run_id","runtime_token","assignment_id"],optional:&[],
     },
     Definition {
         name: "managed_update_plan", effects: ToolEffects::A("Revises the agent plan for the exact active acknowledged task using a checked revision. Older plan retry receipts are bounded; chat history, files and privileges are unchanged."),
         description: "Publish the ordered task checklist after acknowledging the owner message. Supply expected_revision, request_id and a Codex-style plan array. Optional owner_message_id binds the exact task. At most one step is active. Returns the current checklist and task binding.",
-        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","plan"],optional:&["explanation","owner_message_id"],
+        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","plan"],optional:&["explanation","owner_message_id","work_context","verification_note"],
     },
     Definition {
         name: "managed_cancel_operation", effects: ToolEffects::D("Requests interruption or termination; previously performed effects are not rolled back."),
@@ -399,11 +399,13 @@ pub(super) fn tools() -> Vec<Tool> {
                             "after_seq" => json!({"type":"integer","minimum":0}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
+                            "work_context" | "verification_note" => json!({"type":"string","maxLength":1200}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
                             "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
                                 "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
                                     "step":{"type":"string","minLength":1,"maxLength":160},
-                                    "status":{"enum":["pending","in_progress","completed"]}
+                                    "status":{"enum":["pending","in_progress","completed"]},
+                                    "description":{"type":"string","maxLength":320,"description":"Optional secondary task description; do not repeat the title."}
                                 }
                             }}),
                             "scope" if d.name=="managed_search_files" => json!({"type":"string","enum":["path","text"],"default":"path"}),
@@ -788,7 +790,7 @@ pub(super) async fn dispatch(
             let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(steps.clone()).map_err(|e|e.to_string())?;
             let message=v.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?;
             let explanation=if v["explanation"].is_null(){None}else{optional_string("explanation")?.map(str::to_owned)};
-            let proof=s.update_managed_plan_for_message(run,token,assignment,string(&v,"request_id")?,expected,explanation,steps,message)?;
+            let proof=s.update_managed_plan_for_message(run,token,assignment,string(&v,"request_id")?,expected,explanation,steps,message,optional_string("work_context")?.map(str::to_owned),optional_string("verification_note")?.map(str::to_owned))?;
             serde_json::to_value(proof).map_err(|e|e.to_string())
         }
         "managed_cancel_operation"=>{

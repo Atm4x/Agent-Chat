@@ -1,5 +1,5 @@
 //! App chrome icons: one 24-point outline family painted natively by Rune.
-use super::{EDGE, HOVER, MUTED, c, canvas, col};
+use super::{MUTED, c, canvas};
 use rune::{El, Shape};
 
 #[derive(Clone, Copy)]
@@ -27,6 +27,7 @@ pub(super) enum Icon {
     FileImage,
     FileBinary,
     ArtifactLibrary,
+    Plan,
     Go,
     Restore,
     Reset,
@@ -81,6 +82,9 @@ impl Icon {
                 [3.5, 7.],
                 [6., 4.5],
             ]],
+            Plan => &[&[[7.,4.],[19.,4.],[19.,20.],[5.,20.],[5.,6.],[7.,4.]],
+                &[[8.,9.],[9.,10.],[11.,8.]],&[[13.,9.],[16.,9.]],
+                &[[8.,15.],[9.,16.],[11.,14.]],&[[13.,15.],[16.,15.]]],
             Search => &[
                 &[
                     [9.8, 4.],
@@ -451,18 +455,17 @@ impl Icon {
     }
 
     pub(super) fn button_sized(self, label: &str, size: f32, glyph: f32) -> El {
-        col()
-            .size(size, size)
-            .shrink()
-            .radius(7.)
-            .items_center()
-            .justify_center()
-            .hover(c(HOVER))
-            .press(c(EDGE))
-            .role("button")
-            .focusable(true)
-            .label(label)
-            .help(label)
-            .child(self.draw(glyph, MUTED))
+        self.tinted_button(label,size,glyph,MUTED)
+    }
+
+    pub(super) fn header_button(self,label:&str,open:bool)->El {
+        use super::{BG,INK,PANEL};
+        self.tinted_button(label,34.,18.,if open{INK}else{MUTED})
+            .fill(c(if open{PANEL}else{BG})).focus_ring(1.,-1.,c(MUTED)).press_on_return()
+    }
+
+    fn tinted_button(self, label: &str, size: f32, glyph: f32, tint:&str) -> El {
+        super::action_style::toolbar_button(label,size)
+            .child(self.draw(glyph, tint))
     }
 }

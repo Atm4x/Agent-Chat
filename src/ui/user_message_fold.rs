@@ -1,5 +1,6 @@
 //! Bounded preview for outgoing messages. Never pass a hidden suffix to
 //! Presentation, Rune text shaping, link extraction, or the accessibility tree.
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,7 +37,7 @@ pub(super) fn disclosure(m:&Message,expanded:bool)->El {
     row().key(format!("user-message-toggle-{mid}")).items_center().justify_center().px(9.).py(4.)
             .radius(6.).border(1.,c("#626262")).hover(c("#3b3b3b"))
             .focus_ring(2.,-1.,c(ACCENT))
-            .role("button").focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
+            .chrome_button().focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
             .label(label).child(l(label,13.,600.,INK))
             .on_press(move |s:&mut State,tx:&mut rune::Tx|{
                 s.history_motion.discard_intent();
@@ -58,8 +59,8 @@ pub(super) fn disclosure(m:&Message,expanded:bool)->El {
 pub(super) fn copy_control(m:&Message)->El {
     let mid=m.id;
     row().key(format!("copy-user-message-{mid}")).size(24.,22.).items_center().justify_center()
-        .role("button").focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
-        .radius(4.).hover(c(PANEL)).label(tr("Copy message")).help(tr("Copy message"))
+        .chrome_button().focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
+        .radius(4.).chrome_hover(HoverSkin::Soft).label(tr("Copy message")).help(tr("Copy message"))
         .child(Icon::Copy.draw(13.,MUTED))
         .on_press(move |s:&mut State,tx:&mut rune::Tx|{
             if let Some(m)=s.history.rows.iter().find(|m|m.id==mid && m.role=="user"){

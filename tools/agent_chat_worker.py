@@ -198,7 +198,7 @@ CODING_SPECS = {
     "cancel": ("managed_cancel_operation", {"operation_id"}, set()),
     "resize": ("managed_resize_terminal", {"session_id", "cols", "rows"}, set()),
     "get_plan": ("managed_get_plan", set(), set()),
-    "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "plan"}, {"explanation", "owner_message_id"}),
+    "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "plan"}, {"explanation", "owner_message_id", "work_context", "verification_note"}),
     "wait": ("managed_wait", {"cell_id"}, {"yield_time_ms", "max_tokens", "terminate", "cursor"}),
     "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
     "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),

@@ -1,4 +1,5 @@
 //! Visual composer controls; file references never read or execute the file.
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::*;
 
 fn file_icon() -> El {
@@ -49,8 +50,8 @@ pub(super) fn files(paths: &[String], draft: bool) -> El {
                         .gap(7.)
                         .items_center()
                         .radius(5.)
-                        .hover(c(PANEL))
-                        .role("button")
+                        .chrome_hover(HoverSkin::Soft)
+                        .chrome_button()
                         .focusable(true)
                         .label(format!("Reveal {name}"))
                         .help(path)
@@ -79,8 +80,8 @@ pub(super) fn files(paths: &[String], draft: bool) -> El {
                         .radius(6.)
                         .items_center()
                         .justify_center()
-                        .hover(c(EDGE))
-                        .role("button")
+                        .chrome_hover(HoverSkin::Edge)
+                        .chrome_button()
                         .focusable(true)
                         .label(tr("Remove attachment"))
                         .help(tr("Remove attachment"))
@@ -101,7 +102,7 @@ pub(super) fn send_button(enabled: bool) -> El {
         .press(c(MUTED))
         .items_center()
         .justify_center()
-        .role("button")
+        .chrome_button()
         .focusable(true)
         .label(tr("Send message"))
         .help(tr("Send · Enter"))
@@ -130,8 +131,8 @@ pub(super) fn question(s: &State, agent: &str, q: &crate::store::QuestionRequest
                 .py(7.)
                 .radius(8.)
                 .fill(c(SURFACE))
-                .hover(c(EDGE))
-                .role("button")
+                .chrome_hover(HoverSkin::Edge)
+                .chrome_button()
                 .focusable(true)
                 .label(format!("Answer: {option}"))
                 .on_press(move |s: &mut State| s.answer_question(&agent, &qid, Some(i)))
@@ -190,7 +191,7 @@ pub(super) fn question(s: &State, agent: &str, q: &crate::store::QuestionRequest
                         .child(rune::auto_grow(custom, 1, 3)),
                 )
                 .child(
-                    local_button("Reply", !s.question_draft.text.trim().is_empty())
+                    action_style::owner_confirmation("Reply", !s.question_draft.text.trim().is_empty())
                         .disabled(s.question_draft.text.trim().is_empty())
                         .on_press(move |s: &mut State| s.answer_question(&id, &qid, None)),
                 ),

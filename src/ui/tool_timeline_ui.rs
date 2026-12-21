@@ -1,6 +1,7 @@
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::tr;
 use super::{State, history_button};
-use crate::{local_tool::{Call,Operation}, coding::Tool, presentation::{c,label as l,ACCENT,BG,EDGE,INK,MUTED,PANEL},tool_timeline::{ToolEntry,ToolGroup,ToolKind}};
+use crate::{local_tool::{Call,Operation}, coding::Tool, presentation::{c,label as l,ACCENT,BG,EDGE,INK,MUTED},tool_timeline::{ToolEntry,ToolGroup,ToolKind}};
 use rune::{El,Shape,LineCap,TextStyle,ScrollSpec,canvas,col,row};
 
 fn glyph(kind: ToolKind, ink: &str) -> El {
@@ -47,7 +48,7 @@ fn compact_title(entry:&ToolEntry)->String {
 }
 fn compact_line(entry:&ToolEntry,expanded:bool,meta:El)->El {
     let mut line=row().w_full().min_w(0.).h(28.).min_h(28.).max_h(28.).px(6.).gap(7.).items_center().radius(5.)
-        .hover(c(PANEL)).role("button").focusable(true);
+        .chrome_hover(HoverSkin::Soft).chrome_button().focusable(true);
     if entry.running() {line=line.fill(c("#1c2734"));}
     line.child(glyph(entry.kind(),status_ink(entry.status())))
         .child(l(compact_title(entry),12.5,450.,if entry.running(){INK}else{"#b9c3cf"}).truncate().grow(1.).min_w(0.))
@@ -252,7 +253,7 @@ fn result_row(entry:&ToolEntry,s:&State)->El{
             ||call.output.as_ref().is_some_and(|o|o.stdout.stored_bytes>0||o.stderr.stored_bytes>0));
         if let Some(chat)=s.active.clone(){
             let copy=if can_copy{history_button(tr("Copy output"))}else{
-                col().px(9.).py(5.).role("button").child(l(tr("Copy output"),12.,550.,"#707783"))
+                col().px(9.).py(5.).chrome_button().child(l(tr("Copy output"),12.,550.,"#707783"))
             };
             result=result.child(copy.key(format!("tool-copy-{mid}")).disabled(!can_copy)
                 .help(tr(if can_copy{"Copy captured output; mixed streams and binary data keep their encoding."}else{"No captured output to copy."}))

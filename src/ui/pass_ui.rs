@@ -1,4 +1,5 @@
 //! Presentation-only pass viewport and retained clocks.
+use crate::ui::action_style::ChromeControl;
 use super::{State, UiLanguage, tr, l, c, MUTED, INK};
 use crate::store::AgentPass;
 use rune::{El, Shape, TextStyle, canvas, col, row};
@@ -92,7 +93,7 @@ pub(super) fn header(s:&State,p:&AgentPass)->El {
         .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
         .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
         .child(row().key(format!("pass-toggle-{id}")).min_w(0.).h(26.).items_center().gap(4.)
-            .role("button").focusable(true).press_on_return()
+            .chrome_button().focusable(true).press_on_return()
             .label(tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}))
             .child(l(label,12.,500.,ink).shrink()).child(clock).child(arrow)
             .on_hover_change(move|s:&mut State,on,_|{
