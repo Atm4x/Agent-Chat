@@ -1518,7 +1518,7 @@ mod tests {
             let nodes=rt.accessibility_tree().nodes;
             for (name,invalid) in [("Formation",formation),("Serving",serving)] {
                 let expected=format!("{name} note");
-                let (_,node)=nodes.iter().find(|(_,n)|matches!(n.role(),rune::accesskit::Role::TextInput|rune::accesskit::Role::MultilineTextInput)&&n.label()==Some(expected.as_str())).unwrap_or_else(||panic!("Missing {expected}"));
+                let (_,node)=nodes.iter().find(|(_,n)|matches!(n.role(),rune::a11y::Role::TextInput|rune::a11y::Role::MultilineTextInput)&&n.label()==Some(expected.as_str())).unwrap_or_else(||panic!("Missing {expected}"));
                 assert_eq!(node.invalid().is_some(),invalid,"{name}");
                 assert_eq!(node.description().is_some_and(|s|s.contains("needs a note")),invalid,"{name}");
             }
@@ -1540,7 +1540,7 @@ mod tests {
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..8{rt.frame(0.016);}rt.settle_all();rt.frame(0.016);};
         let verify=|rt:&rune::Runtime<State>,name:&str,invalid:Option<bool>|{
             let nodes=rt.accessibility_tree().nodes;let expected=format!("{name} note");
-            let node=nodes.iter().find(|(_,n)|matches!(n.role(),rune::accesskit::Role::TextInput|rune::accesskit::Role::MultilineTextInput)&&n.label()==Some(expected.as_str()));
+            let node=nodes.iter().find(|(_,n)|matches!(n.role(),rune::a11y::Role::TextInput|rune::a11y::Role::MultilineTextInput)&&n.label()==Some(expected.as_str()));
             assert_eq!(node.map(|(_,n)|n.invalid().is_some()),invalid,"{name}");
             if invalid==Some(true){assert!(node.unwrap().1.description().is_some_and(|s|s.contains(&format!("{name} needs a note"))));}
         };
@@ -1881,9 +1881,9 @@ mod tests {
         key(&mut rt,rune::Key::Text(" ".into()));assert_eq!(selected(&rt),"b");assert_eq!(clicks(&rt),2.);
         rt.update(|s,_|apply_visual_value(s,scope,"limit".into(),RuntimeValue::Num(6.)));settle(&mut rt);assert_eq!(actions(&rt).len(),1);
         key(&mut rt,rune::Key::Enter);assert_eq!(clicks(&rt),2.,"Removed target cannot activate the replacement");
-        assert!(!rt.accessibility_action(&scene,rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(original[1].id))));
+        assert!(!rt.accessibility_action(&scene,rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(original[1].id))));
         let remaining=actions(&rt);assert_eq!(remaining[0].id,original[0].id);
-        assert!(rt.accessibility_action(&scene,rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(remaining[0].id))));settle(&mut rt);
+        assert!(rt.accessibility_action(&scene,rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(remaining[0].id))));settle(&mut rt);
         assert_eq!(selected(&rt),"a");assert_eq!(clicks(&rt),3.);
         key(&mut rt,rune::Key::Tab);assert_ne!(rt.presented_focus_key(),Some(scene.as_str()));
         let snapshot=rt.state.visual.snapshot(77).unwrap();assert!(!snapshot.contains("keyboard_focus"));
@@ -1900,7 +1900,7 @@ mod tests {
         settle(&mut rt);let ids=scenes(&rt);assert_eq!(ids.len(),2);
         rt.update(|_,tx|tx.focus(ids[0].clone(),true));settle(&mut rt);press(&mut rt,rune::Key::Enter);
         let id=rt.accessibility_tree().nodes.into_iter().find(|(_,n)|n.author_id()==Some(&ids[1])).unwrap().1.custom_actions()[0].id;
-        assert!(rt.accessibility_action(&ids[1],rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(id))));settle(&mut rt);
+        assert!(rt.accessibility_action(&ids[1],rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(id))));settle(&mut rt);
         press(&mut rt,rune::Key::Enter);
         let rows=rt.state.visual.dataset_rows(scope,"runs",&datasets["runs"]);assert_eq!(rows[0].values["score"].num(),Some(5.));assert_eq!(rows[1].values["score"].num(),Some(9.));assert_eq!(rt.state.visual.vars(scope,&defaults)["changes"].num(),Some(3.));
         let payload=rt.state.visual.snapshot(77).unwrap();let persisted:serde_json::Value=serde_json::from_str(&payload).unwrap();let locals=persisted[0]["instance_vars"].as_object().unwrap();assert_eq!(locals.len(),2);assert!(locals.iter().any(|(k,v)|k.starts_with("@runs/61/")&&v.as_f64()==Some(1.)));assert!(locals.iter().any(|(k,v)|k.starts_with("@runs/62/")&&v.as_f64()==Some(2.)));

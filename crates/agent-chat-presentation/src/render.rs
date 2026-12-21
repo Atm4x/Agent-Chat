@@ -32,7 +32,7 @@ pub fn kit() -> Kit {
     k
 }
 pub fn label(s: impl Into<String>, size: f32, weight: f32, ink: &str) -> El {
-    text(s)
+    text(s.into())
         .font(TextStyle::new(size, weight).lh(size * 1.45))
         .color(c(ink))
         .wrap()

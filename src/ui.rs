@@ -1534,20 +1534,25 @@ impl FlatHistoryRows {
                     crate::tool_timeline::Entry::Tools(g)=>tool_timeline_ui::flat_call(g,sub-1,s),
                     _=>history_row(s,i,k),
                 };
-                if self.len()==self.ends.len()&&self.pass.is_empty(){row}else{
-                    let member=s.pass_by_row.get(&s.tool_timeline[i].id(&s.history.rows));
-                    let next_same=index+1<self.len()&&member.is_some_and(|p|{
-                        let (j,n)=self.at(index+1);
-                        match self.part(j,n){
-                            FlatPart::Body(_)=>s.pass_by_row.get(&s.tool_timeline[j].id(&s.history.rows)).is_some_and(|next|p.id==next.id),
-                            FlatPart::Footer(id)=>self.record(s,id).id==p.id,
-                            _=>false,
-                        }
-                    });
-                    row.mb(if index+1==self.len(){0.}else if next_same{if index+1==self.ends[i]{8.}else{2.}}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.})
-                }
+                // Margin was not part of Rune's measured virtual row height. Keep the
+                // intended spacing in both mounted geometry and offscreen estimates.
+                row.pb(self.body_spacing(s,index,i,sub))
             }
         }
+    }
+    fn body_spacing(&self,s:&State,index:usize,i:usize,sub:usize)->f32{
+        if index+1==self.len() || (self.len()==self.ends.len()&&self.pass.is_empty()){return 0.;}
+        let member=s.pass_by_row.get(&s.tool_timeline[i].id(&s.history.rows));
+        let next_same=member.is_some_and(|p|{
+            let (j,n)=self.at(index+1);
+            match self.part(j,n){
+                FlatPart::Body(_)=>s.pass_by_row.get(&s.tool_timeline[j].id(&s.history.rows)).is_some_and(|next|p.id==next.id),
+                FlatPart::Footer(id)=>self.record(s,id).id==p.id,
+                _=>false,
+            }
+        });
+        if next_same{if index+1==self.ends[i]{8.}else{2.}}
+        else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.}
     }
     fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
@@ -1558,7 +1563,7 @@ impl FlatHistoryRows {
                     crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
                     crate::tool_timeline::Entry::Tools(_)=>28.,_=>96.,
                 };
-                height+if index+1==self.len(){0.}else if index+1==self.ends[i]{18.}else if sub==0{2.}else{1.}
+                height+self.body_spacing(s,index,i,sub)
             }
         }
     }
@@ -2919,6 +2924,25 @@ mod history_ui_tests {
     fn continuous_history_elastic_edge_claim_slides_both_directions_without_losing_anchor() {
         continuous_history_outer_wheel_fixture(true,true);
     }
+    // A scroll request is positioned against the current estimate; measuring newly
+    // mounted tail rows can change the maximum. Set up a measured precondition
+    // before delivering the fixture's single real wheel input.
+    fn position_at_history_test_edge(rt:&mut rune::Runtime<State>,older:bool,gap:f64) {
+        let key=rt.state.history_key();
+        for _ in 0..5 {
+            let max=rt.scroll_max_f64(&key).unwrap().1;
+            assert!(max>500.,"fixture needs a scrollable history");
+            rt.update(|_,tx|{
+                if !older&&gap==0.{tx.scroll_to_bottom_instant(key.clone());}
+                else{tx.scroll_to_instant_f64(key.clone(),0.,if older{gap}else{max-gap});}
+            });
+            for _ in 0..24{rt.frame(0.016);}
+            let y=rt.scroll_offset_f64(&key).unwrap().1;
+            let max=rt.scroll_max_f64(&key).unwrap().1;
+            if ((if older{y}else{max-y})-gap).abs()<=0.01{return;}
+        }
+        panic!("fixture could not settle at a physical history edge: older={older}, gap={gap}");
+    }
     fn continuous_history_outer_wheel_fixture(clamped:bool,elastic:bool) {
         fn settle(rt:&mut rune::Runtime<State>) {for _ in 0..24{rt.frame(0.016);}}
         fn viewport(rt:&rune::Runtime<State>)->[f32;4] {
@@ -2932,12 +2956,7 @@ mod history_ui_tests {
             }).collect::<Vec<_>>();rows.sort_by(|a,b|a.1[1].total_cmp(&b.1[1]));rows
         }
         fn move_to_edge(rt:&mut rune::Runtime<State>,older:bool,clamped:bool) {
-            let key=rt.state.history_key();let max=rt.scroll_max_f64(&key).unwrap().1;
-            assert!(max>500.,"scroll max {max}");
-            rt.update(|_,tx|{
-                if clamped&&!older{tx.scroll_to_bottom_instant(key);}
-                else{let target=if clamped{0.}else if older{180.}else{max-180.};tx.scroll_to_instant(key,0.,target as f32);}
-            });settle(rt);
+            position_at_history_test_edge(rt,older,if clamped{0.}else{180.});
         }
         fn wheel_to_edge(rt:&mut rune::Runtime<State>,older:bool,clamped:bool,elastic:bool) {
             let key=rt.state.history_key();let old=rt.scroll_offset_f64(&key).unwrap().1;
@@ -3153,6 +3172,7 @@ mod history_ui_tests {
             poll(&mut rt);poll(&mut rt);assert_eq!(rt.state.history.bounds,bounds);
             rt.update(|_,tx|tx.scroll_to_bottom_instant(inner.clone()));settle(&mut rt);
             if clamped {
+                position_at_history_test_edge(&mut rt,false,0.);
                 let before=rt.scroll_offset_f64(&key).unwrap().1;
                 let inner_before=rt.scroll_offset_f64(&inner).unwrap().1;
                 assert!((before-rt.scroll_max_f64(&key).unwrap().1).abs()<=0.01);
@@ -3168,6 +3188,11 @@ mod history_ui_tests {
             }else{
                 #[cfg(not(feature="rune-wheel-exhaustion-preview"))]
                 {
+                    position_at_history_test_edge(&mut rt,false,0.);
+                    let outer=rt.scroll_offset_f64(&key).unwrap().1;
+                    let output=rt.scroll_offset_f64(&inner).unwrap().1;
+                    assert!((outer-rt.scroll_max_f64(&key).unwrap().1).abs()<=0.01);
+                    assert!((output-rt.scroll_max_f64(&inner).unwrap().1).abs()<=0.01);
                     let (x,y)=inner_point(&rt,&inner,&key);rt.wheel(x,y,-90.);settle(&mut rt);poll(&mut rt);poll(&mut rt);
                     assert_eq!(rt.state.history.bounds,bounds,"stock offset-only mode cannot observe a clamped attempt");
                 }

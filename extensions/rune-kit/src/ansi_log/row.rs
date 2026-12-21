@@ -199,9 +199,9 @@ impl RowLook {
 
 pub(super) fn build_styled_text(content: impl Into<String>, resolved: AnsiResolved) -> El {
     let mut el = if resolved.spans.is_empty() {
-        text(content)
+        text(content.into())
     } else {
-        rich(content, resolved.spans).span_radius(0.0)
+        rich(content.into(), resolved.spans).span_radius(0.0)
     };
     if !resolved.strikes.is_empty() {
         el = el.strikes(resolved.strikes);

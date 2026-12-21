@@ -43,7 +43,14 @@ impl ScrollSignal {
         let dy=y-old_y;
         let moved=dy.abs()>0.01;
         if !moved&&max==old_max&&height==old_height {return;}
-        self.checked=false;
+        // A better estimate of the distant tail does not invalidate an
+        // already-confirmed physical start edge. Keep requiring a second poll
+        // for fresh intent, movement, viewport change, or a changing end gap.
+        let stable_start=motion==Motion::Other
+            && self.pending==Some(HistoryEdge::Older)
+            && y.abs()<=0.01&&old_y.abs()<=0.01
+            && (height-old_height).abs()<=0.01;
+        if !stable_start{self.checked=false;}
         let direction=if dy<0.{HistoryEdge::Older}else{HistoryEdge::Newer};
         let armed=self.pending;
         self.direction=match motion {
@@ -201,6 +208,8 @@ mod tests {
         signal(&m,150.,2000.,Motion::Other);signal(&m,0.,2000.,Motion::Direct);assert_eq!(m.candidate(next,source,&entries,&rows),None,"stale handler");
         let scope=Scope{view:next,source};m.scroll.borrow_mut().observe(scope,150.,2000.,400.,Motion::Other);m.scroll.borrow_mut().observe(scope,0.,2000.,400.,Motion::Direct);
         assert_eq!(m.candidate(next,source,&entries,&rows),None);
-        assert!(m.candidate(next,source,&entries,&rows).is_some());
+        m.scroll.borrow_mut().observe(scope,0.,2020.,400.,Motion::Other);
+        assert!(m.candidate(next,source,&entries,&rows).is_some(),
+            "a revised estimate at the opposite edge must not disarm a confirmed start");
     }
 }

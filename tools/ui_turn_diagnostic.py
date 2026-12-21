@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNE = ROOT / "vendor-rune/rune"
@@ -123,6 +124,13 @@ pub(crate) fn mark(name: &'static str) { emit(name, "mark"); }
 
 
 def main():
+    # These source offsets belong to the old monolithic Rune runtime. The
+    # current build uses split packages and would ignore mutations to this export.
+    legacy_pin = "6efcb2210897bbeac44dcb50f72edeec2c490586"
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    if manifest["dependencies"]["rune"].get("rev") != legacy_pin:
+        raise SystemExit("Legacy input-turn overlay requires Rune 6efcb221; no files changed. "
+                         "The current build still supports AGENT_CHAT_FRAME_PROFILE.")
     checksum = RUNE / ".cargo-checksum.json"
     original_checksum = checksum.read_bytes()
     files = json.loads(original_checksum)

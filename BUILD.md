@@ -11,15 +11,26 @@ The repository does not replace Cargo's sources by default. Cargo.lock pins crat
     pwsh -NoProfile -File tools/build-windows-package.ps1
     cargo test --locked --bin agent-chat pool
 
-## With the verified offline export
+## With an offline export
 
-Use the separately obtained NeuroMita dependency bundle for revision 6c20454b51db43edb59aae9616c256f34fa5b84f. Pass either the ZIP or its repository.bundle to prepare_vendor.py. The helper verifies the bundle SHA-256 and Rune pin before materializing only the two dependency directories; it creates no project checkout or worktree. The bundle is not distributed in this repository.
+Generate a fresh dependency export from the locked public sources, then use
+the checked-in config for subsequent offline builds. Do not mix it with an
+older local Cargo source replacement:
 
-    python prepare_vendor.py PATH_TO_BUNDLE
-    cargo --config .cargo/offline.toml build --locked --offline -j2
-    cargo --config .cargo/offline.toml test --locked --offline -j2 --bin agent-chat pool
+```powershell
+cargo vendor --locked --versioned-dirs target/rune-offline-vendor
+cargo --config .cargo/offline.toml build --locked --offline -j2
+cargo --config .cargo/offline.toml test --locked --offline --bin agent-chat pool
+```
 
-The verified local build used these pinned vendor bytes. A clean online build on a fresh machine was not independently performed. Historical experiments and proof scripts requiring omitted screenshots, generated artifacts, or candidate Rune patches are not part of this source-only release. The application and Rust pool tests do not require those artifacts. Web/WASM targets are not part of this desktop distribution.
+The previous NeuroMita export and preparation script target the historical
+Rune 6efcb221 pin and are not inputs to this build. For the optional native
+history preview, use the separate [verified overlay](tools/rune_preview/README.md)
+instead of applying old vendor patches. The default Windows desktop build has
+no overlay requirement. The historical `tools/ui_turn_diagnostic.py` input-turn
+overlay is intentionally tied to its old Rune layout; the current frame tracer
+(`AGENT_CHAT_FRAME_PROFILE`) remains available. Web/WASM targets are not part of
+this desktop distribution.
 
 Do not package the database or paste copied launch/stop invitations into shared chats or issues.
 

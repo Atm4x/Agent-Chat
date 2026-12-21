@@ -56,7 +56,7 @@ impl Spinner {
             .label(rune::labels::label(rune::Label::Loading))
             .size(size, size)
             .pixel_snap(false)
-            .dot_cycle(DotCycle { view: radar::VIEW, color: ink, fps: self.fps, dots: radar::dots() })
+            .dot_cycle(DotCycle { view: radar::VIEW, color: ink, fps: self.fps, dots: radar::dots(), essential: false })
     }
 }
 
