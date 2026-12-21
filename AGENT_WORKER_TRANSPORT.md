@@ -86,6 +86,21 @@ retry the same invite after uncertain connect; do not try a different role.
   **assignment.id** with one status check. Devices/queries with an old
   assignment never inherit old chats or permissions.
 
+Inbox replies retain `result.messages` and may add `result.artifact_content`
+(the MCP index manifest). The private Worker reply also supplies
+`result.artifact_blocks` for validated, available blocks: each record has
+`message_id`, `revision`, `artifact_id`, and the corresponding `block`.
+Use the typed blocks as tool evidence before work on the attachment, not as
+a new user turn or an ACK; do not log the pipe or put its data in argv.
+A client may not expose all media types. When needed, resolve a missing or
+`resource_link` block with the existing scoped `read_artifact` command, not
+an OS or network fetch of the `agent-chat-artifact://` reference. Inline eligibility includes
+PNG/JPEG/WebP (fully decoded, up to 2048 px per axis), PCM WAV, and
+recognized inert UTF-8 text. Other formats remain references; valid audio
+content does not imply host audio understanding. Inline source limits are
+256 KiB for media and 24 KiB for text, with at most 512 KiB extra encoded
+content/manifest budget and a 4 MiB serialized inbox tool-result cap.
+
 ## Working folder and Host access
 
 After the first real inbox message, use get_project_context once. Typed tools see

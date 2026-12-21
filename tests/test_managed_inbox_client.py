@@ -102,6 +102,93 @@ class BootstrapContract(unittest.TestCase):
         self.assertEqual(page["messages"],[{"id":1}])
         broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
 
+    def test_inbox_preserves_typed_content_on_the_exact_first_delivery(self):
+        message = {"id": 31, "revision": 4, "text": "Signed source stays exactly the same",
+                   "signature_present": True, "artifacts": [{"id": a} for a in
+                       ("pic", "notes", "sound", "document", "budget-only")]}
+        kinds = ("image", "text", "audio", "resource_link", "resource_link")
+        refs = [{"message_id": 31, "revision": 4, "artifact_id": artifact["id"],
+                 "type": kind, "content_index": i+1 if i < 4 else None}
+                for i, (artifact, kind) in enumerate(zip(message["artifacts"], kinds))]
+        packet = result(assignment={"id":"a"}, assignment_id="a", messages=[message],
+                        artifact_content=refs, next_action="continue_inbox_while_host_permits")
+        packet["content"] = [{"type":"text", "text":"serialized envelope"},
+            {"type":"image", "mimeType":"image/png", "data":"iVBORw0=", "_meta":{"private":"removed"}},
+            {"type":"text", "text":"inert excerpt"},
+            {"type":"audio", "mimeType":"audio/wav", "data":"UklGRg=="},
+            {"type":"resource_link", "uri":"agent-chat-artifact://document",
+             "name":"report.pdf", "size":123}]
+        broker = Mock(return_value=packet)
+        aid, page = poll_worker_inbox(broker, self.auth, None)
+        self.assertEqual(aid, "a")
+        self.assertEqual(page["messages"], [message])
+        self.assertEqual(page["artifact_content"], refs)
+        self.assertNotIn("artifact_blocks", packet["structuredContent"])
+        blocks = page["artifact_blocks"]
+        self.assertEqual([(x["artifact_id"], x["content_index"], x["block"]["type"])
+                          for x in blocks], list(zip(("pic","notes","sound","document"), range(1,5), kinds)))
+        self.assertEqual(blocks[0]["block"], {"type":"image", "mimeType":"image/png", "data":"iVBORw0="})
+        self.assertEqual(blocks[2]["block"]["mimeType"], "audio/wav")
+        self.assertEqual(blocks[3]["block"]["uri"], "agent-chat-artifact://document")
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
+
+    def test_inbox_drops_mismatched_typed_content_without_discarding_message_or_acking(self):
+        message = {"id": 8, "revision": 3, "text": "unchanged",
+                   "artifacts": [{"id": x} for x in ("a", "b", "c", "d", "e")]}
+        def ref(artifact_id, content_index, **override):
+            return dict({"message_id":8, "revision":3, "artifact_id":artifact_id,
+                         "type":"image", "content_index":content_index}, **override)
+        refs = [ref("a",1,revision=2), ref("b",2, message_id=9), ref("c",3,type="resource_link"),
+                ref("d",0,type="text"),ref("foreign",4),ref("a",5,mime_type="image/jpeg"),
+                ref("e",6),ref("e",7)]  # ambiguous duplicate must not substitute a different block.
+        packet = result(assignment_id="a",messages=[message],artifact_content=refs,
+                        next_action="continue_inbox_while_host_permits")
+        pic = {"type":"image","mimeType":"image/png","data":"AA=="}
+        packet["structuredContent"]["artifact_blocks"] = [{"block": pic}]  # not trusted wire content
+        packet["content"] = [{"type":"text","text":"envelope"},pic,pic,
+            {"type":"resource_link","uri":"file:///local/private.txt","name":"wrong"},pic,pic,pic,pic]
+        broker = Mock(return_value=packet)
+        aid, page = poll_worker_inbox(broker,self.auth,"a")
+        self.assertEqual(aid,"a")
+        self.assertEqual(page["messages"],[message])
+        self.assertNotIn("artifact_blocks",page)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,assignment_id="a",**self.auth)
+
+    def test_legacy_revision_and_missing_content_remain_usable(self):
+        packet = result(assignment_id="a",messages=[{"id":8,"revision":None,
+            "artifacts":[{"id":"message-image:123"}]}],next_action="continue_inbox_while_host_permits",
+            artifact_content=[{"message_id":8,"revision":None,"artifact_id":"message-image:123",
+                "type":"resource_link","content_index":1}])
+        broker=Mock(return_value=packet)
+        _,page=poll_worker_inbox(broker,self.auth,"a")
+        self.assertNotIn("artifact_blocks",page)
+        packet["content"]=[{"type":"text","text":"envelope"},{"type":"resource_link",
+            "uri":"agent-chat-artifact://message-image:123","name":"image.png"}]
+        _,page=poll_worker_inbox(broker,self.auth,"a")
+        self.assertEqual(page["artifact_blocks"][0]["artifact_id"],"message-image:123")
+
+    def test_private_cli_publishes_matched_blocks_and_reads_fallback_via_same_assignment(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands
+        inbox = result(assignment_id="a",next_action="continue_inbox_while_host_permits",
+            messages=[{"id":10,"revision":0,"artifacts":[{"id":"fixture-png"},{"id":"fixture-bin"}]}],
+            artifact_content=[{"message_id":10,"revision":0,"artifact_id":"fixture-png",
+                "type":"image","content_index":1},{"message_id":10,"revision":0,"artifact_id":"fixture-bin",
+                "type":"resource_link","content_index":None}])
+        inbox["content"] = [{"type":"text","text":"envelope"},
+                           {"type":"image","mimeType":"image/png","data":"iVBORw0="}]
+        link = Mock()
+        link.call.side_effect = [inbox,result(artifact={"id":"fixture-bin"},content_base64="AQ==")]
+        with patch("agent_chat_worker.receive_frame",side_effect=[
+            {"op":"inbox","wait_ms":0},{"op":"read_artifact","artifact_id":"fixture-bin","mode":"original"},None,
+        ]), patch("agent_chat_worker.emit") as emit:
+            serve_commands(link,self.auth,"a")
+        self.assertEqual(link.call.call_args_list,[
+            call("managed_read_inbox",assignment_id="a",wait_ms=0,**self.auth),
+            call("managed_read_artifact",assignment_id="a",artifact_id="fixture-bin",mode="original",**self.auth)])
+        self.assertEqual(emit.call_args_list[0].args[0]["result"]["artifact_blocks"][0]["block"]["mimeType"],"image/png")
+        self.assertEqual(emit.call_args_list[1].args[0]["result"]["content_base64"],"AQ==")
+
     def test_exact_poll_rejects_wrong_assignment(self):
         broker = Mock(return_value=result(assignment_id="other", messages=[],
             next_action="continue_inbox_while_host_permits"))

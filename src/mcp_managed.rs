@@ -240,7 +240,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_read_inbox", effects: ToolEffects::A("Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect."),
-        description: "Read this exact assignment's ordered inbox or wait for assignment if none is given. Use bind_on_assignment=true only for unassigned polling to receive the exact route and first messages in one reply. Legacy poll_exact_assignment remains supported. Wait at most 60s while host permits; may return idle_expired. No host wake or infinite poll.",
+        description: "Read this exact assignment's ordered inbox or wait for assignment if none is given. Use bind_on_assignment=true only for unassigned polling to receive the exact route and first messages in one reply. Legacy poll_exact_assignment remains supported. Same response includes scoped attachment text, image, audio, or resource_link content; match structuredContent.artifact_content by message id/revision, then use existing signature and ACK flow. Unsupported or oversized bytes stay scoped through managed_read_artifact. Wait at most 60s while host permits; may return idle_expired. No host wake or infinite poll.",
         required: &["run_id","runtime_token"],
         optional: &["assignment_id","wait_ms","bind_on_assignment"],
     },
@@ -2956,6 +2956,129 @@ pub(super) mod lifecycle_http_tests {
             if i<=1{previous=answer["message_id"].as_i64();}
             assert_eq!(client.call("managed_disconnect",with(&route,json!({"disconnect_reason":"host_ending"}))).await["local_session"],"disconnected");
         }
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn inbox_typed_attachment_content_is_same_call_bounded_and_exact() {
+        use base64::Engine;
+        use image::ImageEncoder;
+        fn wave(n:usize)->Vec<u8>{
+            let sample=vec![128u8;n];
+            let mut out=b"RIFF".to_vec();out.extend(((36+n) as u32).to_le_bytes());out.extend(b"WAVEfmt ");
+            out.extend(16u32.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());
+            out.extend(16000u32.to_le_bytes());out.extend(16000u32.to_le_bytes());out.extend(1u16.to_le_bytes());
+            out.extend(8u16.to_le_bytes());out.extend(b"data");out.extend((n as u32).to_le_bytes());out.extend(sample);out
+        }
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Typed fixture",false).unwrap();
+        let foreign=s.create_pool_chat("Other typed fixture",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url.clone()).await;
+        let run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=s.pool_handoff(&run).unwrap();
+        let invite=handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&run,invite,true).unwrap();
+        let credential=client.call("managed_connect",json!({"run_id":run,"invitation":invite})).await;
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":assignment.id});
+        let unbound=with(&json!({"run_id":run,"runtime_token":credential["runtime_token"]}),json!({"bind_on_assignment":true}));
+        let mut png=Vec::new();
+        let rgba=[255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255];
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba,2,2,image::ExtendedColorType::Rgba8).unwrap();
+        let pcm=wave(480);
+        let selected=[
+            crate::store::ArtifactDraft::new("evidence.PNG",png.clone()).unwrap(),
+            crate::store::ArtifactDraft::new("notes.md",b"Known **text**.\n".to_vec()).unwrap(),
+            crate::store::ArtifactDraft::new("voice.wav",pcm.clone()).unwrap(),
+            crate::store::ArtifactDraft::new("oversize.txt",vec![b'a';24*1024+1]).unwrap(),
+            crate::store::ArtifactDraft::new("wrong-suffix.txt",b"%PDF-1.6\n".to_vec()).unwrap(),
+            crate::store::ArtifactDraft::new("invalid.png",b"not an image".to_vec()).unwrap(),
+            crate::store::ArtifactDraft::new("paper.docx",b"Not an inert text attachment".to_vec()).unwrap(),
+        ];
+        let mut other=Client::connect(url.clone()).await;
+        let foreign_run=uuid::Uuid::new_v4().to_string();
+        s.queue_pool_launch(&foreign_run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let other_handoff=s.pool_handoff(&foreign_run).unwrap();
+        let other_invite=other_handoff["invitation"].as_str().unwrap();
+        s.ack_pool_launch(&foreign_run,other_invite,true).unwrap();
+        let foreign_credential=other.call("managed_connect",json!({"run_id":foreign_run,"invitation":other_invite})).await;
+        let foreign_assignment=s.assign_pool_runtime(&foreign_run,&foreign).unwrap();
+        let foreign_route=json!({"run_id":foreign_run,"runtime_token":foreign_credential["runtime_token"],"assignment_id":foreign_assignment.id});
+        let foreign_id=s.send_user_to_recipient_with_artifacts(&foreign,Some(crate::store::OutboundRecipient::Assignment(&foreign_assignment.id)),"Never deliver this to A",&[],None,
+            &[crate::store::ArtifactDraft::new("outside.txt",b"OUTSIDE-CHAT-WITNESS".to_vec()).unwrap()]).unwrap();
+        let id=s.send_user_to_recipient_with_artifacts(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),
+            "Explain this",&[],None,&selected).unwrap();
+        let call=|args:Value|json!({"name":"managed_read_inbox","arguments":args});
+        let result=client.rpc("tools/call",call(unbound),false).await;
+        assert_ne!(result["isError"],true,"inbox failed");
+        let page=&result["structuredContent"];
+        assert_eq!(page["assignment_id"],assignment.id);
+        let msg=&page["messages"][0];
+        assert_eq!(msg["id"],id);
+        assert!(msg["text"].as_str().unwrap().starts_with("Explain this"));
+        assert!(msg.get("signature_present").is_some());
+        let content=result["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"],"text");
+        assert_eq!(serde_json::from_str::<Value>(content[0]["text"].as_str().unwrap()).unwrap(),*page);
+        let map=page["artifact_content"].as_array().unwrap();
+        assert_eq!(map.len(),selected.len());
+        let get=|name:&str|{
+            let meta=msg["artifacts"].as_array().unwrap().iter().find(|a|a["name"]==name).unwrap();
+            let entry=map.iter().find(|entry|entry["artifact_id"]==meta["id"]).unwrap();
+            assert_eq!(entry["message_id"],msg["id"]);assert_eq!(entry["revision"],msg["revision"]);
+            (entry,&content[entry["content_index"].as_u64().unwrap() as usize])
+        };
+        let (entry,image)=get("evidence.PNG");
+        assert_eq!(entry["type"],"image");assert_eq!(image["type"],"image");assert_eq!(image["mimeType"],"image/png");
+        let raw=base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+        assert_eq!(raw,png);
+        assert_eq!(image::load_from_memory(&raw).unwrap().to_rgba8().as_raw(),&rgba);
+        assert_eq!(get("notes.md").1["text"],"Known **text**.\n");
+        let (entry,sound)=get("voice.wav");
+        assert_eq!(entry["type"],"audio");assert_eq!(sound["type"],"audio");assert_eq!(sound["mimeType"],"audio/wav");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(sound["data"].as_str().unwrap()).unwrap(),pcm);
+        for name in ["oversize.txt","wrong-suffix.txt","invalid.png","paper.docx"]{
+            let (entry,block)=get(name);
+            assert_eq!(entry["type"],"resource_link");assert_eq!(block["type"],"resource_link");
+            assert_eq!(block["uri"],format!("agent-chat-artifact://{}",entry["artifact_id"].as_str().unwrap()));
+            assert!(block.get("data").is_none());
+        }
+        assert!(!result.to_string().contains("OUTSIDE-CHAT-WITNESS"));
+        assert!(page.get("_image_data").is_none()&&page["artifact_content"].to_string().len()<8192);
+        let foreign_page=other.call("managed_read_inbox",foreign_route.clone()).await;
+        let foreign_message=&foreign_page["messages"][0];
+        let outside=foreign_message["artifacts"][0]["id"].as_str().unwrap();
+        let req=s.managed_inbox_artifact(&run,credential["runtime_token"].as_str().unwrap(),&assignment.id,foreign_id,
+            foreign_message["revision"].as_i64(),outside,256*1024).unwrap();
+        assert!(req.is_none());
+        let local_id=msg["artifacts"][0]["id"].as_str().unwrap();
+        let wrong_revision=Some(msg["revision"].as_i64().unwrap_or(0)+1);
+        assert!(s.managed_inbox_artifact(&run,credential["runtime_token"].as_str().unwrap(),
+            &assignment.id,id,wrong_revision,local_id,256*1024).unwrap().is_none());
+        let outside_rpc=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":outside}))}),false).await;
+        assert_eq!(outside_rpc["isError"],true);
+        let repeated=client.rpc("tools/call",call(route.clone()),false).await;
+        assert_eq!(repeated["structuredContent"]["messages"],page["messages"]);
+        assert_eq!(repeated["structuredContent"]["artifact_content"].as_array().unwrap(),map);
+        let wrong=client.rpc("tools/call",call(with(&route,json!({"assignment_id":uuid::Uuid::new_v4()}))),false).await;
+        assert_eq!(wrong["isError"],true);assert!(wrong["structuredContent"].get("artifact_content").is_none());
+        assert_eq!(client.call("managed_ack_message",with(&route,json!({"message_id":id}))).await["acknowledged"],true);
+        let after=client.call("managed_read_inbox",route.clone()).await;
+        assert_eq!(after["messages"],json!([]));assert!(after.get("artifact_content").is_none());
+        let large:Vec<_>=(0..4).map(|i|crate::store::ArtifactDraft::new(&format!("bounded-{i}.wav"),wave(245_000)).unwrap()).collect();
+        s.send_user_to_recipient_with_artifacts(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),
+            "Follow-up",&[],None,&large).unwrap();
+        let bounded=client.rpc("tools/call",call(route),false).await;
+        assert_ne!(bounded["isError"],true);
+        let mapped=bounded["structuredContent"]["artifact_content"].as_array().unwrap();
+        assert_eq!(mapped.len(),4);
+        assert_eq!(mapped.iter().filter(|x|x["type"]=="audio").count(),1);
+        assert_eq!(mapped.iter().filter(|x|x["type"]=="resource_link").count(),3);
+        assert!(serde_json::to_vec(&bounded).unwrap().len()<512*1024);
         server.abort();
     }
 

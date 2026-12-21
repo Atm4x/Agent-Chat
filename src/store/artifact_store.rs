@@ -165,6 +165,14 @@ const MANAGED_VISIBLE:&str="(a.message_id IS NULL OR a.message_id>(SELECT after_
     WHERE r.message_id=a.message_id AND r.run_id=?2 AND r.assignment_id=?3)
     AND NOT EXISTS (SELECT 1 FROM pool_dot_suppressed s WHERE s.message_id=a.message_id)))";
 
+const INBOX_MESSAGE_CURRENT:&str="EXISTS (
+    SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
+    LEFT JOIN inbox_entries e ON e.message_id=m.id WHERE m.id=?4 AND m.agent=?1 AND m.role='user'
+    AND e.revision IS ?5 AND r.acknowledged=0
+    AND EXISTS (SELECT 1 FROM managed_signature_checks sc WHERE sc.message_id=m.id
+        AND sc.run_id=?2 AND sc.assignment_id=?3 AND sc.revision=coalesce(?5,0))
+    AND NOT EXISTS (SELECT 1 FROM pool_dot_suppressed muted WHERE muted.message_id=m.id))";
+
 fn row(r:&rusqlite::Row<'_>)->rusqlite::Result<ChatArtifact>{
     let id:String=r.get(0)?;
     let raw_name:Option<String>=r.get(1)?;
@@ -318,6 +326,41 @@ impl Store {
             }
         }
         Ok(())
+    }
+    /// Recheck delivered, unacknowledged message and exactly the same revision/run before
+    /// serving in-band attachment bytes. This is intentionally narrower than history reads.
+    pub(crate) fn managed_inbox_artifact(
+        &self,run:&str,token:&str,assignment:&str,mid:i64,revision:Option<i64>,id:&str,max_bytes:usize,
+    )->Result<Option<(ChatArtifact,Option<Vec<u8>>)>>{
+        let db=self.0.lock().unwrap();
+        let runtime=pool_store::check_runtime(&db,run,token)?;
+        let bound=pool_store::check_assignment(&db,&runtime,assignment)?;
+        if mid<=bound.after_id{return Ok(None);}
+        let data=db.query_row(&format!("SELECT {FIELDS},CASE WHEN a.size<=?7 AND length(a.bytes)<=?7 THEN a.bytes END
+            FROM artifact_catalog a WHERE a.chat=?1 AND a.author='user' AND a.message_id=?4 AND a.id=?6
+            AND {INBOX_MESSAGE_CURRENT}"),
+            params![bound.chat_id,run,assignment,mid,revision,id,max_bytes as i64],
+            |r|Ok((row(r)?,r.get::<_,Option<Vec<u8>>>(8)?))).optional().map_err(err)?;
+        drop(db);
+        // Corrupt stored bytes can still be described, never inlined.
+        Ok(data.map(|(meta,bytes)|{
+            let bytes=bytes.filter(|b|b.len()==meta.size&&digest(b)==meta.sha256);
+            (meta,bytes)
+        }))
+    }
+    pub(crate) fn managed_inbox_artifacts_current(
+        &self,run:&str,token:&str,assignment:&str,entries:&[(i64,Option<i64>)],
+    )->Result<bool>{
+        let db=self.0.lock().unwrap();
+        let runtime=pool_store::check_runtime(&db,run,token)?;
+        let bound=pool_store::check_assignment(&db,&runtime,assignment)?;
+        let mut stmt=db.prepare(&format!("SELECT {INBOX_MESSAGE_CURRENT}")).map_err(err)?;
+        for &(mid,revision) in entries {
+            if mid<=bound.after_id || !stmt.query_row(params![bound.chat_id,run,assignment,mid,revision],|r|r.get::<_,bool>(0)).map_err(err)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub(crate) fn managed_artifact_blob(&self,run:&str,token:&str,assignment:&str,id:&str)->Result<(ChatArtifact,Vec<u8>)>{
         let db=self.0.lock().unwrap();

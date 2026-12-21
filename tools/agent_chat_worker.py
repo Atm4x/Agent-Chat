@@ -62,14 +62,87 @@ def connect_runtime(call, run_id, invitation, *, accept_role="worker"):
     return packet, {"run_id": run_id, "runtime_token": token}, aid
 
 
+def _inbox_artifact_blocks(result, page):
+    """Project only typed content explicitly associated with this exact inbox page.
+
+    The transport pipe carries data, not a second user message or permission.
+    Missing/unsupported/malformed content leaves the signed envelope and its
+    scoped artifact IDs available for normal handling and an explicit read.
+    """
+    refs = page.get("artifact_content")
+    blocks = result.get("content")
+    messages = page.get("messages")
+    if not isinstance(refs, list) or not isinstance(blocks, list) or not isinstance(messages, list):
+        return []
+    delivered = {}
+    for message in messages:
+        if not isinstance(message, dict) or type(message.get("id")) is not int:
+            continue
+        artifacts = message.get("artifacts")
+        if not isinstance(artifacts, list):
+            continue
+        revision = message.get("revision")
+        if revision is not None and type(revision) is not int:
+            continue
+        for artifact in artifacts:
+            if isinstance(artifact, dict) and isinstance(artifact.get("id"), str):
+                delivered[(message["id"], revision, artifact["id"])] = None
+
+    candidates = []
+    binding_count = {}
+    index_count = {}
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        mid, revision, aid = ref.get("message_id"), ref.get("revision"), ref.get("artifact_id")
+        index, kind = ref.get("content_index"), ref.get("type")
+        if (type(mid) is not int or (revision is not None and type(revision) is not int)
+                or not isinstance(aid, str) or type(index) is not int or not 1 <= index < len(blocks)
+                or kind not in ("text", "image", "audio", "resource_link")):
+            continue
+        binding = (mid, revision, aid)
+        if binding not in delivered:
+            continue
+        binding_count[binding] = binding_count.get(binding, 0) + 1
+        index_count[index] = index_count.get(index, 0) + 1
+        block = blocks[index]
+        if not isinstance(block, dict) or block.get("type") != kind:
+            continue
+        projected = {"type": kind}
+        if kind == "text":
+            if not isinstance(block.get("text"), str):
+                continue
+            projected["text"] = block["text"]
+        elif kind in ("image", "audio"):
+            mime = block.get("mimeType")
+            if (not isinstance(mime, str) or not mime.startswith(kind + "/")
+                    or not isinstance(block.get("data"), str) or not block["data"]
+                    or (ref.get("mime_type") is not None and ref["mime_type"] != mime)):
+                continue
+            projected.update(mimeType=mime, data=block["data"])
+        else:
+            if block.get("uri") != f"agent-chat-artifact://{aid}" or not isinstance(block.get("name"), str):
+                continue
+            projected.update(uri=block["uri"], name=block["name"])
+            for field in ("mimeType", "description", "title"):
+                if isinstance(block.get(field), str):
+                    projected[field] = block[field]
+            if type(block.get("size")) is int and block["size"] >= 0:
+                projected["size"] = block["size"]
+        candidates.append((binding, index, {"message_id": mid, "revision": revision,
+                           "artifact_id": aid, "content_index": index, "block": projected}))
+    return [record for binding, index, record in candidates
+            if binding_count[binding] == 1 and index_count[index] == 1]
+
+
 def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
     """Return (current assignment id or None, page), with no parallel polling."""
     if type(wait_ms) is not int or not 0 <= wait_ms <= 60_000:
         raise RouteContractError("Inbox wait_ms must be 0..60000")
 
     scope = {"assignment_id":aid} if aid is not None else {"bind_on_assignment":True}
-    page = result_content(call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms),
-                          "managed_read_inbox")
+    result = call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms)
+    page = result_content(result, "managed_read_inbox")
     action = page.get("next_action")
     if action == "stop_local_wait":
         event=page.get("server_event")
@@ -85,10 +158,14 @@ def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
     if aid is None and actual is not None:
         if not isinstance(actual,str) or not actual or assignment_id(page)!=actual:
             raise RouteContractError("Inconsistent exact inbox assignment; reconcile with Dot")
-        return actual,page
-    if actual!=aid:
+    elif actual!=aid:
         raise RouteContractError("Inbox response does not match the requested assignment")
-    return aid,page
+    typed = _inbox_artifact_blocks(result, page) if actual is not None else []
+    if typed or "artifact_blocks" in page:
+        page = {k: v for k, v in page.items() if k != "artifact_blocks"}
+        if typed:
+            page["artifact_blocks"] = typed
+    return actual,page
 
 
 # The CLI below is a local, synchronous stdlib transport, not a host launcher.
@@ -144,6 +221,7 @@ SPECS = {
     "context": ("managed_get_project_context", set(), set()),
     "get_operation": ("managed_get_operation", {"operation_id"}, {"output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"}),
     "attachment": ("managed_read_markdown_attachment", {"message_id"}, set()),
+    "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
 NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional}
@@ -501,6 +579,13 @@ def serve_commands(link, auth, aid, verifier=None):
                         emit({"error": {"code": "STEERING_REQUIRED", "message": "Read the current inbox before further operations."}})
                         continue
                 page = result_content(response, method)
+                if op == "read_artifact":
+                    for part in response.get("content", []):
+                        if (isinstance(part, dict) and part.get("type") == "image"
+                                and isinstance(part.get("mimeType"), str)
+                                and isinstance(part.get("data"), str)):
+                            page["image"] = {k: part[k] for k in ("type", "mimeType", "data")}
+                            break
                 if op in {"view_image", "write_stdin", "preview_ui"}:
                     for part in response.get("content", []):
                         if part.get("type") == "image":
