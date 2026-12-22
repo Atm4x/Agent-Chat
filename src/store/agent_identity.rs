@@ -15,7 +15,7 @@ pub(crate) struct AgentIdentity {
 }
 
 impl Store {
-    pub(in crate::store) fn enroll_agent_identity_in(db:&Connection,grant:&str,id:&str,digest:&str,role:&str,model:&str,rotate:bool)->Result<Value>{
+    pub(in crate::store) fn enroll_agent_identity_in(db:&Connection,id:&str,digest:&str,role:&str,model:&str,rotate:bool)->Result<Value>{
         if Uuid::parse_str(id).is_err() || !good_text(model,128)
             || !matches!(role,pool::WORKER|pool::LEADER) || approval::decode(digest)?.len()!=32 {
             return Err("Invalid agent enrollment metadata".into());
@@ -24,13 +24,13 @@ impl Store {
             return Err("This historical address requires exact adoption, not ordinary enrollment".into());
         }
         let count=db.execute(if rotate {
-            "UPDATE pool_agent_identities SET credential_hash=?2,grant_id=?5
-             WHERE agent_ref=?1 AND role=?3 AND model=?4 AND grant_id IS NOT NULL AND NOT EXISTS(
+            "UPDATE pool_agent_identities SET credential_hash=?2
+             WHERE agent_ref=?1 AND role=?3 AND model=?4 AND NOT EXISTS(
                  SELECT 1 FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
                  WHERE ar.agent_ref=?1 AND r.phase IN ('connected','pending','accepted','reconcile'))"
         } else {
-            "INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model,grant_id) VALUES(?1,?2,?3,?4,?5)"
-        },params![id,digest,role,model,grant]).map_err(err)?;
+            "INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model) VALUES(?1,?2,?3,?4)"
+        },params![id,digest,role,model]).map_err(err)?;
         if count!=1{return Err("Existing live identity cannot be replaced".into());}
         Ok(serde_json::json!({"agent_ref":id,"role":role,"model":model,"enrolled":true}))
     }
@@ -44,7 +44,7 @@ impl Store {
         let db=self.0.lock().unwrap();
         db.query_row("SELECT agent_ref FROM pool_agent_pending_addresses WHERE previous_run_id=?1",[run],|r|r.get(0)).optional().map_err(err)
     }
-    pub(in crate::store) fn adopt_pending_agent_in(db:&Connection,grant:&str,id:&str,previous_run:&str,previous:&str,digest:&str)->Result<Value>{
+    pub(in crate::store) fn adopt_pending_agent_in(db:&Connection,id:&str,previous_run:&str,previous:&str,digest:&str)->Result<Value>{
         if !matches!(previous,"completed"|"stopped"|"absent")||approval::decode(digest)?.len()!=32{
             return Err("Exact verified terminal previous host disposition and credential digest required".into());
         }
@@ -60,25 +60,21 @@ impl Store {
             AND NOT EXISTS(SELECT 1 FROM pool_agent_runs a WHERE a.run_id=r.id)",
             params![id,previous_run,pool::HEARTBEAT_SECONDS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))
             .optional().map_err(err)?.ok_or("Pending identity or exact settled previous route changed")?;
-        db.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model,grant_id) VALUES(?1,?2,?3,?4,?5)",
-            params![id,digest,role,model,grant]).map_err(err)?;
+        db.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model) VALUES(?1,?2,?3,?4)",
+            params![id,digest,role,model]).map_err(err)?;
         db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[previous_run]).map_err(err)?;
-        db.execute("UPDATE pool_native_dot_runs SET host_state=?2 WHERE run=?1 AND host_state IN ('not_reported','launch_reported','stop_requested')",
-            params![previous_run,previous]).map_err(err)?;
         db.execute("INSERT INTO pool_agent_runs(run_id,agent_ref) VALUES(?1,?2)",params![previous_run,id]).map_err(err)?;
         if let Some(run)=queue {
             if run!=previous_run {db.execute("INSERT INTO pool_agent_runs(run_id,agent_ref) VALUES(?1,?2)",params![run,id]).map_err(err)?;}
             else {
                 // A resumed exact escrow keeps message provenance, never old
-                // launch/sender capabilities. Old signature records are retained.
+                // launch capabilities.
                 db.execute("UPDATE pool_launch_host_offers SET expires_at=0 WHERE run=?1",[previous_run]).map_err(err)?;
                 db.execute("UPDATE pool_launch_host_claims SET expires_at=0 WHERE run=?1",[previous_run]).map_err(err)?;
-                db.execute("UPDATE pool_host_dot_senders SET expires_at=0 WHERE run=?1",[previous_run]).map_err(err)?;
-                db.execute("DELETE FROM pool_admin_dot_senders WHERE run=?1",[previous_run]).map_err(err)?;
             }
         }
         db.execute("DELETE FROM pool_agent_pending_addresses WHERE agent_ref=?1",[id]).map_err(err)?;
-        event(db,previous_run,"runtime.adopted","dot_signed",None,"Exact historical sender address adopted; host disposition reported, not attested")?;
+        event(db,previous_run,"runtime.adopted","admin_action",None,"Exact historical sender address adopted; host disposition reported, not attested")?;
         Ok(serde_json::json!({"agent_ref":id,"role":role,"model":model,"enrolled":true,"host_report_independently_verified":false}))
     }
 
@@ -92,8 +88,8 @@ impl Store {
             (SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=i.agent_ref AND r.connected_at IS NOT NULL ORDER BY r.connected_at DESC,r.rowid DESC LIMIT 1),
             (SELECT a.chat_id FROM pool_agent_runs ar JOIN pool_assignments a ON a.run_id=ar.run_id WHERE ar.agent_ref=i.agent_ref ORDER BY a.started_at DESC,a.rowid DESC LIMIT 1),
             (SELECT r.id FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=i.agent_ref AND r.phase IN ('connected','reconcile') LIMIT 1),
-            (i.grant_id IS NULL OR coalesce(g.revoked_at IS NULL AND g.expires_at>unixepoch(),0)),NULL,h.host_session_ref
-            FROM pool_agent_identities i LEFT JOIN pool_dot_access_grants g ON g.id=i.grant_id
+            i.credential_hash IS NOT NULL,NULL,h.host_session_ref
+            FROM pool_agent_identities i
             LEFT JOIN pool_host_session_refs h ON h.agent_ref=i.agent_ref
             UNION ALL SELECT p.agent_ref,r.model,r.role,r.slot,
             (SELECT a.chat_id FROM pool_assignments a WHERE a.run_id=coalesce(p.queue_run_id,p.previous_run_id) ORDER BY a.started_at DESC LIMIT 1),
@@ -103,9 +99,9 @@ impl Store {
     }
 
     fn identity_meta(db:&Connection,id:&str)->Result<(String,String,String)>{
-        db.query_row("SELECT i.credential_hash,i.role,i.model FROM pool_agent_identities i LEFT JOIN pool_dot_access_grants g ON g.id=i.grant_id
-            WHERE i.agent_ref=?1 AND (i.grant_id IS NULL OR (g.revoked_at IS NULL AND g.expires_at>unixepoch()))",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
-            .optional().map_err(err)?.ok_or("Unknown or expired agent enrollment".into())
+        db.query_row("SELECT i.credential_hash,i.role,i.model FROM pool_agent_identities i
+            WHERE i.agent_ref=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+            .optional().map_err(err)?.ok_or("Unknown agent enrollment".into())
     }
 
     fn identity_live_or_dormant(db:&Connection,id:&str)->Result<Option<(String,String)>> {
@@ -233,8 +229,8 @@ impl Store {
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         if let Some((model,host_ref))=new_model{
-            tx.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model,grant_id)
-                        VALUES(?1,?2,'worker',?3,NULL)",params![id,hashed(credential),model]).map_err(err)?;
+            tx.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model)
+                        VALUES(?1,?2,'worker',?3)",params![id,hashed(credential),model]).map_err(err)?;
             if let Some(host_ref)=host_ref{
                 tx.execute("INSERT INTO pool_host_session_refs(agent_ref,host_session_ref) VALUES(?1,?2)",
                     params![id,host_ref]).map_err(err)?;
@@ -307,16 +303,8 @@ impl Store {
         };
         tx.execute("INSERT INTO pool_slot_last_identity(slot,run_id) VALUES(?1,?2)
             ON CONFLICT(slot) DO UPDATE SET run_id=excluded.run_id",params![slot,run]).map_err(err)?;
-        // A self-connected Worker has no Dot attribution or admin grant.
-        tx.execute("INSERT OR IGNORE INTO pool_native_dot_runs(run,grant_id,claim_id)
-            SELECT ?1,grant_id,?2 FROM pool_agent_identities WHERE agent_ref=?3 AND grant_id IS NOT NULL",
-            params![run,Uuid::new_v4().to_string(),id]).map_err(err)?;
         if tx.execute("UPDATE pool_historical_escrows SET consumed_at=unixepoch() WHERE run_id=?1 AND consumed_at IS NULL",[&run]).map_err(err)?==1 {
             tx.execute("DELETE FROM pool_worker_idle WHERE run_id=?1",[&run]).map_err(err)?;
-            // New local host metadata, not authority to restore an old host.
-            tx.execute("UPDATE pool_native_dot_runs SET grant_id=(SELECT grant_id FROM pool_agent_identities WHERE agent_ref=?2),
-                claim_id=?3,host_hash=NULL,host_state='not_reported' WHERE run=?1",
-                params![run,id,Uuid::new_v4().to_string()]).map_err(err)?;
         }
         control::connected(&tx,&run,&role)?;
         let pending={
@@ -366,13 +354,9 @@ impl Store {
     pub(crate) fn fixture_enroll_identity(&self,model:&str,role:&str)->Result<(String,String)> {
         let id=Uuid::new_v4().to_string();
         let credential=approval::nonce()?;
-        let grant=Uuid::new_v4().to_string();
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction().map_err(err)?;
-        tx.execute("INSERT INTO pool_dot_access_grants(id,public_key,fingerprint,issued_at,expires_at)
-            VALUES(?1,'synthetic-fixture-key',?1,?2,?3)",params![grant,now(),now()+3600]).map_err(err)?;
-        tx.execute("INSERT INTO pool_dot_app_admin(id) VALUES(?1)",[&grant]).map_err(err)?;
-        Self::enroll_agent_identity_in(&tx,&grant,&id,&hashed(&credential),role,model,false)?;
+        Self::enroll_agent_identity_in(&tx,&id,&hashed(&credential),role,model,false)?;
         tx.commit().map_err(err)?;
         Ok((id,credential))
     }
@@ -402,13 +386,11 @@ mod historical_address_tests {
         assert_eq!(store.pending_historical_agent_ref(&prior).unwrap(),Some(id.clone()));
         assert!(!store.history(&chat).unwrap()[0].delivered);
         assert!(store.pool_runtime_state(&prior,&old.runtime_token).is_err());
-        let (other,_)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let credential=approval::nonce().unwrap();
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            let grant=tx.query_row("SELECT grant_id FROM pool_agent_identities WHERE agent_ref=?1",[&other],|r|r.get::<_,String>(0)).unwrap();
-            Store::adopt_pending_agent_in(&tx,&grant,&id,&prior,"completed",&hashed(&credential)).unwrap();
+            Store::adopt_pending_agent_in(&tx,&id,&prior,"completed",&hashed(&credential)).unwrap();
             tx.commit().unwrap();
         }
         let actual=store.connect_agent_identity(&id,&credential,None).unwrap();
@@ -445,11 +427,10 @@ mod historical_address_tests {
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            let grant=tx.query_row("SELECT grant_id FROM pool_agent_identities WHERE agent_ref=?1",[&other],|r|r.get::<_,String>(0)).unwrap();
-            assert!(Store::enroll_agent_identity_in(&tx,&grant,&id,&hashed(&credential),"worker","gpt-6.2-sol",false).is_err());
-            assert!(Store::adopt_pending_agent_in(&tx,&grant,&id,"wrong-run","completed",&hashed(&credential)).is_err());
-            assert!(Store::adopt_pending_agent_in(&tx,&grant,&id,&prior,"unknown",&hashed(&credential)).is_err());
-            Store::adopt_pending_agent_in(&tx,&grant,&id,&prior,"completed",&hashed(&credential)).unwrap();
+            assert!(Store::enroll_agent_identity_in(&tx,&id,&hashed(&credential),"worker","gpt-6.2-sol",false).is_err());
+            assert!(Store::adopt_pending_agent_in(&tx,&id,"wrong-run","completed",&hashed(&credential)).is_err());
+            assert!(Store::adopt_pending_agent_in(&tx,&id,&prior,"unknown",&hashed(&credential)).is_err());
+            Store::adopt_pending_agent_in(&tx,&id,&prior,"completed",&hashed(&credential)).unwrap();
             tx.commit().unwrap();
         }
         assert!(store.pool_runtime_state(&prior,&old.runtime_token).is_err());

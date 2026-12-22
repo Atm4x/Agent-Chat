@@ -519,15 +519,14 @@ impl Store {
         let r = check_runtime(&db, run, token)?;
         let a = check_assignment(&db, &r, assignment)?;
         let mut q=db.prepare(
-            "SELECT m.id,CASE WHEN o.source='dot_delegated' THEN 'dot' ELSE m.role END,m.text,
-               CASE WHEN o.source='dot_delegated' THEN 'dot_delegated' ELSE coalesce(k.kind,'final') END,d.info,coalesce(ar.acknowledged,0)
+            "SELECT m.id,CASE WHEN o.source='dot' THEN 'dot' ELSE m.role END,m.text,
+               CASE WHEN o.source='dot' THEN 'dot' ELSE coalesce(k.kind,'final') END,d.info,coalesce(ar.acknowledged,0)
              FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
              LEFT JOIN message_kinds k ON k.message_id=m.id
              LEFT JOIN pool_chat_documents d ON d.message_id=m.id
              LEFT JOIN agent_receipts ar ON ar.message_id=m.id
              WHERE m.agent=?1 AND m.id>?2 AND m.id<?3
-               AND ((m.role='user' AND (coalesce(o.source,'')<>'dot_delegated' OR
-                     (o.assignment_id=?4 AND ar.message_id IS NOT NULL))) OR (m.role='agent' AND o.assignment_id=?4))
+               AND ((m.role='user' AND coalesce(o.source,'')<>'dot') OR (m.role='agent' AND o.assignment_id=?4))
              ORDER BY m.id DESC LIMIT ?5"
         ).map_err(err)?;
         let rows = q
@@ -604,15 +603,13 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM pool_task_leases t WHERE t.assignment_id=o.assignment_id
                  AND t.finished_through>=o.message_id))",params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !read {return Err("Read and acknowledge the current instruction first".into());}
-        Self::require_dot_project_task_live(&db,&a.id)?;
         let byte_limit=if exact.is_some(){65536}else{PRIOR_CHAT_BYTES};
         let mut stmt=db.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?5),k.kind,o.source,
                  length(CAST(m.text AS BLOB))>?6
           FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
             LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
           WHERE m.agent=?1 AND m.id<=?2 AND m.id<?3 AND (?7 IS NULL OR m.id=?7) AND m.role IN ('user','agent')
-            AND (e.kind IS NULL OR e.kind IN ('message','dot_delegated'))
-            AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed q WHERE q.message_id=m.id)
+            AND (e.kind IS NULL OR e.kind IN ('message','dot'))
             AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
           ORDER BY m.id DESC LIMIT ?4").map_err(err)?;
         let mut rows=stmt.query(params![a.chat_id,a.after_id,before.unwrap_or(i64::MAX),(limit+1) as i64,
@@ -629,7 +626,7 @@ impl Store {
             let source=row.get::<_,Option<String>>(4).map_err(err)?;
             let cropped=row.get::<_,bool>(5).map_err(err)?;
             let (text,trimmed)=prior_public_text(&raw,byte_limit);
-            let author=if source.as_deref()==Some("dot_delegated"){"dot"}else if role=="user"{"owner"}else{"agent"};
+            let author=if source.as_deref()==Some("dot"){"dot"}else if role=="user"{"owner"}else{"agent"};
             let published=exact.is_some()&&!cropped&&role=="agent"&&source.as_deref()==Some("managed_mcp")
                 &&kind.as_deref()==Some("final")&&!text.contains("[private content omitted]");
             let document=if include_document&&published {

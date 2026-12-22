@@ -37,7 +37,6 @@ use agent_chat_presentation::image_comparison;
 mod image_comparison_ui;
 mod approval;
 mod identity;
-mod dot_signature;
 mod message_signing;
 mod owner_platform;
 #[cfg(any(feature="desktop",test))]

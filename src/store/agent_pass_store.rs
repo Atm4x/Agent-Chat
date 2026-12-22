@@ -83,7 +83,7 @@ impl Store {
         if id.is_none(){
             let delivered=db.query_row("SELECT max(o.message_id) FROM pool_message_origin o
                 JOIN agent_receipts r ON r.message_id=o.message_id WHERE o.assignment_id=?1
-                AND o.run_id=?2 AND o.source IN ('desktop','dot_delegated')",
+                AND o.run_id=?2 AND o.source='desktop'",
                 params![a.id,run],|r|r.get::<_,Option<i64>>(0)).map_err(err)?;
             if let Some(owner)=delivered{
                 Self::claim_agent_pass(db,a,run,owner)?;
@@ -111,7 +111,7 @@ impl Store {
         if claimed>through {
             let next=db.query_row("SELECT min(o.message_id) FROM pool_message_origin o
                 JOIN agent_receipts r ON r.message_id=o.message_id
-                WHERE o.assignment_id=?1 AND o.run_id=?2 AND o.source IN ('desktop','dot_delegated')
+                WHERE o.assignment_id=?1 AND o.run_id=?2 AND o.source='desktop'
                 AND r.acknowledged=1 AND o.message_id>?3 AND o.message_id<=?4",
                 params![a.id,run,through,claimed],|r|r.get::<_,Option<i64>>(0)).map_err(err)?;
             if let Some(next)=next{

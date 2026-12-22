@@ -183,8 +183,7 @@ impl Store {
                 WHERE requested_chat IS NOT NULL AND phase IN ('pending','accepted');
             CREATE TABLE IF NOT EXISTS pool_agent_identities(
                 agent_ref TEXT PRIMARY KEY, credential_hash TEXT NOT NULL,
-                role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL,
-                grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id)
+                role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS pool_agent_runs(
                 run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
@@ -247,7 +246,6 @@ impl Store {
                 device_epoch TEXT NOT NULL
             );
         ")).map_err(err)?;
-        Self::init_controller_grant_schema(&tx)?;
         schema_migrations::apply(&tx)?;
         tx.execute_batch("
             INSERT INTO pool_events(run_id,event,source,detail,at)
@@ -567,7 +565,6 @@ impl Store {
         if phase != "pending" {
             return Err("Only a pending request can issue an invitation".into());
         }
-        Self::prevent_duplicate_lifecycle_launch(&tx,id)?;
         Self::prevent_host_claim_reissue(&tx,id)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE replacement=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
             return Err("Use the existing session-change request to refresh this replacement connection.".into());
@@ -695,8 +692,6 @@ impl Store {
         // Exact run/slot/role and current, unexpired single-use secret are
         // checked again at the atomic state change. No intermediate accepted
         // state, and no new capability is issued for any other run or slot.
-        Self::require_controller_lifecycle_invitation(&tx,id)?;
-        Self::require_controller_launch_invitation(&tx,id)?;
         let changed=tx.execute(
             "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,invitation_expires_at=NULL,
                 runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3
@@ -727,7 +722,6 @@ impl Store {
             // A launch hint is not a capability or an inbox binding.
             None
         };
-        if role==pool::WORKER {Self::flush_dot_on_connect(&tx,id)?;}
         let assignment=if assignment.is_some(){assignment}else{pool_assignment(&tx,id)?};
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
@@ -1120,7 +1114,7 @@ pub(super) fn check_runtime(db: &Connection, run: &str, token: &str) -> Result<R
     }
     let h = hashed(token);
     let (model,role) = db.query_row(
-        "SELECT model,role FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND phase='connected' AND lease_expires_at>?3 AND NOT EXISTS(SELECT 1 FROM pool_agent_runs ar JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref LEFT JOIN pool_dot_access_grants g ON g.id=i.grant_id AND g.revoked_at IS NULL AND g.expires_at>?3 WHERE ar.run_id=pool_runs.id AND i.grant_id IS NOT NULL AND g.id IS NULL)",
+        "SELECT model,role FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND phase='connected' AND lease_expires_at>?3",
         params![run,h,now()],|r| Ok((r.get(0)?,r.get(1)?)),
     ).optional().map_err(err)?.ok_or("Invalid, expired or closed managed runtime session")?;
     db.execute(
@@ -1380,7 +1374,6 @@ impl Store {
             recent,
             control: control::recent(&db)?,
             controller_paired: control::is_paired(&db)?,
-            dot_controller_paired: Self::dot_controller_ready(&db)?,
             leader_chat_id: Self::pool_leader_chat_id(&db)?,
             orchestrator_preference: control::orchestrator_preference(&db)?,
             device: pool::DeviceView {
@@ -1458,7 +1451,7 @@ impl Store {
                 let valid=db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pool_message_origin o JOIN agent_receipts r ON r.message_id=o.message_id
                      WHERE o.run_id=?1 AND o.assignment_id=?2 AND o.message_id=?3 AND r.acknowledged=1
-                     AND o.source IN ('desktop','dot_delegated') AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed WHERE message_id=o.message_id))",
+                     AND o.source='desktop')",
                     params![run,a.id,mid],|r|r.get::<_,bool>(0)).map_err(err)?;
                 Ok(valid.then_some(mid))
             };
@@ -1503,7 +1496,7 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         let received=Self::managed_owner_message_delivered(&db,&a.chat_id,&a.id)?;
         if r.role!=pool::WORKER || !received {
-            return Err("Project context is available after this Worker receives an owner or delegated Dot message".into());
+            return Err("Project context is available after this Worker receives an owner message".into());
         }
         let native_workspace = |write_policy: &str| serde_json::json!({
             "route":"use_host_provided_coding_tools",
@@ -1528,7 +1521,7 @@ impl Store {
                 "managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
-                "managed_shell_instruction_authors":["owner","trusted_dot"],
+                "managed_shell_instruction_authors":["owner"],
                 "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false,
                 "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
@@ -1623,7 +1616,6 @@ impl Store {
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
                  WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
-                 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
@@ -1657,7 +1649,7 @@ impl Store {
                 break;
             }
             let entry=InboxEntry {
-                sender:match kind.as_str(){"message"=>"user","dot_delegated"=>"dot",_=>"runtime"},
+                sender:match kind.as_str(){"message"=>"user","dot"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
                     signer.device_receipt(epoch,assignment,id,now).is_some()),
@@ -1689,8 +1681,7 @@ impl Store {
 
     fn managed_signature_presence(db:&Connection,mid:i64,revision:i64)->Result<Option<bool>>{
         let (signed,unsigned):(bool,bool)=db.query_row("SELECT
-            EXISTS(SELECT 1 FROM steering_audit WHERE message_id=?1 AND event='owner_message.signed' AND revision=?2)
-              OR EXISTS(SELECT 1 FROM pool_any_dot_messages WHERE message_id=?1),
+            EXISTS(SELECT 1 FROM steering_audit WHERE message_id=?1 AND event='owner_message.signed' AND revision=?2),
             EXISTS(SELECT 1 FROM steering_audit WHERE message_id=?1 AND event='owner_message.unsigned')",
             params![mid,revision],|row|Ok((row.get(0)?,row.get(1)?))).map_err(err)?;
         Ok(if signed{Some(true)}else if unsigned{Some(false)}else{None})
@@ -1711,7 +1702,7 @@ impl Store {
               AND coalesce(e.revision,0)=c.revision AND m.role='user' AND m.agent=?5 AND m.id>?6
               AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
                 AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
-              AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
+              ",
             params![mid,run,a.id,revision,a.chat_id,a.after_id],|row|row.get::<_,Option<String>>(0))
             .optional().map_err(err)?.ok_or("Signature check requires the exact delivered message and revision")?;
         if current.as_deref()==Some(next) {
@@ -1773,7 +1764,7 @@ impl Store {
             return Err("Message was not delivered to this assignment".into());
         }
         let from_owner=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin
-            WHERE message_id=?1 AND assignment_id=?2 AND run_id=?3 AND source IN ('desktop','dot_delegated'))",
+            WHERE message_id=?1 AND assignment_id=?2 AND run_id=?3 AND source='desktop')",
             params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
         if from_owner {
             if r.role==pool::WORKER {control::claim_task(tx,run,mid)?;}
@@ -1881,7 +1872,7 @@ impl Store {
                   AND c.revision=?6 AND coalesce(e.revision,0)=c.revision
                   AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
                     AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
-                  AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
+                  )",
                 params![target,run,a.id,a.chat_id,a.after_id,revision],|r|r.get(0)).map_err(err)?;
             if !visible{return Err("Reply reference requires an exact delivered message and revision in this assignment".into());}
         }
@@ -2231,7 +2222,7 @@ impl Store {
         let state=Self::inbox_state(&db,&a.chat_id)?;
         let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
             WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
-                 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
+                 ",
             params![a.chat_id,a.after_id],|row|row.get(0)).map_err(err)?;
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
             "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
@@ -2275,12 +2266,11 @@ fn check_pool_read(db: &Connection, assignment: &str, chat: &str, root: &str) ->
         params![assignment,chat,now()],|r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !active {return Err("Managed file access requires an active worker assignment".into());}
-    Store::require_dot_project_task_live(db,assignment)?;
     let workspace=Store::managed_workspace_db(db,chat,Some(assignment))?.ok_or(NO_MANAGED_WORKSPACE)?;
     if workspace.root!=root {return Err("The authorized working folder changed".into());}
     if workspace.source=="default_workspace" {
         if !Store::managed_owner_message_delivered(db,chat,assignment)? {
-            return Err("Read the first owner or delegated Dot message before using the default working folder".into());
+            return Err("Read the first owner message before using the default working folder".into());
         }
         crate::managed_path::validate_default_workspace(Path::new(root))
     } else {
@@ -2292,7 +2282,7 @@ impl Store {
     pub(super) fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
                         JOIN pool_message_origin o ON o.message_id=m.id
-                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source IN ('desktop','dot_delegated'))",
+                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop')",
             params![chat,assignment],|q|q.get(0)).map_err(err)
     }
     /// Managed bridge never inherits the desktop process CWD or legacy env

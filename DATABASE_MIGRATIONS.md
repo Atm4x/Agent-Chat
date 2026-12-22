@@ -14,20 +14,26 @@ transaction. Existing base schema initialization precedes the runner.
 | 3 | Add the ledger for retained exact pending assignments. |
 | 4 | Retain eligible open legacy queues without changing their original routing. |
 | 5 | Remove detached historical recipient rows with no pending route; remove composer selections that no longer belong to a current slot. |
-| 6 | Allow app-issued Worker identities with no Dot grant; preserve old grant bindings, exact run links, and Restore requests. |
+| 6 | Allow app-issued Worker identities without a legacy Dot grant; preserve historical grant bindings, exact run links, and Restore requests. |
 | 7 | Record optional self-reported host session references and latest slot-to-identity links. For old connections, recover only the known local slot binding; do not infer a host reference. |
+| 8 | Remove signed Dot administration. Normalize `dot_delegated` inbox kinds and message origins to neutral `dot`, drop legacy grant, approval, request, nonce and signed-sender schema, and rebuild identity/run/restore/host-reference/slot-last-identity tables without `grant_id` while preserving their rows. |
 
 The final projection exposes only current occupied slots, including an
 offline Worker in reconciliation. Earlier backfill steps also created
 addresses for vacant historical slots; version 5 prunes those unused
 addresses. Detached addresses with unfinished assignments or undelivered
 mail are retained for exact adoption, not shown as new composer choices.
-No historical execution, message, receipt, or signature is deleted. This does not
-grant credentials, accept a host report, reserve a slot, rewrite messages,
-or transfer signatures to a new route. This lets a user queue a message
-immediately. Connecting to that queue requires signed admin adoption after
-independent confirmation of the exact old host disposition, then the
-intended agent must authenticate normally. An eligible pre-upgrade open queue retains its original run, assignment, and
+No historical execution or message is deleted. Owner message signatures remain
+on their original records. Legacy Dot grant tables, nonces, signed-sender state
+and administration proofs are removed by version 8, while historical
+`dot_delegated` rows remain readable as neutral `dot` records with no signature
+or delegated authority. These migrations do not grant credentials, accept a host
+report, reserve a slot, rewrite message text, or transfer signatures to a new
+route. This lets a user queue a message immediately. Connecting to that queue
+requires unsigned `managed_admin_action` `adopt_agent` after independent
+confirmation of the exact old host disposition, then the intended agent must
+authenticate normally. An eligible pre-upgrade open queue retains its original
+run, assignment, and
 message provenance and cannot be delivered until exact adoption. Uncertain
 queues stay in history instead of being assigned to a different runtime. A
 pre-existing signature tied to a previous application process remains subject

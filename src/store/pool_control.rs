@@ -227,10 +227,10 @@ pub(crate) struct IdleView {
 }
 
 pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>> {
-    db.query_row("SELECT w.state,w.deadline,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0) AND coalesce(w.latest_message,0) NOT IN (SELECT message_id FROM pool_dot_suppressed))
+    db.query_row("SELECT w.state,w.deadline,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0))
                  OR EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
                     LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE a.run_id=w.run_id AND a.ended_at IS NULL
-                    AND m.id>a.after_id AND m.role='user' AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))
+                    AND m.id>a.after_id AND m.role='user' AND coalesce(r.acknowledged,0)=0)
                  FROM pool_worker_idle w WHERE w.run_id=?1",
         [run],|r|{
             let state:String=r.get(0)?;
@@ -264,7 +264,7 @@ pub(super) fn finish_through(
         let Some(mid)=claimed.filter(|m|*m>finished) else{return Ok(None);};
         let count:i64=db.query_row(
             "SELECT count(*) FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-             JOIN pool_message_origin o ON o.message_id=m.id AND o.source IN ('desktop','dot_delegated')
+             JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND m.id<=?3 AND r.acknowledged=1",
             params![a.chat_id,finished.max(a.after_id),mid],|r|r.get(0),
         ).map_err(err)?;
@@ -276,10 +276,10 @@ pub(super) fn finish_through(
     }
     let valid=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-               JOIN pool_message_origin o ON o.message_id=m.id AND o.source IN ('desktop','dot_delegated')
+               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
                WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1)
            AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
+               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND coalesce(r.acknowledged,0)=0)",
         params![through,a.chat_id,finished.max(a.after_id)],|r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !valid {
@@ -304,7 +304,7 @@ pub(super) fn finish_through(
     Store::finish_agent_pass(db,a,run,Some(through),final_id)?;
     let followup=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
-                        WHERE o.assignment_id=?1 AND o.source IN ('desktop','dot_delegated') AND m.role='user' AND m.id>?2 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
+                        WHERE o.assignment_id=?1 AND o.source='desktop' AND m.role='user' AND m.id>?2)",
         params![a.id,through], |r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !followup && !remains && !has_open_replacement(db,run)? && stop_id(db,run)?.is_none() {
@@ -426,7 +426,7 @@ impl Store {
         let idle=idle_view(&tx,run,t)?;
         let unacknowledged=if let Some(a)=&current{
             tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
+                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0)",
                 params![a.chat_id,a.after_id],|r|r.get::<_,bool>(0)).map_err(err)?
         }else{false};
         if unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished)
@@ -475,7 +475,7 @@ impl Store {
             query.query_map([t-pool::IDLE_DISCONNECT_GRACE_SECONDS],|r|r.get::<_,String>(0))
                 .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
-        let mut n=Self::reclaim_unissued_controller_lifecycle(&tx)?;
+        let mut n=0usize;
         for run in runs {
             if let Some(a)=pool_assignment(&tx,&run)? {
                 if operations_pending(&tx,&a.id)? {continue;}
@@ -527,7 +527,7 @@ fn authorize(
     match (controller, leader) {
         (Some(t), None) => {
             paired(db, t)?;
-            Ok("dot_controller")
+            Ok("controller")
         }
         (None, Some((run, token))) => {
             let r = check_runtime(db, run, token)?;
@@ -608,7 +608,7 @@ fn rotate_replacement_invitation(db:&Connection,change:&ChangeRequest)->Result<V
 
 fn require_host_disposition(previous:&str)->Result<()> {
     if !matches!(previous,"completed"|"stopped"|"absent"){
-        return Err("Dot must verify the exact old host ended or is absent; unknown is not a disposition".into());
+        return Err("Verify the exact old host ended or is absent; unknown is not a disposition".into());
     }
     Ok(())
 }
@@ -777,10 +777,6 @@ impl Store {
         let token = approval::nonce()?;
         let until = now() + pool::SESSION_SECONDS;
         let db = self.0.lock().unwrap();
-        if Self::consume_dot_controller_invite(&db,invite,&token,until)?{
-            self.2.notify_waiters();
-            return Ok(json!({"controller_token":token,"expires_at":until,"authority":"scoped_dot_dispatch_only"}));
-        }
         let n=db.execute(
             "UPDATE pool_control_pair SET invitation_hash=NULL,invitation_expires=NULL,token_hash=?2,token_expires=?3
                 WHERE singleton=1 AND invitation_hash=?1 AND invitation_expires>?4",
@@ -876,7 +872,7 @@ impl Store {
             "launch",
             None,
             "controller_onboarding",
-            "Dot requested the sole optional Leader; not a regular chat agent",
+            "Controller requested the sole optional Leader; not a regular chat agent",
         )?;
         Ok(json!({"request_id":id,"run_id":request_id}))
     }
@@ -935,7 +931,7 @@ impl Store {
         Ok(id)
     }
 
-    pub(super) fn queue_pool_replacement_in(tx:&Connection,run:&str,kind:&str,dot_chat:Option<&str>)->Result<String>{
+    pub(super) fn queue_pool_replacement_in(tx:&Connection,run:&str,kind:&str,source:Option<&str>)->Result<String>{
         let (phase, seen, expires): (String, Option<i64>, Option<i64>) = tx
             .query_row(
                 "SELECT phase,last_seen,lease_expires_at FROM pool_runs WHERE id=?1",
@@ -970,9 +966,6 @@ impl Store {
             latest_change_assignment(&tx,run)?.map(|(assignment,chat,_)|(assignment,chat))
         }else{None};
         let chat=target.as_ref().map(|(_,chat)|chat.clone());
-        if let Some(expected)=dot_chat && target.as_ref().map(|(_,chat)|chat.as_str())!=Some(expected){
-            return Err("Restore cannot verify this inactive Worker's last assignment in the delegated chat".into());
-        }
         let existing:Option<(String,String)>=tx.query_row(
             "SELECT id,kind FROM pool_controls WHERE run_id=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted')",
             [run],|r|Ok((r.get(0)?,r.get(1)?)),
@@ -993,11 +986,11 @@ impl Store {
             run,
             kind,
             chat.as_deref(),
-            if dot_chat.is_some(){"delegated_dot"}else{"desktop_button"},
+            source.unwrap_or("desktop_button"),
             if kind == "restore" {
-                "Owner requested a fresh connection for an inactive agent"
+                "Requested a fresh connection for an inactive agent"
             } else {
-                "Owner requested replacement of this session; keep conversation history"
+                "Requested replacement of this session; keep conversation history"
             },
         )?;
         tx.execute("INSERT INTO pool_change_targets(request_id,assignment_id) VALUES(?1,?2)",
@@ -1070,13 +1063,13 @@ impl Store {
         paired(&tx,token)?;
         let change=replacement_request(&tx,id)?;
         if change.state!="accepted" {
-            return Err("Dot must accept this exact session change first".into());
+            return Err("This exact session change must be accepted first".into());
         }
         if let Some(run)=change.replacement {
             return Ok(json!({"replacement_run_id":run,"fresh":true}));
         }
         let target=ensure_change_target(&tx,&change)?;
-        let next=Self::reserve_replacement(&tx,&change,target.as_deref(),"dot_controller")?;
+        let next=Self::reserve_replacement(&tx,&change,target.as_deref(),"controller")?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(json!({"replacement_run_id":next,"fresh":true,"requested_chat":change.chat}))
@@ -1089,16 +1082,13 @@ impl Store {
         db:&Connection,change:&ChangeRequest,target:Option<&str>,actor:&str,
     )->Result<String>{
         verify_change_target(db,change,target)?;
-        let permitted:bool=db.query_row("SELECT source<>'delegated_dot' OR EXISTS(
-             SELECT 1 FROM pool_dot_grants_live WHERE restore_id=?1) FROM pool_controls WHERE id=?1",[&change.id],|r|r.get(0)).map_err(err)?;
-        if !permitted{return Err("The owner delegation for this Restore request expired or was revoked".into());}
         if change.kind=="restore"&&change.phase=="connected"&&change.seen.is_some_and(|s|now()-s<=pool::HEARTBEAT_SECONDS)
             && change.lease.is_some_and(|t|t>now()) {
             return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());
         }
         if let Some(a)=pool_assignment(db,&change.run)? {
             Self::release_pool_db(db,&change.run,&a.id,
-                "Dot reported settlement of the exact old host; reserving a fresh connection",actor)?;
+                "Reported settlement of the exact old host; reserving a fresh connection",actor)?;
         }
         if let Some(chat)=change.chat.as_deref() { Self::available_chat(db,chat,Some(&change.run))?; }
         let retired=db.execute(
@@ -1115,7 +1105,7 @@ impl Store {
         let changed=db.execute(
             "UPDATE pool_controls SET replacement=?2,revision=revision+1,detail=?3
              WHERE id=?1 AND state='accepted' AND replacement IS NULL AND revision=?4",
-            params![change.id,next,"Previous host settlement reported by Dot; new local connection is pending",change.revision],
+            params![change.id,next,"Previous host settlement reported; new local connection is pending",change.revision],
         ).map_err(err)?;
         if changed!=1 {return Err("Session change already advanced; no extra runtime was reserved".into());}
         log(db,&change.id,actor)?;
@@ -1156,7 +1146,7 @@ impl Store {
             "Owner cancelled the session-change request. No host was stopped."
         };
         // Preserve the existing SQL state CHECK for upgrades. The explicit local
-        // cancellation bit distinguishes this from a Dot refusal in all views.
+        // cancellation bit distinguishes this from an external refusal in all views.
         let changed=tx.execute("UPDATE pool_controls SET state='refused',owner_cancelled=1,
             revision=revision+1,detail=?3 WHERE id=?1 AND revision=?2 AND state IN ('pending','accepted')",
             params![id,revision,detail]).map_err(err)?;
@@ -1232,11 +1222,11 @@ impl Store {
     )->Result<Value>{
         self.require_app_running()?;
         let detail=match (outcome,reason) {
-            ("accepted",None)=>"Dot accepted; exact previous host disposition is still required",
-            ("refused",Some("not_authorized"))=>"Dot declined this session change",
-            ("error",Some("old_host_unknown"))=>"Dot could not verify the exact previous host; no replacement was made",
-            ("error",Some("host_route_unavailable"))=>"Dot could not access a supported host route",
-            ("error",Some("fresh_launch_failed"))=>"Dot reported the fresh launch failed; actual host status may still require reconciliation",
+            ("accepted",None)=>"Session change accepted; exact previous host disposition is still required",
+            ("refused",Some("not_authorized"))=>"Controller declined this session change",
+            ("error",Some("old_host_unknown"))=>"Could not verify the exact previous host; no replacement was made",
+            ("error",Some("host_route_unavailable"))=>"Could not access a supported host route",
+            ("error",Some("fresh_launch_failed"))=>"Reported the fresh launch failed; actual host status may still require reconciliation",
             _=>return Err("Choose an exact session-change disposition and permitted reason".into()),
         };
         let mut db=self.0.lock().unwrap();
@@ -1289,21 +1279,16 @@ impl Store {
         verify_change_target(&tx,&change,target.as_deref())?;
         let identity=tx.query_row("SELECT agent_ref FROM pool_agent_runs WHERE run_id=?1",[old_run],|r|r.get::<_,String>(0))
             .optional().map_err(err)?.ok_or("Historical run is not an enrolled identity; owner-approved enrollment is required")?;
-        let permitted:bool=tx.query_row("SELECT source<>'delegated_dot' OR EXISTS(
-             SELECT 1 FROM pool_dot_grants_live WHERE restore_id=?1) FROM pool_controls WHERE id=?1",[&change.id],|r|r.get(0)).map_err(err)?;
-        if !permitted{return Err("The owner delegation for this Restore request expired or was revoked".into());}
         if change.kind=="restore"&&change.phase=="connected"&&change.seen.is_some_and(|s|now()-s<=pool::HEARTBEAT_SECONDS)
             && change.lease.is_some_and(|t|t>now()) {
             return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());
         }
         if let Some(a)=pool_assignment(&tx,&change.run)? {
-            Self::release_pool_db(&tx,&change.run,&a.id,"Dot reported exact old host settlement; local route revoked","owner_export_handoff")?;
+            Self::release_pool_db(&tx,&change.run,&a.id,"Reported exact old host settlement; local route revoked","owner_export_handoff")?;
         }
         let retired=tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL
              WHERE id=?1 AND phase IN ('connected','reconcile')",[old_run]).map_err(err)?;
         if retired!=1{return Err("Previous local run changed; no re-entry was prepared".into());}
-        tx.execute("UPDATE pool_native_dot_runs SET host_state=?2 WHERE run=?1 AND host_state IN ('not_reported','launch_reported','stop_requested')",
-            params![old_run,previous]).map_err(err)?;
         tx.execute("INSERT INTO pool_agent_restore_requests(request_id,agent_ref) VALUES(?1,?2)",params![id,identity]).map_err(err)?;
         tx.execute("UPDATE pool_controls SET revision=revision+1,detail='Exact old local route settled; waiting for enrolled agent connection'
             WHERE id=?1 AND state='accepted' AND revision=?2",params![id,revision]).map_err(err)?;
@@ -1354,7 +1339,6 @@ impl Store {
                         params![actual,hash(&secret),expires]).map_err(err)?
         } else {
             // A replacement may need a fresh invitation, but issuing it never executes or restarts a host.
-            Self::prevent_duplicate_lifecycle_launch(&tx,&actual)?;
             Self::prevent_host_claim_reissue(&tx,&actual)?;
             tx.execute("UPDATE pool_runs SET invitation_hash=?2,invitation_expires_at=?3 WHERE id=?1 AND phase IN ('pending','accepted')",
                         params![actual,hash(&secret),expires]).map_err(err)?

@@ -15,6 +15,7 @@ const STEPS:&[Step]=&[
     Step{version:5,name:"prune-unoccupied-historical-addresses",run:prune_unoccupied_addresses},
     Step{version:6,name:"locally-issued-worker-identities",run:local_worker_identities},
     Step{version:7,name:"passive-host-session-reference",run:host_session_reference},
+    Step{version:8,name:"remove-signed-dot-administration",run:remove_signed_dot_administration},
 ];
 
 fn host_session_reference(db:&Connection)->Result<()> {
@@ -116,7 +117,7 @@ fn stable_address(device:&str,run:&str)->String{
 
 fn local_worker_identities(db:&Connection)->Result<()> {
     // Drop/recreate only the two referencing tables, retaining their exact
-    // rows. NULL denotes a local Worker, never an invented Dot grant.
+    // rows. Identities are local and carry no administration grant.
     db.execute_batch("
         CREATE TEMP TABLE migration_v6_runs AS SELECT * FROM pool_agent_runs;
         CREATE TEMP TABLE migration_v6_restores AS SELECT * FROM pool_agent_restore_requests;
@@ -125,10 +126,9 @@ fn local_worker_identities(db:&Connection)->Result<()> {
         ALTER TABLE pool_agent_identities RENAME TO migration_v6_identities;
         CREATE TABLE pool_agent_identities(
             agent_ref TEXT PRIMARY KEY, credential_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL,
-            grant_id TEXT REFERENCES pool_dot_access_grants(id),
-            CHECK(role='worker' OR grant_id IS NOT NULL));
-        INSERT INTO pool_agent_identities SELECT * FROM migration_v6_identities;
+            role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL);
+        INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model)
+            SELECT agent_ref,credential_hash,role,model FROM migration_v6_identities;
         CREATE TABLE pool_agent_runs(
             run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
             agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref));
@@ -140,6 +140,98 @@ fn local_worker_identities(db:&Connection)->Result<()> {
         DROP TABLE migration_v6_identities;
         DROP TABLE migration_v6_runs;
         DROP TABLE migration_v6_restores;
+    ").map_err(err)
+}
+
+fn remove_signed_dot_administration(db:&Connection)->Result<()> {
+    // Signed administration grants and their Dot senders/lifecycle state are
+    // removed. Historical delegated messages remain readable as neutral Dot
+    // rows without any signature or authority meaning.
+    db.execute_batch("
+        UPDATE inbox_entries SET kind='dot' WHERE kind='dot_delegated';
+        UPDATE pool_message_origin SET source='dot' WHERE source='dot_delegated';
+        DROP VIEW IF EXISTS pool_dot_access_grants_live;
+        DROP VIEW IF EXISTS pool_dot_access_trusted;
+        DROP VIEW IF EXISTS pool_dot_grants_live;
+        DROP VIEW IF EXISTS pool_dot_controller_credentials;
+        DROP VIEW IF EXISTS pool_dot_suppressed;
+        DROP VIEW IF EXISTS pool_any_dot_messages;
+        DROP VIEW IF EXISTS pool_any_dot_task_scope;
+        DROP VIEW IF EXISTS pool_host_dot_live;
+        DROP VIEW IF EXISTS pool_active_dot_task_grants;
+        DROP TRIGGER IF EXISTS pool_dot_access_archive_revoke;
+        DROP TRIGGER IF EXISTS pool_dot_access_workspace_change;
+        DROP TRIGGER IF EXISTS pool_dot_access_workspace_add;
+        DROP TRIGGER IF EXISTS pool_dot_access_workspace_remove;
+        DROP TRIGGER IF EXISTS pool_dot_archive_revoke;
+        DROP TABLE IF EXISTS pool_dot_task_scope;
+        DROP TABLE IF EXISTS pool_app_dot_task_scope;
+        DROP TABLE IF EXISTS pool_host_dot_messages;
+        DROP TABLE IF EXISTS pool_app_dot_messages;
+        DROP TABLE IF EXISTS pool_host_dot_senders;
+        DROP TABLE IF EXISTS pool_dot_lifecycle_actions;
+        DROP TABLE IF EXISTS pool_dot_lifecycle_runs;
+        DROP TABLE IF EXISTS pool_dot_lifecycle;
+        DROP TABLE IF EXISTS pool_native_dot_runs;
+        DROP TABLE IF EXISTS pool_admin_dot_senders;
+        DROP TABLE IF EXISTS pool_native_dot_chats;
+        DROP TABLE IF EXISTS pool_native_dot_requests;
+        DROP TABLE IF EXISTS pool_dot_queue;
+        DROP TABLE IF EXISTS pool_dot_access_content_revoked;
+        DROP TABLE IF EXISTS pool_dot_access_requests;
+        DROP TABLE IF EXISTS pool_dot_access_nonces;
+        DROP TABLE IF EXISTS pool_dot_admin_approvals;
+        DROP TABLE IF EXISTS pool_dot_app_admin;
+    ").map_err(err)?;
+    let legacy_grant:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_agent_identities') WHERE name='grant_id')",
+        [],|r|r.get(0),
+    ).map_err(err)?;
+    if legacy_grant {
+        db.execute_batch("
+            CREATE TEMP TABLE migration_v8_identities AS
+                SELECT agent_ref,credential_hash,role,model FROM pool_agent_identities;
+            CREATE TEMP TABLE migration_v8_runs AS SELECT * FROM pool_agent_runs;
+            CREATE TEMP TABLE migration_v8_restores AS SELECT * FROM pool_agent_restore_requests;
+            CREATE TEMP TABLE migration_v8_host_refs AS SELECT * FROM pool_host_session_refs;
+            CREATE TEMP TABLE migration_v8_last_identity AS SELECT * FROM pool_slot_last_identity;
+            DROP TABLE pool_slot_last_identity;
+            DROP TABLE pool_host_session_refs;
+            DROP TABLE pool_agent_restore_requests;
+            DROP TABLE pool_agent_runs;
+            DROP TABLE pool_agent_identities;
+            CREATE TABLE pool_agent_identities(
+                agent_ref TEXT PRIMARY KEY, credential_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL);
+            INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model)
+                SELECT agent_ref,credential_hash,role,model FROM migration_v8_identities;
+            CREATE TABLE pool_agent_runs(
+                run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
+                agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref));
+            CREATE INDEX pool_agent_run_by_identity ON pool_agent_runs(agent_ref);
+            INSERT INTO pool_agent_runs SELECT run_id,agent_ref FROM migration_v8_runs;
+            CREATE TABLE pool_agent_restore_requests(
+                request_id TEXT PRIMARY KEY, agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref));
+            INSERT INTO pool_agent_restore_requests SELECT request_id,agent_ref FROM migration_v8_restores;
+            CREATE TABLE pool_host_session_refs(
+                agent_ref TEXT PRIMARY KEY REFERENCES pool_agent_identities(agent_ref) ON DELETE CASCADE,
+                host_session_ref TEXT NOT NULL);
+            INSERT INTO pool_host_session_refs SELECT agent_ref,host_session_ref FROM migration_v8_host_refs;
+            CREATE TABLE pool_slot_last_identity(
+                slot INTEGER PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES pool_agent_runs(run_id) ON DELETE CASCADE);
+            INSERT INTO pool_slot_last_identity SELECT slot,run_id FROM migration_v8_last_identity;
+            DROP TABLE migration_v8_identities;
+            DROP TABLE migration_v8_runs;
+            DROP TABLE migration_v8_restores;
+            DROP TABLE migration_v8_host_refs;
+            DROP TABLE migration_v8_last_identity;
+        ").map_err(err)?;
+    }
+    db.execute_batch("
+        DROP TABLE IF EXISTS pool_dot_grants;
+        DROP TABLE IF EXISTS pool_dot_controller;
+        DROP TABLE IF EXISTS pool_dot_access_grants;
     ").map_err(err)
 }
 
@@ -299,7 +391,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),7);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),8);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         assert!(store.connect_agent_identity(&unrelated,&unrelated_key,None).unwrap().assignment.is_none());
@@ -307,8 +399,7 @@ mod tests {
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            let grant=tx.query_row("SELECT grant_id FROM pool_agent_identities WHERE agent_ref=?1",[&unrelated],|r|r.get::<_,String>(0)).unwrap();
-            Store::adopt_pending_agent_in(&tx,&grant,&orphan_ref,&orphan,"completed",&hashed(&key)).unwrap();
+            Store::adopt_pending_agent_in(&tx,&orphan_ref,&orphan,"completed",&hashed(&key)).unwrap();
             tx.commit().unwrap();
         }
         let exact=store.connect_agent_identity(&orphan_ref,&key,None).unwrap();
@@ -385,7 +476,7 @@ mod tests {
             assert_eq!(saved,origin);
             assert_eq!(db.query_row("SELECT count(*) FROM steering_audit WHERE message_id=?1 AND event='owner_message.signed'",[mid],|r|r.get::<_,i64>(0)).unwrap(),1);
             let records=db.query_row("SELECT count(*) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap();
-            assert_eq!(records,6);
+            assert_eq!(records,STEPS.len() as i64);
             let expected=stable_address(&db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get::<_,String>(0)).unwrap(),&run);
             assert_eq!(id,expected);
         }
@@ -403,8 +494,7 @@ mod tests {
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            let grant=tx.query_row("SELECT grant_id FROM pool_agent_identities WHERE agent_ref=?1",[&other],|r|r.get::<_,String>(0)).unwrap();
-            Store::adopt_pending_agent_in(&tx,&grant,&id,&run,"completed",&hashed(&key)).unwrap();
+            Store::adopt_pending_agent_in(&tx,&id,&run,"completed",&hashed(&key)).unwrap();
             tx.commit().unwrap();
         }
         // Adoption itself does not deliver. An intervening restart preserves
@@ -434,6 +524,226 @@ mod tests {
         assert_eq!(db.query_row("SELECT consumed_at IS NOT NULL FROM pool_historical_escrows WHERE run_id=?1",[&run],|r|r.get::<_,bool>(0)).unwrap(),true);
         drop(db);
         drop(store);
+        let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn v8_removes_signed_dot_administration_and_preserves_local_identity_rows(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("signed-dot-admin-v8-{}.sqlite3",Uuid::new_v4()));
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Legacy Dot history",true).unwrap();
+        let (agent_ref,credential)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let first=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message one",&[],None).unwrap();
+        let second=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message two",&[],None).unwrap();
+        let grant="legacy-access-grant";
+        let restore_request=Uuid::new_v4().to_string();
+        let host_session_ref="legacy-host-session-ref";
+        let (run,assignment,slot,credential_hash):(String,String,i64,String)={
+            let db=store.0.lock().unwrap();
+            db.query_row("SELECT ar.run_id,a.id,r.slot,i.credential_hash FROM pool_agent_runs ar
+                JOIN pool_assignments a ON a.run_id=ar.run_id
+                JOIN pool_runs r ON r.id=ar.run_id JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref
+                WHERE ar.agent_ref=?1 LIMIT 1",[&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+        };
+        let identity_row:Vec<(String,String,String,String)>={
+            let db=store.0.lock().unwrap();
+            let mut stmt=db.prepare("SELECT agent_ref,credential_hash,role,model FROM pool_agent_identities WHERE agent_ref=?1").unwrap();
+            stmt.query_map([&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(credential_hash,identity_row[0].1);
+        assert_ne!(credential,"");
+        {
+            let mut db=store.0.lock().unwrap();
+            db.execute("DELETE FROM schema_migrations WHERE version=8",[]).unwrap();
+            db.execute_batch(&format!(r#"
+                DROP TABLE pool_slot_last_identity;
+                DROP TABLE pool_host_session_refs;
+                DROP TABLE pool_agent_restore_requests;
+                DROP TABLE pool_agent_runs;
+                DROP TABLE pool_agent_identities;
+                CREATE TABLE pool_dot_access_grants(
+                    id TEXT PRIMARY KEY,public_key TEXT NOT NULL,fingerprint TEXT NOT NULL,
+                    chat TEXT REFERENCES pool_chats(id) ON DELETE CASCADE,workspace_root TEXT,
+                    issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER);
+                INSERT INTO pool_dot_access_grants VALUES('{grant}','public-key','fingerprint','{chat}',NULL,unixepoch()-100,unixepoch()+3600,NULL);
+                CREATE TABLE pool_agent_identities(
+                    agent_ref TEXT PRIMARY KEY, credential_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL,
+                    grant_id TEXT REFERENCES pool_dot_access_grants(id),
+                    CHECK(role='worker' OR grant_id IS NOT NULL));
+                INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model)
+                    VALUES('{agent_ref}','{credential_hash}','worker','gpt-6.2-sol');
+                CREATE TABLE pool_agent_runs(
+                    run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
+                    agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref));
+                CREATE INDEX pool_agent_run_by_identity ON pool_agent_runs(agent_ref);
+                INSERT INTO pool_agent_runs SELECT '{run}','{agent_ref}';
+                CREATE TABLE pool_agent_restore_requests(
+                    request_id TEXT PRIMARY KEY, agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref));
+                INSERT INTO pool_agent_restore_requests VALUES('{restore_request}','{agent_ref}');
+                CREATE TABLE pool_host_session_refs(
+                    agent_ref TEXT PRIMARY KEY REFERENCES pool_agent_identities(agent_ref) ON DELETE CASCADE,
+                    host_session_ref TEXT NOT NULL);
+                INSERT INTO pool_host_session_refs VALUES('{agent_ref}','{host_session_ref}');
+                CREATE TABLE pool_slot_last_identity(
+                    slot INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES pool_agent_runs(run_id) ON DELETE CASCADE);
+                INSERT INTO pool_slot_last_identity VALUES({slot},'{run}');
+                CREATE TABLE pool_dot_app_admin(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id) ON DELETE CASCADE);
+                INSERT INTO pool_dot_app_admin VALUES('{grant}');
+                CREATE TABLE pool_dot_admin_approvals(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id),approved_at INTEGER NOT NULL);
+                INSERT INTO pool_dot_admin_approvals VALUES('{grant}',unixepoch());
+                CREATE TABLE pool_dot_access_requests(
+                    id TEXT PRIMARY KEY,public_key TEXT NOT NULL,fingerprint TEXT NOT NULL,challenge TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('challenge','pending','approved','denied','expired')),
+                    result_grant TEXT REFERENCES pool_dot_access_grants(id) ON DELETE SET NULL);
+                INSERT INTO pool_dot_access_requests VALUES('legacy-request','public-key','fingerprint','challenge',1,9999999999,'approved','{grant}');
+                CREATE TABLE pool_dot_access_nonces(authority_id TEXT NOT NULL,nonce TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(authority_id,nonce));
+                INSERT INTO pool_dot_access_nonces VALUES('{grant}','legacy-nonce',9999999999);
+                CREATE TABLE pool_dot_access_content_revoked(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id) ON DELETE CASCADE);
+                INSERT INTO pool_dot_access_content_revoked VALUES('{grant}');
+            "#)).unwrap();
+            db.execute("UPDATE pool_agent_identities SET role='worker',grant_id=?1 WHERE agent_ref=?2",params![grant,&agent_ref]).unwrap();
+            db.execute_batch(&format!(r#"
+                DROP VIEW IF EXISTS pool_dot_access_grants_live;
+                DROP VIEW IF EXISTS pool_dot_access_trusted;
+                CREATE VIEW pool_dot_access_trusted AS SELECT * FROM pool_dot_access_grants WHERE revoked_at IS NULL;
+                CREATE VIEW pool_dot_access_grants_live AS SELECT * FROM pool_dot_access_trusted WHERE expires_at>unixepoch();
+                CREATE TRIGGER pool_dot_access_archive_revoke AFTER UPDATE OF archived ON pool_chats
+                    WHEN NEW.archived=1 BEGIN INSERT OR IGNORE INTO pool_dot_access_content_revoked(id)
+                        SELECT id FROM pool_dot_access_grants WHERE chat=NEW.id AND revoked_at IS NULL; END;
+                CREATE TRIGGER pool_dot_access_workspace_change AFTER UPDATE OF root ON chat_projects
+                    WHEN OLD.root IS NOT NEW.root BEGIN INSERT OR IGNORE INTO pool_dot_access_content_revoked(id)
+                        SELECT id FROM pool_dot_access_grants WHERE chat=NEW.agent AND revoked_at IS NULL; END;
+                CREATE TRIGGER pool_dot_access_workspace_add AFTER INSERT ON chat_projects
+                    BEGIN INSERT OR IGNORE INTO pool_dot_access_content_revoked(id)
+                        SELECT id FROM pool_dot_access_grants WHERE chat=NEW.agent AND workspace_root IS NULL AND revoked_at IS NULL; END;
+                CREATE TRIGGER pool_dot_access_workspace_remove AFTER DELETE ON chat_projects
+                    BEGIN INSERT OR IGNORE INTO pool_dot_access_content_revoked(id)
+                        SELECT id FROM pool_dot_access_grants WHERE chat=OLD.agent AND workspace_root IS NOT NULL AND revoked_at IS NULL; END;
+                CREATE TABLE pool_dot_controller(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),invitation_hash TEXT,invitation_expires INTEGER,
+                    token_hash TEXT,token_expires INTEGER);
+                INSERT INTO pool_dot_controller VALUES(1,'invite',9999999999,'token',9999999999);
+                CREATE VIEW pool_dot_controller_credentials AS
+                    SELECT token_hash, token_expires, 1 AS priority FROM pool_dot_controller WHERE token_expires>unixepoch()
+                    UNION ALL SELECT token_hash, token_expires, 0 AS priority FROM pool_control_pair WHERE token_expires>unixepoch();
+                CREATE TABLE pool_dot_grants(
+                    id TEXT PRIMARY KEY,chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    run TEXT NOT NULL REFERENCES pool_runs(id),pair_hash TEXT NOT NULL,
+                    granted_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER,
+                    restore_id TEXT REFERENCES pool_controls(id));
+                INSERT INTO pool_dot_grants VALUES('legacy-dot-grant','{chat}','{run}','pair',unixepoch()-100,unixepoch()+3600,NULL,NULL);
+                CREATE UNIQUE INDEX pool_dot_grant_active ON pool_dot_grants(chat) WHERE revoked_at IS NULL;
+                CREATE TABLE pool_dot_queue(
+                    seq INTEGER PRIMARY KEY,grant_id TEXT NOT NULL REFERENCES pool_dot_grants(id) ON DELETE CASCADE,
+                    request_id TEXT NOT NULL,body TEXT NOT NULL,message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                    UNIQUE(grant_id,request_id));
+                INSERT INTO pool_dot_queue VALUES(1,'legacy-dot-grant','legacy-queue-request','body','{first}');
+                CREATE VIEW pool_dot_grants_live AS SELECT g.* FROM pool_dot_grants g
+                    JOIN pool_dot_controller_credentials p ON p.token_hash=g.pair_hash
+                    JOIN pool_chats c ON c.id=g.chat AND c.archived=0
+                    WHERE g.revoked_at IS NULL AND g.expires_at>unixepoch() AND p.token_expires>unixepoch();
+                CREATE VIEW pool_dot_suppressed AS SELECT q.message_id FROM pool_dot_queue q
+                    WHERE q.message_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pool_dot_grants_live g WHERE g.id=q.grant_id)
+                    AND NOT EXISTS(SELECT 1 FROM agent_receipts r WHERE r.message_id=q.message_id);
+                CREATE TRIGGER pool_dot_archive_revoke AFTER UPDATE OF archived ON pool_chats
+                    WHEN NEW.archived=1 BEGIN UPDATE pool_dot_grants SET revoked_at=unixepoch()
+                        WHERE chat=NEW.id AND revoked_at IS NULL; END;
+                CREATE TABLE pool_dot_lifecycle(
+                    grant_id TEXT PRIMARY KEY REFERENCES pool_dot_grants(id) ON DELETE CASCADE,
+                    current_run TEXT NOT NULL REFERENCES pool_runs(id),slot INTEGER NOT NULL,model TEXT NOT NULL);
+                INSERT INTO pool_dot_lifecycle VALUES('legacy-dot-grant','{run}',{slot},'gpt-6.2-sol');
+                CREATE TABLE pool_dot_lifecycle_runs(
+                    run TEXT PRIMARY KEY REFERENCES pool_runs(id),grant_id TEXT NOT NULL REFERENCES pool_dot_lifecycle(grant_id) ON DELETE CASCADE,
+                    issue_id TEXT,host_ref TEXT,host_state TEXT NOT NULL DEFAULT 'not_reported',restore_requested INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO pool_dot_lifecycle_runs VALUES('{run}','legacy-dot-grant','issue','host','completed',0);
+                CREATE INDEX pool_dot_lifecycle_host_ref ON pool_dot_lifecycle_runs(host_ref) WHERE host_ref IS NOT NULL;
+                CREATE TABLE pool_dot_lifecycle_actions(
+                    grant_id TEXT NOT NULL REFERENCES pool_dot_lifecycle(grant_id) ON DELETE CASCADE,
+                    request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,result TEXT NOT NULL,at INTEGER NOT NULL,
+                    PRIMARY KEY(grant_id,request_id));
+                INSERT INTO pool_dot_lifecycle_actions VALUES('legacy-dot-grant','legacy-action','fingerprint','{{}}',unixepoch());
+                CREATE TABLE pool_native_dot_runs(
+                    run TEXT PRIMARY KEY REFERENCES pool_runs(id),grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),
+                    claim_id TEXT NOT NULL,host_hash TEXT,host_state TEXT NOT NULL DEFAULT 'not_reported',
+                    old_run TEXT UNIQUE REFERENCES pool_native_dot_runs(run));
+                INSERT INTO pool_native_dot_runs VALUES('{run}','{grant}','claim',NULL,'not_reported',NULL);
+                CREATE TABLE pool_admin_dot_senders(
+                    run TEXT PRIMARY KEY REFERENCES pool_runs(id),chat TEXT NOT NULL REFERENCES pool_chats(id),
+                    grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),claim_id TEXT NOT NULL);
+                INSERT INTO pool_admin_dot_senders VALUES('{run}','{chat}','{grant}','claim');
+                CREATE TABLE pool_native_dot_chats(chat TEXT PRIMARY KEY REFERENCES pool_chats(id),grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id));
+                INSERT INTO pool_native_dot_chats VALUES('{chat}','{grant}');
+                CREATE TABLE pool_native_dot_requests(
+                    grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),request_id TEXT NOT NULL,
+                    digest TEXT NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(grant_id,request_id));
+                INSERT INTO pool_native_dot_requests VALUES('{grant}','legacy-native-request','digest','receipt');
+                INSERT INTO pool_launch_host_claims(run,invitation_hash,claim_id,expires_at,claimed_at)
+                    VALUES('{run}','invite','claim',9999999999,unixepoch());
+                CREATE TABLE pool_host_dot_senders(
+                    run TEXT PRIMARY KEY REFERENCES pool_launch_host_claims(run),chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    claim_id TEXT NOT NULL,public_key TEXT NOT NULL,expires_at INTEGER NOT NULL);
+                INSERT INTO pool_host_dot_senders VALUES('{run}','{chat}','claim','public-key',9999999999);
+                CREATE TABLE pool_host_dot_messages(
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,run TEXT NOT NULL REFERENCES pool_host_dot_senders(run),
+                    request_id TEXT NOT NULL,nonce TEXT NOT NULL,public_key TEXT NOT NULL,envelope TEXT NOT NULL,signature TEXT NOT NULL,
+                    UNIQUE(run,request_id),UNIQUE(run,nonce));
+                INSERT INTO pool_host_dot_messages VALUES('{first}','{run}','legacy-host-request','legacy-host-nonce','public-key','{{}}','signature');
+                CREATE TABLE pool_dot_task_scope(
+                    message_id INTEGER PRIMARY KEY REFERENCES pool_host_dot_messages(message_id) ON DELETE CASCADE,
+                    grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),assignment TEXT NOT NULL REFERENCES pool_assignments(id),
+                    root TEXT NOT NULL,execution_epoch INTEGER NOT NULL,write_epoch INTEGER NOT NULL,revision INTEGER NOT NULL,
+                    accepted_at INTEGER NOT NULL);
+                INSERT INTO pool_dot_task_scope VALUES('{first}','{grant}','{assignment}','/legacy',1,1,1,unixepoch());
+                CREATE TABLE pool_app_dot_messages(
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    run TEXT NOT NULL REFERENCES pool_runs(id),request_id TEXT NOT NULL,nonce TEXT NOT NULL,
+                    public_key TEXT NOT NULL,envelope TEXT NOT NULL,signature TEXT NOT NULL,
+                    UNIQUE(run,request_id),UNIQUE(run,nonce));
+                INSERT INTO pool_app_dot_messages VALUES('{second}','{run}','legacy-app-request','legacy-app-nonce','public-key','{{}}','signature');
+                CREATE TABLE pool_app_dot_task_scope(
+                    message_id INTEGER PRIMARY KEY REFERENCES pool_app_dot_messages(message_id) ON DELETE CASCADE,
+                    grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),assignment TEXT NOT NULL REFERENCES pool_assignments(id),
+                    root TEXT NOT NULL,execution_epoch INTEGER NOT NULL,write_epoch INTEGER NOT NULL,revision INTEGER NOT NULL,
+                    accepted_at INTEGER NOT NULL);
+                INSERT INTO pool_app_dot_task_scope VALUES('{second}','{grant}','{assignment}','/legacy',1,1,1,unixepoch());
+                CREATE VIEW pool_any_dot_messages AS SELECT * FROM pool_host_dot_messages UNION ALL SELECT * FROM pool_app_dot_messages;
+                CREATE VIEW pool_any_dot_task_scope AS SELECT * FROM pool_dot_task_scope UNION ALL SELECT * FROM pool_app_dot_task_scope;
+                CREATE VIEW pool_host_dot_live AS SELECT s.* FROM pool_host_dot_senders s JOIN pool_chats c ON c.id=s.chat WHERE c.archived=0;
+                CREATE VIEW pool_active_dot_task_grants AS SELECT s.run,s.claim_id,n.grant_id FROM pool_host_dot_live s JOIN pool_native_dot_runs n ON n.run=s.run AND n.claim_id=s.claim_id;
+                UPDATE inbox_entries SET kind='dot_delegated' WHERE message_id IN('{first}','{second}');
+                UPDATE pool_message_origin SET source='dot_delegated' WHERE message_id IN('{first}','{second}');
+            "#)).unwrap();
+            let legacy_objects:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE (type='table' OR type='view' OR type='trigger') AND (name LIKE 'pool_dot_%' OR name='pool_native_dot_runs' OR name='pool_native_dot_chats' OR name='pool_native_dot_requests' OR name='pool_admin_dot_senders' OR name='pool_any_dot_messages' OR name='pool_any_dot_task_scope' OR name='pool_host_dot_live' OR name='pool_active_dot_task_grants')",[],|r|r.get(0)).unwrap();
+            assert!(legacy_objects>10,"fixture must populate the legacy signed Dot schema");
+            let tx=db.transaction().unwrap();
+            apply(&tx).unwrap();
+            tx.commit().unwrap();
+            let leftovers:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE (type='table' OR type='view' OR type='trigger') AND (name LIKE 'pool_dot_%' OR name='pool_native_dot_runs' OR name='pool_native_dot_chats' OR name='pool_native_dot_requests' OR name='pool_admin_dot_senders' OR name='pool_any_dot_messages' OR name='pool_any_dot_task_scope' OR name='pool_host_dot_live' OR name='pool_active_dot_task_grants')",[],|r|r.get(0)).unwrap();
+            assert_eq!(leftovers,0,"legacy signed Dot schema objects must be removed");
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('pool_agent_identities') WHERE name='grant_id'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            let rows:Vec<(String,String,String,String)>={let mut stmt=db.prepare("SELECT agent_ref,credential_hash,role,model FROM pool_agent_identities").unwrap();stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
+            assert_eq!(rows,identity_row);
+            assert_eq!(db.query_row("SELECT count(*) FROM pool_agent_runs WHERE run_id=?1 AND agent_ref=?2",params![run,&agent_ref],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT count(*) FROM pool_agent_restore_requests WHERE request_id=?1 AND agent_ref=?2",params![restore_request,&agent_ref],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT host_session_ref FROM pool_host_session_refs WHERE agent_ref=?1",[&agent_ref],|r|r.get::<_,String>(0)).unwrap(),host_session_ref);
+            assert_eq!(db.query_row("SELECT run_id FROM pool_slot_last_identity WHERE slot=?1",[slot],|r|r.get::<_,String>(0)).unwrap(),run);
+            let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
+            assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
+            assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),8);
+        }
+        drop(store);
+        let reopened=Store::open_with_desktop(&path,true).unwrap();
+        let history=reopened.history(&chat).unwrap();
+        assert!(history.iter().any(|m|m.id==first&&m.text=="Legacy Dot message one"));
+        assert!(history.iter().any(|m|m.id==second&&m.text=="Legacy Dot message two"));
+        let version:i64=reopened.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=8",[],|r|r.get(0)).unwrap();
+        assert_eq!(version,1);
+        drop(reopened);
         let _=std::fs::remove_file(path);
     }
 }

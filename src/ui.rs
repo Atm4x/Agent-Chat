@@ -18,7 +18,6 @@ mod agent_pool;
 mod icons;
 mod i18n;
 mod codex_mcp_settings;
-mod controller_access_ui;
 use i18n::{UiLanguage, tr};
 use icons::Icon;
 use conversation_controls::Tab as ControlTab;
@@ -1108,7 +1107,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     let user = m.role == "user";
     let long=user_message_fold::long_user(m);
     let expanded=long&&s.expanded_user_messages.contains(&m.id);
-    if user && m.kind=="dot_delegated" && m.origin.as_ref().is_some_and(|o|o.source=="dot_delegated") {
+    if user && m.kind=="dot" && m.origin.as_ref().is_some_and(|o|o.source=="dot") {
         let content=col().w_full().min_w(0.).gap(4.)
             .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
                 .help(tr("Message from Dot. Not signed by the owner.")))
@@ -2849,9 +2848,9 @@ mod history_ui_tests {
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
         let s=State::new(store,"fixture".into());
         let m=Message{reply_to:None,id:1,role:"user".into(),text:"Owner-like wording".into(),read:false,delivered:false,signature_check:None,
-            kind:"dot_delegated".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,
+            kind:"dot".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,
             origin:Some(crate::pool::Origin{run_id:"fixture-run".into(),assignment_id:"fixture-assignment".into(),
-                model:"".into(),role:"controller".into(),source:"dot_delegated".into()}),document:None};
+                model:"".into(),role:"controller".into(),source:"dot".into()}),document:None};
         let mut rt=rune::Runtime::new((s,m),view,(420.,310.),rune::Env::new(true,1.));
         for _ in 0..24{rt.frame(0.016);}
         let id=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("delegated-dot-author")).unwrap();
