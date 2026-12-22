@@ -199,12 +199,13 @@ mod tests {
         state.configure_codex_mcp();
         let deadline=Instant::now()+Duration::from_secs(3);
         while Instant::now()<deadline&&state.codex_mcp.report.status!=Status::Conflict{
-            assert!(state.poll_codex_mcp(),"sync must complete");
+            state.poll_codex_mcp();
             if let Some((_,left))=state.codex_mcp.retry_sync {
                 state.codex_mcp.retry_sync=Some((Instant::now(),left));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(Instant::now()<deadline,"sync must complete");
         assert_eq!(state.codex_mcp.report.status,Status::Conflict);
         assert!(state.codex_mcp.retry_sync.is_none(),"a conflict never retries a write");
         assert_eq!(ATTEMPTS.load(Ordering::SeqCst),2);

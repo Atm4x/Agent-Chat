@@ -1521,9 +1521,10 @@ pub(super) mod lifecycle_http_tests {
         assert!(skill.contains("Dot privately relays the already-confirmed owner public pin"));
         assert!(skill.contains("Dot asks the owner once in private"));
         assert!(skill.contains("the MCP under verification")&&skill.contains("verify the Hello delegation and detached signature"));
-        assert!(skill.contains("agent_ref → native host reference privately")&&skill.contains("Do not publish native internal IDs"));
+        assert!(skill.contains("`agent_ref` → native host reference privately")&&skill.contains("Do not publish native internal IDs"));
         assert!(skill.contains("proves local identity possession")&&skill.contains("not native execution or inference continuity"));
-        assert!(skill.contains("No signer, pre-enrollment or reservation"));
+        assert!(skill.contains("There is no Ed25519 administration key")
+            && skill.contains("not a new secret, slot reservation or permission to launch"));
         assert!(skill.contains("existing enrolled agent identity")||skill.contains("same enrolled agent identity"));
         let leader=client.call("read_chat_skill",json!({"section":"leader"})).await;
         assert!(leader["skill"].as_str().unwrap().contains("to the intended Leader at launch or restore"));
@@ -2422,7 +2423,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(updated["settings"]["title"],"Renamed without signature","{updated}");
         assert_eq!(admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":args("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":settings["revision"],"title":"Stale"}))}),false).await["isError"],true);
         assert_eq!(admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":args("update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":updated["settings"]["revision"]}))}),false).await["isError"],true);
-        let profile=call_admin(&mut admin, "update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":updated["settings"]["revision"],"command_profile":"full"})).await;
+        let profile=call_admin(&mut admin, "update_settings",json!({"chat_id":new_chat,"request_id":uuid(),"expected_revision":updated["settings"]["revision"],"project_root":root,"command_profile":"full"})).await;
         assert_eq!(profile["settings"]["command_profile"],"full","{profile}");
         call_admin(&mut admin, "archive_chat",json!({"chat_id":new_chat,"request_id":uuid(),"archived":true})).await;
         assert!(!call_admin(&mut admin, "list_chats",json!({})).await["chats"].to_string().contains(new_chat));

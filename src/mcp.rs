@@ -396,10 +396,16 @@ fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() 
     let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap(),routes:Default::default()};
     let info=service.get_info().instructions.unwrap();
     assert!(!info.contains("Invoke-WebRequest"));
-    for guidance in [WINDOWS_HTTP_TRANSPORT_NOTE.to_owned()+" "+MANAGED_WORKER_INBOX_NOTE,include_str!("../skill_sections/managed_pool.md").to_owned()]{
+    let worker=format!("{WINDOWS_HTTP_TRANSPORT_NOTE} {MANAGED_WORKER_INBOX_NOTE}");
+    let skill=include_str!("../skill_sections/managed_pool.md");
+    for guidance in [worker.as_str(),skill]{
         assert!(guidance.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert!(guidance.contains("Invoke-WebRequest"));
-        assert!(guidance.contains("assignment.id")&&guidance.contains("assignment=null"));
-        assert!(guidance.contains("without assignment_id")&&guidance.contains("first messages in the same authenticated response"));
     }
+    assert!(worker.contains("without signed enrollment"));
+    assert!(worker.contains("never send run_id, runtime_token or assignment_id"));
+    assert!(worker.contains("agent_ref")&&worker.contains("agent_credential"));
+    assert!(skill.contains("do not supply assignment_id"));
+    assert!(skill.contains("derive the exact current route from the authenticated MCP session"));
+    assert!(skill.contains("First connect can return the exact assignment"));
 }
