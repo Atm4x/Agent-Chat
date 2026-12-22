@@ -11,7 +11,7 @@ struct Route{
     host:Option<String>,local:String,
 }
 impl Store{
-    pub(super) fn init_dot_lifecycle(db:&Connection)->Result<()> {
+    pub(super) fn init_controller_lifecycle(db:&Connection)->Result<()> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS pool_dot_lifecycle(
           grant_id TEXT PRIMARY KEY REFERENCES pool_dot_grants(id) ON DELETE CASCADE,
           current_run TEXT NOT NULL REFERENCES pool_runs(id),slot INTEGER NOT NULL,model TEXT NOT NULL);
@@ -24,23 +24,23 @@ impl Store{
           request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,result TEXT NOT NULL,at INTEGER NOT NULL,
           PRIMARY KEY(grant_id,request_id));").map_err(err)
     }
-    pub(crate) fn desktop_dot_lifecycle(&self,chat:&str)->Result<Option<(String,i64)>>{
+    pub(crate) fn desktop_controller_lifecycle(&self,chat:&str)->Result<Option<(String,i64)>>{
         self.require_pool_owner()?;
         self.0.lock().unwrap().query_row("SELECT g.run,g.expires_at FROM pool_dot_grants_live g
             JOIN pool_dot_lifecycle l ON l.grant_id=g.id WHERE g.chat=?1",[chat],|r|Ok((r.get(0)?,r.get(1)?)))
             .optional().map_err(err)
     }
-    pub(crate) fn desktop_grant_dot_lifecycle(&self,chat:&str,run:&str)->Result<()>{
+    pub(crate) fn desktop_grant_controller_lifecycle(&self,chat:&str,run:&str)->Result<()>{
         self.require_app_running()?;self.require_pool_owner()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let grant=Self::grant_dot_in(&tx,chat,run,true)?;
-        Self::enable_dot_lifecycle_in(&tx,&grant,run)?;
+        Self::enable_controller_lifecycle_in(&tx,&grant,run)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
     }
-    pub(crate) fn desktop_reserve_dot_lifecycle(&self,chat:&str,model:&str)->Result<String>{
+    pub(crate) fn desktop_reserve_controller_lifecycle(&self,chat:&str,model:&str)->Result<String>{
         self.require_app_running()?;self.require_pool_owner()?;
         if !pool::MODELS.iter().any(|m|m.0==model){return Err("Select an approved Worker model".into());}
         let mut db=self.0.lock().unwrap();
@@ -48,12 +48,12 @@ impl Store{
         let run=Uuid::new_v4().to_string();
         Self::queue_pool_launch_in(&tx,&run,Some(chat),None,model,pool::WORKER,20)?;
         let grant=Self::grant_dot_in(&tx,chat,&run,true)?;
-        Self::enable_dot_lifecycle_in(&tx,&grant,&run)?;
+        Self::enable_controller_lifecycle_in(&tx,&grant,&run)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(run)
     }
-    fn enable_dot_lifecycle_in(db:&Connection,grant:&str,run:&str)->Result<()>{
+    fn enable_controller_lifecycle_in(db:&Connection,grant:&str,run:&str)->Result<()>{
         if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_lifecycle WHERE grant_id=?1)",[grant],|r|r.get::<_,bool>(0)).map_err(err)?{
             return Ok(());
         }
@@ -75,14 +75,14 @@ impl Store{
         }
         Ok(())
     }
-    pub(super) fn require_dot_lifecycle_invitation(db:&Connection,run:&str)->Result<()> {
+    pub(super) fn require_controller_lifecycle_invitation(db:&Connection,run:&str)->Result<()> {
         let eligible:Option<bool>=db.query_row("SELECT l.current_run=r.run AND r.issue_id IS NOT NULL AND g.id IS NOT NULL
           FROM pool_dot_lifecycle_runs r JOIN pool_dot_lifecycle l ON l.grant_id=r.grant_id
           LEFT JOIN pool_dot_grants_live g ON g.id=r.grant_id WHERE r.run=?1",[run],|r|r.get(0)).optional().map_err(err)?;
         if eligible==Some(false){return Err("This launch invitation is no longer authorized by its exact owner lifecycle grant".into());}
         Ok(())
     }
-    pub(super) fn reclaim_unissued_dot_lifecycle(db:&Connection)->Result<usize>{
+    pub(super) fn reclaim_unissued_controller_lifecycle(db:&Connection)->Result<usize>{
         let runs=db.prepare("SELECT r.run FROM pool_dot_lifecycle_runs r
           JOIN pool_runs p ON p.id=r.run AND p.phase='pending' AND p.invitation_hash IS NULL
           WHERE r.issue_id IS NULL AND r.host_ref IS NULL
@@ -96,11 +96,11 @@ impl Store{
         }
         Ok(runs.len())
     }
-    pub(super) fn dot_lifecycle_effective(db:&Connection,grant:&str)->Result<Option<String>>{
+    pub(super) fn controller_lifecycle_effective(db:&Connection,grant:&str)->Result<Option<String>>{
         db.query_row("SELECT current_run FROM pool_dot_lifecycle WHERE grant_id=?1",[grant],|r|r.get(0))
             .optional().map_err(err)
     }
-    pub(crate) fn list_dot_lifecycles(&self,token:&str)->Result<Value>{
+    pub(crate) fn list_controller_lifecycles(&self,token:&str)->Result<Value>{
         self.require_app_running()?;
         if token.len()>128{return Err("Invalid controller credential".into());}
         let hash=control::hash(token);
@@ -119,7 +119,7 @@ impl Store{
         routes.truncate(64);
         Ok(json!({"routes":routes,"truncated":more,"host_report_independently_verified":false}))
     }
-    fn dot_route(db:&Connection,token:&str,chat:&str,anchor:&str)->Result<Route>{
+    fn controller_route(db:&Connection,token:&str,chat:&str,anchor:&str)->Result<Route>{
         if token.len()>128{return Err("Invalid controller credential".into());}
         db.query_row("SELECT g.id,l.current_run,r.host_state,g.expires_at,l.slot,l.model,r.host_ref,p.phase
           FROM pool_dot_grants_live g JOIN pool_dot_lifecycle l ON l.grant_id=g.id
@@ -130,11 +130,11 @@ impl Store{
           |r|Ok(Route{grant:r.get(0)?,current:r.get(1)?,phase:r.get(2)?,expires:r.get(3)?,slot:r.get(4)?,model:r.get(5)?,host:r.get(6)?,local:r.get(7)?}))
           .optional().map_err(err)?.ok_or("No active exact Worker lifecycle grant for this controlling Dot".into())
     }
-    pub(crate) fn dot_lifecycle(&self,token:&str,chat:&str,anchor:&str,action:&str,request_id:Option<&str>,host_ref:Option<&str>,host_state:Option<&str>,expected_run:Option<&str>)->Result<Value>{
+    pub(crate) fn controller_lifecycle(&self,token:&str,chat:&str,anchor:&str,action:&str,request_id:Option<&str>,host_ref:Option<&str>,host_state:Option<&str>,expected_run:Option<&str>)->Result<Value>{
         self.require_app_running()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let r=Self::dot_route(&tx,token,chat,anchor)?;
+        let r=Self::controller_route(&tx,token,chat,anchor)?;
         let current=pool_assignment(&tx,&r.current)?;
         let latest:String=tx.query_row("SELECT coalesce((SELECT a.chat_id FROM pool_assignments a WHERE a.run_id=r.id ORDER BY a.started_at DESC,a.rowid DESC LIMIT 1),r.requested_chat,'')
                  FROM pool_runs r WHERE r.id=?1",[&r.current],|row|row.get(0)).map_err(err)?;
@@ -171,7 +171,7 @@ impl Store{
         let result=match action{
             "launch_handoff"=>{
                 if host_ref.is_some()||host_state.is_some(){return Err("A launch handoff takes no host assertions".into());}
-                let launch=Self::issue_dot_lifecycle_launch(&tx,&r,&r.current,request)?;
+                let launch=Self::issue_controller_lifecycle_launch(&tx,&r,&r.current,request)?;
                 let response=json!({"launch":launch,"host_started":false,"host_report_independently_verified":false});
                 replay=Some(json!({"run_id":r.current,"handoff_already_issued":true,"may_launch_again":false,"host_started":false}));
                 response
@@ -243,7 +243,7 @@ impl Store{
                 Self::queue_pool_launch_in(&tx,&next,Some(chat),Some(r.slot),&r.model,pool::WORKER,minutes)?;
                 tx.execute("INSERT INTO pool_dot_lifecycle_runs(run,grant_id) VALUES(?1,?2)",params![next,r.grant]).map_err(err)?;
                 tx.execute("UPDATE pool_dot_lifecycle SET current_run=?2 WHERE grant_id=?1",params![r.grant,next]).map_err(err)?;
-                let launch=Self::issue_dot_lifecycle_launch(&tx,&r,&next,request)?;
+                let launch=Self::issue_controller_lifecycle_launch(&tx,&r,&next,request)?;
                 replay=Some(json!({"run_id":next,"handoff_already_issued":true,"may_launch_again":false,"host_started":false}));
                 json!({"launch":launch,"old_run_id":r.current,"replacement_run_id":next,"host_started":false,
                        "host_report_independently_verified":false,"provider_context_preserved":false})
@@ -257,7 +257,7 @@ impl Store{
         self.2.notify_waiters();
         Ok(result)
     }
-    pub(crate) fn dot_graceful_stop_requested(&self,run:&str,token:&str,assignment:Option<&str>)->Result<bool>{
+    pub(crate) fn controller_graceful_stop_requested(&self,run:&str,token:&str,assignment:Option<&str>)->Result<bool>{
         let db=self.0.lock().unwrap();
         let _runtime=pool_store::check_runtime(&db,run,token)?;
         let current=pool_assignment(&db,run)?;
@@ -270,7 +270,7 @@ impl Store{
             JOIN pool_runs r ON r.id=n.run WHERE n.run=?1 AND n.host_state='stop_requested'",[run],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         Ok(grant.or(native_chat).is_some_and(|chat|current.as_ref().is_none_or(|a|a.chat_id==chat)))
     }
-    fn issue_dot_lifecycle_launch(db:&Connection,r:&Route,run:&str,request:&str)->Result<Value>{
+    fn issue_controller_lifecycle_launch(db:&Connection,r:&Route,run:&str,request:&str)->Result<Value>{
         let secret=approval::nonce()?;
         let expires=r.expires.min(now()+SHORT_HANDOFF);
         let marked=db.execute("UPDATE pool_dot_lifecycle_runs SET issue_id=?2
@@ -299,17 +299,17 @@ mod tests{
         let setup=s.dot_controller_invitation().unwrap();
         let pair=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
         let token=pair["controller_token"].as_str().unwrap();
-        let never=s.desktop_reserve_dot_lifecycle(&a,"gpt-6.2-sol").unwrap();
+        let never=s.desktop_reserve_controller_lifecycle(&a,"gpt-6.2-sol").unwrap();
         s.desktop_revoke_dot(&a).unwrap();
         assert!(!s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.run_id==never));
-        let held=s.desktop_reserve_dot_lifecycle(&a,"gpt-6.2-sol").unwrap();
+        let held=s.desktop_reserve_controller_lifecycle(&a,"gpt-6.2-sol").unwrap();
         assert!(s.pool_handoff(&held).is_err(),"no parallel handoff from the ordinary desktop route");
-        let taken=s.dot_lifecycle(token,&a,&held,"launch_handoff",Some("fixture-issue"),None,None,Some(&held)).unwrap();
+        let taken=s.controller_lifecycle(token,&a,&held,"launch_handoff",Some("fixture-issue"),None,None,Some(&held)).unwrap();
         assert_eq!(taken["host_started"],false);
         let invite=taken["launch"]["invitation"].as_str().unwrap();
         s.desktop_revoke_dot(&a).unwrap();
-        assert!(s.connect_pool_runtime_with_consent(&held,invite,Some(pool::WORKER)).is_err());
-        assert!(s.dot_lifecycle(token,&a,&held,"status",None,None,None,None).is_err());
+        assert!(s.connect_pool_runtime_with_consent(&held,invite,pool::WORKER).is_err());
+        assert!(s.controller_lifecycle(token,&a,&held,"status",None,None,None,None).is_err());
         assert!(s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.run_id==held),
             "an issued handoff may have started a native host and is not silently released");
     }
@@ -321,11 +321,11 @@ mod tests{
         let setup=s.dot_controller_invitation().unwrap();
         let pair=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
         let token=pair["controller_token"].as_str().unwrap();
-        let run=s.desktop_reserve_dot_lifecycle(&a,"gpt-6.2-sol").unwrap();
-        let handoff=s.dot_lifecycle(token,&a,&run,"launch_handoff",Some("fixture-issue"),None,None,Some(&run)).unwrap();
+        let run=s.desktop_reserve_controller_lifecycle(&a,"gpt-6.2-sol").unwrap();
+        let handoff=s.controller_lifecycle(token,&a,&run,"launch_handoff",Some("fixture-issue"),None,None,Some(&run)).unwrap();
         let invite=handoff["launch"]["invitation"].as_str().unwrap();
         s.0.lock().unwrap().execute("UPDATE pool_dot_grants SET expires_at=unixepoch()-1",[]).unwrap();
-        assert!(s.connect_pool_runtime_with_consent(&run,invite,Some(pool::WORKER)).is_err());
+        assert!(s.connect_pool_runtime_with_consent(&run,invite,pool::WORKER).is_err());
         let n=s.tick_pool_idle().unwrap();
         assert_eq!(n,0,"unknown external host still holds the exact reservation");
     }

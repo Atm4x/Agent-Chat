@@ -330,7 +330,7 @@ fn static_segment(segment:&Segment)->bool {
 }
 
 impl Presentation {
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     pub(crate) fn supports_window_selection(&self)->bool {
         !self.segments.is_empty() && self.segments.iter().all(|seg|matches!(seg,Segment::Markdown(src) if static_markdown(src)))
     }
@@ -975,7 +975,7 @@ mod tests {
         store.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
         let handoff=store.pool_handoff(&run).unwrap();
         let invitation=handoff["invitation"].as_str().unwrap();
-        store.connect_pool_runtime_with_consent(&run,invitation,Some("worker")).unwrap();
+        store.connect_pool_runtime_with_consent(&run,invitation,"worker").unwrap();
         let assignment=store.assign_pool_runtime(&run,&chat).unwrap();
         let rgba=[243,17,197,255].repeat(36*30);
         let mut png=Vec::new();

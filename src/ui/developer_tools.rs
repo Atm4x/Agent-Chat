@@ -273,8 +273,8 @@ mod tests {
         gate.release();
         client.call("managed_read_inbox", auth.clone()).await;
         client
-            .call(
-                "managed_ack_message",
+            .accept_fixture(
+
                 extras(&auth, json!({"message_id":newer})),
             )
             .await;
@@ -306,7 +306,7 @@ mod tests {
         assert!(raw.stdout.is_empty());
 
         let mut state = State::new(s.clone(), "synthetic MCP".into());
-        state.virtual_history = false;
+
         state.focused = false;
         let gid = empty["operation_id"].as_i64().unwrap();
         let mut rt = rune::Runtime::new(
@@ -370,13 +370,11 @@ mod tests {
     }
     async fn fixture_http_worker(s:&Store,client:&mut crate::mcp::TestMcpClient)->serde_json::Value {
         use serde_json::json;
-        let run=uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",20).unwrap();
-        let invite=s.pool_handoff(&run).unwrap();
+        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let reply=client.call("managed_connect",
-            json!({"run_id":run,"invitation":invite["invitation"],"accept_role":"worker"})).await;
+            json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
         assert!(reply["assignment"].is_null());
-        json!({"run_id":run,"runtime_token":reply["runtime_token"]})
+        json!({"run_id":reply["run_id"],"runtime_token":reply["runtime_token"]})
     }
     async fn fixture_http_task(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,worker:&serde_json::Value,text:&str)
         ->(serde_json::Value,i64) {
@@ -387,23 +385,23 @@ mod tests {
         let auth=extras(worker,json!({"assignment_id":state["assignment"]["id"]}));
         let got=client.call("managed_read_inbox",auth.clone()).await;
         assert_eq!(got["messages"][0]["id"],mid);
-        assert_eq!(client.call("managed_ack_message",extras(&auth,json!({"message_id":mid}))).await["acknowledged"],true);
+        assert_eq!(client.accept_fixture(extras(&auth,json!({"message_id":mid}))).await["acknowledged"],true);
         (auth,mid)
     }
     async fn fixture_http_followup(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,auth:&serde_json::Value,text:&str)->i64 {
         use serde_json::json;
         let mid=s.send_user_composed_to(chat,auth["assignment_id"].as_str(),text,&[],None).unwrap();
         client.call("managed_read_inbox",auth.clone()).await;
-        assert_eq!(client.call("managed_ack_message",extras(auth,json!({"message_id":mid}))).await["acknowledged"],true);
+        assert_eq!(client.accept_fixture(extras(auth,json!({"message_id":mid}))).await["acknowledged"],true);
         mid
     }
     async fn fixture_finish(s:&mut crate::mcp::TestMcpClient,auth:&serde_json::Value,mid:i64) {
-        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","reply_to_message_id":mid}))).await;
+        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","finish_through_message_id":mid}))).await;
         assert_eq!(out["assignment_released"],true,"{out}");
     }
     fn fixture_access_runtime(s:&Store,chat:&str)->rune::Runtime<State> {
         let mut state=State::new(s.clone(),"synthetic MCP".into());
-        state.virtual_history=false;
+
         state.focused=false;
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         rt.update(|st,_|st.select(chat.into()));
@@ -583,7 +581,7 @@ mod tests {
         assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
         assert_eq!(ctx["managed_shell_grant_scope"],"current_chat");
         assert_eq!(ctx["managed_read_only_shell"],false);
-        let receipt=client.call("managed_verify_owner_message",extras(&auth,json!({"message_id":mid}))).await;
+        let receipt=client.proof_fixture(extras(&auth,json!({"message_id":mid}))).await;
         assert_eq!(receipt["current_owner_message"],true);
         assert!(receipt["receipt"].is_object());
         let out=client.call("managed_exec_command",args).await;
@@ -636,7 +634,7 @@ mod tests {
         assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(profile_id.as_str()));
         let stale=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":mid}))),false).await;
         assert_eq!(stale["isError"],true,"the saved profile is not a replay permission");
-        let receipt=client.call("managed_verify_owner_message",extras(&second,json!({"message_id":second_mid}))).await;
+        let receipt=client.proof_fixture(extras(&second,json!({"message_id":second_mid}))).await;
         assert_eq!(receipt["current_owner_message"],true);
         let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows)}))).await;
         assert_eq!(out["exit_code"],7,"{out}");
@@ -772,14 +770,11 @@ mod tests {
         let s = Store::open_with_desktop(Path::new(":memory:"), true).unwrap();
         let chat = s.create_pool_chat("Developer tools fixture", true).unwrap();
         s.set_project_root(&chat, Some(&root)).unwrap();
-        let run = uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run, Some(&chat), None, "gpt-6.2-sol", "worker", 20)
-            .unwrap();
-        let h = s.pool_handoff(&run).unwrap();
-        let invite = h["invitation"].as_str().unwrap();
-        s.ack_pool_launch(&run, invite, true).unwrap();
-        let worker = s.connect_pool_runtime_fixture(&run, invite).unwrap();
-        let aid = worker.assignment.as_ref().unwrap().id.as_str();
+        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let worker=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+        let run=worker.run_id.clone();
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let aid = assignment.id.as_str();
         let token = &worker.runtime_token;
         s.fixture_grant_managed_host(&chat, "host").unwrap();
         s.authorize_synthetic_owner_for_acceptance();
@@ -852,7 +847,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(12));
         }
         let mut state = State::new(s.clone(), "http://127.0.0.1:0/mcp".into());
-        state.virtual_history = false;
+
         let mut rt = rune::Runtime::new(
             state,
             super::super::view,

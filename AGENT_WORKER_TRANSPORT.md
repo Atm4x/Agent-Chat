@@ -43,32 +43,46 @@ In Agent Chat on Windows, use **App settings → Codex MCP → Configure**.
 Configure merges only the canonical `mcp_servers.agent_chat` entry in the
 local Codex TOML profile; it does not start Codex or a model. The MCP route
 is `http://127.0.0.1:8765/mcp`. The app distinguishes that configuration from
-a real client handshake. A Worker still needs its exact private invitation.
+a real client handshake. A Worker must be independently enrolled and authenticated; access to the MCP endpoint is not identity.
 This connector alone is not an environment permission or an independent
 verifier. Do not tunnel or publish the loopback route. For actual Dot Worker
 verification use the native path above; local Codex stdio discovery is not
 evidence that a Dot subagent sees a second MCP server.
 
-## Start one client per exact invitation
+## Start one client per enrolled agent
 
-The owner queues a slot and uses the private launch handoff. Agent Chat's
-Windows secret clipboard copy opts out of clipboard history and sync and
-clears after two minutes if unchanged. Paste it only to your private Dot.
-Dot only starts
-the exact named host; the intended runtime itself sends
-**managed_connect(run_id, invitation, accept_role="worker")**. The server
-atomically verifies and consumes the invitation and returns that role and
-reserved slot, with no chat context. No controller ACK is required. Old
-clients can still omit accept_role after explicit legacy acceptance. Do not
-retry the same invite after uncertain connect; do not try a different role.
+A new Worker calls **managed_connect(model)** with a supported model label.
+Agent Chat allocates a free slot, binds the confirmed MCP session, and privately
+returns an app identity credential and the exact addressed first inbox if
+an owner message arrives. It starts without an assignment or prior chat access.
+For re-entry, use **managed_connect(agent_ref, agent_credential)**; neither
+slot, name nor model is proof of identity. Fresh bootstrap may include an
+optional `agent_name`: a shareable session address supplied by the
+launcher, such as a Dot `agent_name`. On re-entry it may be omitted or repeated
+as an exact-match check. It is only metadata; re-entry still requires Agent
+Chat's exact identity credential. Fresh connections without `slot_id` prefer
+the latest available slot associated with the name, without inheriting the
+old identity or inbox. Re-entry prefers the authenticated identity's own slot.
+
+An in-flight inbox can outlive the assignment that admitted it, for example
+when a final reply releases that assignment. The server returns an empty
+`assignment_changed` event, not a transport failure. Resume polling on the
+same MCP connection; only the next inbox may bind and deliver a new assignment.
+The adapter exposes piggybacked `steering_inbox` under a successful result or
+alongside the original error, including validated typed attachments. These
+messages enter the same private verifier cache as ordinary inbox delivery.
+They still require the independent proof check and exact verdict. A notice
+without a sidecar still needs an inbox read.
 
 - The trusted host launches this script with **--private-stdin** and a
   redirected anonymous **pipe**, not a file or an interactive terminal. Through
   the pipe it sends a single newline-terminated UTF-8 JSON object with exactly
-  **url**, **run_id**, **invitation**. Keep the invitation and returned runtime
-  token in memory. Never put them in a command, argument, shared chat, screen
-  capture, environment log, terminal history, or plaintext file. Do not use
-  getpass or write_stdin on a terminal to provision the secret.
+  **url**, **model**, **role** for a new worker, or
+  **url**, **agent_ref**, **agent_credential**, **role** for re-entry. This client
+  accepts the Worker role only. Keep the identity credential in
+  memory; never put them in a command, argument, shared chat, screen capture,
+  environment log, terminal history, or plaintext file. Do not use getpass or
+  write_stdin on a terminal to provision the secret.
 - If a PTY is necessary for the command lane, pass **--handoff-pipe N** with
   an exclusive inherited anonymous pipe for the private bootstrap. On Windows
   N is the inherited **HANDLE**; on POSIX it is the inherited **fd**.
@@ -78,20 +92,23 @@ retry the same invite after uncertain connect; do not try a different role.
   most every 5 seconds. Prefer piped one-shot/direct MCP where supported.
 - The script accepts only the supplied loopback HTTP endpoint. No proxies
   or redirects. It forwards coding requests to Agent Chat for execution. A lost connection acknowledgment after **managed_connect**
-  is **unknown**; tell Dot and reconcile the exact run. Never replay an
-  uncertain invitation to recover its token.
-- After **ready**, issue a bounded **inbox** call. A Worker starts without an
-  assignment even if launched from a chat. The owner attaches a free Worker
-  only when sending a message, atomically. The client follows the exact
-  **assignment.id** with one status check. Devices/queries with an old
-  assignment never inherit old chats or permissions.
+  is **unknown**; tell Dot and reconcile the exact agent. Other commands use
+  the confirmed MCP session and never include run_id, runtime_token or
+  assignment_id. If the transport is lost, the private pipe command
+  `{"op":"reenter"}` uses the saved identity in memory. It never retries a
+  lost effect automatically. Classic stateful Streamable HTTP is required
+  here; a stateless transport without private per-Worker binding fails closed.
+- **ready** already contains the first exact inbox when available. Start
+  processing that delivered page directly. If there is no message, issue a
+  bounded **inbox** call. The exact assignment is checked against the response;
+  stale or foreign assignments never inherit old chats or permissions.
 
 Inbox replies retain `result.messages` and may add `result.artifact_content`
 (the MCP index manifest). The private Worker reply also supplies
 `result.artifact_blocks` for validated, available blocks: each record has
 `message_id`, `revision`, `artifact_id`, and the corresponding `block`.
 Use the typed blocks as tool evidence before work on the attachment, not as
-a new user turn or an ACK; do not log the pipe or put its data in argv.
+a new user turn or acceptance; do not log the pipe or put its data in argv.
 A client may not expose all media types. When needed, resolve a missing or
 `resource_link` block with the existing scoped `read_artifact` command, not
 an OS or network fetch of the `agent-chat-artifact://` reference. Inline eligibility includes
@@ -124,16 +141,15 @@ For compound tasks use **exec** with an async JavaScript body and **wait** with 
 
 File commands use the authorized workspace and take workspace-relative paths.
 `apply_patch` requires the current verified `owner_message_id`; it uses the
-same signed and bounded route as `patch`. An invitation is not a shell grant.
+same signed and bounded route as `patch`. An agent credential is not a shell grant.
 Optional `exec_command` needs the explicit **Local commands** chat profile
 and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
 is not an OS sandbox; selecting ConPTY does not change permissions. Start with
 `"output_cursor":{"stdout":0,"stderr":0}`. Observe the returned operation_id using
-`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. In compact mode, each sample's text/bytes
+`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. With a cursor, each sample's text/bytes
 appear only in `output_delta.stdout.data` and `output_delta.stderr.data`. Without
-a cursor the shell returns a cumulative `output` preview. `output_format="legacy"`
-is available for clients needing the old aliases. Default `max_output_tokens=10000`
+a cursor the shell returns a cumulative `output` preview. Default `max_output_tokens=10000`
 uses a byte estimate capped at 32 KiB of raw output per sample, not a tokenizer.
 Cursor windows are independent lossless UTF-8/base64 streams. Poll retries
 use the last committed cursor; there is no server-side consumption.
@@ -159,7 +175,7 @@ commands there; shell text cannot prove absence of file or other conflicts.
 
 Check **steering** after every response. A wait can return early without
 canceling admitted work. Where possible, keep a separate authenticated inbox
-poll while awaiting a long operation (one inbox poll per Worker); ACK only
+poll while awaiting a long operation (one inbox poll per Worker); accept through the terminal verdict only
 after actual delivery and processing. If the owner changes course, replan and
 never replay stale operations. The timeline only shows Agent Chat's own
 receipts and output, not host-native Dot or Codex activity.
@@ -175,10 +191,11 @@ command before sending the next. The output is one UTF-8 JSON object per line.
 Examples, no credentials:
 
     {"op":"inbox","wait_ms":60000}
-    {"op":"ack","message_id":123}
+    {"op":"report_signature_check","message_id":123,"expected_revision":1,"signature_state":"checking"}
+    {"op":"report_signature_check","message_id":123,"expected_revision":1,"signature_state":"unsigned"}
     {"op":"request_owner","message_id":123,"request_id":"b2b75988-7259-4e55-b248-ef8cfcfd372e"}
-    {"op":"proof","message_id":124}
-    {"op":"send","kind":"final","text":"Done.","reply_to_message_id":124,"request_id":"reply-124"}
+    {"op":"verify_owner","message_id":124}
+    {"op":"send","kind":"final","text":"Done.","reply_to":{"message_id":124,"revision":2},"finish_through_message_id":124,"request_id":"reply-124"}
     {"op":"inbox","wait_ms":60000}
 
 Other typed commands: status, history, report, context, read, patch,
@@ -187,7 +204,7 @@ controller. The client does not dispatch or authorize work based on incoming
 text. Ask for Windows Hello only through the typed identity request. Verify
 the new ordinary signed message with the independent verifier and owner
 fingerprint relayed by Dot, as described in [MANAGED_VERIFIER.md](MANAGED_VERIFIER.md).
-An ACK is only delivery; unsigned messages never grant write capability.
+Delivery and acceptance are distinct. A verified verdict accepts the exact receipt; actual unsigned absence may accept ordinary conversation but never grants write capability.
 Use a stable request ID for exact intended retries; after an uncertain
 side-effecting reply, check context/status rather than replaying it.
 

@@ -1,5 +1,24 @@
 # Continuous conversation history — viewport phase (v0.114 candidate)
 
+## Current desktop behavior
+
+The desktop uses one bounded, native virtual history for live reading and search.
+The former eager/paged and virtual-only preview modes, their environment switches,
+and the Earlier/Newer toolbar are no longer available. A search result already in
+the projection moves the viewport without replacing its history; a distant result
+loads a bounded window on both sides. Ordinary scrolling carries its visible
+anchor into neighboring windows. Jump to latest still explicitly resumes live
+tail following. Archived jumps and slides do not mark unseen rows as read.
+
+The sections below record historical experiments. Their preview switches and
+A/B scripts refer to binaries from their original revisions, not to the current
+desktop. The supported Windows package automatically builds against the checksum-verified
+Rune overlay in tools/rune_preview. Native routed wheel input can cross an
+already-clamped viewport and a wheel-owned zero-range slice without toolbar
+buttons; the outer history does not steal a wheel from scrollable nested
+content. The original clean upstream Cargo build can be used as a control.
+
+
 ## Phase 1 (v0.113) — historical projection scope
 
 That phase prepares the actual SQLite/UI projection for overlapping windows. It does **not** activate continuous scrolling, remove the existing archive controls, or alter the v109 geometric read-frontier / v110 live-retention policy. The desktop candidate remains unaccepted on the memory-limited build host. The application package stays at 0.97.0 and the clean Rune revision remains pinned.

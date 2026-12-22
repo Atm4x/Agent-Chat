@@ -386,7 +386,7 @@ state note = "";
 - If the report is long, use an actual Markdown attachment on the supported
   route. Keep the outcome visible in plain text and avoid giant visual
   payloads. Do not fabricate a file, an image ID, a measurement or source data.
-- Legacy `diff_ref` and `image_comparison` take actual authorized same-chat
+- `diff_ref` and `image_comparison` take actual authorized same-chat
   handles and must be standalone blocks. `managed_send_message` does not
   reuse these handles; use plain Markdown, a bounded inline review, or
   supported managed attachment tools instead. Do not reopen an old session

@@ -19,18 +19,17 @@ older local Cargo source replacement:
 
 ```powershell
 cargo vendor --locked --versioned-dirs target/rune-offline-vendor
-cargo --config .cargo/offline.toml build --locked --offline -j2
-cargo --config .cargo/offline.toml test --locked --offline --bin agent-chat pool
+pwsh -NoProfile -File tools/build-windows-package.ps1 -OfflineCargo -Test
 ```
 
-The previous NeuroMita export and preparation script target the historical
-Rune 6efcb221 pin and are not inputs to this build. For the optional native
-history preview, use the separate [verified overlay](tools/rune_preview/README.md)
-instead of applying old vendor patches. The default Windows desktop build has
-no overlay requirement. The historical `tools/ui_turn_diagnostic.py` input-turn
-overlay is intentionally tied to its old Rune layout; the current frame tracer
-(`AGENT_CHAT_FRAME_PROFILE`) remains available. Web/WASM targets are not part of
-this desktop distribution.
+The package command automatically verifies and prepares the pinned
+[Rune overlay](tools/rune_preview/README.md) inside the generated dependency
+export. It compiles into an intermediate directory keyed by the exact patch
+digest so an old upstream build cannot supply stale Rune objects. Do not mix
+this with older NeuroMita or turn-diagnostic overlays. A bare Cargo build
+against unmodified Rune is a development control and omits the native
+exhausted-wheel/selection hooks. Web/WASM targets are not part of this desktop
+distribution.
 
 Do not package the database or paste copied launch/stop invitations into shared chats or issues.
 

@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -43,7 +44,13 @@ def run():
         raise ValueError("Invalid MCP wait")
     if not 0 <= opts.keep_open_ms <= 310_000:
         raise ValueError("Invalid benchmark hold")
-    child = subprocess.Popen([str(opts.test_binary.resolve(strict=True)),
+    binary=opts.test_binary.resolve(strict=True)
+    root=pathlib.Path(__file__).resolve().parents[1]
+    name=re.fullmatch(r"agent_chat-([0-9a-f]{16})(?:\.exe)?",binary.name)
+    if not name or not binary.is_relative_to(root/"target") or (
+            binary.parent.name!="deps" and binary.parts[-5:-1]!=("build","agent-chat",name[1],"out")):
+        raise ValueError("Pass the Rust test harness, never the application EXE")
+    child = subprocess.Popen([str(binary),
         "mcp::managed::lifecycle_http_tests::private_managed_latency_fixture",
         "--exact", "--ignored", "--nocapture"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
@@ -57,7 +64,7 @@ def run():
         mcp.BASE = route.pop("url")
         if not mcp.BASE.startswith("http://127.0.0.1:") or not mcp.BASE.endswith("/mcp"):
             raise ValueError("Expected the private test endpoint")
-        client = mcp.Client()
+        client = mcp.Client(fixture_session=route.get("session"),fixture_protocol=route.get("protocol","2025-11-25"))
         calls = []
         def call(name, **kwargs):
             calls.append(name)
@@ -65,12 +72,12 @@ def run():
         if opts.bootstrap_route == "lost":
             def lose_connect_reply(name, **kwargs):
                 packet = call(name, **kwargs)
-                assert packet.get("structuredContent", {}).get("runtime_token"), "server did not commit"
-                raise ConnectionResetError("synthetic transport loss after consume")
+                assert packet.get("structuredContent", {}).get("run_id"), "server did not commit"
+                raise ConnectionResetError("synthetic transport loss after authentication")
             try:
-                connect_runtime(lose_connect_reply, route["run_id"], route["invitation"])
+                connect_runtime(lose_connect_reply, route["agent_ref"], route["agent_credential"], accept_role=route["role"])
             except ConnectOutcomeUnknown:
-                assert calls == ["managed_connect"], "one-time invitation was replayed"
+                assert calls == ["managed_connect"], "agent authentication was replayed"
             else:
                 raise RuntimeError("The lost connect outcome was treated as successful")
             assert "LOST_CONNECT_COMMITTED" in child.stdout.read()
@@ -78,28 +85,19 @@ def run():
             assert child.returncode == 0
             print("BOOTSTRAP_LOST PASS one actual consume, unknown at the client, no retry/poll", flush=True)
             return
-        auth = {"run_id": route["run_id"]}
         if opts.bootstrap_route == "connected":
-            auth["runtime_token"] = route["runtime_token"]
-            aid = route["assignment_id"]
+            auth = {"run_id": route["run_id"]}
+            aid = None
+            aid,page=poll_worker_inbox(call,auth,aid,wait_ms=opts.mcp_wait_ms)
         else:
-            _, auth, aid = connect_runtime(call, route["run_id"], route["invitation"])
-            assert aid is None, "fresh Worker must start without a chat"
-            if opts.bootstrap_route == "assigned":
-                read_prefixed(child, "PRIVATE_BOUND_READY ")
-                aid = assignment_id(result_content(call("managed_status", **auth),"managed_status"))
-                assert aid
-        aid, page = poll_worker_inbox(call, auth, aid, wait_ms=opts.mcp_wait_ms)
-        if opts.bootstrap_route == "available" and aid and not page["messages"]:
-            # This fixture attaches the Worker before publishing its message.
-            # The first poll returns that exact route; the second waits on it
-            # without an intermediate managed_status call.
-            aid, page = poll_worker_inbox(call, auth, aid, wait_ms=opts.mcp_wait_ms)
+            page, auth, aid = connect_runtime(call, route["agent_ref"], route["agent_credential"], accept_role=route["role"])
+            if not page.get("messages"):
+                aid,page=poll_worker_inbox(call,auth,aid,wait_ms=opts.mcp_wait_ms)
         received = now_ms()
         expected = {
             "connected": ["managed_read_inbox"],
-            "assigned": ["managed_connect", "managed_status", "managed_read_inbox"],
-            "available": ["managed_connect", "managed_read_inbox", "managed_read_inbox"],
+            "assigned": ["managed_connect"],
+            "available": ["managed_connect", "managed_read_inbox"],
         }
         assert calls == expected[opts.bootstrap_route]
         assert aid and page["assignment_id"] == aid
@@ -111,8 +109,11 @@ def run():
         print("LATENCY_RESULT " + json.dumps(dict(sent, mcp_response_ms=received,
             flushed_ms=flushed, hold_ms=opts.keep_open_ms, mcp_wait_ms=opts.mcp_wait_ms,
             bootstrap_route=opts.bootstrap_route, first_poll_calls=calls)), flush=True)
-        ack = client.call("managed_ack_message", message_id=inbox[0]["id"], assignment_id=aid, **auth)
-        assert ack["structuredContent"]["acknowledged"] is True
+        exact=dict(message_id=inbox[0]["id"],expected_revision=inbox[0]["revision"] or 0)
+        client.call("managed_report_signature_check",**exact,signature_state="checking")
+        assert inbox[0]["signature_present"] is False
+        verdict=client.call("managed_report_signature_check",**exact,signature_state="unsigned")
+        assert verdict["structuredContent"]["acknowledged"] is True
         child.wait(timeout=10)
         assert child.returncode == 0
         if opts.keep_open_ms:

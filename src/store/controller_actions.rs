@@ -1,5 +1,5 @@
 //! Local effects of a desktop-approved, signed Dot request.
-use super::{dot_access::DotAccessScope,pool_control as control,pool_store,*};
+use super::{controller_access::ControllerAccessScope,pool_control as control,pool_store,*};
 use crate::pool;
 use serde_json::{Value,json};
 
@@ -20,7 +20,7 @@ impl Store{
         self.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[run]).map_err(err)?;
         Ok(())
     }
-    pub(super) fn init_native_dot(db:&Connection)->Result<()>{
+    pub(super) fn init_controller_actions(db:&Connection)->Result<()>{
         db.execute_batch("CREATE TABLE IF NOT EXISTS pool_native_dot_runs(
             run TEXT PRIMARY KEY REFERENCES pool_runs(id), grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id),
             claim_id TEXT NOT NULL, host_hash TEXT, host_state TEXT NOT NULL DEFAULT 'not_reported',
@@ -35,7 +35,7 @@ impl Store{
             digest TEXT NOT NULL, receipt TEXT NOT NULL,
             PRIMARY KEY(grant_id,request_id));").map_err(err)
     }
-    pub(super) fn require_native_dot_invitation(db:&Connection,run:&str)->Result<()>{
+    pub(super) fn require_controller_launch_invitation(db:&Connection,run:&str)->Result<()>{
         let live=db.query_row("SELECT g.id IS NOT NULL FROM pool_native_dot_runs n
             LEFT JOIN pool_dot_access_grants g ON g.id=n.grant_id AND g.revoked_at IS NULL AND g.expires_at>unixepoch() WHERE n.run=?1",[run],|r|r.get::<_,bool>(0))
             .optional().map_err(err)?;
@@ -43,7 +43,7 @@ impl Store{
         Ok(())
     }
 
-    pub(crate) fn native_dot_effect(&self,scope:&DotAccessScope,action:&str,v:&Value,ordinary_slot:bool)->Result<Value>{
+    pub(crate) fn apply_controller_action(&self,scope:&ControllerAccessScope,action:&str,v:&Value,ordinary_slot:bool)->Result<Value>{
         self.require_app_running()?;
         let selected=v.get("chat_id").map(|value|value.as_str().ok_or("Invalid chat_id")).transpose()?;
         let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore"|"request_local_stop"|"release_assignment"|"cancel_session_change"|"request_session_change"|"free_slot");
@@ -93,7 +93,7 @@ impl Store{
         }
         if action=="get_settings"{
             limit_keys(v,&["chat_id"])?;string(v,"chat_id")?;
-            let mut result=Self::native_dot_settings(&tx,chat)?;
+            let mut result=Self::controller_chat_settings(&tx,chat)?;
             let options=if admin{
                 let mut stmt=tx.prepare("SELECT DISTINCT p.root FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
                    WHERE c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id) ORDER BY p.root LIMIT 100").map_err(err)?;
@@ -160,6 +160,29 @@ impl Store{
                     let mut local=tx.prepare("SELECT r.slot,r.id,a.id,a.chat_id FROM pool_runs r
                        LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
                        WHERE r.phase IN ('pending','accepted','connected','reconcile') ORDER BY r.slot LIMIT ?1").map_err(err)?;
+                    view["agent_identities"]=json!(Self::list_agent_identities_in(&tx)?);
+                    let free=pool_store::free_slots(&tx)?;
+                    let mut physical=tx.prepare("SELECT r.slot,r.id,i.agent_ref,r.role,r.phase,h.host_session_ref
+                        FROM pool_runs r LEFT JOIN pool_agent_runs i ON i.run_id=r.id
+                        LEFT JOIN pool_host_session_refs h ON h.agent_ref=i.agent_ref
+                        WHERE r.phase IN ('pending','accepted','connected','reconcile')").map_err(err)?;
+                    let routes=physical.query_map([],|r|Ok((r.get::<_,i64>(0)?,json!({
+                        "run_id":r.get::<_,String>(1)?,"agent_ref":r.get::<_,Option<String>>(2)?,
+                        "role":r.get::<_,String>(3)?,"phase":r.get::<_,String>(4)?,
+                        "agent_name":r.get::<_,Option<String>>(5)?
+                    })))).map_err(err)?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>().map_err(err)?;
+                    let mut previous=tx.prepare("SELECT l.slot,r.id,i.agent_ref,h.host_session_ref
+                        FROM pool_slot_last_identity l JOIN pool_runs r ON r.id=l.run_id
+                        JOIN pool_agent_runs i ON i.run_id=l.run_id
+                        LEFT JOIN pool_host_session_refs h ON h.agent_ref=i.agent_ref").map_err(err)?;
+                    let previous=previous.query_map([],|r|Ok((r.get::<_,i64>(0)?,json!({
+                        "run_id":r.get::<_,String>(1)?,"agent_ref":r.get::<_,String>(2)?,
+                        "agent_name":r.get::<_,Option<String>>(3)?
+                    })))).map_err(err)?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>().map_err(err)?;
+                    view["slot_directory"]=json!(free.iter().enumerate().map(|(index,free)|
+                        json!({"slot_id":index+1,"available":free,"runtime":routes.get(&((index+1) as i64)),
+                            "last_binding":previous.get(&((index+1) as i64))})
+                    ).collect::<Vec<_>>());
                     view["local_routes"]=json!(local.query_map([pool::SLOT_COUNT],|r|Ok(json!({
                         "slot":r.get::<_,i64>(0)?,"run_id":r.get::<_,String>(1)?,
                         "assignment_id":r.get::<_,Option<String>>(2)?,"chat_id":r.get::<_,Option<String>>(3)?
@@ -174,6 +197,8 @@ impl Store{
             return Ok(view)
         }
         let keys:&[&str]=match action{
+            "adopt_agent"=>&["request_id","agent_ref","previous_run_id","previous","credential_hash"],
+            "enroll_agent"|"rotate_agent"=>&["request_id","agent_ref","credential_hash","role","model"],
             "reserve"=>&["chat_id","request_id","slot","model"],
             "choose_leader"=>&["request_id","model"],
             "request_local_stop"=>&["request_id","run_id"],
@@ -194,7 +219,7 @@ impl Store{
             _=>return Err("Unknown signed Dot action".into()),
         };
         limit_keys(v,keys)?;
-        if !matches!(action,"create_chat"|"set_orchestrator"|"choose_leader"|"update_app_settings")
+        if !matches!(action,"create_chat"|"set_orchestrator"|"choose_leader"|"update_app_settings"|"enroll_agent"|"rotate_agent"|"adopt_agent")
             && !(admin&&action=="reserve") && !lifecycle {string(v,"chat_id")?;}
         let request=string(v,"request_id")?;
         if Uuid::parse_str(request).is_err(){return Err("Provide a unique request UUID".into());}
@@ -219,10 +244,14 @@ impl Store{
                 "notification_sound":pending_sound.unwrap_or_else(||self.desktop_sound()),"sound_persistence":"current_process"})}
             #[cfg(not(feature="desktop"))]
             {return Err("Desktop settings are unavailable".into());}
-        }else if action=="choose_leader"{
+        }else if action=="adopt_agent"{
             if !admin{return Err("Application administrator required".into());}
-            let model=string(v,"model")?;
-            Self::reserve_native_dot_in(&tx,scope,None,None,model,None,pool::LEADER)?
+            Self::adopt_pending_agent_in(&tx,&scope.grant_id,string(v,"agent_ref")?,string(v,"previous_run_id")?,string(v,"previous")?,string(v,"credential_hash")?)?
+        }else if matches!(action,"enroll_agent"|"rotate_agent"){
+            if !admin{return Err("Application administrator required".into());}
+            Self::enroll_agent_identity_in(&tx,&scope.grant_id,string(v,"agent_ref")?,string(v,"credential_hash")?,string(v,"role")?,string(v,"model")?,action=="rotate_agent")?
+        }else if action=="choose_leader"{
+            return Err("Enroll a Leader identity, then connect it directly".into());
         }else if action=="free_slot"{
             if !admin{return Err("Application administrator required".into());}
             let run=string(v,"run_id")?;
@@ -275,7 +304,7 @@ impl Store{
             Self::audit(&tx,chat,"dot.chat_archive_changed",None,None,"signed_app_admin")?;
             json!({"chat_id":chat,"archived":archived})
         }else if action=="update_settings"{
-            let view=Self::native_dot_settings(&tx,chat)?;
+            let view=Self::controller_chat_settings(&tx,chat)?;
             if v.get("expected_revision")!=view.get("revision"){
                 return Err("Chat settings changed; reload settings before updating".into());
             }
@@ -352,7 +381,7 @@ impl Store{
                 Self::set_admin_command_profile_in(&tx,chat,profile)?;
             }
             Self::audit(&tx,chat,"dot.chat_settings_updated",None,None,"signed_dot")?;
-            json!({"settings":Self::native_dot_settings(&tx,chat)?,"scope_change_may_require_new_configure":!admin&&change_binding&&Some(chat)==scoped_chat})
+            json!({"settings":Self::controller_chat_settings(&tx,chat)?,"scope_change_may_require_new_configure":!admin&&change_binding&&Some(chat)==scoped_chat})
         }else if action=="create_chat"{
             let title=string(v,"title")?.trim();
             if title.is_empty()||title.len()>160||title.chars().any(char::is_control){return Err("Use a chat title of 1–160 UTF-8 bytes".into());}
@@ -388,7 +417,7 @@ impl Store{
             }
             let run=string(v,"run_id")?;
             let leader_chat=Self::pool_leader_chat_id(&tx)?.as_deref()==Some(chat);
-            if admin && (leader_chat || !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_runs WHERE run=?1)",[run],|r|r.get::<_,bool>(0)).map_err(err)?) {
+            if admin && (leader_chat || tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_runs WHERE run_id=?1)",[run],|r|r.get::<_,bool>(0)).map_err(err)? || !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_native_dot_runs WHERE run=?1)",[run],|r|r.get::<_,bool>(0)).map_err(err)?) {
                 let ready=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND role=?3 AND phase='connected'
                     AND lease_expires_at>unixepoch() AND last_seen>=unixepoch()-?2)",
                     params![run,pool::HEARTBEAT_SECONDS,if leader_chat {pool::LEADER}else{pool::WORKER}],|r|r.get::<_,bool>(0)).map_err(err)?;
@@ -426,14 +455,7 @@ impl Store{
             let rev=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",[chat],|r|r.get::<_,i64>(0)).map_err(err)?;
             json!({"run_id":run,"chat_id":chat,"next_revision":rev,"selected":true})
         }else if action=="reserve"{
-            if !admin&&Self::project_binding(&tx,chat)?!=scope.workspace_root{
-                return Err("Attach this chat's approved project binding before reserving a Worker".into());
-            }
-            let model=string(v,"model")?;
-            if !pool::MODELS.iter().any(|m|m.0==model){return Err("Select a model from the local Worker catalog".into());}
-            let slot=v.get("slot").map(|s|s.as_i64().filter(|s|(1..=pool::SLOT_COUNT as i64).contains(s))
-                .ok_or("Invalid exact slot")).transpose()?;
-            Self::reserve_native_dot_in(&tx,scope,destination,slot,model,None,pool::WORKER)?
+            return Err("Slot reservation retired; connect a new Worker directly with its model label".into());
         }else{
             let run=string(v,"run_id")?;
             let reference=string(v,"host_ref")?;
@@ -499,10 +521,18 @@ impl Store{
                     if !HOST_TERMINAL.contains(&state.as_str())||phase!="disconnected"{
                         return Err("Reconcile the exact old host before reserving a replacement".into());
                     }
-                    let valid_chat=if let Some(id)=run_chat.as_deref(){
-                        tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats WHERE id=?1))",[id],|r|r.get::<_,bool>(0)).map_err(err)?
-                    }else{false};
-                    Self::reserve_native_dot_in(&tx,scope,run_chat.as_deref().filter(|_|valid_chat),Some(slot),&model,Some(run),&role)?
+                    let identity=tx.query_row("SELECT ar.agent_ref FROM pool_agent_runs ar JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref
+                        WHERE ar.run_id=?1 AND i.grant_id=?2",params![run,scope.grant_id],|r|r.get::<_,String>(0))
+                        .optional().map_err(err)?.ok_or("This historical run has no enrolled identity; owner-approved enrollment is required before a new runtime")?;
+                    let already=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
+                        WHERE ar.agent_ref=?1 AND r.phase IN ('connected','reconcile','pending','accepted'))",[&identity],|r|r.get::<_,bool>(0)).map_err(err)?;
+                    if already{return Err("This agent already has an active or unreconciled local runtime".into());}
+                    // This is an exact confirmed target for a supported external
+                    // re-entry, not a local run allocation or permission to launch
+                    // an additional host. The enrolled runtime itself connects.
+                    json!({"agent_ref":identity,"previous_run_id":run,"preferred_slot_id":slot,"model":model,"role":role,
+                        "host_state_reported":state,"host_started":false,"host_report_independently_verified":false,
+                        "next_action":"connect_enrolled_agent_after_verified_host_reentry"})
                 }
                 _=>unreachable!(),
             }
@@ -521,7 +551,7 @@ impl Store{
         self.2.notify_waiters();
         Ok(result)
     }
-    fn native_dot_settings(db:&Connection,chat:&str)->Result<Value>{
+    fn controller_chat_settings(db:&Connection,chat:&str)->Result<Value>{
         let (title,root,profile,parallel,blocked,write_epoch):(String,Option<String>,Option<String>,bool,bool,i64)=db.query_row(
             "SELECT a.name,p.root,h.profile_id,coalesce(h.mode='host_parallel',0),coalesce(w.forbid,0),coalesce(w.epoch,0)
              FROM agents a LEFT JOIN chat_projects p ON p.agent=a.id LEFT JOIN pool_host_profiles h ON h.chat=a.id
@@ -534,7 +564,7 @@ impl Store{
             "selected_project_write_forbidden":blocked,"revision":rev,
             "available_updates":["title","detach_project","project_root","revoke_local_commands"]}))
     }
-    fn reserve_native_dot_in(db:&Connection,scope:&DotAccessScope,chat:Option<&str>,slot:Option<i64>,model:&str,old:Option<&str>,role:&str)->Result<Value>{
+    fn reserve_controller_launch_in(db:&Connection,scope:&ControllerAccessScope,chat:Option<&str>,slot:Option<i64>,model:&str,old:Option<&str>,role:&str)->Result<Value>{
         let run=Uuid::new_v4().to_string();
         let claim=Uuid::new_v4().to_string();
         let expires=scope.expires_at.min(approval::now() as i64+pool::INVITATION_SECONDS);

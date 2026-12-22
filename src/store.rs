@@ -99,6 +99,8 @@ pub struct Message {
     pub origin: Option<crate::pool::Origin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<(i64,i64)>,
 }
 #[derive(Serialize)]
 pub struct Credentials {
@@ -198,9 +200,9 @@ impl Store {
         Self::init_agent_passes(&db)?;
         Self::init_artifacts(&db)?;
         Self::init_dot_delegation(&db)?;
-        Self::init_dot_lifecycle(&db)?;
-        Self::init_dot_access(&db)?;
-        Self::init_native_dot(&db)?;
+        Self::init_controller_lifecycle(&db)?;
+        Self::init_controller_access(&db)?;
+        Self::init_controller_actions(&db)?;
         Self::init_host_launch(&db)?;
         Self::init_host_read(&db)?;
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
@@ -609,6 +611,7 @@ impl Store {
     fn message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         Ok(Message {
             id: r.get(0)?,
+            reply_to: match r.as_ref().column_index("pool_reply") {Ok(i)=>r.get::<_,Option<String>>(i)?.map(|s|composer_store::decode(s,i)).transpose()?, Err(_)=>None},
             role: r.get(1)?,
             text: r.get(2)?,
             read: r.get(3)?,
@@ -686,7 +689,7 @@ impl Store {
     pub fn history(&self, id: &str) -> Result<Vec<Message>> {
         let db = self.0.lock().unwrap();
         Self::expire_proxy(&db)?;
-        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
+        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document, (SELECT json_array(target_message_id,target_revision) FROM pool_reply_references WHERE message_id=m.id) AS pool_reply FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
         q.query_map([id], Self::message)
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
@@ -710,6 +713,7 @@ impl Store {
     }
 }
 mod composer_store;
+pub(crate) use pool_store::AgentIdentity;
 mod artifact_store;
 pub(crate) use artifact_store::{ArtifactDraft,ArtifactKind,ArtifactSource,ChatArtifact};
 mod history_projection;
@@ -733,7 +737,7 @@ mod diff_store;
 pub(crate) use history_store::HistoryRequest;
 #[cfg(feature="desktop")]
 pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide, ToolDetails, MAX_LIVE_TOOL_DETAILS};
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
 mod proxy_admission;
@@ -744,11 +748,11 @@ pub(crate) use agent_pass_store::AgentPass;
 mod pool_store;
 mod pool_control;
 mod dot_delegation;
-mod dot_lifecycle;
+mod controller_lifecycle;
 mod host_launch;
 mod host_read;
-pub(crate) mod dot_access;
-mod native_dot;
+pub(crate) mod controller_access;
+mod controller_actions;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;
 pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};

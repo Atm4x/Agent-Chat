@@ -37,7 +37,7 @@ impl Store {
         CREATE VIEW pool_any_dot_task_scope AS SELECT * FROM pool_dot_task_scope UNION ALL SELECT * FROM pool_app_dot_task_scope;
         DROP VIEW IF EXISTS pool_host_dot_live;
         CREATE VIEW pool_host_dot_live AS SELECT s.* FROM pool_host_dot_senders s JOIN pool_chats c ON c.id=s.chat
-          WHERE c.archived=0 AND s.expires_at>unixepoch() AND NOT EXISTS(SELECT 1 FROM pool_native_dot_runs n WHERE n.run=s.run
+          WHERE c.archived=0 AND s.expires_at>unixepoch() AND NOT EXISTS(SELECT 1 FROM pool_historical_escrows e WHERE e.run_id=s.run) AND NOT EXISTS(SELECT 1 FROM pool_native_dot_runs n WHERE n.run=s.run
             AND NOT EXISTS(SELECT 1 FROM pool_dot_access_grants_live g WHERE g.id=n.grant_id AND (EXISTS(SELECT 1 FROM pool_dot_app_admin a WHERE a.id=g.id) OR g.chat=s.chat
               OR EXISTS(SELECT 1 FROM pool_native_dot_chats d LEFT JOIN chat_projects cp ON cp.agent=d.chat
                         WHERE d.chat=s.chat AND d.grant_id=g.id AND cp.root IS g.workspace_root))))
@@ -46,7 +46,7 @@ impl Store {
           UNION ALL
           SELECT a.run,a.chat,a.claim_id,g.public_key,g.expires_at FROM pool_admin_dot_senders a
           JOIN pool_dot_app_admin d ON d.id=a.grant_id JOIN pool_dot_access_grants_live g ON g.id=d.id
-          JOIN pool_chats c ON c.id=a.chat AND c.archived=0;
+          JOIN pool_chats c ON c.id=a.chat AND c.archived=0 WHERE NOT EXISTS(SELECT 1 FROM pool_historical_escrows e WHERE e.run_id=a.run AND e.consumed_at IS NULL);
         DROP VIEW IF EXISTS pool_active_dot_task_grants;
         CREATE VIEW pool_active_dot_task_grants AS
           SELECT s.run,s.claim_id,n.grant_id FROM pool_host_dot_live s JOIN pool_native_dot_runs n ON n.run=s.run AND n.claim_id=s.claim_id

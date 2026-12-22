@@ -110,7 +110,7 @@ impl Store {
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         tx.execute("UPDATE pool_dot_grants SET revoked_at=unixepoch()
           WHERE chat=?1 AND revoked_at IS NULL",[chat]).map_err(err)?;
-        Self::reclaim_unissued_dot_lifecycle(&tx)?;
+        Self::reclaim_unissued_controller_lifecycle(&tx)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
@@ -129,7 +129,7 @@ impl Store {
             WHERE chat=?1 AND run=?2 AND pair_hash=?3",
             params![chat,run,control::hash(controller_token)],|r|Ok((r.get(0)?,r.get(1)?)))
             .optional().map_err(err)?.ok_or("No active owner delegation for this exact chat and Worker")?;
-        let lifecycle=Self::dot_lifecycle_effective(&tx,&grant)?;
+        let lifecycle=Self::controller_lifecycle_effective(&tx,&grant)?;
         let effective:String=if let Some(current)=lifecycle.as_ref(){current.clone()}else{tx.query_row("SELECT coalesce((SELECT replacement FROM pool_controls
           WHERE id=?2 AND state='confirmed' AND owner_cancelled=0 AND kind='restore' AND chat_id=?3),?1)",
           params![run,restore,chat],|r|r.get(0)).map_err(err)?};

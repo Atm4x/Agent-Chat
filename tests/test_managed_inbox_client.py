@@ -7,12 +7,24 @@ import sys as client_sys
 
 client_sys.path.insert(0, str(ClientPath(__file__).resolve().parents[1] / "tools"))
 from agent_chat_worker import (
-    ConnectOutcomeUnknown, OwnerVerifier, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox,
+    ConnectOutcomeUnknown, OwnerVerifier, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox, public_fields, steering_inbox,
 )
 
 
 def result(**payload):
     return {"structuredContent": payload}
+
+class SteeringSidecar(unittest.TestCase):
+    def test_exact_delivery_survives_tool_error_without_changing_original_result(self):
+        response=result(error={"code":"steering_required"},
+                        steering_inbox={"assignment_id":"task","messages":[{"id":7,"revision":3}]})
+        response["isError"]=True
+        self.assertIsNone(steering_inbox(response,"other"))
+        self.assertEqual(steering_inbox(response,"task")["messages"],[{"id":7,"revision":3}])
+        self.assertTrue(response["isError"])
+        self.assertEqual(response["structuredContent"]["error"]["code"],"steering_required")
+        response["structuredContent"]["steering_inbox"]["messages"][0]["revision"]=None
+        self.assertIsNone(steering_inbox(response,"task"))
 
 
 class SignaturePreparationOrder(unittest.TestCase):
@@ -23,12 +35,13 @@ class SignaturePreparationOrder(unittest.TestCase):
         verifier.delivered({"messages":[{"id":8,"revision":4,
             "signature_present":True,"owner_receipt_available":True,
             "text":"Fixture","attachments":[],"question_answer":None,"image":None}]}, "a")
+        verifier.route={"chat_id":"chat","device_id":"device","app_instance_id":"app","recipient_role":"worker"}
         verifier.prepare=Mock(return_value=ClientPath("prepared-fixture"))
         link=Mock()
         def respond(method,**_):
             if method=="managed_status":
                 return result(assignment={"id":"a","chat_id":"chat"},device_id="device",app_instance_id="app")
-            return result(reported=True)
+            return result(reported=True,acknowledged=True,proof={"kind":"owner","proof":{}})
         link.call.side_effect=respond
         auth={"run_id":"run","runtime_token":"fixture-only"}
         with patch("subprocess.run",side_effect=[
@@ -56,7 +69,7 @@ class SignaturePreparationOrder(unittest.TestCase):
             raise OSError("synthetic pin/provider unavailable")
         verifier.prepare = Mock(side_effect=prepare)
         link = Mock()
-        link.call.return_value = result(reported=True)
+        link.call.return_value = result(reported=True,proof={"kind":"owner","proof":{}})
         auth = {"run_id": "run", "runtime_token": "fixture-only"}
         output = []
         worker = Thread(target=lambda: output.append(verifier.verify(link, auth, "a", 8)))
@@ -64,7 +77,7 @@ class SignaturePreparationOrder(unittest.TestCase):
         try:
             self.assertTrue(prepared.wait(2))
             self.assertEqual(link.call.call_args_list, [call("managed_report_signature_check",
-                **auth, assignment_id="a", message_id=8, expected_revision=4, signature_state="checking")])
+                message_id=8, expected_revision=4, signature_state="checking")])
         finally:
             release.set()
             worker.join(2)
@@ -72,11 +85,32 @@ class SignaturePreparationOrder(unittest.TestCase):
         self.assertEqual(link.call.call_count, 1)
         self.assertEqual(verifier.verify(link,auth,"a",8,True),{"origin_verified":False})
         self.assertEqual(link.call.call_args_list[-1], call("managed_report_signature_check",
-            **auth, assignment_id="a", message_id=8, expected_revision=4, signature_state="unavailable"))
+            message_id=8, expected_revision=4, signature_state="unavailable"))
         self.assertEqual(link.call.call_count, 2)
 
 
 class BootstrapContract(unittest.TestCase):
+    def test_retired_assignment_resumes_on_same_transport_without_delivering_new_content(self):
+        event = {"kind": "assignment_changed"}
+        link = Mock(side_effect=[
+            result(assignment_id=None, messages=[], server_event=event,
+                   next_action="continue_inbox_while_host_permits"),
+            result(assignment_id="new", assignment={"id":"new"}, messages=[],
+                   next_action="continue_inbox_while_host_permits"),
+        ])
+        aid, _ = poll_worker_inbox(link, {}, "old")
+        self.assertIsNone(aid)
+        aid, _ = poll_worker_inbox(link, {}, aid)
+        self.assertEqual(aid, "new")
+        self.assertEqual(link.call_args_list, [call("managed_read_inbox", wait_ms=60_000)] * 2)
+
+    def test_assignment_transition_cannot_smuggle_new_delivery(self):
+        response = result(assignment_id=None, messages=[{"id": 8}],
+                          server_event={"kind":"assignment_changed"},
+                          next_action="continue_inbox_while_host_permits")
+        with self.assertRaises(RouteContractError):
+            poll_worker_inbox(Mock(return_value=response), {}, "old")
+
     def setUp(self):
         self.auth = {"run_id": "synthetic-run", "runtime_token": "fixture-only"}
 
@@ -92,7 +126,7 @@ class BootstrapContract(unittest.TestCase):
             messages=[],next_action="continue_inbox_while_host_permits"))
         with self.assertRaises(RouteContractError):
             poll_worker_inbox(broker,self.auth,None)
-        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000)
 
     def test_unassigned_worker_receives_exact_task_in_one_call(self):
         broker=Mock(return_value=result(assignment={"id":"a"},assignment_id="a",
@@ -100,7 +134,7 @@ class BootstrapContract(unittest.TestCase):
         aid,page=poll_worker_inbox(broker,self.auth,None)
         self.assertEqual(aid,"a")
         self.assertEqual(page["messages"],[{"id":1}])
-        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000)
 
     def test_inbox_preserves_typed_content_on_the_exact_first_delivery(self):
         message = {"id": 31, "revision": 4, "text": "Signed source stays exactly the same",
@@ -130,7 +164,7 @@ class BootstrapContract(unittest.TestCase):
         self.assertEqual(blocks[0]["block"], {"type":"image", "mimeType":"image/png", "data":"iVBORw0="})
         self.assertEqual(blocks[2]["block"]["mimeType"], "audio/wav")
         self.assertEqual(blocks[3]["block"]["uri"], "agent-chat-artifact://document")
-        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,bind_on_assignment=True,**self.auth)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000)
 
     def test_inbox_drops_mismatched_typed_content_without_discarding_message_or_acking(self):
         message = {"id": 8, "revision": 3, "text": "unchanged",
@@ -152,7 +186,7 @@ class BootstrapContract(unittest.TestCase):
         self.assertEqual(aid,"a")
         self.assertEqual(page["messages"],[message])
         self.assertNotIn("artifact_blocks",page)
-        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000,assignment_id="a",**self.auth)
+        broker.assert_called_once_with("managed_read_inbox",wait_ms=60_000)
 
     def test_legacy_revision_and_missing_content_remain_usable(self):
         packet = result(assignment_id="a",messages=[{"id":8,"revision":None,
@@ -184,8 +218,8 @@ class BootstrapContract(unittest.TestCase):
         ]), patch("agent_chat_worker.emit") as emit:
             serve_commands(link,self.auth,"a")
         self.assertEqual(link.call.call_args_list,[
-            call("managed_read_inbox",assignment_id="a",wait_ms=0,**self.auth),
-            call("managed_read_artifact",assignment_id="a",artifact_id="fixture-bin",mode="original",**self.auth)])
+            call("managed_read_inbox",wait_ms=0),
+            call("managed_read_artifact",artifact_id="fixture-bin",mode="original")])
         self.assertEqual(emit.call_args_list[0].args[0]["result"]["artifact_blocks"][0]["block"]["mimeType"],"image/png")
         self.assertEqual(emit.call_args_list[1].args[0]["result"]["content_base64"],"AQ==")
 
@@ -194,7 +228,7 @@ class BootstrapContract(unittest.TestCase):
             next_action="continue_inbox_while_host_permits"))
         with self.assertRaises(RouteContractError):
             poll_worker_inbox(broker, self.auth, "exact")
-        broker.assert_called_once_with("managed_read_inbox", assignment_id="exact", wait_ms=60_000, **self.auth)
+        broker.assert_called_once_with("managed_read_inbox", wait_ms=60_000)
 
     def test_typed_shutdown_is_not_a_reconnect(self):
         broker = Mock(return_value=result(next_action="stop_local_wait",
@@ -205,34 +239,77 @@ class BootstrapContract(unittest.TestCase):
         broker.assert_called_once()
 
     def test_worker_self_accept_is_one_exact_call(self):
-        broker = Mock(return_value=result(run_id="r", runtime_token="fixture-token", role="worker",
-                                           slot=4, assignment=None))
-        proof, auth, aid = connect_runtime(broker, "r", "fixture-invitation")
-        broker.assert_called_once_with("managed_connect", run_id="r", invitation="fixture-invitation",
-                                       accept_role="worker")
-        self.assertEqual(proof["slot"], 4)
+        broker = Mock(return_value=result(run_id="r", agent_ref="ref", runtime_token="fixture-token", role="worker",
+                                           slot=33, assignment=None,assignment_id=None))
+        proof, auth, aid = connect_runtime(broker, "ref", "fixture-credential", accept_role="worker")
+        broker.assert_called_once_with("managed_connect", agent_ref="ref", agent_credential="fixture-credential", wait_ms=0)
+        self.assertEqual(proof["slot"], 33)
         self.assertIsNone(aid)
         self.assertEqual(auth["run_id"], "r")
 
+    def test_fresh_connect_uses_only_model_and_keeps_app_credential_private(self):
+        response=result(run_id="r",agent_ref="fresh",agent_credential="fixture-issued",
+                        runtime_token="fixture-token",role="worker",slot=1,assignment=None,
+                        assignment_id=None,messages=[])
+        call=Mock(return_value=response)
+        packet,auth,assignment=connect_runtime(call,accept_role="worker",model="gpt-6.2-sol")
+        call.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0)
+        self.assertIsNone(assignment)
+        self.assertEqual(packet["agent_credential"],"fixture-issued")
+        self.assertEqual(auth,{"run_id":"r"})
+        self.assertNotIn("agent_credential",public_fields(packet))
+
+    def test_fresh_host_address_is_passthrough_metadata_only(self):
+        label="/root/synthetic-worker"
+        request=Mock(return_value=result(run_id="r",agent_ref="local-id",
+            agent_credential="fixture-issued",role="worker",slot=1,assignment=None,
+            assignment_id=None,messages=[],agent_name=label))
+        page,_,_=connect_runtime(request,accept_role="worker",model="gpt-6.2-sol",agent_name=label)
+        request.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0,agent_name=label)
+        self.assertEqual(page["agent_ref"],"local-id")
+        request.reset_mock()
+        request.return_value["structuredContent"].pop("agent_credential")
+        connect_runtime(request,"local-id","fixture-issued",accept_role="worker",agent_name=label)
+        request.assert_called_once_with("managed_connect",agent_ref="local-id",
+            agent_credential="fixture-issued",wait_ms=0,agent_name=label)
+
+    def test_connect_returns_first_exact_typed_page_without_poll_or_secret(self):
+        from agent_chat_worker import public_fields
+        msg={"id":9,"revision":3,"signature_present":True,"artifacts":[{"id":"png"}]}
+        packet=result(run_id="r",agent_ref="ref",runtime_token="fixture-token",role="worker",
+            slot=2,assignment={"id":"a","chat_id":"chat"},assignment_id="a",messages=[msg],
+            artifact_content=[{"message_id":9,"revision":3,"artifact_id":"png","type":"image","content_index":1}])
+        packet["content"]=[{"type":"text","text":"fixture"},{"type":"image","mimeType":"image/png","data":"AA=="}]
+        broker=Mock(return_value=packet)
+        page,auth,aid=connect_runtime(broker,"ref","fixture-credential",accept_role="worker")
+        self.assertEqual(aid,"a")
+        self.assertEqual(page["messages"],[msg])
+        self.assertEqual(page["artifact_blocks"][0]["block"]["type"],"image")
+        self.assertNotIn("runtime_token",public_fields(page))
+        self.assertNotIn("agent_credential",public_fields({"agent_credential":"fixture-credential"}))
+        self.assertEqual(auth,{"run_id":"r"})
+        broker.assert_called_once()
+
     def test_worker_checks_returned_role_slot_and_initial_privacy(self):
-        for other in ({"role":"leader"}, {"slot":0}, {"slot":True}, {"assignment":{"id":"foreign"}}):
-            packet = dict(run_id="r", runtime_token="fixture-token", role="worker", slot=2, assignment=None)
+        for other in ({"role":"leader"}, {"slot":0}, {"slot":34}, {"slot":True}, {"assignment":{"id":"foreign"}}):
+            packet = dict(run_id="r", agent_ref="ref", runtime_token="fixture-token", role="worker", slot=2, assignment=None,assignment_id=None)
             packet.update(other)
             broker = Mock(return_value=result(**packet))
             with self.assertRaises(RouteContractError):
-                connect_runtime(broker, "r", "fixture-invitation")
+                connect_runtime(broker, "ref", "fixture-credential", accept_role="worker")
             broker.assert_called_once()
 
-    def test_legacy_client_can_omit_role_for_an_already_accepted_invite(self):
-        broker = Mock(return_value=result(run_id="r",runtime_token="fixture-token",assignment={"id":"a"}))
-        _, _, aid = connect_runtime(broker, "r", "fixture-invitation", accept_role=None)
-        self.assertEqual(aid, "a")
-        broker.assert_called_once_with("managed_connect", run_id="r", invitation="fixture-invitation")
+    def test_invalid_or_unset_role_does_not_send_invitation(self):
+        for role in (None, "unknown"):
+            broker = Mock()
+            with self.assertRaises(RouteContractError):
+                connect_runtime(broker, "ref", "fixture-credential", accept_role=role)
+            broker.assert_not_called()
 
     def test_connect_transport_failure_is_unknown_and_never_replayed(self):
         broker = Mock(side_effect=ConnectionResetError("should not appear in client report"))
         with self.assertRaisesRegex(ConnectOutcomeUnknown, "do not replay") as fault:
-            connect_runtime(broker, "synthetic-run", "fixture-only")
+            connect_runtime(broker, "synthetic-run", "fixture-only", accept_role="worker")
         self.assertNotIn("fixture-only", str(fault.exception))
         broker.assert_called_once()
 

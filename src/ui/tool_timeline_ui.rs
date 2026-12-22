@@ -78,12 +78,6 @@ fn clock(entry:&ToolEntry,gid:i64,headline:bool,s:&State)->El {
             tx.live_only();
         })
 }
-pub(super) const VIRTUAL_TOOL_THRESHOLD:usize=64;
-
-fn group_at(s:&State,gid:i64)->&ToolGroup {
-    crate::tool_timeline::find_group(&s.tool_timeline,&s.history.rows,gid).expect("virtual tool group is scoped to the current timeline")
-}
-
 fn group_header(group:&ToolGroup,s:&State)->El {
     let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
     let singleton=group.calls.len()==1;
@@ -114,6 +108,7 @@ fn group_header(group:&ToolGroup,s:&State)->El {
         .on_press(move|s:&mut State,tx:&mut rune::Tx|{
             // An explicit fold is an inspection gesture, not a request to
             // scroll to the transcript tail after the body makes it taller.
+            tx.release_stick_bottom(s.history_key());
             tx.keep_on_screen(format!("tool-group-header-{gid}"));
             s.history_motion.discard_intent();
             if s.expanded_tool_groups.remove(&gid) {
@@ -135,35 +130,6 @@ pub(super) fn flat_call(group:&ToolGroup,index:usize,s:&State)->El {
     let body=if group.calls.len()==1 {expanded_details(entry,s)}else{call_body(entry,group.id(),s)};
     row().key(entry.row_key().to_owned()).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE)).child(super::global_search::emphasize(s,entry.id,body).key("call-body")))
 }
-pub(super) fn group_view(group:&ToolGroup,s:&State)->El {
-    let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
-    let header=group_header(group,s);
-    let mut body=col().grow(1.).min_w(0.).max_w(840.).gap(2.).child(header);
-    if expanded {
-        let rows=col().key(format!("tool-rows-{gid}")).w_full().gap(1.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE));
-        let rows=if let [entry]=group.calls.as_slice() {
-            rows.child(super::global_search::emphasize(s,entry.id,expanded_details(entry,s)).key(entry.row_key().to_owned()))
-        } else if group.calls.len()>=VIRTUAL_TOOL_THRESHOLD {
-            // Use the existing conversation viewport, not a second scroller.
-            // Rune measures expanded rows at their real height and retains keys.
-            rows.growth(rune::GrowthSpec::default())
-                .virtual_rows(group.calls.len(),29.,move|s:&State,i|std::borrow::Cow::Borrowed(group_at(s,gid).calls[i].row_key()),move|s:&State,i|call_view(&group_at(s,gid).calls[i],gid,s))
-                .virtual_rows_version(s.timeline_epoch).virtual_rows_append_only()
-                .on_visible_rows(move|s:&mut State,range|{
-                    let group=crate::tool_timeline::find_group(&s.tool_timeline,&s.history.rows,gid);
-                    s.tool_viewport.retain(|surface|surface.group!=gid||surface.headline||
-                        group.and_then(|g|g.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok())
-                            .is_some_and(|index|range.contains(&index)));
-                    false
-                })
-        } else {rows.children(group.display_order().into_iter().map(|i|call_view(&group.calls[i],gid,s)))};
-        body=body.child(rows);
-    }
-    row().key(format!("tool-group-{gid}")).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(body)
-}
-fn call_view(entry:&ToolEntry,gid:i64,s:&State)->El {
-    super::global_search::emphasize(s,entry.id,call_body(entry,gid,s)).key(entry.row_key().to_owned())
-}
 fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     let mid=entry.id;let expanded=s.expanded_tools.get(&mid)==Some(&gid);
     let status=status_label(entry);
@@ -174,6 +140,7 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
         .key(format!("tool-line-{mid}"))
         .label(tr(if expanded{"Collapse output"}else{"Expand output"}))
         .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+            tx.release_stick_bottom(s.history_key());
             tx.keep_on_screen(format!("tool-line-{mid}"));
             s.history_motion.discard_intent();
             if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}else{s.tool_output_pages.remove(&mid);}
@@ -370,7 +337,7 @@ mod anchoring_tests {
             rt.pointer_down(x+w/2.,y+h/2.);
             rt.pointer_up(x+w/2.,y+h/2.);
         };
-        for virtual_rows in [false,true] {
+        {
             let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
             let a=store.connect("anchor","Anchor fixture",None).unwrap();
             for i in 0..16 {
@@ -384,7 +351,7 @@ mod anchoring_tests {
             let ids=store.fixture_history_tool_run("anchor",&serde_json::to_string(&call).unwrap(),2);
             store.send_agent("anchor",&a.session_token,"Tail message","tail").unwrap();
             let mut s=State::new(store.clone(),"anchor-fixture".into());
-            s.virtual_history=virtual_rows;s.continuous_history=virtual_rows;s.focused=false;
+            s.focused=false;
             let mut rt=rune::Runtime::new(s,super::super::view,(1000.,650.),rune::Env::new(true,1.));
             settle(&mut rt);
             let viewport=rt.state.history_key();
@@ -398,19 +365,19 @@ mod anchoring_tests {
             click(&mut rt,&group);
             for _ in 0..28{
                 rt.frame(0.016);
-                assert!((rect(&rt,&group)[1]-y).abs()<=0.75,"group jumped on opening, virtual={virtual_rows}");
+                assert!((rect(&rt,&group)[1]-y).abs()<=0.75,"group jumped on opening");
             }
             assert!(rt.scroll_max_f64(&viewport).unwrap().1>limit+20.);
             let after_offset=rt.scroll_offset_f64(&viewport).unwrap().1;
             let after_max=rt.scroll_max_f64(&viewport).unwrap().1;
-            assert!(after_max-after_offset>15.,"opening should detach from the tail: {after_offset} / {after_max}, virtual={virtual_rows}");
-            println!("virtual={virtual_rows}: header y={y:.2}; scroll offset/max {at_start:.2}/{limit:.2} -> {after_offset:.2}/{after_max:.2}");
+            assert!(after_max-after_offset>15.,"opening should detach from the tail: {after_offset} / {after_max}");
+            println!("header y={y:.2}; scroll offset/max {at_start:.2}/{limit:.2} -> {after_offset:.2}/{after_max:.2}");
             let line_y=rect(&rt,&line)[1];
             let limit=rt.scroll_max_f64(&viewport).unwrap().1;
             click(&mut rt,&line);
             for _ in 0..28{
                 rt.frame(0.016);
-                assert!((rect(&rt,&line)[1]-line_y).abs()<=0.75,"tool jumped on opening, virtual={virtual_rows}");
+                assert!((rect(&rt,&line)[1]-line_y).abs()<=0.75,"tool jumped on opening");
             }
             assert!(rt.scroll_max_f64(&viewport).unwrap().1>limit+80.);
             assert!(rt.scroll_max_f64(&format!("tool-stdout-{}",ids[0])).unwrap().1>0.);

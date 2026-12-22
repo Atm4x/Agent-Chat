@@ -113,7 +113,6 @@ impl Slot {
             return "Stop accepted · awaiting host";
         }
         match self.phase.as_str() {
-            "legacy" => "Connection unverified",
             "pending" => "Launch pending",
             "accepted" => "Accepted · not connected",
             "reconcile" => "Connection expired",

@@ -181,6 +181,19 @@ impl Store {
                 WHERE role='leader' AND phase IN ('pending','accepted','connected','reconcile');
             CREATE UNIQUE INDEX IF NOT EXISTS pool_one_launch_per_chat ON pool_runs(requested_chat)
                 WHERE requested_chat IS NOT NULL AND phase IN ('pending','accepted');
+            CREATE TABLE IF NOT EXISTS pool_agent_identities(
+                agent_ref TEXT PRIMARY KEY, credential_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('worker','leader')), model TEXT NOT NULL,
+                grant_id TEXT NOT NULL REFERENCES pool_dot_access_grants(id)
+            );
+            CREATE TABLE IF NOT EXISTS pool_agent_runs(
+                run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
+                agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref)
+            );
+            CREATE INDEX IF NOT EXISTS pool_agent_run_by_identity ON pool_agent_runs(agent_ref);
+            CREATE TABLE IF NOT EXISTS pool_agent_restore_requests(
+                request_id TEXT PRIMARY KEY, agent_ref TEXT NOT NULL REFERENCES pool_agent_identities(agent_ref)
+            );
             CREATE TABLE IF NOT EXISTS pool_assignments(
                 id TEXT PRIMARY KEY,
                 run_id TEXT NOT NULL REFERENCES pool_runs(id),
@@ -233,10 +246,21 @@ impl Store {
                 root TEXT NOT NULL,
                 device_epoch TEXT NOT NULL
             );
+        ")).map_err(err)?;
+        Self::init_controller_grant_schema(&tx)?;
+        schema_migrations::apply(&tx)?;
+        tx.execute_batch("
             INSERT INTO pool_events(run_id,event,source,detail,at)
                 SELECT id,'runtime.reconcile','restart','Local app restarted; host session not verified',unixepoch()
                 FROM pool_runs WHERE phase='connected';
-            UPDATE pool_assignments SET ended_at=unixepoch() WHERE ended_at IS NULL;
+            UPDATE pool_assignments SET ended_at=unixepoch() WHERE ended_at IS NULL
+                AND NOT EXISTS(SELECT 1 FROM pool_runs r WHERE r.id=pool_assignments.run_id
+                    AND r.phase='disconnected' AND r.connected_at IS NULL AND r.runtime_hash IS NULL
+                    AND (EXISTS(SELECT 1 FROM pool_agent_runs ar WHERE ar.run_id=r.id)
+                      OR EXISTS(SELECT 1 FROM pool_agent_pending_addresses p WHERE p.queue_run_id=r.id)))
+                AND NOT EXISTS(SELECT 1 FROM pool_historical_escrows e
+                    WHERE e.assignment_id=pool_assignments.id AND e.run_id=pool_assignments.run_id
+                        AND e.consumed_at IS NULL);
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
             CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pool_enrolled_workspaces(
@@ -249,7 +273,7 @@ impl Store {
             DELETE FROM pool_project_access;
             DELETE FROM pool_device_lease;
             DELETE FROM pool_legacy_slots;
-        ")).map_err(err)?;
+        ").map_err(err)?;
         // Older builds let an owner uncheck orchestration while a Leader still held a slot.
         // Preserve that session/request and reconcile the setting to the visible occupied seat.
         tx.execute(
@@ -571,102 +595,90 @@ impl Store {
         )
     }
 
-    pub(crate) fn ack_pool_launch(
-        &self,
-        id: &str,
-        invitation: &str,
-        accept: bool,
-    ) -> Result<String> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        let LaunchInvitation{phase,chat,..}=checked_invitation(&tx,id,invitation)?;
-        let next = if accept { "accepted" } else { "declined" };
-        if phase == next {
-            return Ok(next.into());
-        }
-        if phase != "pending" {
-            return Err("Launch request is no longer pending".into());
-        }
-        tx.execute(
-            "UPDATE pool_runs SET phase=?2 WHERE id=?1",
-            params![id, next],
-        )
-        .map_err(err)?;
-        event(
-            &tx,
-            id,
-            if accept {
-                "launch.accepted"
-            } else {
-                "launch.declined"
-            },
-            "invited_controller",
-            chat.as_deref(),
-            "Controller disposition, not host status",
-        )?;
-        control::transition(
-            &tx,
-            &format!("launch:{id}"),
-            if accept { "accepted" } else { "refused" },
-            "invited_controller",
-            "Controller disposition, not host status",
-        )?;
+    /// Legacy accepted rows are seeded only in tests to exercise stored state migration.
+    #[cfg(test)]
+    pub(crate) fn ack_pool_launch(&self,id:&str,invitation:&str,accept:bool)->Result<String> {
         if !accept {
-            let parent: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM pool_controls WHERE replacement=?1 AND state='accepted'",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(err)?;
-            if let Some(parent) = parent {
-                control::transition(
-                    &tx,
-                    &parent,
-                    "refused",
-                    "invited_controller",
-                    "Controller declined the fresh launch",
-                )?;
-            }
+            self.decline_pool_launch(id,invitation)?;
+            return Ok("declined".into());
+        }
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let LaunchInvitation{phase,chat,..}=checked_invitation(&tx,id,invitation)?;
+        if phase=="accepted" {return Ok(phase);}
+        if phase!="pending" {return Err("Launch request is no longer pending".into());}
+        tx.execute("UPDATE pool_runs SET phase='accepted' WHERE id=?1",[id]).map_err(err)?;
+        const ACTOR:&str="invited_controller";
+        const NOTE:&str="Controller disposition, not host status";
+        event(&tx,id,"launch.accepted",ACTOR,chat.as_deref(),NOTE)?;
+        control::transition(&tx,&format!("launch:{id}"),"accepted",ACTOR,NOTE)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok("accepted".into())
+    }
+
+    pub(crate) fn decline_pool_launch(&self, id: &str, invitation: &str) -> Result<()> {
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let LaunchInvitation{phase,chat,role,slot}=checked_invitation(&tx,id,invitation)?;
+        if phase=="declined" {return Ok(());}
+        if phase!="pending" {return Err("Launch request is no longer pending".into());}
+        let changed=tx.execute(
+            "UPDATE pool_runs SET phase='declined'
+             WHERE id=?1 AND invitation_hash=?2 AND invitation_expires_at>?3
+                AND phase='pending' AND role=?4 AND slot=?5",
+            params![id,hashed(invitation),now(),role,slot],
+        ).map_err(err)?;
+        if changed!=1 {return Err("Invalid, expired or consumed launch invitation".into());}
+        const ACTOR:&str="invited_controller";
+        const NOTE:&str="Invitation refused, not host status";
+        event(&tx,id,"launch.declined",ACTOR,chat.as_deref(),NOTE)?;
+        control::transition(&tx,&format!("launch:{id}"),"refused",ACTOR,NOTE)?;
+        let parent:Option<String>=tx.query_row(
+            "SELECT id FROM pool_controls WHERE replacement=?1 AND state='accepted'",
+            [id],|r|r.get(0),
+        ).optional().map_err(err)?;
+        if let Some(parent)=parent {
+            control::transition(&tx,&parent,"refused",ACTOR,"Controller declined the fresh launch")?;
         }
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
-        Ok(next.into())
+        Ok(())
     }
 
-    /// Legacy accepted invitations keep their two-argument contract.
     #[cfg(test)]
     pub(crate) fn connect_pool_runtime(&self,id:&str,invitation:&str)->Result<RuntimeCredentials> {
         self.connect_pool_runtime_inner(id,invitation,None,false)
     }
 
     pub(crate) fn connect_pool_runtime_with_consent(
-        &self,id:&str,invitation:&str,accept_role:Option<&str>,
+        &self,id:&str,invitation:&str,accept_role:&str,
     )->Result<RuntimeCredentials>{
-        self.connect_pool_runtime_inner(id,invitation,accept_role,false)
+        self.connect_pool_runtime_inner(id,invitation,Some(AcceptedLaunchRole::parse(accept_role)?),false)
     }
 
     // Seed a bound chat only in synthetic fixtures.
-    #[cfg(any(test,all(debug_assertions,feature="desktop")))]
+    #[cfg(test)]
     pub(crate) fn connect_pool_runtime_fixture(&self,id:&str,invitation:&str)->Result<RuntimeCredentials> {
         self.connect_pool_runtime_inner(id,invitation,None,true)
+    }
+
+    #[cfg(all(debug_assertions,feature="desktop"))]
+    pub(crate) fn connect_pool_runtime_demo(&self,id:&str,invitation:&str,accept_role:&str)->Result<RuntimeCredentials> {
+        self.connect_pool_runtime_inner(id,invitation,Some(AcceptedLaunchRole::parse(accept_role)?),true)
     }
 
     fn connect_pool_runtime_inner(
         &self,
         id: &str,
         invitation: &str,
-        accept_role: Option<&str>,
+        accept_role: Option<AcceptedLaunchRole>,
         seed_bound_fixture: bool,
     ) -> Result<RuntimeCredentials> {
-        if accept_role.is_some_and(|role| !matches!(role,pool::WORKER|pool::LEADER)) {
-            return Err("Invalid accept_role; use worker or leader as named in the exact handoff".into());
-        }
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
         let LaunchInvitation{phase,chat,role,slot}=checked_invitation(&tx,id,invitation)?;
-        if accept_role.is_some_and(|expected| expected!=role) {
+        if accept_role.is_some_and(|expected| expected.as_str()!=role) {
             return Err("Invitation is for a different agent role".into());
         }
         let self_accept=phase=="pending"&&accept_role.is_some();
@@ -683,8 +695,8 @@ impl Store {
         // Exact run/slot/role and current, unexpired single-use secret are
         // checked again at the atomic state change. No intermediate accepted
         // state, and no new capability is issued for any other run or slot.
-        Self::require_dot_lifecycle_invitation(&tx,id)?;
-        Self::require_native_dot_invitation(&tx,id)?;
+        Self::require_controller_lifecycle_invitation(&tx,id)?;
+        Self::require_controller_launch_invitation(&tx,id)?;
         let changed=tx.execute(
             "UPDATE pool_runs SET phase='connected',invitation_hash=NULL,invitation_expires_at=NULL,
                 runtime_hash=?2,connected_at=?3,lease_expires_at=?4,last_seen=?3
@@ -1054,6 +1066,21 @@ impl Store {
 
 }
 
+#[derive(Clone, Copy)]
+enum AcceptedLaunchRole { Worker, Leader }
+impl AcceptedLaunchRole {
+    fn parse(value:&str)->Result<Self> {
+        match value {
+            pool::WORKER=>Ok(Self::Worker),
+            pool::LEADER=>Ok(Self::Leader),
+            _=>Err("Invalid accept_role; use worker or leader as named in the exact handoff".into()),
+        }
+    }
+    fn as_str(self)->&'static str {
+        match self {Self::Worker=>pool::WORKER,Self::Leader=>pool::LEADER}
+    }
+}
+
 struct LaunchInvitation{
     phase:String,
     chat:Option<String>,
@@ -1093,7 +1120,7 @@ pub(super) fn check_runtime(db: &Connection, run: &str, token: &str) -> Result<R
     }
     let h = hashed(token);
     let (model,role) = db.query_row(
-        "SELECT model,role FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND phase='connected' AND lease_expires_at>?3",
+        "SELECT model,role FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND phase='connected' AND lease_expires_at>?3 AND NOT EXISTS(SELECT 1 FROM pool_agent_runs ar JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref LEFT JOIN pool_dot_access_grants g ON g.id=i.grant_id AND g.revoked_at IS NULL AND g.expires_at>?3 WHERE ar.run_id=pool_runs.id AND i.grant_id IS NOT NULL AND g.id IS NULL)",
         params![run,h,now()],|r| Ok((r.get(0)?,r.get(1)?)),
     ).optional().map_err(err)?.ok_or("Invalid, expired or closed managed runtime session")?;
     db.execute(
@@ -1201,7 +1228,7 @@ impl Store {
             .transpose()?
             .flatten();
 
-        let mut slots = query
+        let slots = query
             .query_map([], |r| {
                 let hash: Option<String> = r.get(13)?;
                 let assignment_id: Option<String> = r.get(8)?;
@@ -1281,59 +1308,64 @@ impl Store {
             .map_err(err)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
-        let mut legacy = db.prepare("SELECT l.slot,a.id,a.name,a.session,c.at_ms FROM pool_legacy_slots l
-                JOIN agents a ON a.id=l.agent LEFT JOIN agent_contact c ON c.agent=a.id WHERE a.session IS NOT NULL").map_err(err)?;
-        let legacy_slots = legacy
-            .query_map([], |r| {
-                let chat: String = r.get(1)?;
-                let token: String = r.get(3)?;
-                let last_seen = r.get::<_, Option<i64>>(4)?.map(|t| t / 1000);
-                let listening = waits
-                    .get(&token)
-                    .is_some_and(|until| *until > Instant::now());
-                Ok(Slot {
-                    slot: r.get(0)?,
-                    run_id: format!("legacy:{chat}"),
-                    model: "Agent".into(),
-                    role: "fixed chat".into(),
-                    phase: "legacy".into(),
-                    requested_chat: None,
-                    chat_id: Some(chat),
-                    chat_title: Some(r.get(2)?),
-                    assignment_id: None,
-                    connected_at: None,
-                    lease_expires_at: None,
-                    duration_minutes: 0,
-                    last_seen,
-                    listening,
-                    stale: last_seen.is_none_or(|seen| t - seen > pool::HEARTBEAT_SECONDS),
-                    active_reads: 0,
-                    active_tool: None,
-                    inbox_receipt: None,
-                    activity: activities
+        #[cfg(test)]
+        let slots = {
+            let mut legacy = db.prepare("SELECT l.slot,a.id,a.name,a.session,c.at_ms FROM pool_legacy_slots l
+                    JOIN agents a ON a.id=l.agent LEFT JOIN agent_contact c ON c.agent=a.id WHERE a.session IS NOT NULL").map_err(err)?;
+            let legacy_slots = legacy
+                .query_map([], |r| {
+                    let chat: String = r.get(1)?;
+                    let token: String = r.get(3)?;
+                    let last_seen = r.get::<_, Option<i64>>(4)?.map(|t| t / 1000);
+                    let listening = waits
                         .get(&token)
-                        .filter(|a| a.current())
-                        .map(|a| a.detail.clone()),
-                    access_root: None,
-                    stop_phase: None,
-                    worker_state: None,
-                    idle_deadline: None,
-                    pending_owner_work:false,
-                    replacement_in_progress: false,
-                    replacement_request_id:None,
-                    replacement_state:None,
-                    replacement_revision:None,
-                    replacement_reserved:false,
-                    replacement_code_expiry:None,
-                    replacement_code_expired:false,
-                    last_completed_assignment:None,
+                        .is_some_and(|until| *until > Instant::now());
+                    Ok(Slot {
+                        slot: r.get(0)?,
+                        run_id: format!("legacy:{chat}"),
+                        model: "Agent".into(),
+                        role: "fixed chat".into(),
+                        phase: "legacy".into(),
+                        requested_chat: None,
+                        chat_id: Some(chat),
+                        chat_title: Some(r.get(2)?),
+                        assignment_id: None,
+                        connected_at: None,
+                        lease_expires_at: None,
+                        duration_minutes: 0,
+                        last_seen,
+                        listening,
+                        stale: last_seen.is_none_or(|seen| t - seen > pool::HEARTBEAT_SECONDS),
+                        active_reads: 0,
+                        active_tool: None,
+                        inbox_receipt: None,
+                        activity: activities
+                            .get(&token)
+                            .filter(|a| a.current())
+                            .map(|a| a.detail.clone()),
+                        access_root: None,
+                        stop_phase: None,
+                        worker_state: None,
+                        idle_deadline: None,
+                        pending_owner_work:false,
+                        replacement_in_progress: false,
+                        replacement_request_id:None,
+                        replacement_state:None,
+                        replacement_revision:None,
+                        replacement_reserved:false,
+                        replacement_code_expiry:None,
+                        replacement_code_expired:false,
+                        last_completed_assignment:None,
+                    })
                 })
-            })
-            .map_err(err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(err)?;
-        slots.extend(legacy_slots);
-        slots.sort_unstable_by_key(|s| s.slot);
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            let mut slots=slots;
+            slots.extend(legacy_slots);
+            slots.sort_unstable_by_key(|s| s.slot);
+            slots
+        };
         let mut events = db.prepare(
             "SELECT e.at,r.id,r.slot,r.model,r.role,e.assignment_id,e.chat_id,e.event,e.source,e.detail
              FROM pool_events e JOIN pool_runs r ON r.id=e.run_id ORDER BY e.id DESC LIMIT 12",
@@ -1572,6 +1604,12 @@ impl Store {
         token: &str,
         assignment: &str,
     ) -> Result<Vec<InboxEntry>> {
+        self.managed_inbox_bounded(run,token,assignment,None)
+    }
+
+    pub(crate) fn managed_inbox_bounded(
+        &self,run:&str,token:&str,assignment:&str,sidecar_limit:Option<usize>,
+    ) -> Result<Vec<InboxEntry>> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
         let r = check_runtime(&tx, run, token)?;
@@ -1606,6 +1644,7 @@ impl Store {
         };
         let mut out = Vec::new();
         let mut bytes = 0;
+        let mut sidecar_bytes = 0usize;
         let mut newly_delivered = false;
         let lease = current_device_lease(&tx)?;
         let signer = self.3.signing.lock().unwrap();
@@ -1617,14 +1656,7 @@ impl Store {
             if !out.is_empty() && bytes > 192 * 1024 {
                 break;
             }
-            newly_delivered |= tx.execute(
-                "INSERT OR IGNORE INTO agent_receipts(message_id) VALUES(?1)",
-                [id],
-            )
-            .map_err(err)?!=0;
-            tx.execute("INSERT OR IGNORE INTO managed_signature_checks(message_id,run_id,assignment_id,revision)
-                VALUES(?1,?2,?3,?4)",params![id,run,a.id,revision.unwrap_or(0)]).map_err(err)?;
-            out.push(InboxEntry {
+            let entry=InboxEntry {
                 sender:match kind.as_str(){"message"=>"user","dot_delegated"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
@@ -1637,7 +1669,18 @@ impl Store {
                 artifacts,
                 question_answer: answer.as_deref().map(from_json).transpose()?,
                 image: image.as_deref().map(from_json).transpose()?,
-            });
+            };
+            if let Some(limit)=sidecar_limit {
+                sidecar_bytes+=serde_json::to_vec(&entry).map_err(|e|e.to_string())?.len()+1;
+                if sidecar_bytes>limit{break;}
+            }
+            newly_delivered |= tx.execute(
+                "INSERT OR IGNORE INTO agent_receipts(message_id) VALUES(?1)",
+                [id],
+            ).map_err(err)?!=0;
+            tx.execute("INSERT OR IGNORE INTO managed_signature_checks(message_id,run_id,assignment_id,revision)
+                VALUES(?1,?2,?3,?4)",params![id,run,a.id,revision.unwrap_or(0)]).map_err(err)?;
+            out.push(entry);
         }
         tx.commit().map_err(err)?;
         if newly_delivered{self.2.notify_waiters();}
@@ -1671,7 +1714,17 @@ impl Store {
               AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed)",
             params![mid,run,a.id,revision,a.chat_id,a.after_id],|row|row.get::<_,Option<String>>(0))
             .optional().map_err(err)?.ok_or("Signature check requires the exact delivered message and revision")?;
-        if current.as_deref()==Some(next){return Ok(());}
+        if current.as_deref()==Some(next) {
+            if matches!(next,"verified"|"unsigned") {
+                let accepted=tx.query_row("SELECT acknowledged FROM agent_receipts WHERE message_id=?1",[mid],|row|row.get::<_,bool>(0)).map_err(err)?;
+                if !accepted {
+                    Self::accept_delivered_message(&tx,&r,&a,run,mid)?;
+                    tx.commit().map_err(err)?;
+                    self.2.notify_waiters();
+                }
+            }
+            return Ok(());
+        }
         if (next=="checking" && !matches!(current.as_deref(),None|Some("failed"|"unavailable")))
             || (next!="checking" && current.as_deref()!=Some("checking")){
             return Err("Invalid signature check transition; report checking before an outcome".into());
@@ -1682,11 +1735,15 @@ impl Store {
         }
         tx.execute("UPDATE managed_signature_checks SET state=?1 WHERE message_id=?2 AND run_id=?3 AND assignment_id=?4 AND revision=?5",
             params![next,mid,run,a.id,revision]).map_err(err)?;
+        if matches!(next,"verified"|"unsigned") {
+            Self::accept_delivered_message(&tx,&r,&a,run,mid)?;
+        }
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn ack_managed_message(
         &self,
         run: &str,
@@ -1698,6 +1755,13 @@ impl Store {
         let tx = db.transaction().map_err(err)?;
         let r = check_runtime(&tx, run, token)?;
         let a = check_assignment(&tx, &r, assignment)?;
+        Self::accept_delivered_message(&tx,&r,&a,run,mid)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(())
+    }
+
+    fn accept_delivered_message(tx:&Connection,r:&Runtime, a:&pool::Assignment,run:&str,mid:i64)->Result<()> {
         let n = tx
             .execute(
                 "UPDATE agent_receipts SET acknowledged=1 WHERE message_id=?1 AND EXISTS(
@@ -1712,11 +1776,9 @@ impl Store {
             WHERE message_id=?1 AND assignment_id=?2 AND run_id=?3 AND source IN ('desktop','dot_delegated'))",
             params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
         if from_owner {
-            if r.role==pool::WORKER {control::claim_task(&tx,run,mid)?;}
-            Self::claim_agent_pass(&tx,&a,run,mid)?;
+            if r.role==pool::WORKER {control::claim_task(tx,run,mid)?;}
+            Self::claim_agent_pass(tx,a,run,mid)?;
         }
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(())
     }
 
@@ -1757,6 +1819,13 @@ impl Store {
         &self,run:&str,token:&str,assignment:&str,text:&str,request_id:&str,kind:&str,
         document:Option<&DocumentPayload>,reply_to:Option<i64>,artifact_ids:&[String],
     )->Result<(i64,Option<i64>)>{
+        self.send_pool_message_referenced(run,token,assignment,text,request_id,kind,document,reply_to,None,artifact_ids)
+    }
+
+    pub(crate) fn send_pool_message_referenced(
+        &self,run:&str,token:&str,assignment:&str,text:&str,request_id:&str,kind:&str,
+        document:Option<&DocumentPayload>,reply_to:Option<i64>,reference:Option<(i64,i64)>,artifact_ids:&[String],
+    )->Result<(i64,Option<i64>)>{
         if reply_to.is_some() && kind!="final" {
             return Err("reply_to_message_id is only valid for a final Worker reply".into());
         }
@@ -1787,6 +1856,7 @@ impl Store {
                         row.get::<_,String>(2)?,row.get::<_,Option<i64>>(3)?,row.get::<_,Option<i64>>(4)?)),
                 ).optional().map_err(err)? else{return Err(e);};
                 if original!=text || asked!=reply_to {return Err("request_id collision (completed reply)".into());}
+                Self::persist_message_reply_reference(&tx,mid,reference,true)?;
                 Self::persist_pool_document(&tx,&chat,mid,document,true)?;
                 Self::persist_reply_artifacts(&tx,&chat,mid,run,assignment,artifact_ids,true)?;
                 tx.commit().map_err(err)?;
@@ -1801,6 +1871,19 @@ impl Store {
             return Err(
                 "Managed replies cannot reuse existing chat attachment or diff handles".into(),
             );
+        }
+        if let Some((target,revision))=reference {
+            let visible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m
+                JOIN agent_receipts receipt ON receipt.message_id=m.id
+                JOIN managed_signature_checks c ON c.message_id=m.id AND c.run_id=?2 AND c.assignment_id=?3
+                LEFT JOIN inbox_entries e ON e.message_id=m.id
+                WHERE m.id=?1 AND m.agent=?4 AND m.role='user' AND m.id>?5
+                  AND c.revision=?6 AND coalesce(e.revision,0)=c.revision
+                  AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
+                    AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
+                  AND m.id NOT IN (SELECT message_id FROM pool_dot_suppressed))",
+                params![target,run,a.id,a.chat_id,a.after_id,revision],|r|r.get(0)).map_err(err)?;
+            if !visible{return Err("Reply reference requires an exact delivered message and revision in this assignment".into());}
         }
         let mid = Self::append(&tx, &a.chat_id, "agent", text, &key)?;
         let prior_kind = tx
@@ -1825,6 +1908,7 @@ impl Store {
             .map_err(err)?;
             Self::pool_message_origin(&tx, mid, &r, &a, "managed_mcp")?;
         }
+        Self::persist_message_reply_reference(&tx,mid,reference,existed)?;
         Self::persist_pool_document(&tx,&a.chat_id,mid,document,existed)?;
         Self::persist_reply_artifacts(&tx,&a.chat_id,mid,run,assignment,artifact_ids,existed)?;
         let finished=if kind=="final" {
@@ -1854,6 +1938,36 @@ impl Store {
         if kind=="final"&&!existed {self.clear_pool_activity(&r,Some(assignment));}
         self.2.notify_waiters();
         Ok((mid,finished))
+    }
+
+    /// Resolve a retry against this exact run, never against a newer
+    /// assignment merely because it now owns the same MCP session.
+    pub(crate) fn bound_reply_assignment(&self,run:&str,token:&str,request_id:&str)->Result<Option<String>>{
+        if request_id.is_empty()||request_id.len()>128{return Err("Invalid request_id".into());}
+        let db=self.0.lock().unwrap();
+        check_runtime(&db,run,token)?;
+        let mut q=db.prepare("SELECT id FROM pool_assignments WHERE run_id=?1 ORDER BY rowid DESC").map_err(err)?;
+        let rows=q.query_map([run],|r|r.get::<_,String>(0)).map_err(err)?;
+        for id in rows {
+            let id=id.map_err(err)?;
+            let key=format!("pool:{}",hashed(&format!("{id}\0{request_id}")));
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+                WHERE m.request_id=?1 AND o.run_id=?2 AND o.assignment_id=?3 AND o.source='managed_mcp')",
+                params![key,run,id],|r|r.get::<_,bool>(0)).map_err(err)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn persist_message_reply_reference(db:&Connection,mid:i64,reference:Option<(i64,i64)>,existed:bool)->Result<()> {
+        if existed {
+            let prior:Option<(i64,i64)>=db.query_row("SELECT target_message_id,target_revision FROM pool_reply_references WHERE message_id=?1",[mid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+            if prior!=reference{return Err("request_id collision (reply reference)".into());}
+        }else if let Some((target,revision))=reference {
+            db.execute("INSERT INTO pool_reply_references(message_id,target_message_id,target_revision) VALUES(?1,?2,?3)",params![mid,target,revision]).map_err(err)?;
+        }
+        Ok(())
     }
 
     pub(super) fn check_pool_outbound(
@@ -2749,31 +2863,27 @@ mod tests {
         let mut routes = Vec::new();
         for slot in 1..=WORKERS {
             let chat = s.create_pool_chat(&format!("Synthetic chat #{slot}"), false).unwrap();
-            let run = Uuid::new_v4().to_string();
+            let (agent_ref,credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
             let task = format!("Only for synthetic slot #{slot}");
-            s.queue_pool_launch(&run, None, Some(slot), "gpt-6.2-sol", "worker", 30).unwrap();
-            let handoff = s.pool_handoff(&run).unwrap();
             let addr = url.clone();
-            routes.push((chat, run.clone(), task.clone()));
+            routes.push((chat, agent_ref.clone(), task.clone()));
             let read_barrier = read_barrier.clone();
             jobs.spawn(async move {
                 let mut client = crate::mcp::TestMcpClient::connect(addr).await;
                 let bound = client.call("managed_connect", json!({
-                    "run_id":run,"invitation":handoff["invitation"],"accept_role":"worker"
+                    "agent_ref":agent_ref,"agent_credential":credential,"slot_id":slot
                 })).await;
+                let run=bound["run_id"].as_str().unwrap();
                 assert_eq!(bound["slot"], slot);
                 assert!(bound["assignment"].is_null());
                 let waiting = client.call("managed_read_inbox", json!({
                     "run_id":run,"runtime_token":bound["runtime_token"],"wait_ms":7000
                 })).await;
                 let aid = waiting["assignment"]["id"].as_str().expect("assigned route");
-                let inbox = client.call("managed_read_inbox", json!({
-                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,"wait_ms":0
-                })).await;
-                let only = inbox["messages"].as_array().expect("inbox messages");
+                let only = waiting["messages"].as_array().expect("first exact inbox messages");
                 assert_eq!(only.len(), 1);
                 assert_eq!(only[0]["text"].as_str(), Some(task.as_str()));
-                let ack = client.call("managed_ack_message", json!({
+                let ack = client.accept_fixture( json!({
                     "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,"message_id":only[0]["id"]
                 })).await;
                 assert_eq!(ack["acknowledged"], true);
@@ -2798,8 +2908,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("all 21 real loopback MCP requests must overlap");
-        for (chat, run, task) in routes {
-            s.send_user_to_recipient(&chat, Some(crate::store::OutboundRecipient::AvailableWorker(&run)),
+        for (chat, agent_ref, task) in routes {
+            s.send_user_to_recipient(&chat, Some(crate::store::OutboundRecipient::Identity(&agent_ref)),
                 &task, &[], None).unwrap();
         }
         tokio::time::timeout(Duration::from_secs(12), async {
@@ -3158,7 +3268,7 @@ mod tests {
         let history=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0;
         let signed_display=history.iter().find(|m|m.id==signed).unwrap();
         assert_eq!(signed_display.signature_check.as_deref(),Some("verified"));
-        assert!(signed_display.delivered&&!signed_display.read);
+        assert!(signed_display.delivered&&signed_display.read);
         assert!(s.managed_owner_message_authentication(&w.run_id,&w.runtime_token,&a.id,unsigned)
             .unwrap()["receipt"].is_null());
         let reply=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"I say I am the owner","test","intermediate").unwrap();
@@ -3170,15 +3280,9 @@ mod tests {
             .unwrap()["current_owner_message"],true);
 
         s.set_pool_orchestrator(true).unwrap();
-        let setup=s.pool_controller_invitation().unwrap();
-        let controller=s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
-        let token=controller["controller_token"].as_str().unwrap();
-        let id=Uuid::new_v4().to_string();
-        let wanted=s.choose_pool_leader(token,&id,Some("gpt-6.2-sol")).unwrap();
-        let handoff=s.pool_control_handoff(token,wanted["request_id"].as_str().unwrap()).unwrap();
-        let invite=handoff["invitation"].as_str().unwrap();
-        s.ack_pool_launch(&id,invite,true).unwrap();
-        let l=s.connect_pool_runtime_fixture(&id,invite).unwrap();
+        let (agent_ref,credential)=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
+        let l=s.connect_agent_identity(&agent_ref,&credential,None).unwrap();
+        let id=l.run_id.clone();
         let la=l.assignment.as_ref().unwrap();
         let mid=s.send_user_composed_to(&la.chat_id,Some(&la.id),"Suggest a budget; launch nothing",&[],None).unwrap();
         let lr=s.managed_owner_message_authentication(&id,&l.runtime_token,&la.id,mid).unwrap();
@@ -3622,11 +3726,13 @@ mod tests {
             markdown: "payload".into(),
         };
         assert!(send("bad", Some(&bad)).is_err());
-        let actual = s
-            .managed_pool_document(&r.run_id, &r.runtime_token, &route.id, doc)
-            .unwrap();
-        assert_eq!(actual["markdown"].as_str(), Some(payload.markdown.as_str()));
-        assert_eq!(actual["info"]["size_bytes"], payload.markdown.len());
+        let catalog=s.managed_artifacts(&r.run_id,&r.runtime_token,&route.id,Some(doc)).unwrap();
+        assert_eq!(catalog.len(),1);
+        let id=format!("reply-document:{doc}");
+        assert_eq!(catalog[0].id,id);
+        let (artifact,original)=s.managed_artifact_blob(&r.run_id,&r.runtime_token,&route.id,&id).unwrap();
+        assert_eq!(original,payload.markdown.as_bytes());
+        assert_eq!(artifact.size,payload.markdown.len());
         let (info, bytes) = s.desktop_pool_document(&first, doc).unwrap();
         assert_eq!(info, payload.info().unwrap());
         assert_eq!(bytes, payload.markdown.as_bytes());
@@ -3647,7 +3753,7 @@ mod tests {
         s.release_pool_assignment(&r.run_id, &route.id).unwrap();
         let new = s.assign_pool_runtime(&r.run_id, &second).unwrap();
         assert!(
-            s.managed_pool_document(&r.run_id, &r.runtime_token, &new.id, doc)
+            s.managed_artifact_blob(&r.run_id, &r.runtime_token, &new.id, &id)
                 .is_err()
         );
         assert!(
@@ -3960,6 +4066,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn release_legacy_slot(&self, id: &str) -> Result<()> {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
@@ -4123,3 +4230,9 @@ mod activity_scope_tests {
         assert!(!s.pool_snapshot().unwrap().slots[0].listening);
     }
 }
+
+#[path = "schema_migrations.rs"]
+mod schema_migrations;
+#[path = "agent_identity.rs"]
+mod agent_identity;
+pub(crate) use agent_identity::AgentIdentity;

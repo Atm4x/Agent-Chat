@@ -253,7 +253,7 @@ mod tests{
         let old=s.create_pool_chat("Released history",false).unwrap();
         let setup=s.dot_controller_invitation().unwrap();
         s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
-        let reserved=s.desktop_reserve_dot_lifecycle(&held,"gpt-6.2-sol").unwrap();
+        let reserved=s.desktop_reserve_controller_lifecycle(&held,"gpt-6.2-sol").unwrap();
         let new_run=|chat:&str|{
             let run=uuid::Uuid::new_v4().to_string();
             s.queue_pool_launch(&run,Some(chat),None,"gpt-6.3-astra","worker",20).unwrap();
@@ -279,7 +279,7 @@ mod tests{
         assert_eq!(state_count(&initial,"reserved"),2);
         assert_eq!(state_count(&initial,"reconcile"),1);
         let offer=s.pool_handoff(&current).unwrap();
-        let worker=s.connect_pool_runtime_with_consent(&current,offer["invitation"].as_str().unwrap(),Some("worker")).unwrap();
+        let worker=s.connect_pool_runtime_with_consent(&current,offer["invitation"].as_str().unwrap(),"worker").unwrap();
         let no_inbox=snapshot();
         assert_eq!(count(&no_inbox,"connected"),1);
         assert_eq!(count(&no_inbox,"available_agents"),1);

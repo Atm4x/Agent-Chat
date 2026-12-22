@@ -275,3 +275,40 @@ pub(super) async fn respond(
         Err(_) => pack(store, &auth, &assignment, envelope, items, false),
     }
 }
+
+/// Preserve the original operation result/error. Successful assigned tools
+/// and errors that already observed steering can carry an exact inbox page.
+pub(super) async fn attach_steering(
+    store:&Store,auth:Auth,assignment:&str,result:&mut CallToolResult,
+){
+    let Some(data)=result.structured_content.as_mut() else{return;};
+    if !data.is_object(){return;}
+    if data["steering"].is_null() && result.is_error!=Some(true)
+        && let Ok(Some(notice))=store.coding_steering(&auth.run,&auth.token,assignment) {
+        data["steering"]=notice;
+    }
+    // Reserve room for both structured+text envelopes and the soft attachment
+    // budget before marking any sidecar item delivered.
+    if data["steering"]["pending_message_id"].as_i64().is_none()
+        || wire(result)>MAX_REPLY_WIRE-2*1024*1024 {return;}
+    let Ok(items)=store.managed_inbox_bounded(&auth.run,&auth.token,assignment,Some(96*1024)) else{return;};
+    if items.is_empty(){return;}
+    let page=json!({"assignment_id":assignment,"messages":items});
+    let Ok(packed)=respond(store,Some(auth),page).await else{return;};
+    let Some(mut page)=packed.structured_content else{return;};
+    let offset=result.content.len();
+    if let Some(entries)=page.get_mut("artifact_content").and_then(Value::as_array_mut){
+        for entry in entries {
+            if let Some(i)=entry["content_index"].as_u64(){entry["content_index"]=json!(i+offset as u64);}
+        }
+    }
+    let mut extended=result.clone();
+    let data=extended.structured_content.as_mut().expect("steering is structured");
+    data["steering"]["next_action"]=json!("Process the delivered steering_inbox; check signature and report the exact verdict before further changes. Do not retry stale work.");
+    data["steering_inbox"]=page;
+    // Include a textual control envelope for MCP clients that expose content
+    // only. Binary blocks follow in the exact manifest order.
+    extended.content.push(ContentBlock::text(json!({"steering_inbox":data["steering_inbox"]}).to_string()));
+    extended.content.extend(packed.content.into_iter().skip(1));
+    if wire(&extended)<=MAX_REPLY_WIRE{*result=extended;}
+}

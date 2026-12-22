@@ -120,14 +120,19 @@ fn exact(table:&dyn TableLike,names:&[&str])->bool{
         && table.get("enabled_tools").and_then(Item::as_array).is_some_and(|tools|
             tools.len()==names.len()&&names.iter().all(|name|tools.iter().any(|entry|entry.as_str()==Some(*name))))
 }
-#[cfg(feature="mcp-annotation-experiment")]
-fn experiment_tool_names(names:impl IntoIterator<Item=&'static str>)->Vec<&'static str>{
-    names.into_iter().chain(crate::mcp::diagnostic_tool_names()).collect()
+fn previous_experiment_names(names:impl IntoIterator<Item=&'static str>)->Vec<&'static str>{
+    names.into_iter().chain(["diagnostic_ping_readonly","diagnostic_ping_conservative","diagnostic_ping_default"]).collect()
 }
 // Only recognize the exact previously emitted owned catalog so Configure
 // can replace it. The removed route names are never registered on the server.
+fn previous_receipt_catalog()->Vec<&'static str>{
+    TOOLS.iter().copied().chain(["managed_ack_message","managed_verify_owner_message","managed_verify_dot_message"]).collect()
+}
+fn previous_document_catalog()->Vec<&'static str>{
+    previous_receipt_catalog().into_iter().chain(["managed_read_markdown_attachment"]).collect()
+}
 fn previous_artifact_catalog()->Vec<&'static str>{
-    TOOLS.iter().copied().filter(|n|!matches!(*n,
+    previous_document_catalog().into_iter().filter(|n|!matches!(*n,
         "managed_list_artifacts"|"managed_read_artifact"|"managed_publish_artifact")).collect()
 }
 fn previous_history_catalog()->Vec<&'static str>{
@@ -145,12 +150,7 @@ fn previous_diagnostic_catalog()->Vec<&'static str>{
         .chain(["diagnostic_ping_readonly","diagnostic_ping_conservative","diagnostic_ping_default"])
         .collect()
 }
-fn configured_tool_set(table:&dyn TableLike)->bool{
-    if exact(table,&TOOLS){return true;}
-    #[cfg(feature="mcp-annotation-experiment")]
-    if exact(table,&experiment_tool_names(TOOLS)){return true;}
-    false
-}
+fn configured_tool_set(table:&dyn TableLike)->bool{exact(table,&TOOLS)}
 
 fn classify(doc:&DocumentMut)->Status{
     // Do not overwrite an exact-looking user entry shadowed by a known
@@ -168,9 +168,9 @@ fn classify(doc:&DocumentMut)->Status{
     if configured_tool_set(table){
         return if table.get(PARALLEL).and_then(Item::as_bool)==Some(true){Status::Configured}else{Status::UpgradeAvailable};
     }
-    #[cfg(feature="mcp-annotation-experiment")]
-    if exact(table,&experiment_tool_names(previous_artifact_catalog())) {return Status::UpgradeAvailable;}
-    if exact(table,&previous_artifact_catalog())||exact(table,&previous_signature_catalog())||exact(table,&previous_history_catalog())||exact(table,&previous_diagnostic_catalog()){
+    if exact(table,&previous_experiment_names(previous_artifact_catalog()))
+        ||exact(table,&previous_experiment_names(previous_document_catalog())) {return Status::UpgradeAvailable;}
+    if exact(table,&previous_receipt_catalog())||exact(table,&previous_document_catalog())||exact(table,&previous_artifact_catalog())||exact(table,&previous_signature_catalog())||exact(table,&previous_history_catalog())||exact(table,&previous_diagnostic_catalog()){
         return Status::UpgradeAvailable;
     }
     Status::Conflict
@@ -199,16 +199,8 @@ fn update(doc:&mut DocumentMut,status:Status,action:Action)->FResult<()> {
         (Action::Connect,Status::UpgradeAvailable)=>{
             let entry=servers.get_mut(NAME).and_then(Item::as_table_like_mut).ok_or(Fault::Conflict)?;
             if !configured_tool_set(entry){
-                #[cfg(feature="mcp-annotation-experiment")]
-                let preserve_pings=exact(entry,&previous_diagnostic_catalog())
-                    || exact(entry,&experiment_tool_names(previous_artifact_catalog()));
                 let tools=entry.get_mut("enabled_tools").and_then(Item::as_value_mut).ok_or(Fault::Conflict)?;
                 let mut next=owned_tools();
-                #[cfg(feature="mcp-annotation-experiment")]
-                if preserve_pings{
-                    let array=next.as_array_mut().expect("owned tool array");
-                    for name in crate::mcp::diagnostic_tool_names(){array.push(name);}
-                }
                 *next.decor_mut()=tools.decor().clone();*tools=next;
             }
             if let Some(flag)=entry.get_mut(PARALLEL).and_then(Item::as_value_mut){
@@ -408,9 +400,8 @@ mod tests{
 
     #[test]
     fn configure_upgrades_only_recognized_catalog_with_optional_experiment_names(){
-        let catalogs=[previous_artifact_catalog(),previous_signature_catalog(),previous_history_catalog(),previous_diagnostic_catalog()];
-        #[cfg(feature="mcp-annotation-experiment")]
-        let catalogs=catalogs.into_iter().chain([experiment_tool_names(previous_artifact_catalog())]);
+        let catalogs=[previous_receipt_catalog(),previous_document_catalog(),previous_artifact_catalog(),previous_signature_catalog(),previous_history_catalog(),previous_diagnostic_catalog()];
+        let catalogs=catalogs.into_iter().chain([previous_experiment_names(previous_artifact_catalog()),previous_experiment_names(previous_document_catalog())]);
         for names in catalogs {
             let input=format!("[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = true\n",
                 serde_json::to_string(&names).unwrap());
@@ -420,7 +411,7 @@ mod tests{
             assert_eq!(classify(&doc),Status::Configured);
             let actual=doc["mcp_servers"]["agent_chat"]["enabled_tools"].as_array().unwrap().iter()
                 .map(|v|v.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
-            let expected=TOOLS.iter().copied().chain(names.into_iter().filter(|n|cfg!(feature="mcp-annotation-experiment")&&n.starts_with("diagnostic_")))
+            let expected=TOOLS.iter().copied()
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(actual,expected);
         }
@@ -449,7 +440,7 @@ mod tests{
         assert!(changed.starts_with(other));
         assert!(changed.contains("managed_read_history"));
         assert!(!changed.contains("managed_read_prior_history"));
-        assert_eq!(changed.contains("diagnostic_ping_default"),cfg!(feature="mcp-annotation-experiment"));
+        assert!(!changed.contains("diagnostic_ping_default"));
     }
 
     #[test]

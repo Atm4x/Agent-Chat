@@ -34,8 +34,10 @@ pub(crate) fn seed(s: &Store) -> Result<()> {
         &[],
         None,
     )?;
-    s.managed_inbox(&a.run_id, &a.runtime_token, a_id)?;
-    s.ack_managed_message(&a.run_id, &a.runtime_token, a_id, intro)?;
+    let received=s.managed_inbox(&a.run_id, &a.runtime_token, a_id)?;
+    let revision=received.iter().find(|m|m.id==intro).ok_or("Missing demo receipt")?.revision.unwrap_or(0);
+    s.report_signature_check(&a.run_id,&a.runtime_token,a_id,intro,revision,"checking")?;
+    s.report_signature_check(&a.run_id,&a.runtime_token,a_id,intro,revision,"unsigned")?;
     s.send_pool_composed_bound(&a.run_id,&a.runtime_token,a_id,
         "The release notes are ready. I split out the two checks that need a real run.\n\n1. **Performance:** measure the application peak with a clean profile.\n2. **History:** reopen a conversation, switch workers, then verify the original messages are still there.\n\nI left both checks open in the release checklist so a test run can close them with evidence.",
         "demo-main-1","final",None,Some(intro))?;
@@ -72,8 +74,8 @@ pub(crate) fn seed(s: &Store) -> Result<()> {
     let invite = handoff["invitation"]
         .as_str()
         .ok_or("Missing demo leader invitation")?;
-    s.ack_pool_launch(run, invite, true)?;
-    s.connect_pool_runtime_fixture(run, invite)?;
+
+    s.connect_pool_runtime_demo(run,invite,"leader")?;
     s.queue_pool_launch(
         &uuid::Uuid::new_v4().to_string(),
         Some(&fixtures),
@@ -98,8 +100,8 @@ fn connect(
     let secret = handoff["invitation"]
         .as_str()
         .ok_or("Missing demo invitation")?;
-    s.ack_pool_launch(&id, secret, true)?;
-    s.connect_pool_runtime_fixture(&id, secret)
+
+    s.connect_pool_runtime_demo(&id,secret,role)
 }
 
 /// Local integration smoke, never a production bootstrap or a Dot host launcher.
@@ -155,7 +157,7 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool, private_i
         let name=format!(r"\\.\pipe\agent-chat-smoke-{}",uuid::Uuid::new_v4());
         let pipe=private_pipe(&name)?;
         // The permission and the invitation never go in the public ready record.
-        let mut payload=serde_json::to_vec(&json!({"url":url,"run_id":run,"invitation":invite})).map_err(|e|e.to_string())?;
+        let mut payload=serde_json::to_vec(&json!({"url":url,"run_id":run,"invitation":invite,"role":"worker"})).map_err(|e|e.to_string())?;
         payload.push(b'\n');
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt,AsyncWriteExt};
@@ -170,7 +172,7 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool, private_i
             let _=tokio::time::timeout(std::time::Duration::from_secs(240),serve).await;
         });
         save("ready.json",json!({"url":url,"database":"memory","fixture_identity":true,"models_started":false,
-          "bootstrap_transport":"windows_local_owner_pipe","bootstrap_protocol":"accept_role_v1","bootstrap_locator":name,"routes":["worker"]}))?;
+          "bootstrap_transport":"windows_local_owner_pipe","bootstrap_protocol":"accept_role_v2","bootstrap_locator":name,"routes":["worker"]}))?;
         return Ok(());
     }
     if real_owner {
@@ -183,8 +185,8 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool, private_i
         s.queue_pool_launch(&run,Some(&writer),None,"gpt-6.2-sol","worker",30)?;
         let h=s.pool_handoff(&run)?;
         let invite=h["invitation"].as_str().ok_or("Missing fixture invitation")?;
-        s.ack_pool_launch(&run,invite,true)?;
-        save("worker.handoff.json",json!({"url":url,"run_id":run,"invitation":invite,"route":"worker"}))?;
+
+        save("worker.handoff.json",json!({"url":url,"run_id":run,"invitation":invite,"route":"worker","role":"worker"}))?;
         save("ready.json",json!({"url":url,"database":"memory","fixture_identity":false,"models_started":false,
           "routes":["worker"],"write_fixture":"calculator.py","expires_in_minutes":15}))?;
         return Ok(());
@@ -226,10 +228,10 @@ pub(crate) fn harness(s: &Store, id: &str, url: &str, real_owner:bool, private_i
             .as_str()
             .ok_or("Missing one-time demo invitation")?;
         // Represents the test operator preparing a client; not a host start.
-        s.ack_pool_launch(&run, invite, true)?;
+
         save(
             &format!("{name}.handoff.json"),
-            json!({"url":url,"run_id":run,"invitation":invite,"route":name}),
+            json!({"url":url,"run_id":run,"invitation":invite,"route":name,"role":if chat.is_some(){"worker"}else{"leader"}}),
         )?;
     }
     save(

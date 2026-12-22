@@ -181,7 +181,7 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                     s.select(chat.clone());
                     s.global_search.target = Some(hit);
                     if mid > 0 {
-                        s.change_history(super::HistoryRequest::Around(mid), tx);
+                        s.reveal_history_search_result(mid, tx);
                     }
                     if let Some(id) = artifact {
                         super::artifacts::reveal_searched_artifact(s, &chat, &id);
@@ -592,8 +592,6 @@ mod tests {
         let mut state = State::new(store.clone(), "fixture".into());
         state.language = UiLanguage::Russian;
         state.select("a".into());
-        state.virtual_history = true;
-        state.continuous_history = true;
         let mut rt = rune::Runtime::new(
             state,
             super::super::view,
@@ -793,15 +791,17 @@ mod tests {
             .with_rgba(|w, h, bytes| {
                 let (x, y) = (rect[0].round() as usize, rect[1].round() as usize);
                 let value = |x: usize, y: usize| bytes[(y * w as usize + x) * 4];
-                let inside = value(x + 20, y + 2);
-                assert!(
-                    inside > value(x + 1, y + 1) + 7,
-                    "left corner painted square"
-                );
-                assert!(
-                    inside > value(x + rect[2].round() as usize - 2, y + 1) + 7,
-                    "right corner painted square"
-                );
+                // Compare each corner with its nearby composited background,
+                // not with a different side of the transcript. A message
+                // behind the scrim can be lighter than empty space.
+                for corner in [x + 1, x + rect[2].round() as usize - 2] {
+                    let actual = value(corner, y + 1);
+                    let outside = value(corner, y.saturating_sub(2));
+                    assert!(
+                        actual.abs_diff(outside) <= 6,
+                        "dialog corner did not reveal the background: {actual} vs {outside}"
+                    );
+                }
                 if std::env::var_os("AGENT_CHAT_GLOBAL_SEARCH_CAPTURE").is_some() {
                     image::save_buffer(
                         "target/global-search-full-background.png",

@@ -161,7 +161,7 @@ const ROW_QUERY: &str = "SELECT m.id,m.role,CASE WHEN m.role='tool' AND (
            (coalesce(json_extract(v.preview,'$.status'),'')<>'running' OR
             m.id NOT IN (SELECT value FROM json_each(?4,'$.live'))))
           OR coalesce(json_extract(v.preview,'$.operation.tool.name'),'')='mcp')
-          THEN coalesce(v.preview,'{}') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document,
+          THEN coalesce(v.preview,'{}') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document, (SELECT json_array(target_message_id,target_revision) FROM pool_reply_references WHERE message_id=m.id) AS pool_reply,
          (SELECT CASE WHEN q.state='checking' AND NOT EXISTS(SELECT 1 FROM pool_assignments a2 WHERE a2.id=q.assignment_id AND a2.run_id=q.run_id AND a2.ended_at IS NULL) THEN 'unavailable' ELSE q.state END
             FROM managed_signature_checks q WHERE q.message_id=m.id AND q.state IS NOT NULL
               AND q.revision=coalesce((SELECT i.revision FROM inbox_entries i WHERE i.message_id=m.id),0)
@@ -239,7 +239,7 @@ pub(crate) struct HistoryProjection {
     cursor:Option<HistoryCursor>,
 }
 
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 #[derive(Debug)]
 pub(crate) struct HistorySelectionWitness {
     pub mid:i64,
@@ -249,7 +249,7 @@ pub(crate) struct HistorySelectionWitness {
     revision:i64,
 }
 
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 impl HistorySelectionWitness {
     pub(crate) fn unchanged(&self,store:&Store)->Result<bool> {
         let db=store.0.lock().unwrap();
@@ -271,7 +271,7 @@ impl HistoryChange {
 impl HistoryProjection {
     pub(crate) fn clear(&mut self) { *self=Self::default(); }
 
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     pub(crate) fn selection_witness(&self,mid:i64)->Option<HistorySelectionWitness> {
         let c=self.cursor.as_ref()?;
         let m=&self.rows[self.rows.binary_search_by_key(&mid,|m|m.id).ok()?];
@@ -413,7 +413,7 @@ fn merge_window(old:Vec<Message>,b:HistoryBounds,incoming:Vec<Message>)->(Vec<Me
 }
 
 impl Store {
-    #[cfg(all(test,feature="rune-wheel-exhaustion-preview"))]
+    #[cfg(all(test,feature="rune-native-history"))]
     pub(crate) fn fixture_mutate_history_message(&self,mid:i64,delete:bool) {
         let db=self.0.lock().unwrap();
         let sql=if delete{"DELETE FROM messages WHERE id=?1"}else{"UPDATE messages SET text='changed source text' WHERE id=?1"};
@@ -497,7 +497,7 @@ pub(super) fn search_matches_on(db:&Connection,agent:&str,query:&str,before:i64,
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     #[test]
     fn history_selection_witness_rejects_mutated_deleted_and_recreated_source() {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("a","A",None).unwrap();

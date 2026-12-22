@@ -184,6 +184,8 @@ pub(super) fn tr(text: &str) -> &str {
         "Searching conversation…" => "Поиск в чате…",
         "Tool result" => "Инструмент",
         "Message" => "Сообщение",
+        "Reply to" => "Ответ на",
+        "Revision" => "Ревизия",
         "Agent reply" => "Ответ агента",
         "Event" => "Событие",
         "< Previous results" => "< Назад",
@@ -375,7 +377,6 @@ pub(super) fn tr(text: &str) -> &str {
         "Dot administrator access is active." => "Доступ администратора Dot активен.",
         "Dot administrator key is registered. Access has expired; Dot can renew it." => "Ключ администратора Dot зарегистрирован. Срок доступа истёк; Dot может его продлить.",
         "No Dot administrator is registered." => "Администратор Dot не зарегистрирован.",
-        "Connection unverified" => "Подключение не подтверждено",
         "Connection" => "Подключение",
         "Dot requests access to Agent Chat" => "Dot запрашивает доступ к Agent Chat",
         "Multiple Dot requests are pending. Configure will not approve an ambiguous request." => "Ожидают несколько запросов Dot. Кнопка «Настроить» не одобрит неоднозначный запрос.",
@@ -486,6 +487,8 @@ pub(super) fn tr(text: &str) -> &str {
         "Dismiss" => "Закрыть",
         "Latest" => "К последним",
         "Queued" => "В очереди",
+        "Restore the offline address before requesting a fresh session." => "Сначала восстановите офлайн-агента, затем запросите новый сеанс.",
+        "Not delivered" => "Не доставлено",
         "Stopping" => "Останавливается",
         "Running" => "Выполняется",
         "Copy preview" => "Копировать вывод",
@@ -793,6 +796,11 @@ pub(super) fn tr(text: &str) -> &str {
         "The owner disabled new orchestration requests" => {
             "Новые запросы оркестратора отключены владельцем"
         }
+        "Worker disconnected" => "Агент не подключён",
+        "Choose an authorized Worker." => "Выберите зарегистрированного агента.",
+        "This historical run has no verified agent identity. Restore cannot target it." => "У прежнего запуска нет подтверждённой идентичности. Его нельзя восстановить.",
+        "This old replacement cannot connect. Reconcile or cancel it before connecting a new Worker." => "Прежняя замена не может подключиться. Сначала проверьте её состояние или отмените запрос.",
+        "This old launch request cannot connect. Cancel it and connect a new Worker." => "Прежний запрос запуска не может подключиться. Отмените его и подключите нового агента.",
         "Request launch" => "Запросить запуск",
         "Copy request" => "Скопировать запрос",
         "Request copied" => "Запрос скопирован",

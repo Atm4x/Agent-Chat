@@ -28,7 +28,7 @@ fn expanded_chat_switch_profile() {
         ("agent".into(),"A later answer.".into(),false),
     ];
     let repeat = std::env::var("AGENT_CHAT_SWITCH_REPEATS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5).clamp(2, 20);
-    let variant = std::env::var("AGENT_CHAT_SWITCH_VARIANT").unwrap_or_default();
+    let variant = "continuous";
     let mut samples = [Vec::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new()];
     let ms = |time: Instant| time.elapsed().as_secs_f64()*1000.;
     let mut nodes = [0;2];
@@ -55,7 +55,7 @@ fn expanded_chat_switch_profile() {
             }
         }
         if phases {
-            match headless_phases(store.clone(),id,variant=="virtual") {
+            match headless_phases(store.clone(),id) {
                 Ok(next) => {
                     for (dst,src) in phase_samples.iter_mut().zip(next) {dst.extend(src);}
                     continue;
@@ -67,7 +67,7 @@ fn expanded_chat_switch_profile() {
                 Err(()) => panic!("headless GPU timing backend failed after collecting phase samples"),
             }
         }
-        let state=fixture_state(store,id,variant=="virtual");
+        let state=fixture_state(store,id);
         let mut rt=rune::Runtime::new(state,view,(1159.,760.),rune::Env::new(true,1.));
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let mut sample = |rt: &mut rune::Runtime<State>, chat: &'static str, dir:usize| {
@@ -158,19 +158,19 @@ fn expanded_chat_switch_profile() {
     }
 }
 
-fn fixture_state(store:Store,id:i64,outer_virtual:bool) -> State {
+fn fixture_state(store:Store,id:i64) -> State {
     let mut state=State::new(store,"probe".into());
-    state.virtual_history=outer_virtual;
+
     state.select("heavy".into());
     state.expanded_user_messages.insert(id);
     state.parse_expanded_user_message(id);
     state
 }
 
-fn headless_phases(store:Store,id:i64,outer_virtual:bool)->Result<[Vec<[f64;5]>;4],()> {
+fn headless_phases(store:Store,id:i64)->Result<[Vec<[f64;5]>;4],()> {
     use rune::tooling::{HeadlessStepper,HeadlessStepperConfig,PassTimings};
     let spec=AppSpec::new("Switch profile",(1159.,760.),||panic!("state supplied by fixture"),view);
-    let app=App::new(spec).init(move||fixture_state(store,id,outer_virtual));
+    let app=App::new(spec).init(move||fixture_state(store,id));
     let mut stepper=HeadlessStepper::new(app,HeadlessStepperConfig::default().settle_passes(0)).map_err(|_|())?;
     let record=|p:PassTimings|[p.update_ms,p.layout_ms,p.paint_ms,p.encode_ms,p.gpu_ms.unwrap_or(f64::NAN)];
     let mut steps:[Vec<[f64;5]>;4]=std::array::from_fn(|_|Vec::new());

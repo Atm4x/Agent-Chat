@@ -41,14 +41,12 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_read_file` | false | false | false | false | Reads a bounded workspace file through a recorded managed operation and heartbeat. |
 | `managed_list_dir` | false | false | false | false | Lists a bounded workspace directory through a recorded managed operation and heartbeat. |
 | `managed_view_image` | false | false | false | false | Reads and converts a local workspace image through a recorded operation. |
-| `managed_choose_leader` | false | false | false | false | Reserves the sole new Leader slot only when enabled and unoccupied; never replaces an existing Leader. |
 | `managed_control_events` | false | false | false | false | Leader authentication can refresh heartbeat and bounded polling records wait state. |
 | `managed_control_feedback` | false | true | false | false | Advances the revision and changes disposition of a pending local request. |
 | `managed_control_handoff` | false | true | false | false | Issues or rotates a capability, invalidating a prior credential. |
-| `managed_prepare_replacement` | false | true | false | false | Settles the old local run and prepares a replacement after host verification. |
 | `managed_session_change_status` | true | false | true | false | Queries a current ticket and its captured target without consuming or renewing it. |
 | `managed_session_change_feedback` | false | true | false | false | Changes the outcome of an exact ticket and advances its state. |
-| `managed_complete_session_change` | false | true | false | false | Consumes ticket and changes the old run/replacement state. |
+| `managed_complete_session_change` | false | true | false | false | Settles the exact old local route after verified host disposition; never reserves a new run or starts a host. |
 | `managed_dot_access_challenge` | false | true | false | false | Allocates a challenge and may expire previous requests conservatively. |
 | `managed_dot_access_submit` | false | true | false | false | Records proof completion and changes pending enrollment state. |
 | `managed_dot_access_status` | false | false | false | false | Consumes a replay nonce even though the result is an enrollment status lookup. |
@@ -57,24 +55,20 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_host_read` | true | false | true | false | Scoped snapshot/history reads use SQL queries only; the transaction does not consume the read token. |
 | `managed_host_bind_sender` | false | true | false | false | Binds a trusted signer to a launch claim; mutates authority state. |
 | `managed_host_send_signed` | false | false | false | false | Adds a verified message and provenance to the exact chat. |
-| `managed_verify_dot_message` | false | false | false | false | Reads signature proof but checks runtime and may update its heartbeat. |
-| `managed_ack_launch` | false | true | false | false | Records disposition of an invitation and changes the pending run state. |
+| `managed_report_signature_check` | false | false | false | false | Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. No authorization effect. |
+| `managed_decline_launch` | false | true | false | false | Refuses one exact pending invitation and updates its scoped control state. |
 | `managed_update_stop` | false | true | false | false | Changes local stop-request state; does not establish that the external host stopped. |
-| `managed_connect` | false | false | false | false | Consumes its own exact role-bounded invitation and establishes the authorized runtime. It does not change owner policy or take another agent’s slot. |
+| `managed_connect` | false | false | false | false | Authenticates an enrolled agent and allocates its local runtime; never replaces another agent or changes authorization policy. |
 | `managed_status` | false | false | false | false | Runtime validation can update local last_seen; does not perform external I/O. |
 | `managed_read_inbox` | false | false | false | false | Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect. |
 | `managed_disconnect` | false | false | false | false | Voluntarily ends only its own idle local session and releases its own assignment; pending work blocks disconnect and no host termination is claimed. |
 | `managed_get_project_context` | false | false | false | false | Reads current project context after delivery; runtime validation may update heartbeat. |
 | `managed_request_owner_authorization` | false | false | false | false | Adds a request for the owner and validates the runtime heartbeat; does not grant authorization. |
-| `managed_verify_owner_message` | false | false | false | false | Retrieves proof for the exact route with live runtime validation. |
-| `managed_ack_message` | false | false | false | false | Marks the exact delivered receipt read and advances the local task/pass frontier; does not change author proof, policy or chat content. |
-| `managed_report_signature_check` | false | false | false | false | Updates display-only signature check progress for this exact delivered revision; no ACK, proof verification or authorization effect. |
 | `managed_send_message` | false | false | false | false | Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply. |
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
 | `managed_read_history` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
 | `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |
 | `managed_search_files` | false | false | false | false | Searches a bounded authorized workspace and records the managed operation. |
-| `managed_read_markdown_attachment` | false | false | false | false | Reads a bound local attachment after live runtime validation. |
 | `managed_list_artifacts` | false | false | false | false | Lists scoped immutable chat artifacts after live runtime validation. |
 | `managed_read_artifact` | false | false | false | false | Reads a scoped immutable chat artifact after live runtime validation. |
 | `managed_publish_artifact` | false | false | false | false | Adds immutable supplied bytes to the current assignment's chat library; never reads any path. |
@@ -84,4 +78,4 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls. |
 | `managed_get_operation` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
 | `managed_dot_chat_action` | false | false | false | false | Reads scoped chat state or creates a new chat through the existing signed admin grant. Cannot delete, archive, or change permissions. |
-| `managed_dot_slot_action` | false | false | false | false | Reserves or reports an exact host, settles a disconnected run, restores a settled run, releases idle assignments, or frees an unexported reservation. No forced cleanup or host termination. |
+| `managed_dot_slot_action` | false | false | false | false | Reports exact host lifecycle, settles a disconnected run, identifies an enrolled restoration target, releases idle assignments or frees a local slot. No host starts or forced cleanup. |

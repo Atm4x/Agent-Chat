@@ -1,4 +1,4 @@
-#![cfg(feature = "rune-wheel-exhaustion-preview")]
+#![cfg(feature = "rune-native-history")]
 
 use rune::{Cx, El, Env, GesturePhase, Runtime, ScrollSpec, WheelEvent, col, el};
 use std::{cell::{Cell, RefCell}, rc::Rc};
@@ -105,7 +105,7 @@ fn routed_exhaustion_respects_handled_horizontal_modal_momentum_and_phase() {
 }
 
 #[test]
-fn routed_exhaustion_follows_named_handoff_but_skips_zero_range() {
+fn routed_exhaustion_follows_named_handoff_and_reaches_opted_in_zero_range() {
     let mut rt=rig(false);
     wheel(&mut rt,(325.,60.),-40.,false);
     assert!(offset(&rt,"outer")>0.,"named hand-off must route ordinary motion first");
@@ -119,7 +119,9 @@ fn routed_exhaustion_follows_named_handoff_but_skips_zero_range() {
     let mut rt=rig(true);
     assert_eq!(max(&rt,"outer"),0.);assert_eq!(max(&rt,"inner"),0.);
     wheel(&mut rt,(100.,60.),30.,true);wheel(&mut rt,(100.,60.),-30.,true);
-    assert!(take(&rt).is_empty(),"a fitting viewport does not claim edge attempts");
+    assert_eq!(take(&rt),vec![("outer",-30.),("outer",30.)],
+        "only the outer opted-in history can claim a fitting window");
+    assert_eq!(offset(&rt,"outer"),0.,"edge observation invents no offset");
 }
 
 #[test]

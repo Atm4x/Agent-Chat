@@ -5,10 +5,9 @@ edition = "2024"
 default-run = "agent-chat"
 
 [features]
-mcp-annotation-experiment = []
 default = ["desktop"]
 # Requires tools/prepare_rune_wheel_preview.py on a fresh pinned Cargo vendor export.
-rune-wheel-exhaustion-preview = ["desktop"]
+rune-native-history = ["desktop"]
 ui-turn-diagnostic-snapshot = ["desktop", "rusqlite/backup"]
 desktop = ["agent-chat-presentation/desktop", "dep:rune", "dep:rune-kit", "dep:ratex-parser", "dep:ratex-layout", "dep:ratex-types"]
 

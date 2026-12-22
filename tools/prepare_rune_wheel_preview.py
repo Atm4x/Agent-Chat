@@ -4,7 +4,9 @@ from pathlib import Path
 
 p=argparse.ArgumentParser()
 p.add_argument('vendor',type=Path)
-p.add_argument('--revert',action='store_true',help='restore the exact pinned upstream bytes')
+mode=p.add_mutually_exclusive_group()
+mode.add_argument('--revert',action='store_true',help='restore the exact pinned upstream bytes')
+mode.add_argument('--ensure',action='store_true',help='verify already-applied bytes or apply the overlay to a clean vendor')
 a=p.parse_args()
 root=Path(__file__).resolve().parents[1]
 if Path.cwd().resolve() != root:
@@ -27,13 +29,26 @@ revision='e6d03e395f578aa3ee6542eb86e49da08e25012e'
 expected=json.loads((assets / 'e6d03e3.json').read_bytes())
 if expected['revision'] != revision or expected['patch_sha256'] != sha(content) or set(expected['files']) != set(paths):
     p.error('overlay patch does not match the pinned manifest')
+def verified_path(rel):
+    expected_path=vendor/rel
+    f=expected_path.resolve(strict=True)
+    if f!=expected_path or not f.is_relative_to(vendor):
+        p.error(f"unexpected vendor file alias: {rel}")
+    return f
+if a.ensure and all(sha(verified_path(rel).read_bytes()) == expected["files"][rel]["after"] for rel in paths):
+    for rel in paths:
+        crate, key = rel.split("/", 1)
+        checksum = json.loads(verified_path(f"{crate}/.cargo-checksum.json").read_bytes())["files"][key]
+        if checksum != expected["files"][rel]["after"]:
+            p.error(f"already-patched vendor checksum mismatch: {rel}")
+    print(f"Verified the applied {len(paths)}-file Rune overlay at {revision}")
+    raise SystemExit(0)
 before, after = ('after', 'before') if a.revert else ('before', 'after')
 original={}; manifests={}; entries={}
 for rel in paths:
-    f=(vendor/rel).resolve(strict=True)
-    if not f.is_relative_to(vendor) or f!=vendor/rel: p.error('unexpected alias')
+    f=verified_path(rel)
     crate,key=rel.split('/',1)
-    mf=vendor/crate/'.cargo-checksum.json'
+    mf=verified_path(f"{crate}/.cargo-checksum.json")
     if mf not in manifests:
         payload=mf.read_bytes(); manifests[mf]=(payload,json.loads(payload))
     data=f.read_bytes(); original[rel]=data

@@ -1,7 +1,7 @@
 //! Explicitly navigated global app settings page for the local Codex adapter.
 use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::{El, INK, MUTED, PANEL, State, c, col, i18n::tr, l, row};
-use super::{action_style::text_button as btn, agent_pool::Form, dot_access_ui::{self,Candidate}, icons::Icon};
+use super::{action_style::text_button as btn, agent_pool::Form, controller_access_ui::{self,Candidate}, icons::Icon};
 use crate::codex_mcp::{self, Action, Detail, Report, Status};
 use std::{sync::mpsc::{self, Receiver, TryRecvError},time::{Duration,Instant}};
 
@@ -60,8 +60,8 @@ impl State {
     }
 
     fn refresh_configure_dot(&mut self)->bool {
-        let pending=self.store.desktop_dot_access_pending().unwrap_or_default();
-        let admin=self.store.desktop_dot_admin_state().unwrap_or_default();
+        let pending=self.store.desktop_controller_access_pending().unwrap_or_default();
+        let admin=self.store.desktop_controller_admin_state().unwrap_or_default();
         let changed=pending!=self.codex_mcp.dot_pending||admin!=self.codex_mcp.dot_admin;
         self.codex_mcp.dot_pending=pending;
         self.codex_mcp.dot_admin=admin;
@@ -70,8 +70,8 @@ impl State {
 
     fn configure_codex_mcp(&mut self, shown:Option<Candidate>, existing:Option<(String,String)>) {
         if self.endpoint!=codex_mcp::ENDPOINT||!self.codex_mcp.enabled{return;}
-        let actual=match self.store.desktop_dot_access_pending(){Ok(p)=>p,Err(e)=>{self.error=e;return;}};
-        if !actual.is_empty() && (shown.is_none()||shown!=dot_access_ui::candidate(&actual))
+        let actual=match self.store.desktop_controller_access_pending(){Ok(p)=>p,Err(e)=>{self.error=e;return;}};
+        if !actual.is_empty() && (shown.is_none()||shown!=controller_access_ui::candidate(&actual))
             || actual.is_empty()&&shown.is_some() {
             self.codex_mcp.dot_pending=actual;
             self.error=tr("The Dot access request changed. Check the fingerprint before configuring.").into();
@@ -80,13 +80,13 @@ impl State {
         // Consent is for the exact displayed proof in the local ledger.
         // Connector synchronization has its own independent safe CAS.
         if let Some(shown)=shown {
-            match self.store.desktop_dot_configure_app_admin(&shown.request_id,&shown.fingerprint) {
+            match self.store.desktop_controller_configure_app_admin(&shown.request_id,&shown.fingerprint) {
                 Ok(_)=>{self.error.clear();self.refresh_configure_dot();},
                 Err(e)=>{self.error=tr(&e).into();self.refresh_configure_dot();return;},
             }
         }
         if let Some((id,fingerprint))=existing {
-            if let Err(e)=self.store.desktop_dot_promote_existing_app_admin(&id,&fingerprint){
+            if let Err(e)=self.store.desktop_controller_promote_existing_app_admin(&id,&fingerprint){
                 self.error=tr(&e).into();self.refresh_configure_dot();return;
             }
             self.refresh_configure_dot();
@@ -184,7 +184,7 @@ pub(super) fn body(s: &State) -> El {
         body=body.child(note(line).key("codex-mcp-handshake"));
     }
     if !p.enabled {return body;}
-    body=body.children(dot_access_ui::preview(&p.dot_pending))
+    body=body.children(controller_access_ui::preview(&p.dot_pending))
         .children(match &p.dot_admin {
             Some((_,true))=>Some(note("Dot administrator access is active.").key("codex-mcp-dot-confirmed")),
             Some((_,false))=>Some(note("Dot administrator key is registered. Access has expired; Dot can renew it.").key("codex-mcp-dot-expired")),
@@ -204,8 +204,8 @@ pub(super) fn body(s: &State) -> El {
     }
     let busy=p.job.is_some();
     let mut actions=row().gap(7.).min_w(0.);
-    let candidate=dot_access_ui::candidate(&p.dot_pending);
-    let existing=if p.dot_pending.is_empty(){s.store.desktop_dot_admin_candidate().ok().flatten()}else{None};
+    let candidate=controller_access_ui::candidate(&p.dot_pending);
+    let existing=if p.dot_pending.is_empty(){s.store.desktop_controller_admin_candidate().ok().flatten()}else{None};
     if let Some((_,fingerprint))=existing.as_ref(){
         body=body.child(note(&format!("{} {}",tr("Configure grants this verified Dot app-wide Agent Chat administration:"),fingerprint)));
     }
@@ -220,7 +220,7 @@ pub(super) fn body(s: &State) -> El {
         actions=actions.child(btn("Disconnect",false).key("codex-mcp-disconnect").disabled(busy)
             .on_press(|s:&mut State|{
                 s.codex_mcp.retry_sync=None;
-                if let Err(e)=s.store.desktop_dot_access_revoke_all(){s.error=tr(&e).into();return;}
+                if let Err(e)=s.store.desktop_controller_access_revoke_all(){s.error=tr(&e).into();return;}
                 s.refresh_configure_dot();
                 s.run_codex_mcp(Action::Disconnect);
             }));
@@ -242,10 +242,10 @@ mod tests {
     fn request(store:&crate::store::Store)->String {
         let der=Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key=Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-        let challenge=store.dot_access_challenge(&crate::approval::b64(key.public_key().as_ref())).unwrap();
+        let challenge=store.request_controller_key_challenge(&crate::approval::b64(key.public_key().as_ref())).unwrap();
         let bytes=crate::approval::decode(challenge["challenge_payload"].as_str().unwrap()).unwrap();
         let id=challenge["request_id"].as_str().unwrap().to_owned();
-        store.dot_access_submit(&id,&crate::approval::b64(key.sign(&bytes).as_ref())).unwrap();
+        store.submit_controller_key_proof(&id,&crate::approval::b64(key.sign(&bytes).as_ref())).unwrap();
         id
     }
 
@@ -265,7 +265,7 @@ mod tests {
             Report::new(Status::Configured,Detail::Connected)
         });
         state.refresh_configure_dot();
-        let fingerprint=dot_access_ui::candidate(&state.codex_mcp.dot_pending).unwrap().fingerprint;
+        let fingerprint=controller_access_ui::candidate(&state.codex_mcp.dot_pending).unwrap().fingerprint;
         let mut rt=rune::Runtime::new(state,|s:&State,_:&mut rune::Cx<State>|{
             let _lang=super::super::i18n::enter(s.language);
             body(s)
@@ -277,21 +277,21 @@ mod tests {
         assert!(rt.find("dot-access-workspace").is_none());
         assert!(rt.find("dot-access-approve").is_none(),"no second approval control");
         assert_eq!(rt.state.codex_mcp.dot_pending[0]["request_id"],id);
-        assert!(store.desktop_dot_access_grants(&chat).unwrap().is_empty(),"opening settings grants nothing");
+        assert!(store.desktop_controller_access_grants(&chat).unwrap().is_empty(),"opening settings grants nothing");
         let [x,y,w,h]=el.iter().find(|e|e.key.as_deref()==Some("codex-mcp-connect")).unwrap().rect;
         rt.pointer_down(x+w/2.,y+h/2.);
         rt.pointer_up(x+w/2.,y+h/2.);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
-        while std::time::Instant::now()<deadline&&store.desktop_dot_access_grants(&chat).unwrap().is_empty(){
+        while std::time::Instant::now()<deadline&&store.desktop_controller_access_grants(&chat).unwrap().is_empty(){
             rt.update(|s,_|{s.poll_codex_mcp();});
             rt.frame(0.016);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let grants=store.desktop_dot_access_grants(&chat).unwrap();
+        let grants=store.desktop_controller_access_grants(&chat).unwrap();
         assert_eq!(grants.len(),1);
         assert_eq!(grants[0]["fingerprint"],fingerprint);
         assert_eq!(grants[0]["app_admin"],true);
-        assert_eq!(store.desktop_dot_access_grants(&other).unwrap()[0]["grant_id"],grants[0]["grant_id"]);
+        assert_eq!(store.desktop_controller_access_grants(&other).unwrap()[0]["grant_id"],grants[0]["grant_id"]);
         rt.frame(0.016);
         assert!(rt.find("codex-mcp-dot-confirmed").is_some());
         for selected in [Some(chat.clone()),Some(other.clone()),None] {
@@ -299,7 +299,7 @@ mod tests {
             for _ in 0..4{rt.frame(0.016);}
             assert!(rt.find("codex-mcp-dot-confirmed").is_some());
         }
-        store.fixture_expire_dot_admin().unwrap();
+        store.fixture_expire_controller_admin().unwrap();
         rt.update(|s,_|{s.refresh_configure_dot();});
         for _ in 0..4{rt.frame(0.016);}
         assert!(rt.find("codex-mcp-dot-expired").is_some());
@@ -318,7 +318,7 @@ mod tests {
         let _two=request(&store);
         rt.update(|s,_|{s.refresh_configure_dot();});
         for _ in 0..15{rt.frame(0.016);}
-        assert!(dot_access_ui::candidate(&rt.state.codex_mcp.dot_pending).is_none());
+        assert!(controller_access_ui::candidate(&rt.state.codex_mcp.dot_pending).is_none());
         assert!(rt.find("dot-access-fingerprint").is_none(),"cannot pick an arbitrary request");
     }
     #[test]
@@ -340,7 +340,7 @@ mod tests {
         });
         state.refresh_configure_dot();
         assert_eq!(state.codex_mcp.dot_pending[0]["request_id"],id);
-        let original=dot_access_ui::candidate(&state.codex_mcp.dot_pending).unwrap();
+        let original=controller_access_ui::candidate(&state.codex_mcp.dot_pending).unwrap();
         let mut rt=rune::Runtime::new(state,|s:&State,_:&mut rune::Cx<State>|body(s),(545.,680.),rune::Env::new(true,1.));
         for _ in 0..15{rt.frame(0.016);}
         let el=rt.elements();
@@ -350,7 +350,7 @@ mod tests {
         rt.pointer_down(x+w/2.,y+h/2.);
         rt.pointer_up(x+w/2.,y+h/2.);
         for _ in 0..4{rt.frame(0.016);}
-        let grants=store.desktop_dot_access_grants(&chat).unwrap();
+        let grants=store.desktop_controller_access_grants(&chat).unwrap();
         assert_eq!(grants.len(),1,"local approval completes before any RPC result");
         assert_eq!(grants[0]["fingerprint"],original.fingerprint);
         rt.update(|s,_|{s.configure_codex_mcp(Some(original.clone()),None);}); // stale click cannot approve again
@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(rt.state.codex_mcp.report.status,Status::Conflict);
         assert!(rt.state.codex_mcp.retry_sync.is_none(),"a conflict never retries a write");
         assert_eq!(ATTEMPTS.load(Ordering::SeqCst),2);
-        assert_eq!(store.desktop_dot_access_grants(&chat).unwrap(),grants);
+        assert_eq!(store.desktop_controller_access_grants(&chat).unwrap(),grants);
         rt.frame(0.016);
         assert!(rt.find("codex-mcp-dot-confirmed").is_some());
     }

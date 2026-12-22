@@ -656,29 +656,6 @@ impl Store {
             "messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,
             "conveys_authorization":false,"affects_delivery_receipts":false}))
     }
-    pub(crate) fn managed_pool_document(
-        &self,
-        run: &str,
-        token: &str,
-        assignment: &str,
-        mid: i64,
-    ) -> Result<Value> {
-        let db = self.0.lock().unwrap();
-        let r = check_runtime(&db, run, token)?;
-        let a = check_assignment(&db, &r, assignment)?;
-        let (info,content):(String,Vec<u8>)=db.query_row(
-            "SELECT d.info,d.content FROM pool_chat_documents d JOIN messages m ON m.id=d.message_id
-             JOIN pool_message_origin o ON o.message_id=m.id
-             WHERE m.id=?1 AND m.agent=?2 AND m.id>?3 AND m.role='agent'
-               AND o.assignment_id=?4 AND o.run_id=?5 AND o.source='managed_mcp'",
-            params![mid,a.chat_id,a.after_id,a.id,run],|r|Ok((r.get(0)?,r.get(1)?)),
-        ).optional().map_err(err)?.ok_or("Attachment is not from this assignment")?;
-        Ok(
-            json!({"message_id":mid,"info":from_json::<DocumentInfo>(&info)?,
-            "markdown":String::from_utf8(content).map_err(|_|"Stored document is not UTF-8")?}),
-        )
-    }
-
     pub(crate) fn verify_pool_leader_assignment(
         &self,
         run: &str,
@@ -873,7 +850,7 @@ mod prior_chat_tests {
         s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
         let handoff=s.pool_handoff(&run).unwrap();
         let invitation=handoff["invitation"].as_str().unwrap();
-        let connection=s.connect_pool_runtime_with_consent(&run,invitation,Some("worker")).unwrap();
+        let connection=s.connect_pool_runtime_with_consent(&run,invitation,"worker").unwrap();
         let auth=&connection.runtime_token;
         assert!(connection.assignment.is_none());
         assert!(s.managed_prior_chat_history(&run,auth,"not-assigned",None,None,None,false,false).is_err(),"an idle reserved Worker cannot read history");

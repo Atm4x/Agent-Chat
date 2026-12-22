@@ -14,7 +14,7 @@ const INVALID:&str="Invalid or expired Dot access proof";
 static EFFECT_GATE:Mutex<()>=Mutex::new(());
 
 #[derive(Clone,Debug,Serialize,PartialEq,Eq)]
-pub(crate) struct DotAccessScope{
+pub(crate) struct ControllerAccessScope{
     pub(crate) grant_id:String,
     pub(crate) chat_id:Option<String>,
     pub(crate) workspace_root:Option<String>,
@@ -80,7 +80,7 @@ fn canonical(value:&Value)->Result<Vec<u8>>{
     if result.len()>65_536 {return Err("Dot access proof exceeds canonical byte limit".into());}
     Ok(result)
 }
-pub(crate) fn dot_access_action_bytes(device_id:&str,audience:&str,authority_id:&str,issued_at:i64,nonce:&str,action:&str,parameters:&Value)->Result<Vec<u8>>{
+pub(crate) fn controller_action_bytes(device_id:&str,audience:&str,authority_id:&str,issued_at:i64,nonce:&str,action:&str,parameters:&Value)->Result<Vec<u8>>{
     if !valid_id(authority_id)||!valid_nonce(nonce)||action.is_empty()||action.len()>48||
             !action.bytes().all(|c|c.is_ascii_lowercase()||c==b'_')||!parameters.is_object(){
         return Err(INVALID.into());
@@ -96,7 +96,7 @@ fn challenge_bytes(device:&str,audience:&str,request_id:&str,public_key:&str,cha
 fn consume_proof(db:&Connection,device:&str,audience:&str,key:&str,id:&str,issued_at:i64,nonce:&str,action:&str,parameters:&Value,sig:&str)->Result<()>{
     let t=now();
     if issued_at<t-SIGNATURE_WINDOW||issued_at>t+SIGNATURE_WINDOW{return Err(INVALID.into());}
-    let proof=dot_access_action_bytes(device,audience,id,issued_at,nonce,action,parameters)?;
+    let proof=controller_action_bytes(device,audience,id,issued_at,nonce,action,parameters)?;
     verify(key,sig,&proof)?;
     db.execute("DELETE FROM pool_dot_access_nonces WHERE expires_at<=?1",[t]).map_err(err)?;
     let changed=db.execute("INSERT OR IGNORE INTO pool_dot_access_nonces(authority_id,nonce,expires_at)
@@ -106,13 +106,17 @@ fn consume_proof(db:&Connection,device:&str,audience:&str,key:&str,id:&str,issue
 }
 
 impl Store{
-    pub(super) fn init_dot_access(db:&Connection)->Result<()>{
-        Self::detach_dot_admin_grants(db)?;
+    pub(super) fn init_controller_grant_schema(db:&Connection)->Result<()> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS pool_dot_access_grants(
             id TEXT PRIMARY KEY,public_key TEXT NOT NULL,fingerprint TEXT NOT NULL,
             chat TEXT REFERENCES pool_chats(id) ON DELETE CASCADE,workspace_root TEXT,
-            issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER);
-          CREATE TABLE IF NOT EXISTS pool_dot_app_admin(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id) ON DELETE CASCADE);
+            issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER);").map_err(err)
+    }
+
+    pub(super) fn init_controller_access(db:&Connection)->Result<()>{
+        Self::detach_controller_admin_grants(db)?;
+        Self::init_controller_grant_schema(db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS pool_dot_app_admin(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id) ON DELETE CASCADE);
           CREATE TABLE IF NOT EXISTS pool_dot_admin_approvals(id TEXT PRIMARY KEY REFERENCES pool_dot_access_grants(id),approved_at INTEGER NOT NULL);
           CREATE INDEX IF NOT EXISTS pool_dot_access_grants_chat ON pool_dot_access_grants(chat,expires_at);
           CREATE TABLE IF NOT EXISTS pool_dot_access_requests(
@@ -157,7 +161,7 @@ impl Store{
           UPDATE pool_dot_access_requests SET state='expired' WHERE state IN ('challenge','pending');
           DELETE FROM pool_dot_access_nonces;").map_err(err)
     }
-    fn detach_dot_admin_grants(db:&Connection)->Result<()>{
+    fn detach_controller_admin_grants(db:&Connection)->Result<()>{
         let old=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_dot_access_grants') WHERE name='chat' AND [notnull]=1)",
             [],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !old{return Ok(());}
@@ -189,7 +193,7 @@ impl Store{
         let restore_fks=db.pragma_update(None,"foreign_keys",fks).map_err(err);
         migrated.and(restore_rename).and(restore_fks)
     }
-    pub(crate) fn dot_access_challenge(&self,public_key:&str)->Result<Value>{
+    pub(crate) fn request_controller_key_challenge(&self,public_key:&str)->Result<Value>{
         self.require_app_running()?;
         let key=canonical_key(public_key)?;
         let fingerprint=crate::approval::b64(&crate::approval::hash(&key));
@@ -216,7 +220,7 @@ impl Store{
             "fingerprint":fingerprint,"expires_at":expires,"algorithm":"ed25519",
             "device_id":self.device_id(),"audience":self.instance_id()}))
     }
-    pub(crate) fn dot_access_submit(&self,request_id:&str,signature:&str)->Result<Value>{
+    pub(crate) fn submit_controller_key_proof(&self,request_id:&str,signature:&str)->Result<Value>{
         self.require_app_running()?;
         if !valid_id(request_id){return Err(INVALID.into());}
         let mut db=self.0.lock().unwrap();
@@ -259,7 +263,7 @@ impl Store{
         self.2.notify_waiters();
         Ok(json!({"request_id":request_id,"state":"pending","expires_at":expires}))
     }
-    pub(crate) fn dot_access_status(&self,request_id:&str,issued_at:i64,nonce:&str,signature:&str)->Result<Value>{
+    pub(crate) fn signed_controller_access_status(&self,request_id:&str,issued_at:i64,nonce:&str,signature:&str)->Result<Value>{
         self.require_app_running()?;
         if !valid_id(request_id){return Err(INVALID.into());}
         let mut db=self.0.lock().unwrap();
@@ -282,7 +286,7 @@ impl Store{
         tx.commit().map_err(err)?;
         Ok(output)
     }
-    pub(crate) fn desktop_dot_access_pending(&self)->Result<Vec<Value>>{
+    pub(crate) fn desktop_controller_access_pending(&self)->Result<Vec<Value>>{
         self.require_pool_owner()?;
         let db=self.0.lock().unwrap();
         let mut stmt=db.prepare("SELECT id,fingerprint,expires_at FROM pool_dot_access_requests
@@ -292,7 +296,7 @@ impl Store{
             .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
     }
     #[cfg(test)]
-    pub(crate) fn desktop_dot_access_grants(&self,chat:&str)->Result<Vec<Value>>{
+    pub(crate) fn desktop_controller_access_grants(&self,chat:&str)->Result<Vec<Value>>{
         self.require_pool_owner()?;
         let db=self.0.lock().unwrap();
         let mut stmt=db.prepare("SELECT g.id,g.fingerprint,g.expires_at,g.workspace_root IS NOT NULL,
@@ -304,20 +308,20 @@ impl Store{
             .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
     }
     /// Called only from the owner's explicit, scoped desktop Configure flow.
-    pub(crate) fn desktop_dot_access_decide(&self,request_id:&str,chat:Option<&str>,approve:bool)->Result<Value>{
+    pub(crate) fn desktop_controller_access_decide(&self,request_id:&str,chat:Option<&str>,approve:bool)->Result<Value>{
         if approve && !cfg!(test){return Err("Configure must verify the exact displayed Dot fingerprint and workspace".into());}
-        self.desktop_dot_access_decide_impl(request_id,chat,approve,None,false)
+        self.desktop_controller_access_decide_impl(request_id,chat,approve,None,false)
     }
     #[cfg(test)]
-    pub(crate) fn desktop_dot_access_decide_exact(&self,request_id:&str,chat:&str,expected_fingerprint:&str,
+    pub(crate) fn desktop_controller_access_decide_exact(&self,request_id:&str,chat:&str,expected_fingerprint:&str,
         expected_workspace:Option<&str>)->Result<Value>{
-        self.desktop_dot_access_decide_impl(request_id,Some(chat),true,Some((expected_fingerprint,expected_workspace)),false)
+        self.desktop_controller_access_decide_impl(request_id,Some(chat),true,Some((expected_fingerprint,expected_workspace)),false)
     }
-    pub(crate) fn desktop_dot_configure_app_admin(&self,request_id:&str,expected_fingerprint:&str)->Result<Value>{
-        self.desktop_dot_access_decide_impl(request_id,None,true,Some((expected_fingerprint,None)),true)
+    pub(crate) fn desktop_controller_configure_app_admin(&self,request_id:&str,expected_fingerprint:&str)->Result<Value>{
+        self.desktop_controller_access_decide_impl(request_id,None,true,Some((expected_fingerprint,None)),true)
     }
 
-    pub(crate) fn desktop_dot_admin_state(&self)->Result<Option<(String,bool)>> {
+    pub(crate) fn desktop_controller_admin_state(&self)->Result<Option<(String,bool)>> {
         self.require_pool_owner()?;
         let db=self.0.lock().unwrap();
         db.query_row("SELECT g.fingerprint,g.expires_at>unixepoch() FROM pool_dot_app_admin a
@@ -326,7 +330,7 @@ impl Store{
              .optional().map_err(err)
     }
     #[cfg(test)]
-    pub(crate) fn fixture_expire_dot_admin(&self)->Result<()> {
+    pub(crate) fn fixture_expire_controller_admin(&self)->Result<()> {
         // Simulate the end of the originally issued hour, not a second
         // enrollment attempt within the production challenge rate limit.
         self.0.lock().unwrap().execute_batch("UPDATE pool_dot_access_grants SET expires_at=unixepoch()-1
@@ -334,7 +338,7 @@ impl Store{
             UPDATE pool_dot_access_requests SET created_at=unixepoch()-3601 WHERE state='approved'
             AND result_grant IN (SELECT id FROM pool_dot_app_admin);").map_err(err)
     }
-    fn dot_admin_candidate_in(db:&Connection)->Result<Option<(String,String)>> {
+    fn controller_admin_candidate_in(db:&Connection)->Result<Option<(String,String)>> {
         let mut stmt=db.prepare("SELECT g.id,g.fingerprint FROM pool_dot_access_trusted g
             WHERE g.chat IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pool_dot_app_admin a
                 JOIN pool_dot_access_grants other ON other.id=a.id WHERE other.revoked_at IS NULL)
@@ -343,16 +347,16 @@ impl Store{
             .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         Ok(match matches.as_slice() {[only]=>Some(only.clone()),_=>None})
     }
-    pub(crate) fn desktop_dot_admin_candidate(&self)->Result<Option<(String,String)>> {
+    pub(crate) fn desktop_controller_admin_candidate(&self)->Result<Option<(String,String)>> {
         self.require_pool_owner()?;
-        Self::dot_admin_candidate_in(&self.0.lock().unwrap())
+        Self::controller_admin_candidate_in(&self.0.lock().unwrap())
     }
-    pub(crate) fn desktop_dot_promote_existing_app_admin(&self,id:&str,fingerprint:&str)->Result<()> {
+    pub(crate) fn desktop_controller_promote_existing_app_admin(&self,id:&str,fingerprint:&str)->Result<()> {
         self.require_pool_owner()?;self.require_app_running()?;
         let _gate=EFFECT_GATE.lock().map_err(|_|"Dot access state unavailable")?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        if Self::dot_admin_candidate_in(&tx)?.as_ref().is_none_or(|(candidate,shown)|candidate!=id||shown!=fingerprint)
+        if Self::controller_admin_candidate_in(&tx)?.as_ref().is_none_or(|(candidate,shown)|candidate!=id||shown!=fingerprint)
             ||tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_dot_access_requests WHERE state='pending' AND expires_at>unixepoch())",
                 [],|r|r.get::<_,bool>(0)).map_err(err)? {
             return Err("The Dot access request changed. Check the fingerprint before configuring.".into());
@@ -362,7 +366,7 @@ impl Store{
         tx.execute("INSERT INTO pool_dot_admin_approvals VALUES(?1,unixepoch())",[id]).map_err(err)?;
         tx.commit().map_err(err)
     }
-    fn desktop_dot_access_decide_impl(&self,request_id:&str,chat:Option<&str>,approve:bool,
+    fn desktop_controller_access_decide_impl(&self,request_id:&str,chat:Option<&str>,approve:bool,
         expected:Option<(&str,Option<&str>)>,app_admin:bool)->Result<Value>{
         self.require_pool_owner()?;self.require_app_running()?;
         if !valid_id(request_id){return Err(INVALID.into());}
@@ -420,7 +424,7 @@ impl Store{
         self.2.notify_waiters();
         Ok(output)
     }
-    pub(crate) fn desktop_dot_access_revoke_all(&self)->Result<()>{
+    pub(crate) fn desktop_controller_access_revoke_all(&self)->Result<()>{
         self.require_pool_owner()?;self.require_app_running()?;
         let _gate=EFFECT_GATE.lock().map_err(|_|"Dot access state unavailable")?;
         let db=self.0.lock().unwrap();
@@ -440,8 +444,8 @@ impl Store{
         self.2.notify_waiters();
         Ok(())
     }
-    pub(crate) fn dot_access_effect<T>(&self,grant_id:&str,issued_at:i64,nonce:&str,action:&str,parameters:&Value,signature:&str,
-        effect:impl FnOnce(&DotAccessScope)->Result<T>)->Result<T>{
+    pub(crate) fn apply_signed_controller_action<T>(&self,grant_id:&str,issued_at:i64,nonce:&str,action:&str,parameters:&Value,signature:&str,
+        effect:impl FnOnce(&ControllerAccessScope)->Result<T>)->Result<T>{
         self.require_app_running()?;
         if !valid_id(grant_id)||action=="access_status"{return Err(INVALID.into());}
         let _gate=EFFECT_GATE.lock().map_err(|_|"Dot access state unavailable")?;
@@ -451,7 +455,7 @@ impl Store{
             let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore");
             let sql=if lifecycle {"SELECT chat,workspace_root,public_key,expires_at FROM pool_dot_access_grants WHERE id=?1 AND revoked_at IS NULL AND expires_at>unixepoch()"}else{"SELECT chat,workspace_root,public_key,expires_at FROM pool_dot_access_grants_live WHERE id=?1"};
             let scope=tx.query_row(sql,
-                [grant_id],|r|Ok(DotAccessScope{grant_id:grant_id.into(),chat_id:r.get(0)?,workspace_root:r.get(1)?,
+                [grant_id],|r|Ok(ControllerAccessScope{grant_id:grant_id.into(),chat_id:r.get(0)?,workspace_root:r.get(1)?,
                     public_key:r.get(2)?,expires_at:r.get(3)?})).optional().map_err(err)?.ok_or(INVALID)?;
             consume_proof(&tx,self.device_id(),self.instance_id(),&scope.public_key,grant_id,issued_at,nonce,action,parameters,signature)?;
             tx.commit().map_err(err)?;
@@ -479,17 +483,17 @@ mod tests{
         crate::approval::b64(key.sign(proof).as_ref())
     }
     fn enroll(s:&Store,key:&Ed25519KeyPair)->Value{
-        let reply=s.dot_access_challenge(&crate::approval::b64(key.public_key().as_ref())).unwrap();
+        let reply=s.request_controller_key_challenge(&crate::approval::b64(key.public_key().as_ref())).unwrap();
         let data=crate::approval::decode(reply["challenge_payload"].as_str().unwrap()).unwrap();
         let signature=encode_proof(key,&data);
-        assert!(s.desktop_dot_access_pending().unwrap().is_empty(),"anonymous challenge never prompts");
+        assert!(s.desktop_controller_access_pending().unwrap().is_empty(),"anonymous challenge never prompts");
         let id=reply["request_id"].as_str().unwrap();
-        assert_eq!(s.dot_access_submit(id,&signature).unwrap()["state"],"pending");
-        assert!(s.dot_access_submit(id,&signature).is_err(),"used possession proof is one-time");
+        assert_eq!(s.submit_controller_key_proof(id,&signature).unwrap()["state"],"pending");
+        assert!(s.submit_controller_key_proof(id,&signature).is_err(),"used possession proof is one-time");
         reply
     }
     fn action(s:&Store,key:&Ed25519KeyPair,id:&str,t:i64,nonce:&str,name:&str,parameters:&Value)->String{
-        encode_proof(key,&dot_access_action_bytes(s.device_id(),s.instance_id(),id,t,nonce,name,parameters).unwrap())
+        encode_proof(key,&controller_action_bytes(s.device_id(),s.instance_id(),id,t,nonce,name,parameters).unwrap())
     }
 
     #[test]
@@ -513,7 +517,7 @@ mod tests{
                 ('scoped','scoped-key','scoped-pin','only',NULL,2,unixepoch()+100,NULL);
             INSERT INTO pool_dot_app_admin VALUES('admin');
             INSERT INTO existing_signed_run VALUES('admin');").unwrap();
-        Store::init_dot_access(&db).unwrap();
+        Store::init_controller_access(&db).unwrap();
         db.execute("DELETE FROM pool_chats WHERE id='previous'",[]).unwrap();
         assert_eq!(db.query_row("SELECT grant_id FROM existing_run_access",[],|r|r.get::<_,String>(0)).unwrap(),"admin");
         assert!(db.query_row("SELECT chat IS NULL AND workspace_root IS NULL FROM pool_dot_access_grants WHERE id='admin'",
@@ -534,43 +538,43 @@ mod tests{
         let t=now();
         let status_nonce="status-pending-0000000000";
         let status=action(&s,&signer,id,t,status_nonce,"access_status",&json!({}));
-        assert_eq!(s.dot_access_status(id,t,status_nonce,&status).unwrap()["state"],"pending");
-        assert!(s.dot_access_status(id,t,status_nonce,&status).is_err());
+        assert_eq!(s.signed_controller_access_status(id,t,status_nonce,&status).unwrap()["state"],"pending");
+        assert!(s.signed_controller_access_status(id,t,status_nonce,&status).is_err());
         let fingerprint=pending["fingerprint"].as_str().unwrap();
-        assert!(s.desktop_dot_access_decide_exact(id,&chat,"wrong-display",None).is_err());
-        assert!(s.desktop_dot_access_decide_exact(id,&chat,fingerprint,Some("old working folder")).is_err());
-        let approved=s.desktop_dot_access_decide_exact(id,&chat,fingerprint,None).unwrap();
+        assert!(s.desktop_controller_access_decide_exact(id,&chat,"wrong-display",None).is_err());
+        assert!(s.desktop_controller_access_decide_exact(id,&chat,fingerprint,Some("old working folder")).is_err());
+        let approved=s.desktop_controller_access_decide_exact(id,&chat,fingerprint,None).unwrap();
         assert_eq!(approved["chat_id"],chat);
         assert_eq!(approved["workspace_available"],false);
         assert!(approved["controller_token"].is_null());
         let grant=approved["grant_id"].as_str().unwrap();
         let nonce="status-approved-0000000000";
-        let v=s.dot_access_status(id,t,nonce,&action(&s,&signer,id,t,nonce,"access_status",&json!({}))).unwrap();
+        let v=s.signed_controller_access_status(id,t,nonce,&action(&s,&signer,id,t,nonce,"access_status",&json!({}))).unwrap();
         assert_eq!(v["grant_id"],grant);
         assert_eq!(v["workspace_root"],Value::Null);
         let params=json!({"chat_id":chat,"nested":{"a":[1,2],"z":"value"}});
         let nonce="effect-history-000000000000";
         let sig=action(&s,&signer,grant,t,nonce,"history",&params);
         let wrong_key=action(&s,&stranger,grant,t,nonce,"history",&params);
-        let bad_audience=encode_proof(&signer,&dot_access_action_bytes(s.device_id(),"another_boot",grant,t,nonce,"history",&params).unwrap());
+        let bad_audience=encode_proof(&signer,&controller_action_bytes(s.device_id(),"another_boot",grant,t,nonce,"history",&params).unwrap());
         for attempt in [&wrong_key,&bad_audience]{
-            assert!(s.dot_access_effect(grant,t,nonce,"history",&params,attempt,|_| -> Result<()> {panic!("wrong key reached effect")}).is_err());
+            assert!(s.apply_signed_controller_action(grant,t,nonce,"history",&params,attempt,|_| -> Result<()> {panic!("wrong key reached effect")}).is_err());
         }
         let changed=json!({"chat_id":other,"nested":{"a":[1,2],"z":"value"}});
-        assert!(s.dot_access_effect(grant,t,nonce,"history",&changed,&sig,|_| -> Result<()> {panic!("tampering reached effect")}).is_err());
-        assert!(s.dot_access_effect(grant,t,nonce,"snapshot",&params,&sig,|_| -> Result<()> {panic!("different action reached effect")}).is_err());
-        let claimed=s.dot_access_effect(grant,t,nonce,"history",&params,&sig,|scope|Ok(scope.clone())).unwrap();
+        assert!(s.apply_signed_controller_action(grant,t,nonce,"history",&changed,&sig,|_| -> Result<()> {panic!("tampering reached effect")}).is_err());
+        assert!(s.apply_signed_controller_action(grant,t,nonce,"snapshot",&params,&sig,|_| -> Result<()> {panic!("different action reached effect")}).is_err());
+        let claimed=s.apply_signed_controller_action(grant,t,nonce,"history",&params,&sig,|scope|Ok(scope.clone())).unwrap();
         assert_eq!(claimed.chat_id.as_deref(),Some(chat.as_str()));
         assert_eq!(claimed.public_key,pending_public_key(&signer));
-        assert!(s.dot_access_effect(grant,t,nonce,"history",&params,&sig,|_| -> Result<()> {panic!("replay reached effect")}).is_err());
+        assert!(s.apply_signed_controller_action(grant,t,nonce,"history",&params,&sig,|_| -> Result<()> {panic!("replay reached effect")}).is_err());
         let stale=t-SIGNATURE_WINDOW-3;
         let old_nonce="effect-history-stale-00000";
         let old=action(&s,&signer,grant,stale,old_nonce,"history",&params);
-        assert!(s.dot_access_effect(grant,stale,old_nonce,"history",&params,&old,|_| -> Result<()> {panic!("stale proof reached effect")}).is_err());
+        assert!(s.apply_signed_controller_action(grant,stale,old_nonce,"history",&params,&old,|_| -> Result<()> {panic!("stale proof reached effect")}).is_err());
         s.desktop_dot_access_revoke(grant).unwrap();
         let fresh_nonce="effect-after-revoke-000000";
         let fresh=action(&s,&signer,grant,t,fresh_nonce,"history",&params);
-        assert!(s.dot_access_effect(grant,t,fresh_nonce,"history",&params,&fresh,|_| -> Result<()> {panic!("revoked proof reached effect")}).is_err());
+        assert!(s.apply_signed_controller_action(grant,t,fresh_nonce,"history",&params,&fresh,|_| -> Result<()> {panic!("revoked proof reached effect")}).is_err());
     }
     fn pending_public_key(key:&Ed25519KeyPair)->String{crate::approval::b64(key.public_key().as_ref())}
 
@@ -581,28 +585,28 @@ mod tests{
         let refused=key();
         let req=enroll(&s,&refused);
         let id=req["request_id"].as_str().unwrap();
-        s.desktop_dot_access_decide(id,None,false).unwrap();
+        s.desktop_controller_access_decide(id,None,false).unwrap();
         let t=now();
         let nonce="denied-status-00000000000";
         let proof=action(&s,&refused,id,t,nonce,"access_status",&json!({}));
-        assert_eq!(s.dot_access_status(id,t,nonce,&proof).unwrap()["state"],"denied");
-        assert!(s.desktop_dot_access_decide(id,Some(&chat),true).is_err());
+        assert_eq!(s.signed_controller_access_status(id,t,nonce,&proof).unwrap()["state"],"denied");
+        assert!(s.desktop_controller_access_decide(id,Some(&chat),true).is_err());
         let allowed=key();
         let req=enroll(&s,&allowed);
         let id=req["request_id"].as_str().unwrap();
-        let approval=s.desktop_dot_access_decide(id,Some(&chat),true).unwrap();
+        let approval=s.desktop_controller_access_decide(id,Some(&chat),true).unwrap();
         let grant=approval["grant_id"].as_str().unwrap();
         let old_nonce="previous-boot-proof-00000000";
-        let old=encode_proof(&allowed,&dot_access_action_bytes(s.device_id(),"previous_boot",grant,t,old_nonce,"history",&json!({})).unwrap());
+        let old=encode_proof(&allowed,&controller_action_bytes(s.device_id(),"previous_boot",grant,t,old_nonce,"history",&json!({})).unwrap());
         {
             let db=s.0.lock().unwrap();
-            Store::init_dot_access(&db).unwrap();
+            Store::init_controller_access(&db).unwrap();
             db.execute("UPDATE pool_dot_access_requests SET created_at=unixepoch()-20 WHERE id=?1",[id]).unwrap();
         }
-        assert!(s.dot_access_effect(grant,t,old_nonce,"history",&json!({}),&old,|_:&DotAccessScope| -> Result<()> {panic!("old boot proof used")}).is_err());
-        let next=s.dot_access_challenge(&pending_public_key(&allowed)).unwrap();
+        assert!(s.apply_signed_controller_action(grant,t,old_nonce,"history",&json!({}),&old,|_:&ControllerAccessScope| -> Result<()> {panic!("old boot proof used")}).is_err());
+        let next=s.request_controller_key_challenge(&pending_public_key(&allowed)).unwrap();
         let data=crate::approval::decode(next["challenge_payload"].as_str().unwrap()).unwrap();
-        let proven=s.dot_access_submit(next["request_id"].as_str().unwrap(),&encode_proof(&allowed,&data)).unwrap();
+        let proven=s.submit_controller_key_proof(next["request_id"].as_str().unwrap(),&encode_proof(&allowed,&data)).unwrap();
         assert_eq!(proven["state"],"approved");
         assert_eq!(proven["grant_id"],grant);
         assert_eq!(proven["chat_id"],chat);
@@ -613,15 +617,15 @@ mod tests{
             conn.execute("UPDATE pool_dot_access_grants SET expires_at=unixepoch()-1 WHERE id=?1",[id]).unwrap();
             conn.execute("UPDATE pool_dot_access_requests SET created_at=unixepoch()-30",[]).unwrap();
         }
-        let refresh=s.dot_access_challenge(&pending_public_key(&allowed)).unwrap();
+        let refresh=s.request_controller_key_challenge(&pending_public_key(&allowed)).unwrap();
         let data=crate::approval::decode(refresh["challenge_payload"].as_str().unwrap()).unwrap();
-        let renewed=s.dot_access_submit(refresh["request_id"].as_str().unwrap(),&encode_proof(&allowed,&data)).unwrap();
+        let renewed=s.submit_controller_key_proof(refresh["request_id"].as_str().unwrap(),&encode_proof(&allowed,&data)).unwrap();
         assert_eq!(renewed["grant_id"],id);
         assert!(renewed["expires_at"].as_i64().unwrap()>now());
 
-        assert!(s.desktop_dot_access_pending().unwrap().is_empty());
+        assert!(s.desktop_controller_access_pending().unwrap().is_empty());
         let nonce="new-boot-proof-00000000000000";
         let proof=action(&s,&allowed,grant,t,nonce,"history",&json!({}));
-        assert!(s.dot_access_effect(grant,t,nonce,"history",&json!({}),&proof,|_|Ok(())).is_ok());
+        assert!(s.apply_signed_controller_action(grant,t,nonce,"history",&json!({}),&proof,|_|Ok(())).is_ok());
     }
 }

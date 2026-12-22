@@ -24,7 +24,7 @@ From the repository root, with access to the pinned Cargo dependencies:
 pwsh -NoProfile -File tools/build-windows-package.ps1
 ```
 
-The command produces `target/AgentChat-Windows.zip` with Agent Chat, the independent ES256/RS256 verifier bundle, support scripts and SHA-256 manifest. Extract it and run `agent-chat.exe`. The [verifier guide](MANAGED_VERIFIER.md) explains how to provision trust independently. PR and manual [Windows package workflow](.github/workflows/windows-package.yml) runs upload that same ZIP as a build artifact, not a release.
+The package command prepares the checksum-verified Rune history support automatically; no manual patch step is needed. The command produces `target/AgentChat-Windows.zip` with Agent Chat, the independent ES256/RS256 verifier bundle, support scripts and SHA-256 manifest. Extract it and run `agent-chat.exe`. The [verifier guide](MANAGED_VERIFIER.md) explains how to provision trust independently. PR and manual [Windows package workflow](.github/workflows/windows-package.yml) runs upload that same ZIP as a build artifact, not a release.
 
 Building offline? Follow [BUILD.md](BUILD.md) for the separate, verified dependency export. The export is not included in this repository. A fresh online build was not independently checked; the verified build used the pinned offline dependencies.
 
@@ -70,7 +70,10 @@ Existing fixed-chat transcripts and their saved content are still available loca
 ## Developer notes
 
 ```powershell
+# Baseline against unmodified Rune
 cargo test --locked --bin agent-chat
+# Supported desktop package and native wheel/selection regression gates
+pwsh -NoProfile -File tools/build-windows-package.ps1 -Test
 ```
 
 For the pinned offline build and test commands, see [BUILD.md](BUILD.md). You need Node.js only for optional JavaScript Code Mode; see [Worker transport](AGENT_WORKER_TRANSPORT.md) for its setup. Tests use synthetic sessions and fixtures; do not run smoke scenarios against your normal database or paste a real handoff into a test. Older version-numbered Python fixtures that call the retired fixed-chat tools describe their historical protocol; use the current managed Rust/MCP and worker transport tests for this release.

@@ -242,7 +242,7 @@
      }
  
      /// The element keyed `key` that a wheel over element `from` naming it (`El::wheel_scrolls`)
-@@ -334,15 +340,40 @@
+@@ -334,15 +340,47 @@
          dy: f32,
          start: crate::runtime::gesture_dispatch::WheelStart,
      ) -> Option<NodeId> {
@@ -253,7 +253,7 @@
 +    pub(in crate::runtime) fn vertical_wheel_route(
 +        &self, x: f32, y: f32, dy: f32, start: crate::runtime::gesture_dispatch::WheelStart,
 +    ) -> (Option<NodeId>, Option<usize>) {
-+        if !x.is_finite() || !y.is_finite() { return (None, None); }
++        if !x.is_finite() || !y.is_finite() || !dy.is_finite() || dy == 0.0 { return (None, None); }
          let at = match start {
              crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
              crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
@@ -261,7 +261,7 @@
 -        self.scroll_in_chain(at, false, |_, st| {
 +        let mut target = None;
 +        let mut terminal = None;
-+        let mut clamped = dy.is_finite() && dy != 0.0;
++        let mut clamped = true;
 +        self.visit_scroll_chain(at, false, |i, st| {
              let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
 -            st.max > 0.0 && if dy > 0.0 { cur > 0.0 } else { cur < st.max }
@@ -274,6 +274,13 @@
 +                }
 +                terminal = Some(i);
 +                clamped &= st.offset == edge;
++            } else if self.tree.node(i).handlers.get()
++                .is_some_and(|h| h.on_vertical_wheel_exhausted.is_some())
++            {
++                // A virtual document can have loaded neighbors even when the
++                // currently mounted slice does not overflow. Only a viewport
++                // that explicitly opts in can own this otherwise empty edge.
++                terminal = Some(i);
 +            }
 +            true
 +        });
@@ -287,7 +294,7 @@
      }
  
      /// Wheel or trackpad delta in points (positive `dy` moves content down, like a browser's
-@@ -386,7 +417,15 @@
+@@ -386,7 +424,15 @@
          momentum: bool,
          start: crate::runtime::gesture_dispatch::WheelStart,
      ) {
@@ -304,7 +311,7 @@
      }
  
      #[allow(clippy::too_many_arguments)]
-@@ -399,11 +438,11 @@
+@@ -399,11 +445,11 @@
          phased: bool,
          momentum: bool,
          start: crate::runtime::gesture_dispatch::WheelStart,
@@ -318,7 +325,7 @@
          {
              return;
          }
-@@ -413,7 +452,7 @@
+@@ -413,7 +459,7 @@
              id,
              held,
              stick,
@@ -327,7 +334,7 @@
          else {
              if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
                  self.cancel_and_halt_glide_reveal_for(id);
-@@ -582,6 +621,7 @@
+@@ -582,6 +628,7 @@
          mods: crate::Mods,
          phased: bool,
          start: crate::runtime::gesture_dispatch::WheelStart,
@@ -335,7 +342,7 @@
      ) -> Option<WheelPick> {
          let now = self.now_clock();
          let held = self
-@@ -595,7 +635,13 @@
+@@ -595,7 +642,13 @@
              });
          let picked = held
              .map(|id| (id, true))
@@ -350,7 +357,7 @@
          let Some((id, held)) = picked else {
              self.clear_blocked_wheel_snaps(x, y, false, start, None, f64::from(dy), false);
              self.scroll.end_wheel_vertical();
-@@ -674,20 +720,20 @@
+@@ -674,20 +727,20 @@
      #[doc(hidden)] pub fn wheel_notch(
          &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
          phased: bool, start: crate::runtime::gesture_dispatch::WheelStart,

@@ -177,7 +177,7 @@ mod tests{
         assert!(store.agent_passes_for_rows(&other,&ids).unwrap().is_empty());
 
         let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
-        state.virtual_history=false;state.continuous_history=false;state.active=Some(chat.clone());state.refresh();
+        state.active=Some(chat.clone());state.refresh();
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
         let key=format!("pass-header-{id}");
@@ -218,7 +218,7 @@ mod tests{
 
         let reopened=Store::open_with_desktop(&fixture,true).unwrap();
         let mut state=State::new(reopened,"http://127.0.0.1:0/mcp".into());
-        state.virtual_history=false;state.continuous_history=false;state.active=Some(chat);state.refresh();
+        state.active=Some(chat);state.refresh();
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         settle(&mut rt);
         assert!(!exists(&rt,&format!("entry-{p2}")),"history starts closed on reopen");
@@ -328,7 +328,7 @@ mod tests{
                 (store.agent_passes_without_members(&chat,&[mid]).unwrap()[&mid].clone(),None)
             };
             let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
-            state.active=Some(chat.clone());state.continuous_history=true;state.virtual_history=true;
+            state.active=Some(chat.clone());
             state.refresh();
             let mut rt=rune::Runtime::new(state,super::super::view,(600.,780.),rune::Env::new(true,1.));
             for _ in 0..28{rt.frame(0.016);}
