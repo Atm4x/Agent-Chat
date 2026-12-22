@@ -34,11 +34,11 @@ pub(super) fn long_user(m:&Message)->bool {
 pub(super) fn disclosure(m:&Message,expanded:bool)->El {
     let mid=m.id;
     let label=tr(if expanded{"Collapse message"}else{"Expand message"});
-    row().key(format!("user-message-toggle-{mid}")).items_center().justify_center().px(9.).py(4.)
-            .radius(6.).border(1.,c("#626262")).hover(c("#3b3b3b"))
+    row().key(format!("user-message-toggle-{mid}")).items_center().justify_center().px(9.).min_h(24.)
+            .radius(7.).hover(c("#3c3b39"))
             .focus_ring(2.,-1.,c(ACCENT))
             .chrome_button().focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
-            .label(label).child(l(label,13.,600.,INK))
+            .label(label).child(l(label,12.,550.,INK))
             .on_press(move |s:&mut State,tx:&mut rune::Tx|{
                 s.history_motion.discard_intent();
                 tx.release_stick_bottom(s.history_key());

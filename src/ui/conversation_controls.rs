@@ -233,27 +233,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
             .items_center()
             .gap(2.)
             .child(top.grow(1.).min_w(0.))
-            .child(
-                if s.pool_ui.sidebar_search {
-                    Icon::Close
-                } else {
-                    Icon::Search
-                }
-                .button(if s.pool_ui.sidebar_search {
-                    tr("Close chat filter")
-                } else {
-                    tr("Find a chat by title")
-                })
-                .key("sidebar-filter-toggle")
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    s.pool_ui.sidebar_search = !s.pool_ui.sidebar_search;
-                    if s.pool_ui.sidebar_search {
-                        tx.focus("sidebar-chat-filter", true);
-                    } else {
-                        s.pool_ui.sidebar_filter.replace_text("");
-                    }
-                }),
-            )
+            .child(super::global_search::launcher(s))
             .child(sidebar_actions(s, k, layer))
             .children(narrow.then(|| {
                 Icon::Close
@@ -318,6 +298,7 @@ pub(super) fn header(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let compact = narrow;
     let name = selected
         .map(|a| {
             if s.is_leader_chat(&a.id) && a.name == "Leader" {
@@ -356,7 +337,7 @@ pub(super) fn header(
                 .child(l(tr(presence(a).0), 11.5, 450., MUTED).truncate().min_w(0.))
         }
     });
-    let title = l(name, if narrow { 14. } else { 15. }, 650., INK)
+    let title = l(name, if compact { 14. } else { 15. }, 650., INK)
         .truncate()
         .min_w(0.);
     let actions = chat_actions(s, selected, narrow, k, layer);
@@ -383,7 +364,7 @@ pub(super) fn header(
                     s.pool_ui.chat_list = !s.pool_ui.chat_list;
                 })
         }));
-    let base = if narrow {
+    let base = if compact {
         base.child(col().grow(1.).min_w(0.).child(title).children(status))
             .child(actions)
     } else {
@@ -394,6 +375,8 @@ pub(super) fn header(
     };
     base.children(selected.map(|a|goal_plan::header_button(s,&a.id,viewport,layer)))
         .children(selected.map(|a|artifacts::header_button(s,&a.id,k,layer)))
+        .children(selected.map(|a|super::changes::header(s,&a.id)))
+        .children(selected.map(|_|super::history_search_button(s,viewport,k,layer)))
         .child(agent_pool::pool_toggle(s))
 }
 
@@ -417,21 +400,6 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
                     s.pool_ui.name.replace_text(&name);
                     s.open_pool_form(Form::Rename { chat: id.clone() });
                 }),
-        );
-    }
-    if header {
-        menu = menu.item(
-            action_row(
-                Icon::Search,
-                tr("Search this chat"),
-                "history-search-toggle",
-            )
-            .on_select(|s: &mut State| {
-                s.pool_ui.chat_menu = false;
-                if !s.history_search {
-                    s.toggle_history_search();
-                }
-            }),
         );
     }
     if let Some(slot) = slot
@@ -663,6 +631,13 @@ fn sidebar_actions(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.pool_ui.show_archived = !s.pool_ui.show_archived;
             }),
         )
+        .item(action_row(Icon::Search, if s.pool_ui.sidebar_search {tr("Close chat filter")}else{tr("Find a chat by title")},"sidebar-filter-toggle")
+            .on_select_tx(|s:&mut State,tx:&mut rune::Tx|{
+                s.pool_ui.sidebar_menu=false;
+                s.pool_ui.sidebar_search=!s.pool_ui.sidebar_search;
+                if s.pool_ui.sidebar_search{tx.focus("sidebar-chat-filter",true);}
+                else{s.pool_ui.sidebar_filter.replace_text("");}
+            }))
         .on_close(|s: &mut State| s.pool_ui.sidebar_menu = false)
         .build(k, layer)
 }

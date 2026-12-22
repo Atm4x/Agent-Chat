@@ -191,6 +191,7 @@ impl Store {
         Self::init_output(&db)?;
         Self::init_observation(&db)?;
         Self::init_checkpoints(&db)?;
+        Self::init_change_audit(&db)?;
         Self::init_composer(&db)?;
         Self::init_history_projection(&db)?;
         Self::init_pool(&db)?;
@@ -596,6 +597,9 @@ impl Store {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS message_times(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, sent_at INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS message_time_insert AFTER INSERT ON messages WHEN NEW.role IN ('user','agent') BEGIN
                 INSERT INTO message_times(message_id,sent_at) VALUES(NEW.id,unixepoch());
+            END;
+            CREATE TRIGGER IF NOT EXISTS message_tool_time_insert AFTER INSERT ON messages WHEN NEW.role='tool' BEGIN
+                INSERT OR IGNORE INTO message_times(message_id,sent_at) VALUES(NEW.id,unixepoch());
             END;").map_err(err)?;
         if !existed {
             tx.execute("INSERT INTO message_times(message_id,sent_at) SELECT message_id,created_at FROM inbox_entries WHERE created_at IS NOT NULL",[]).map_err(err)?;
@@ -716,6 +720,10 @@ pub(crate) use composer_store::QuestionAnswer;
 mod history_store;
 #[cfg(any(feature="desktop",test))]
 mod history_search;
+#[cfg(feature="desktop")]
+mod global_search;
+#[cfg(feature="desktop")]
+pub(crate) use global_search::{GlobalLane, Hit, SearchGroup};
 #[cfg(any(feature="desktop",test))]
 mod history_search_index;
 #[cfg(feature="desktop")]
@@ -752,6 +760,9 @@ mod output_store;
 mod process_observation;
 pub(crate) use process_observation::ManagedProcessView;
 mod checkpoint_store;
+mod change_audit;
+#[cfg(feature="desktop")]
+pub(crate) use change_audit::{ChangeOperation, ChangeFile};
 mod observation_store;
 pub use observation_store::Observation;
 mod steering_store;
@@ -825,7 +836,7 @@ mod tests {
         let unknown_user=s.send_user("a","historical without date").unwrap();
         {
             let db=s.0.lock().unwrap();
-            db.execute_batch("DROP TRIGGER message_time_insert; DROP TABLE message_times;").unwrap();
+            db.execute_batch("DROP TRIGGER message_tool_time_insert; DROP TRIGGER message_time_insert; DROP TABLE message_times;").unwrap();
             db.execute("UPDATE inbox_entries SET created_at=1700000000 WHERE message_id=?1",[old_user]).unwrap();
             db.execute("UPDATE inbox_entries SET created_at=NULL WHERE message_id=?1",[unknown_user]).unwrap();
         }

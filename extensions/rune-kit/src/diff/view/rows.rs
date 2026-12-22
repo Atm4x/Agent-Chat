@@ -20,16 +20,19 @@ impl View {
         let hover_side = if c.kind == LineKind::Removed { Side::Old } else { Side::New };
         // The marker, numbers and "+" hold to the viewport's left edge while the code scrolls
         // sideways under them, on the gutter's own opaque fill.
+        let sole_side = st.files()[f].sole_side();
         let mut gutter = row()
             .key("gutter")
             .self_stretch()
             .items_stretch()
             .fill(l.gutter_fill(c.kind, selected))
             .child(self.bar(c.kind))
-            .child(self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no"))
-            .child(self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn"));
+            .children((sole_side != Some(Side::New)).then(||
+                self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no")))
+            .children((sole_side != Some(Side::Old)).then(||
+                self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn")));
         if let Some(at) = self.unified_comment_target(f, c) {
-            gutter = gutter.child(self.plus(f, at).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
+            gutter = gutter.child(self.plus(f, at).absolute(self.gutter_w(st, f) - 10.0, l.plus_y()));
         }
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
@@ -198,6 +201,13 @@ impl View {
 
     pub(super) fn gutter_w(&self, st: &DiffState, f: usize) -> f32 {
         let n = self.look.number_w(st.digits(f));
-        BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+        // An entirely added/deleted file has no pre/post line numbers to align
+        // on its absent side. Modified files keep both columns, even on an
+        // individual added or removed row, so numbers do not jump.
+        BAR + if st.mode() == DiffMode::Unified && st.files()[f].sole_side().is_none() {
+            2.0 * n
+        } else {
+            n
+        }
     }
 }

@@ -1,3 +1,4 @@
+mod change_capture;
 mod project_context;
 mod terminal;
 #[cfg(any(windows, test))]

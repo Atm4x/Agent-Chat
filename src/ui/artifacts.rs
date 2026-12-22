@@ -210,6 +210,17 @@ fn size_label(size: u64) -> String {
     else { format!("{:.1} MiB", size as f64 / (1024. * 1024.)) }
 }
 
+pub(super) fn reveal_searched_artifact(s: &mut State, chat: &str, id: &str) {
+    if s.active.as_deref() != Some(chat) { return; }
+    s.close_controls();
+    goal_plan::close(s);
+    s.artifacts.owner = Some(chat.into());
+    s.artifacts.preview = None;
+    s.artifacts.invalidate();
+    s.refresh_artifact_browser();
+    open_preview(s, chat, id);
+}
+
 fn open_preview(s: &mut State, chat: &str, id: &str) {
     if s.active.as_deref() != Some(chat) || s.artifacts.owner.as_deref() != Some(chat) { return; }
     if s.artifacts.preview.as_ref().is_some_and(|(current, _)| current == id) {

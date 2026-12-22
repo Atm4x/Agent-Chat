@@ -202,3 +202,30 @@ with **$ProgressPreference = 'SilentlyContinue'** before the first
 **Invoke-WebRequest**. Do not change profiles or suppress errors. The
 credential-free probe **tests/pwsh_transport_probe.py** can check the current
 ConPTY host; it is not needed for the Python client.
+
+## Reviewing filesystem changes in the desktop app
+
+Open **File changes** in the chat header. Choose a recorded operation, then a
+file. The native diff supports one-column and side-by-side views. The line
+numbers refer to the recorded preimage/postimage, not the current workspace.
+Browsing a diff does not modify files.
+
+- **Patch** uses the durable before/after record of the managed patch. An
+  attempted but unconfirmed write is marked and does not display its planned
+  image as a verified result.
+- **During command** compares bounded observations of the managed command's
+  working directory, inside a repository that is itself within its permitted
+  workspace. These are observations, not proof the command (or model) caused a
+  change. Concurrent edits may be included. Pre-existing unchanged edits do not
+  appear. Writes outside the directory, ignored file categories, unsupported
+  files and changes that were made and undone between observations are outside
+  this coverage. No extra command execution or Git checkout occurs.
+- The observer skips links, hidden and common generated directories, names with
+  sensitive markers and unsupported extensions. It reads at most 1,024 eligible
+  files/4,096 entries, 96 KiB per file, 12 MiB and a 220 ms soft sampling window
+  per observation. The recorded text budget is 1 MiB per command; unsupported
+  or sensitive-looking changes can appear without a textual preview. Only
+  changed previews are retained, for at most 64 commands locally. This is not a
+  credential scanner: avoid embedding secrets in otherwise ordinary source.
+- Commands executed outside Agent Chat, including native host tooling, are not
+  observed. The panel does not revert commands or any past chat message.

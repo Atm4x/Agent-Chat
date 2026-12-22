@@ -3182,6 +3182,7 @@ mod tests {
         click(&mut rt, &project);
         assert!(!visible(&rt, &format!("agent-{design}")));
         assert!(visible(&rt, &format!("agent-{main}")));
+        click(&mut rt, "sidebar-more");
         click(&mut rt, "sidebar-filter-toggle");
         rt.update(|s, _| s.pool_ui.sidebar_filter.replace_text("searchable"));
         settle(&mut rt);

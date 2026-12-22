@@ -2141,7 +2141,15 @@ pub(super) mod lifecycle_http_tests {
         std::fs::write(&input,"before\n").unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {fn drop(&mut self){
+            let scope=self.0.join(".chatagent").join("workspace");
+            let inner=scope.join("fixture-repo");
+            let _=std::fs::remove_file(inner.join("audit.txt"));
+            let _=std::fs::remove_dir(inner.join(".git"));
+            let _=std::fs::remove_dir(inner);
+            let _=std::fs::remove_dir(scope);
+            let _=std::fs::remove_dir(self.0.join(".chatagent"));
             let path=self.0.join("fixture-repo");
+            let _=std::fs::remove_file(path.join("audit.txt"));
             let _=std::fs::remove_file(path.join("check.txt"));
             let _=std::fs::remove_dir(path.join(".git"));
             let _=std::fs::remove_dir(path);
@@ -2153,6 +2161,10 @@ pub(super) mod lifecycle_http_tests {
         let chat=s.create_pool_chat("Synthetic approved workspace",false).unwrap();
         let policy_origin=s.create_pool_chat("Shared workspace setup fixture",false).unwrap();
         let workspace=crate::managed_path::prepare_default_workspace(&root).unwrap();
+        let scoped_repo=if selected {repo.clone()}else {workspace.join("fixture-repo")};
+        std::fs::create_dir_all(scoped_repo.join(".git")).unwrap();
+        let audit_input=scoped_repo.join("audit.txt");
+        std::fs::write(&audit_input,"audit-before").unwrap();
         s.install_default_pool_workspace(&workspace).unwrap();
         if selected {
             s.set_project_root(&chat,Some(&root)).unwrap();
@@ -2308,8 +2320,8 @@ pub(super) mod lifecycle_http_tests {
         let t=std::time::Instant::now();
         worker.call("managed_verify_dot_message",with(&route,json!({"message_id":mid}))).await;
         let proof_ms=t.elapsed().as_millis();
-        let cmd=format!("[IO.File]::WriteAllText('{}','dot-ran'); Write-Output 'started'",input.to_str().unwrap().trim_start_matches(r"\\?\").replace(char::from(39),"''"));
-        let invoke=|message|json!({"name":"managed_exec_command","arguments":with(&route,json!({"cmd":cmd,"owner_message_id":message,"request_id":uuid(),"yield_time_ms":5000}))});
+        let cmd=format!("[IO.File]::WriteAllText('{}','dot-ran'); Set-Content -LiteralPath audit.txt -Value 'audit-after' -NoNewline; Write-Output 'started'",input.to_str().unwrap().trim_start_matches(r"\\?\").replace(char::from(39),"''"));
+        let invoke=|message|json!({"name":"managed_exec_command","arguments":with(&route,json!({"cmd":cmd,"workdir":"fixture-repo","owner_message_id":message,"request_id":uuid(),"yield_time_ms":5000}))});
         let catalog=worker.rpc("tools/list",json!({}),false).await;
         let schema=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_exec_command").unwrap();
         assert_eq!(schema["inputSchema"]["properties"]["timeout_ms"]["minimum"],1);
@@ -2356,6 +2368,18 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(first["_meta"]["agent-chat/status-trace"]["trace_id"],trace_ref);
         let id=first["structuredContent"]["operation_id"].as_i64().unwrap();
         assert_eq!(first["structuredContent"]["exit_code"],0,"{first}");
+        #[cfg(feature="desktop")]
+        {
+            let operations=s.desktop_change_operations(&chat).unwrap();
+            assert!(operations.iter().any(|op|op.id==id&&op.source=="command"&&op.files==if selected{2}else{1}));
+            let files=s.desktop_change_files(&chat,id,false).unwrap();
+            let paths=files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>();
+            assert_eq!(paths,if selected{vec!["audit.txt","check.txt"]}else{vec!["audit.txt"]});
+            let images=s.desktop_change_images(&chat,id,false,"audit.txt").unwrap().unwrap();
+            assert_eq!(images.before.as_deref(),Some(b"audit-before".as_slice()));
+            assert_eq!(images.after.as_deref(),Some(b"audit-after".as_slice()));
+            assert!(s.desktop_change_images(&policy_origin,id,false,"audit.txt").unwrap().is_none());
+        }
         let denied_ref=uuid();
         let mut denied=invoke(mid);
         denied["arguments"]["trace_id"]=json!(denied_ref);
@@ -2699,6 +2723,16 @@ pub(super) mod lifecycle_http_tests {
         let result=worker.call("managed_apply_patch",patch_args()).await;
         assert_eq!(result["status"],"succeeded","{result}");
         assert_eq!(std::fs::read_to_string(&input).unwrap(),"after\n");
+        #[cfg(feature="desktop")]
+        {
+            let id=result["operation_id"].as_i64().unwrap();
+            let operations=s.desktop_change_operations(&chat).unwrap();
+            assert!(operations.iter().any(|op|op.id==id&&op.source=="patch"&&op.files==1&&!op.incomplete));
+            let images=s.desktop_change_images(&chat,id,true,"fixture-repo/check.txt").unwrap().unwrap();
+            assert_eq!(images.before.as_deref(),Some(b"before\n".as_slice()));
+            assert_eq!(images.after.as_deref(),Some(b"after\n".as_slice()));
+            assert!(s.desktop_change_images(&policy_origin,id,true,"fixture-repo/check.txt").unwrap().is_none());
+        }
         let read=worker.call("managed_read_file",with(&route,json!({"path":"fixture-repo/check.txt"}))).await;
         assert_eq!(read["status"],"succeeded");
         let escaped=tool("managed_read_file",with(&route,json!({"path":"../outside.txt"})));

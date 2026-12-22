@@ -274,7 +274,23 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             fixture_gate_checkpoint(store.instance_id());
             let scoped=store.0.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin WHERE message_id=?1 AND source='managed_proxy')",
                 [mid],|r|r.get::<_,bool>(0)).unwrap_or(true);
-            let (mut result,output)=crate::local_tool::execute(call,|progress|{if let Err(e)=store.publish_local_tool(mid,progress){eprintln!("Tool progress persistence failed: {e}");}},||store.admit_proxy_worker(mid),|root,op|match op {
+            let audit_scope=match &call.operation {
+                Operation::Coding{tool:crate::coding::Tool::ExecCommand{workdir,..}} if scoped =>
+                    Some((call.root.clone(),workdir.as_deref().unwrap_or(".").to_owned())),
+                _=>None,
+            };
+            let mut observed_before=None;
+            let (mut result,output)=crate::local_tool::execute(call,|progress|{if let Err(e)=store.publish_local_tool(mid,progress){eprintln!("Tool progress persistence failed: {e}");}},||{
+                store.admit_proxy_worker(mid)?;
+                if observed_before.is_none() {
+                    if let Some((root,workdir))=&audit_scope {
+                        observed_before=Some(crate::change_capture::Snapshot::initial(Path::new(root),workdir));
+                        // Capturing the preimage must not widen the authority window.
+                        store.admit_proxy_worker(mid)?;
+                    }
+                }
+                Ok(())
+            },|root,op|match op {
                 Operation::Coding{tool:crate::coding::Tool::Mcp{request}}=>{
                     let assignment:String=store.0.lock().unwrap().query_row(
                         "SELECT assignment_id FROM pool_message_origin WHERE message_id=?1 AND source='managed_proxy'",
@@ -283,7 +299,12 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                 }
                 _=>store.execute_managed(mid,root,op)
             },&token,scoped);
-            if let Err(e)=store.finish_local_tool(mid,&mut result,output.as_ref()){eprintln!("Tool settlement persistence failed: {e}");if let Some(out)=output.as_ref(){let mut stdout=out.stdout.summary(false);let mut stderr=out.stderr.summary(false);stdout.limitation=Some("storage_error".into());stderr.limitation=Some("storage_error".into());result.output=Some(crate::local_tool::OutputSummary{stdout,stderr});}if let Err(e)=store.finish_local_tool(mid,&mut result,None){eprintln!("Tool outcome persistence failed: {e}");}}
+            let changes=observed_before.filter(|_|token.observe().spawned.is_some()).map(|snapshot|{
+                let mut changes=snapshot.finish();
+                changes.incomplete|=result.status=="unknown";
+                changes
+            });
+            if let Err(e)=store.finish_local_tool_with_audit(mid,&mut result,output.as_ref(),changes.as_ref()){eprintln!("Tool settlement persistence failed: {e}");if let Some(out)=output.as_ref(){let mut stdout=out.stdout.summary(false);let mut stderr=out.stderr.summary(false);stdout.limitation=Some("storage_error".into());stderr.limitation=Some("storage_error".into());result.output=Some(crate::local_tool::OutputSummary{stdout,stderr});}if let Err(e)=store.finish_local_tool(mid,&mut result,None){eprintln!("Tool outcome persistence failed: {e}");}}
             token.trace_event(match result.status.as_str(){
                 "succeeded"=>"operation_succeeded","failed"=>"operation_failed",
                 "cancelled"=>"operation_cancelled","unknown"=>"operation_unknown",
@@ -431,7 +452,10 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         call.stdout=progress.stdout;call.stderr=progress.stderr;call.elapsed_ms=Some(progress.elapsed_ms);if call.operation.captures_process_output(){call.diagnostics=crate::compiler_diagnostics::parse(call.stdout.as_bytes());}
         Self::set_proxy(&db,mid,&call)?;db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();Ok(())
     }
-    fn finish_local_tool(&self,mid:i64,call:&mut Call,output:Option<&crate::local_tool::CapturedOutput>)->Result<()>{let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;let current:Option<String>=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get(0)).optional().map_err(err)?;if let Some(raw)=current{call.cancel_requested=from_json::<Call>(&raw)?.cancel_requested;if let Some(output)=output {
+    fn finish_local_tool(&self,mid:i64,call:&mut Call,output:Option<&crate::local_tool::CapturedOutput>)->Result<()> {
+        self.finish_local_tool_with_audit(mid,call,output,None)
+    }
+    fn finish_local_tool_with_audit(&self,mid:i64,call:&mut Call,output:Option<&crate::local_tool::CapturedOutput>,changes:Option<&crate::change_capture::ObservedChanges>)->Result<()>{let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;let current:Option<String>=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get(0)).optional().map_err(err)?;if let Some(raw)=current{call.cancel_requested=from_json::<Call>(&raw)?.cancel_requested;if let Some(output)=output {
         call.diagnostics=crate::compiler_diagnostics::parse(&output.stdout.bytes);
         call.output=Some(Self::persist_output(&db,mid,output)?);
     }if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}){
@@ -442,7 +466,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                 Self::persist_process_tail(&db,mid,&chat,&runtime)?;
             }
         }
-    }Self::set_proxy(&db,mid,call)?;Self::finish_managed_proxy(&db,mid,&call.status)?;Self::checkpoint_notice(&db,mid)?;}db.commit().map_err(err)?;self.2.notify_waiters();Ok(())}
+    }Self::set_proxy(&db,mid,call)?;if let Some(changes)=changes{Self::try_save_command_changes(&db,mid,changes);}Self::finish_managed_proxy(&db,mid,&call.status)?;Self::checkpoint_notice(&db,mid)?;}db.commit().map_err(err)?;self.2.notify_waiters();Ok(())}
     pub(super) fn invalidate_steered_mutations(db:&Connection,agent:&str)->Result<()> {
         let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON m.id=p.message_id WHERE p.status IN ('pending','queued') AND m.agent=?1").map_err(err)?;q.query_map([agent],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
         for (mid,raw) in rows {let mut call:Call=from_json(&raw)?;if !call.operation.read_only(){call.status="expired".into();call.stderr="STEERING_REQUIRED: inbox changed; process the new instructions and issue a fresh request".into();Self::set_proxy(db,mid,&call)?;}}
