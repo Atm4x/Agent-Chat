@@ -1,4 +1,5 @@
 //! Agent assignment and pool chrome. The transcript remains the existing Rune view.
+use crate::ui::action_style::{ChoiceRole,ChromeControl,HoverSkin};
 use super::*;
 use crate::{pool, pool::Slot};
 use rune_kit::{Dialog, Placement, headless::Popover, popover};
@@ -25,6 +26,8 @@ pub(super) struct PoolUi {
     pub detail: Option<String>,
     pub draft_recipient: HashMap<String,DraftRecipient>,
     pub preferred_worker: HashMap<String,String>,
+    pub selected_identity: HashMap<String,String>,
+    pub enrolled_identities: Vec<crate::store::AgentIdentity>,
     pub name: TextEdit,
     pub model: usize,
     pub pick_chat: Option<String>,
@@ -131,6 +134,8 @@ impl Default for PoolUi {
             detail: None,
             draft_recipient: HashMap::new(),
             preferred_worker: HashMap::new(),
+            selected_identity: HashMap::new(),
+            enrolled_identities: Vec::new(),
             name: TextEdit::new(""),
             model: 0,
             pick_chat: None,
@@ -201,6 +206,14 @@ impl State {
         use crate::store::OutboundRecipient::*;
         let current=self.live_slot_for_chat(chat);
         let leader=self.is_leader_chat(chat);
+        if !leader && let Some(agent_ref)=self.pool_ui.selected_identity.get(chat){
+            // Don't retarget a saved draft to another occupant, and don't
+            // keep creating new mail for an identity without a current slot.
+            return self.pool_ui.enrolled_identities.iter().find(|identity| &identity.agent_ref==agent_ref)
+                .and_then(|identity|identity.active_run.as_ref())
+                .and_then(|run|self.pool_ui.snapshot.slots.iter().find(|slot|&slot.run_id==run))
+                .map(|_|Identity(agent_ref));
+        }
         match self.pool_ui.draft_recipient.get(chat) {
             Some(DraftRecipient::Unresolved)=>None,
             Some(DraftRecipient::Worker(run)) if !leader=>self.sendable_worker(chat,run).map(|_|AvailableWorker(run)),
@@ -333,31 +346,45 @@ impl State {
             Err(e) => self.error = e,
         }
     }
-    fn queue_launch(&mut self, request_id: &str, chat: Option<&str>, slot: Option<i64>) {
-        match self.store.queue_pool_launch(
-            request_id,
-            chat,
-            slot,
-            pool::MODELS[self.pool_ui.model].0,
-            pool::WORKER,
-            20,
-        ) {
-            Ok(run) => {
-                self.pool_ui.modal = None;
-                self.pool_ui.panel = true;
-                self.pool_ui.launch_draft = None;
-                self.pool_ui.detail = None;
-                self.pool_ui.notice.clear();
+    fn queue_launch(&mut self, request_id:&str, slot:Option<i64>, tx:&mut rune::Tx) {
+        let model=pool::MODELS[self.pool_ui.model].0;
+        let endpoint=&self.endpoint;
+        let intent=serde_json::json!({"request_id":request_id,"model":model,"role":"worker",
+            "preferred_slot":slot,"endpoint":endpoint});
+        let text=format!("I ask Dot to launch a new Worker through the authorized host. No Agent Chat slot has been reserved and no admin enrollment is required. The Worker calls managed_connect with model and optional slot_id and wait_ms. If Dot knows the Worker's shareable host address (such as its agent_name), pass it to the Worker as agent_name for that connect; it is only a label, never a credential. Agent Chat creates its identity without a chat assignment; I will select the occupied slot in the composer. Treat the returned agent_credential as private; never print it or pass it in terminal arguments. Subsequent tools inherit this MCP session's exact slot; omit run_id, runtime_token and assignment_id. Use this same identity credential for exact re-entry only; a different Worker must connect as new. This request is not proof of a launch or authorization to change host permissions.
+
+{intent}");
+        self.pool_ui.launch_draft=None;
+        self.queue_private_handoff(text,Some(request_id.to_owned()),None,tx);
+    }
+    fn choose_identity(&mut self,chat:&str,agent_ref:&str) {
+        if self.active.as_deref()!=Some(chat){return;}
+        match self.store.select_chat_recipient(chat,agent_ref) {
+            Ok(())=>{
+                self.pool_ui.selected_identity.insert(chat.into(),agent_ref.into());
+                self.pool_ui.draft_recipient.remove(chat);
+                self.pool_ui.pick_chat=None;
                 self.error.clear();
-                self.refresh();
-                if !live_orchestrator(&self.pool_ui.snapshot) {
-                    self.open_pool_handoff(&run);
-                }
             }
-            Err(e) => self.error = e,
+            Err(err)=>self.error=err
         }
     }
     fn choose_worker(&mut self,run:&str,chat:&str) {
+        if self.active.as_deref()!=Some(chat)||self.is_leader_chat(chat){return;}
+        if self.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&selectable_offline_worker(r,Some(chat))){
+            match self.store.agent_ref_for_run(run) {
+                Ok(Some(agent_ref))=>self.choose_identity(chat,&agent_ref),
+                Ok(None)=>self.error=tr("This historical run has no verified agent identity. Restore cannot target it.").into(),
+                Err(err)=>self.error=err
+            }
+            return;
+        }
+        if let Ok(Some(agent_ref))=self.store.agent_ref_for_run(run){
+            self.choose_identity(chat,&agent_ref);
+            return;
+        }
+        // Unidentified runtimes may not silently override an explicit destination.
+        if self.pool_ui.selected_identity.contains_key(chat){return;}
         if self.active.as_deref()!=Some(chat) || self.is_leader_chat(chat)
             || self.pool_slot_for_chat(chat).is_some() || self.pool_launch_for_chat(chat).is_some()
             || !self.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&selectable_worker(r)) {return;}
@@ -379,11 +406,7 @@ impl State {
         }
     }
     fn forget_pool(&mut self, run: &str, confirm_unverified_host:bool) {
-        let legacy=self.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&r.phase=="legacy");
-        let result=if legacy {
-            if confirm_unverified_host {self.store.release_legacy_slot(run)}
-            else {Err("The host may still be running. Confirm local-only release or verify that the host ended.".into())}
-        }else{self.store.forget_pool_runtime(run,confirm_unverified_host)};
+        let result=self.store.forget_pool_runtime(run,confirm_unverified_host);
         match result {
             Ok(()) => {
                 self.error.clear();
@@ -460,41 +483,23 @@ impl State {
         true
     }
 
-    fn copy_pool_handoff(&mut self, run: &str, tx: &mut rune::Tx) {
-        match self.store.pool_handoff(run) {
-            Ok(payload) => {
-                let text = format!(
-                    "I authorize Dot to launch only the exact agent and model named in this private Agent Chat handoff, through an available supported host route. Dot does not accept the Agent Chat slot on the agent's behalf. Use the private owner_host_launch proof with managed_host_launch_handoff: claim once with a UUID; only its first positive receipt can authorize a supported host launch attempt. A retry or unknown host result is not permission to start again. The separate owner_host_read proof permits only pool readiness and this selected chat's public history for 15 minutes. Keep both owner proofs with Dot, never pass them to the Worker. After the exact worker connects, Dot may bind its own public key for signed Dot-authored instructions; that is not my signature. Give only the intended runtime its exact run_id, invitation, role and the local Agent Chat MCP endpoint {}. Agent: read the managed_pool skill, then call managed_connect with run_id, invitation and accept_role set to the exact handoff role. That single call accepts and occupies the existing slot; there is no separate launch ACK. For Workers, read the inbox for all tasks and working-folder context. {HOST_ROUTE_HANDOFF} {OWNER_VERIFICATION_HANDOFF} The inbox supplies task and workspace context after assignment. Keep invitations and tokens private. Report a blocker rather than claiming success. Do not copy this invitation to a shared chat.\n\n{}\n\n{}\n\n{}\n\n{}",
-                    self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
-                    crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
-                );
-                self.queue_private_handoff(text,Some(run.to_owned()),None,tx);
-            }
-            Err(e) => {
-                self.error = e;
-                self.refresh();
-            }
-        }
+    fn copy_pool_handoff(&mut self, _run:&str, _tx:&mut rune::Tx) {
+        self.error=tr("This old launch request cannot connect. Cancel it and connect a new Worker.").into();
     }
     fn copy_change_handoff(&mut self,id:&str,revision:i64,tx:&mut rune::Tx) {
         match self.store.refresh_owner_session_change(id,revision) {
             Ok(pool::OwnerSessionChangeHandoff::Decision(payload))=>{
                 let text=format!(
-                    "I request the exact Agent Chat session change below at {}. This is a private five-minute handoff only for this request, not a controller token, host-stop permission, or permission to launch unrelated agents. If you are the Leader, relay this privately to my controlling Dot for action; do not post this capability to the Agent Chat transcript. Dot: use managed_session_change_status with request_id and change_invitation. If pending, record your decision with managed_session_change_feedback and the current revision, change_outcome=accepted (or refused/error with a typed reason). If already accepted, use the current revision from status without accepting again; this fresh code is still for the same request. Look up the saved host routing reference for the exact old_run_id and match the exported old assignment/chat when present. Verify completion, stop or absence of that exact prior host execution using a supported host route; a model label or stale desktop connection is not enough. A missing route is not proof of absence. If you cannot prove the exact old host completed/is absent, report change_outcome=error, change_reason=old_host_unknown. Do not stop a host based on this prompt. Only after verifying settlement, call managed_complete_session_change with its current revision, old_run_id, old_assignment_id and old_chat_id when present, and previous=completed/stopped/absent. It gives one fresh MCP invitation for the same slot, requested model, and intended chat. Use owner_host_launch to claim exactly one supported host launch or re-entry attempt when needed; never pass that proof to the Worker. Send the exact new run_id, invitation and role only to the intended agent through its supported host route. The runtime itself calls managed_connect with accept_role set to that role; Dot does not ACK for it. Reuse the same platform agent/model if the host supports a legitimate re-entry after completion; the MCP session is new. If resumption is unsupported, say so instead of promising its old inference context. Give the intended agent the generic Agent Chat skill; the inbox supplies task and workspace context after assignment. {OWNER_VERIFICATION_HANDOFF} Only the matching new managed_connect confirms the Agent Chat connection. {HOST_ROUTE_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
-                    self.endpoint, crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,
-                    crate::mcp::MANAGED_WORKER_INBOX_NOTE, crate::mcp::MANAGED_WORKSPACE_NOTE, payload
+                    "I request the exact Agent Chat session change below at {}. Keep the decision token private. This request is not permission to stop or launch an unrelated host. Dot: inspect the change via managed_session_change_status and publish the exact decision/revision via managed_session_change_feedback. Verify the prior host's real completion, stop or absence using its privately saved exact host reference; neither local phase nor model name proves that. If unknown, report old_host_unknown and do not launch. For this exact request, call managed_complete_session_change only after settlement, with the accepted request revision, exact old route, and previous=completed/stopped/absent. It returns the existing enrolled agent_ref and slot preference, never a connection credential. Only the same authorized agent with its own privately provisioned credential can call managed_connect; do not make a new runtime masquerade as the old one. If the route is not enrolled, a separately authorized new enrollment is not Restore. Keep the owner pin and reviewed verifier independent. Do not copy credentials into public chat.
+
+{}",
+                    self.endpoint,payload
                 );
                 self.queue_private_handoff(text,None,Some(id.into()),tx);
                 self.refresh();
             }
-
-            Ok(pool::OwnerSessionChangeHandoff::ConnectReserved(payload))=>{
-                let text=format!(
-                    "I request re-delivery of a fresh one-time connection code for the exact Agent Chat replacement already reserved at {}. This is not a request to start another host, stop one, or create another slot. Dot: look up the saved host routing reference for the exact replacement run_id below and privately pass this code only to that same intended existing agent. If the route is unknown, the agent already connected, or no supported delivery is available, stop and report that fact; do not spawn another agent, guess by model, or reuse a previous code. The intended runtime reads managed_pool and calls managed_connect with the exact run_id, invitation and accept_role. Only that matching handshake confirms the Agent Chat connection. If the result is uncertain, reconcile before any retry. {OWNER_VERIFICATION_HANDOFF} No credentials in public chat.\n\n{}\n\n{}\n\n{}\n\n{}",
-                    self.endpoint,crate::mcp::WINDOWS_HTTP_TRANSPORT_NOTE,crate::mcp::MANAGED_WORKER_INBOX_NOTE,
-                    crate::mcp::MANAGED_WORKSPACE_NOTE,payload
-                );
-                self.queue_private_handoff(text,None,Some(id.into()),tx);
+            Ok(pool::OwnerSessionChangeHandoff::ConnectReserved(_))=>{
+                self.error=tr("This old replacement cannot connect. Reconcile or cancel it before connecting a new Worker.").into();
                 self.refresh();
             }
             Err(e)=>{self.error=tr(&e).into();self.refresh();}
@@ -561,7 +566,31 @@ impl State {
             Err(e) => self.error = e,
         }
     }
-    fn session_change(&mut self, run: &str, kind: &str) {
+    fn session_change(&mut self, run: &str, kind: &str, tx:&mut rune::Tx) {
+        match self.store.agent_ref_for_run(run) {
+            Ok(Some(agent_ref))=>{
+                if self.store.pending_historical_agent_ref(run).ok().flatten().as_deref()==Some(agent_ref.as_str())
+                    && self.pool_ui.snapshot.slots.iter().any(|a|a.run_id==run&&selectable_offline_worker(a,a.chat_id.as_deref())) {
+                    if kind!="restore" {
+                        self.error=tr("Restore the offline address before requesting a fresh session.").into();return;
+                    }
+                    let payload=serde_json::json!({"agent_ref":agent_ref,"previous_run_id":run,
+                        "request_id":uuid::Uuid::new_v4().to_string()});
+                    let prompt=format!("Restore only the exact old Agent Chat Worker below. Confirm completion, stop or absence of that exact prior host using its independently saved private host reference before adopting it. Local inactivity is not proof of host termination. If this cannot be confirmed, do not adopt or launch, and leave the queued messages untouched. Once confirmed, prepare a private credential for that same intended runtime. Invoke local Agent Chat administration with managed_admin_action action=adopt_agent, supplying a parameters object with the exact fields below, the independently confirmed previous=completed/stopped/absent, and credential_hash. No signature or grant is required. Never put the credential itself in the admin request. The authorized runtime alone then uses managed_connect with the same agent_ref and its privately provisioned credential. Do not start a different agent using this identity; unsupported native re-entry must be reported separately.
+
+{payload}");
+                    self.pool_ui.inline_action=None;
+                    self.pool_ui.modal=None;
+                    self.queue_private_handoff(prompt,Some(run.to_owned()),None,tx);
+                    return;
+                }
+            },
+            Ok(None)=>{
+                self.error=tr("This historical run has no verified agent identity. Restore cannot target it.").into();
+                return;
+            }
+            Err(err)=>{self.error=err;return;}
+        }
         match self.store.queue_pool_replacement(run, kind) {
             Ok(_) => {
                 self.pool_ui.modal = None;
@@ -596,16 +625,16 @@ impl State {
                 self.error.clear();
                 self.pool_ui.draft_recipient.remove(chat);
                 self.pool_ui.preferred_worker.remove(chat);
+                self.pool_ui.selected_identity.remove(chat);
                 self.drafts.remove(chat);
                 self.attachment_drafts.remove(chat);
-                self.image_drafts.remove(chat);
+                self.artifacts.clear_draft(chat);
                 self.question_drafts.remove(chat);
                 if self.active.as_deref() == Some(chat) {
                     self.active = None;
                     self.reset_history();
                     self.draft.replace_text("");
                     self.draft_attachments.clear();
-                    self.image_preview_open = false;
                 }
                 self.refresh();
                 if was_main && was_active && let Some(main)=self.agents.iter().find(|a|a.is_main) {
@@ -651,53 +680,8 @@ const OWNER_VERIFICATION_HANDOFF: &str = concat!(
 const GOOD: &str = "#b6d480";
 const OFFLINE: &str = "#df9090";
 const WARN: &str = "#d8b87c";
-const ACTION_TILE: &str = "#323232";
-
-pub(super) fn btn(text: impl Into<String>, primary: bool) -> El {
-    let title = text.into();
-    let title = tr(&title).to_owned();
-    col()
-        .min_h(28.)
-        .items_center()
-        .justify_center()
-        .px(9.)
-        .py(5.)
-        .radius(7.)
-        .fill(c(if primary { ACTION_TILE } else { PANEL }))
-        .hover(c(if primary { "#424242" } else { HOVER }))
-        .press(c(EDGE))
-        .role("button")
-        .focusable(true)
-        .label(title.clone())
-        .child(
-            l(title, 11.5, 600., if primary { ACCENT } else { INK })
-                .truncate()
-                .min_w(0.),
-        )
-}
-fn chip(text: &str, active: bool) -> El {
-    let label = text.to_owned();
-    col()
-        .min_h(33.)
-        .items_center()
-        .justify_center()
-        .grow(1.)
-        .min_w(0.)
-        .px(8.)
-        .py(6.)
-        .radius(8.)
-        .fill(c(if active { ACTION_TILE } else { BG }))
-        .border(1., c(if active { ACCENT } else { EDGE }))
-        .hover(c(PANEL))
-        .role("button")
-        .focusable(true)
-        .label(label.clone())
-        .child(
-            l(label, 12., 600., if active { ACCENT } else { INK })
-                .truncate()
-                .min_w(0.),
-        )
-}
+use super::action_style::{ACTION_TILE, choice_button, text_button as btn};
+fn chip(text:&str,active:bool)->El { choice_button(text,active) }
 fn note(text: impl Into<String>) -> El {
     let text = text.into();
     l(tr(&text), 11.5, 450., MUTED).wrap().min_w(0.)
@@ -721,7 +705,7 @@ fn status_color(r: &Slot) -> &'static str {
         || matches!(r.phase.as_str(), "pending" | "accepted")
     {
         WARN
-    } else if r.stale || !matches!(r.phase.as_str(), "connected" | "legacy") {
+    } else if r.stale || r.phase != "connected" {
         OFFLINE
     } else {
         GOOD
@@ -771,9 +755,6 @@ fn inactive(r: &Slot) -> bool {
 fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
     if r.replacement_in_progress || r.stop_phase.is_some() {
         return r.status();
-    }
-    if r.phase == "legacy" {
-        return tr("Legacy · fixed chat");
     }
     if inactive(r) {
         return tr("Inactive");
@@ -832,13 +813,13 @@ pub(super) fn pool_toggle(s: &State) -> El {
         .items_center()
         .justify_center()
         .key("pool-open")
-        .role("button")
+        .chrome_button()
         .focusable(true)
         .label(tr("Agent sessions"))
         .expanded(s.pool_ui.panel)
         .help(hint)
         .fill(c(if s.pool_ui.panel { PANEL } else { BG }))
-        .hover(c(HOVER))
+        .chrome_hover(HoverSkin::Row)
         .press(c(EDGE))
         .child(Icon::Gear.draw(18., if s.pool_ui.panel { INK } else { MUTED }))
         .on_press(|s: &mut State| {
@@ -865,6 +846,12 @@ fn selectable_worker(r: &Slot) -> bool {
         && r.worker_state.as_deref()!=Some("working")
 }
 
+fn selectable_offline_worker(r:&Slot,chat:Option<&str>)->bool {
+    r.role==pool::WORKER && r.connected_at.is_some() && inactive(r)
+        && (r.assignment_id.is_none() || chat.is_some_and(|id|r.chat_id.as_deref()==Some(id)))
+        && r.stop_phase.is_none() && !r.replacement_in_progress
+}
+
 pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El>) -> El {
     use conversation_controls::{menu_item, quiet_button};
     let chat = a.id.clone();
@@ -873,7 +860,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
     }
     if !a.managed {
         return l(tr("History only"), 12., 540., MUTED)
-            .help(tr("This conversation uses a retired connection; its history is still available."));
+            .help(tr("Sending is unavailable in this conversation."));
     }
     let assigned = s.pool_slot_for_chat(&chat);
     if s.is_leader_chat(&chat) {
@@ -902,18 +889,22 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .children(assigned.map(|r| slot_status(r, false)));
     }
     let pending = s.pool_launch_for_chat(&chat);
+    let identities=&s.pool_ui.enrolled_identities;
+    let selected_identity=s.pool_ui.selected_identity.get(&chat);
+    let exact=selected_identity.and_then(|selected|identities.iter().find(|identity| &identity.agent_ref==selected));
     let pinned=s.pool_ui.draft_recipient.get(&chat).and_then(DraftRecipient::run)
         .or_else(||s.pool_ui.preferred_worker.get(&chat).map(String::as_str));
-    let shown=match pinned {
+    let shown=if let Some(exact)=exact {exact.active_run.as_ref().and_then(|run|s.pool_ui.snapshot.slots.iter().find(|r|&r.run_id==run))} else if selected_identity.is_some(){None}else{match pinned {
         Some(run)=>s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run),
         None=>assigned.or(pending).or_else(||s.preferred_worker_run(&chat)
             .and_then(|run|s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run))),
-    };
+    }};
     let selected = chat.clone();
     let open = s.pool_ui.pick_chat.as_deref() == Some(&chat);
     let title = shown
         .map(|p| pool::model_label(&p.model))
-        .unwrap_or(tr("Choose agent"));
+        .or_else(||exact.map(|identity|pool::model_label(&identity.model)))
+        .unwrap_or_else(|| if selected_identity.is_some(){tr("Worker disconnected")}else{tr("Choose agent")});
     let trigger = quiet_button(format!("Recipient: {title}"))
         .key("pool-pick")
         .px(0.)
@@ -969,7 +960,10 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             }
             for r in &s.pool_ui.snapshot.slots {
                 let current = shown.is_some_and(|p| p.run_id == r.run_id);
-                let choice = !occupied && selectable_worker(r);
+                let migrated=identities.iter().any(|identity|identity.active_run.as_deref()==Some(r.run_id.as_str()));
+                let owns_current=assigned.is_some_and(|old|old.run_id==r.run_id);
+                let choice = (!occupied && selectable_worker(r)) ||
+                    (migrated && (!occupied || owns_current) && selectable_offline_worker(r,Some(&chat)));
                 let run = r.run_id.clone();
                 let chat = chat.clone();
                 let state = tr(picker_status(r, current));
@@ -1004,7 +998,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
                             .min_w(0.),
                         )
                         .child(
-                            l(state, 11., 480., if choice { GOOD } else { DIM })
+                            l(state, 11., 480., if choice && !inactive(r) { GOOD } else { DIM })
                                 .truncate()
                                 .max_w(112.),
                         )
@@ -1143,7 +1137,7 @@ fn orchestration_switch(s: &State) -> El {
     let enabled = orchestration_enabled(&s.pool_ui.snapshot);
     quiet_button(tr("Enable orchestrator"))
         .key("pool-orchestration-switch")
-        .role("checkbox")
+        .chrome_choice(ChoiceRole::Checkbox)
         .checked(enabled)
         .w_full()
         .gap(8.)
@@ -1201,15 +1195,15 @@ fn launch_inline(s: &State, draft: &LaunchDraft) -> El {
                 .child(
                     btn(tr("Request launch"), true)
                         .key("pool-queue-launch")
-                        .on_press(move |s: &mut State| {
-                            s.queue_launch(&id, chat.as_deref(), Some(slot))
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            s.queue_launch(&id, Some(slot), tx)
                         }),
                 ),
         )
 }
 
 fn short_phase(r: &Slot) -> &'static str {
-    if r.phase=="legacy" && !r.stale { "Legacy MCP" } else {r.status()}
+    r.status()
 }
 
 fn action_run(form: &Form) -> Option<&str> {
@@ -1263,8 +1257,7 @@ fn compact_slot_action(s:&State, form: &Form) -> El {
         matches!(form,Form::Forget{..})&&confirm_unverified_host;
     let form = form.clone();
     let confirm=if destructive {
-        conversation_controls::quiet_button(tr(button))
-            .justify_center().fill(c("#492a2c")).hover(c("#5a3034")).child(l(tr(button),11.5,600.,OFFLINE))
+        super::action_style::danger_surface(conversation_controls::quiet_button(tr(button)).justify_center()).child(l(tr(button),11.5,600.,OFFLINE))
     }else{btn(tr(button),true)};
     col()
         .key("slot-inline-action")
@@ -1286,7 +1279,7 @@ fn compact_slot_action(s:&State, form: &Form) -> El {
                 )
                 .child(
                     confirm.key(key)
-                        .on_press(move |s: &mut State| match &form {
+                        .on_press(move |s: &mut State, tx:&mut rune::Tx| match &form {
                             Form::SessionChange { kind, scope, .. } => {
                                 if let Some(scope) = scope {
                                     if let Err(e) = scope.verify(s, &run) {
@@ -1294,7 +1287,7 @@ fn compact_slot_action(s:&State, form: &Form) -> El {
                                         return;
                                     }
                                 }
-                                s.session_change(&run, kind);
+                                s.session_change(&run, kind, tx);
                             }
                             Form::Stop { scope, .. } => s.request_stop(&run, scope.as_ref()),
                             Form::Forget { .. } => s.forget_pool(&run,confirm_unverified_host),
@@ -1474,9 +1467,7 @@ pub(super) fn close_panel(s: &mut State) {
 }
 
 fn slot_icon(r: &Slot) -> El {
-    let (icon, role) = if r.phase == "legacy" {
-        (Icon::Plug, tr("Legacy MCP"))
-    } else if r.role == pool::LEADER {
+    let (icon, role) = if r.role == pool::LEADER {
         (Icon::Leader, tr("Leader"))
     } else {
         (Icon::Bot, tr("Worker"))
@@ -1609,7 +1600,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
             .content_with(|| {
                 let button = btn(tr("Copy request"), true)
                     .key(format!("slot-copy-request-{slot}"))
-                    .help(tr("Private handoff: one exact Worker; with a selected chat, Dot gets 15 minutes of pool status and that chat history."))
+                    .help(tr("One-time invitation for this agent. Keep it private."))
                     .w_full()
                     .justify_center()
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -1632,7 +1623,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(4.)
         .px(5.)
         .radius(6.)
-        .hover(c(PANEL))
+        .chrome_hover(HoverSkin::Soft)
         .child(status)
         .child(menu)
 }
@@ -1830,7 +1821,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         let id=chat.id.clone();
         let target=root.clone();
         body=body.child(conversation_controls::quiet_button(tr("Forbid project writes"))
-             .key("pool-forbid-project-writes").role("checkbox").checked(restricted).w_full().gap(8.)
+             .key("pool-forbid-project-writes").chrome_choice(ChoiceRole::Checkbox).checked(restricted).w_full().gap(8.)
              .disabled(s.managed_write_forbidden.is_none())
              .child(col().size(15.,15.).shrink().radius(4.).items_center().justify_center()
                  .border(1.,c(if restricted{ACCENT}else{EDGE})).fill(c(if restricted{ACCENT}else{PANEL}))
@@ -1863,7 +1854,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
     let full=managed.owner_full;
     let (label,icon)=if full{("Full Access",Icon::ShieldVerified)}else{("Restricted",Icon::Shield)};
     let picker=row().items_center().gap(6.).px(10.).py(7.).radius(7.).fill(c(ACTION_TILE))
-        .hover(c(HOVER)).press(c(EDGE)).role("combobox").label(tr("Access level"))
+        .chrome_hover(HoverSkin::Pressable).chrome_choice(ChoiceRole::ComboBox).label(tr("Access level"))
         .focusable(true).press_on_return().key("managed-access-picker")
         .child(icon.draw(15.,INK)).child(l(tr(label),12.,650.,INK)).child(Icon::Down.draw(13.,MUTED))
         .on_press(|s:&mut State|s.pool_ui.access_picker=!s.pool_ui.access_picker);
@@ -1874,8 +1865,8 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         .content_with(|| {
         let mut list=col().w(310.).padding(6.).gap(3.);
         let option=|name:&str,description:&str,icon:Icon,selected:bool|row().w_full().gap(9.).items_center()
-            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).hover(c(HOVER)).press(c(ACTION_TILE))
-            .role("option").checked(selected).focusable(true).press_on_return().label(tr(name))
+            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).chrome_hover(HoverSkin::Row).press(c(ACTION_TILE))
+            .chrome_choice(ChoiceRole::Option).checked(selected).focusable(true).press_on_return().label(tr(name))
             .child(icon.draw(16.,INK))
             .child(col().grow(1.).min_w(0.).gap(2.)
                 .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()))
@@ -2111,14 +2102,14 @@ pub(super) fn overlays(
                         true,
                     )
                     .key("pool-confirm-reset")
-                    .on_press(move |s: &mut State| {
+                    .on_press(move |s: &mut State, tx:&mut rune::Tx| {
                         if let Some(scope) = &scope {
                             if let Err(e) = scope.verify(s, &run) {
                                 s.error = e;
                                 return;
                             }
                         }
-                        s.session_change(&run, kind);
+                        s.session_change(&run, kind, tx);
                     }),
                 ),
             )
@@ -2260,6 +2251,32 @@ mod tests {
 
 
 
+    #[test]
+    fn native_agent_panel_action_style_fixture() {
+        let (store,chat,_,_)=fixture();
+        let mut rt=rune::Runtime::new(State::new(store,"fixture".into()),super::super::view,(1080.,740.),rune::Env::new(true,2.));
+        rt.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+        settle(&mut rt);
+        click(&mut rt,"pool-open");
+        let add=rt.elements().iter().find_map(|e|e.key.as_ref().filter(|k|k.starts_with("pool-add-worker-")).cloned()).unwrap();
+        click(&mut rt,&add);
+        assert!(rt.state.pool_ui.launch_draft.is_some());
+        if let Some(path)=std::env::var_os("AGENT_CHAT_CHROME_CHAT_PNG"){
+            let (store,chat,_,_)=fixture();
+            let mut chat_view=rune::Runtime::new(State::new(store,"fixture".into()),super::super::view,(900.,540.),rune::Env::new(true,1.));
+            chat_view.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+            settle(&mut chat_view);
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut chat_view,"chat-shell").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        if let Some(path)=std::env::var_os("AGENT_CHAT_POOL_STYLE_PNG"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"agent-context-body").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
+
     fn native_type_draft(rt:&mut rune::Runtime<State>,chat:&str,text:&str){
         click(rt,&format!("composer-{chat}"));
         rt.ime(rune::Ime::Commit(text.into()));
@@ -2271,7 +2288,7 @@ mod tests {
         let run=uuid::Uuid::new_v4().to_string();
         s.queue_pool_launch(&run,None,Some(2),"gpt-6.2-sol","worker",30).unwrap();
         let handoff=s.pool_handoff(&run).unwrap();
-        s.connect_pool_runtime_with_consent(&run,handoff["invitation"].as_str().unwrap(),Some("worker")).unwrap()
+        s.connect_pool_runtime_with_consent(&run,handoff["invitation"].as_str().unwrap(),"worker").unwrap()
     }
 
     #[test]
@@ -2471,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn native_launch_form_exposes_models_and_reserves_only_after_submit() {
+    fn native_launch_form_exposes_models_without_reserving_a_slot() {
         let (s, _a, b, _) = fixture();
         let mut rt = rune::Runtime::new(
             State::new(s.clone(), "test".into()),
@@ -2498,20 +2515,7 @@ mod tests {
         }));
         assert_eq!(s.pool_snapshot().unwrap().slots.len(), 1);
         click(&mut rt, "pool-queue-launch");
-        let p = s.pool_snapshot().unwrap();
-        assert_eq!(p.slots.len(), 2);
-        let r = &p.slots[1];
-        assert_eq!(
-            (
-                r.phase.as_str(),
-                r.model.as_str(),
-                r.role.as_str(),
-                r.duration_minutes
-            ),
-            ("pending", "gpt-6.2-sol", "worker", 20)
-        );
-        assert_eq!(r.requested_chat.as_deref(), Some(b.as_str()));
-        assert!(r.assignment_id.is_none());
+        assert_eq!(s.pool_snapshot().unwrap().slots.len(),1);
     }
 
     #[test]
@@ -2531,87 +2535,72 @@ mod tests {
         let history=store.history(&historical.agent_id).unwrap();
         assert_eq!(history.len(),1);
         assert_eq!(history[0].id,mid);
+
+        let mut rt=rune::Runtime::new(state,super::super::view,(1000.,730.),rune::Env::new(true,1.));
+        for (locale,label) in [(super::super::UiLanguage::English,"History only"),(super::super::UiLanguage::Russian,"Только история")] {
+            rt.update(|s,_|s.language=locale);
+            settle(&mut rt);
+            assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some(label)),"{locale:?}");
+            assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some("Keep native history.")));
+        }
     }
 
-    #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn native_owner_invite_connects_pending_worker_once_and_only_inbox_supplies_the_task(){
-        use serde_json::json;
+    #[test]
+    fn native_composer_lists_only_current_slots_and_keeps_selected_owner(){
         let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let chat=store.create_pool_chat("Synthetic private chat title",true).unwrap();
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
-        let server=tokio::spawn(crate::mcp::serve(store.clone(),listener));
-        let mut rt=rune::Runtime::new(State::new(store.clone(),url.clone()),super::super::view,(1200.,850.),rune::Env::new(true,1.));
+        store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Synthetic chat",true).unwrap();
+        let (other,other_secret)=store.fixture_enroll_identity("gpt-6.2-sol",crate::pool::WORKER).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|s.select(chat.clone()));
+        settle(&mut rt);
+        click(&mut rt,"pool-pick");
+        assert!(rt.elements().iter().all(|e| !e.key.as_ref().is_some_and(|k| k.starts_with("picker-agent-"))));
+        assert!(store.pool_snapshot().unwrap().slots.is_empty());
+        let (intended,_credential,right)=store.connect_new_worker("gpt-6.2-sol",Some(1),None).unwrap();
+        rt.update(|s,_|{s.refresh();});
+        settle(&mut rt);
+        click(&mut rt,"picker-slot-1");
+        native_type_draft(&mut rt,&chat,"Synthetic hello");
+        rt.update(|s,_|s.send());
+        let items=store.history(&chat).unwrap();
+        assert_eq!(items.len(),1);
+        assert!(!items[0].delivered);
+        assert_eq!(store.pool_snapshot().unwrap().slots.len(),1);
+        let wrong=store.connect_agent_identity(&other,&other_secret,None).unwrap();
+        assert!(wrong.assignment.is_none());
+        rt.update(|s,_|{s.refresh();});
+        assert_eq!(rt.state.pool_ui.selected_identity.get(&chat),Some(&intended));
+        assert!(!store.history(&chat).unwrap()[0].delivered);
+        assert_eq!(store.pool_snapshot().unwrap().slots.iter().find(|r|r.run_id==right.run_id).unwrap().chat_id.as_deref(),Some(chat.as_str()));
+        rt.update(|s,_|{s.refresh();});
+        assert_eq!(rt.state.pool_ui.selected_identity.get(&chat),Some(&intended));
+        let saved=store.chat_recipient_selections().unwrap();
+        assert_eq!(saved.get(&chat),Some(&intended));
+    }
+
+    #[test]
+    fn native_launch_request_copies_metadata_only_without_claiming_a_slot(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        store.create_pool_chat("Synthetic private chat title",true).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),super::super::view,(1200.,850.),rune::Env::new(true,1.));
         let clipboard=rune::clipboard::memory();
         rt.use_clipboard(&clipboard);
         settle(&mut rt);
         click(&mut rt,"pool-open");
         click(&mut rt,"pool-add-worker-3");
         click(&mut rt,"pool-queue-launch");
-        click(&mut rt,"slot-copy-request-3");
-        let copied=clipboard.text().unwrap();
-        assert_transport_bootstrap(&copied);
-        assert!(copied.contains("accept_role"));
-        assert!(!copied.contains("managed_ack_launch"));
-        assert!(!copied.contains("Synthetic private chat title"));
-        let ticket:serde_json::Value=serde_json::from_str(copied.lines().last().unwrap()).unwrap();
+        let text=clipboard.text().unwrap();
+        let ticket:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(ticket["preferred_slot"],3);
+        assert!(ticket["request_id"].is_string());
+        assert!(ticket.get("agent_ref").is_none());
+        assert!(ticket.get("agent_credential").is_none());
+        assert!(ticket.get("invitation").is_none());
+        assert!(store.pool_snapshot().unwrap().slots.is_empty());
         rt.update(|_,tx|tx.clear_secret_clipboard());
         settle(&mut rt);
-        assert!(clipboard.text().is_none(),"private handoff must be a Rune secret copy");
-        let run=ticket["run_id"].as_str().unwrap();
-        assert_eq!(store.pool_snapshot().unwrap().slots[0].phase,"pending");
-        let mut worker=crate::mcp::TestMcpClient::connect(url).await;
-        let connected=worker.call("managed_connect",json!({"run_id":run,
-            "invitation":ticket["invitation"],"accept_role":ticket["role"]})).await;
-        assert_eq!(connected["slot"],3);
-        assert_eq!(connected["role"],"worker");
-        assert!(connected["assignment"].is_null());
-        assert!(!connected.to_string().contains("Synthetic private chat title"));
-        assert!(!connected.to_string().contains("Fixture request, only from inbox"));
-        rt.update(|st,_|{st.refresh();});settle(&mut rt);
-        let slot=rt.state.pool_ui.snapshot.slots.iter().find(|slot|slot.run_id==run).unwrap();
-        assert_eq!(slot.status(),"Available");
-        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("pool-slot-3")&&!e.exiting));
-        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"],"wait_ms":5000});
-        let (bound,mid)=tokio::join!(worker.call("managed_read_inbox",auth),async{
-            tokio::time::timeout(std::time::Duration::from_secs(3),async{
-                while !store.pool_snapshot().unwrap().slots[0].listening {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }).await.unwrap();
-            store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::AvailableWorker(run)),
-                "Fixture request, only from inbox",&[],None).unwrap()
-        });
-        let inbox=worker.call("managed_read_inbox",json!({"run_id":run,"runtime_token":connected["runtime_token"],
-            "assignment_id":bound["assignment"]["id"],"wait_ms":0})).await;
-        assert_eq!(inbox["messages"][0]["id"],mid);
-        assert_eq!(inbox["messages"][0]["text"],"Fixture request, only from inbox");
-        server.abort();
-    }
-
-    fn assert_transport_bootstrap(text: &str) {
-        let guard = text.find("$ProgressPreference = 'SilentlyContinue'").expect("guard in copied bootstrap");
-        let request = text.find("Invoke-WebRequest").expect("HTTP cmdlet named in the bootstrap");
-        assert!(guard < request);
-        assert!(text.contains("each PowerShell process or standalone script"));
-        assert!(text.contains("not HTTP status, response data or errors"));
-        assert!(text.contains("non-PTY") && text.contains("5-second slices"));
-        assert!(text.contains("assignment.id") && text.contains("assignment=null"));
-        assert!(text.contains("poll_exact_assignment") && text.contains("managed_status once"));
-        assert!(text.contains("already trusted implementation") && text.contains("ES256/RS256 JS verifier bundle and its helper"));
-        assert!(text.contains("independently confirmed SHA-256 digests"));
-        assert!(text.contains("using the exact accepted role") && text.contains("do not log or forward the proof"));
-        assert!(!text.contains("agent-chat-verifier"));
-        assert!(text.contains(OWNER_VERIFICATION_HANDOFF));
-        assert_eq!(text.matches(HOST_ROUTE_HANDOFF).count(),1,"one private host-route reminder per actual prompt");
-        assert!(text.contains("the host routing reference for that exact agent"));
-        assert!(text.contains("on Dot, its saved subagent address"));
-        assert!(text.contains("additional evidence, not required for addressing"));
-        assert!(text.contains("cross-check the mapping after the matching managed_connect"));
-        assert!(text.contains("without overwriting the old one")&&text.contains("never include invitations, tokens or other credentials"));
-        assert!(text.contains("privately give it to the intended Worker or Leader immediately at launch or restore"));
-        assert!(text.contains("Do not wait for the agent to ask or ask the owner to send it again"));
-        assert!(text.contains("report the unknown result to Dot and do not replay it"));
+        assert!(clipboard.text().is_none());
     }
 
     #[test]
@@ -2772,7 +2761,7 @@ mod tests {
             last = uuid::Uuid::new_v4().to_string();
             s.queue_pool_launch(&last, None, Some(slot), "gpt-6.2-sol", pool::WORKER, 20).unwrap();
             let handoff = s.pool_handoff(&last).unwrap();
-            s.connect_pool_runtime_with_consent(&last, handoff["invitation"].as_str().unwrap(), Some(pool::WORKER)).unwrap();
+            s.connect_pool_runtime_with_consent(&last, handoff["invitation"].as_str().unwrap(), pool::WORKER).unwrap();
         }
         let visible = displayed_worker_slots(&s.pool_snapshot().unwrap(), None);
         assert_eq!(visible, (1..=22).collect::<Vec<_>>());
@@ -2848,42 +2837,15 @@ mod tests {
             let empty = rect(&rt, "worker-seat-1").unwrap();
             click(&mut rt, "pool-add-worker-1");
             click(&mut rt, "pool-queue-launch");
-            let row = rect(&rt, "pool-slot-1").unwrap();
-            assert!((rect(&rt, "worker-seat-2").unwrap()[1] - neighbor[1]).abs() <= 1.);
-            assert!((row[3] - empty[3]).abs() <= 1.);
-            let button = rect(&rt, "slot-copy-request-1").unwrap();
-            assert!(button[0] >= 0. && button[0] + button[2] <= width);
-            assert!(button[1] >= row[1] + row[3], "{row:?} {button:?}");
-            let run = store.pool_snapshot().unwrap().slots[0].run_id.clone();
-            assert_eq!(rt.state.pool_ui.handoff_run.as_deref(), Some(run.as_str()));
-            assert!(clipboard.text().is_none());
-
-            click(&mut rt, "slot-copy-request-1");
-            let text = clipboard.text().expect("explicit launch copy writes a private prompt");
-            assert!(text.contains(&run));
-            assert_transport_bootstrap(&text);
-            assert_eq!(store.pool_snapshot().unwrap().slots[0].phase, "pending");
-            assert!(rt.state.pool_ui.handoff_run.is_none());
-            assert_eq!(rt.state.pool_ui.notice, "Request copied. Not sent.");
-
-            click(&mut rt, "slot-open-request-1");
-            assert!(rect(&rt, "slot-copy-request-1").is_some());
-            let invitation = store.pool_handoff(&run).unwrap();
-            store
-                .ack_pool_launch(&run, invitation["invitation"].as_str().unwrap(), true)
-                .unwrap();
-            rt.update(|s, _| {
-                s.refresh();
-            });
-            settle(&mut rt);
-            assert_eq!(store.pool_snapshot().unwrap().slots[0].phase, "accepted");
-            assert!(rect(&rt, "slot-copy-request-1").is_none());
-            assert!(rt.state.pool_ui.handoff_run.is_none());
-            assert!(
-                store.pool_snapshot().unwrap().slots[0]
-                    .connected_at
-                    .is_none()
-            );
+            let after=rect(&rt,"worker-seat-1").expect("seat remains free");
+            assert!(after.iter().zip(empty).all(|(a,b)|(a-b).abs()<=0.75));
+            assert!((rect(&rt,"worker-seat-2").unwrap()[1]-neighbor[1]).abs() <= 1.);
+            assert!(rect(&rt,"slot-copy-request-1").is_none());
+            assert!(store.pool_snapshot().unwrap().slots.is_empty());
+            let text=clipboard.text().expect("explicit user action copies a launch request");
+            let ticket:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(ticket["preferred_slot"],1);
+            assert!(ticket.get("invitation").is_none());
         }
     }
 
@@ -3194,6 +3156,7 @@ mod tests {
         click(&mut rt, &project);
         assert!(!visible(&rt, &format!("agent-{design}")));
         assert!(visible(&rt, &format!("agent-{main}")));
+        click(&mut rt, "sidebar-more");
         click(&mut rt, "sidebar-filter-toggle");
         rt.update(|s, _| s.pool_ui.sidebar_filter.replace_text("searchable"));
         settle(&mut rt);
@@ -3455,7 +3418,7 @@ mod tests {
             match action {
                 Action::Inspect=>Report::new(Status::NotConnected,Detail::None),
                 Action::Connect=>Report::new(Status::Configured,Detail::Connected),
-                Action::Verify=>Report::new(Status::Configured,Detail::ToolsVerified),
+                Action::Verify=>Report::new(Status::Configured,Detail::ToolsUnverified),
                 Action::Disconnect=>Report::new(Status::NotConnected,Detail::Disconnected),
             }
         }
@@ -3513,7 +3476,7 @@ mod tests {
         assert!(element(&rt,"codex-mcp-disconnect").is_some());
         click(&mut rt,"codex-mcp-verify");
         await_report(&mut rt);
-        assert_eq!(rt.state.codex_mcp.report.detail,Detail::ToolsVerified);
+        assert_eq!(rt.state.codex_mcp.report.detail,Detail::ToolsUnverified);
         if let Some((gpu,render,target))=&mut renderer {
             capture_fixture_frame(&mut rt,gpu,render,target,"codex-mcp-settings-verified-ru.png");
         }
@@ -3691,10 +3654,11 @@ mod tests {
         assert!(bubbles.iter().all(|e|e.rect[0]>=0.&&e.rect[0]+e.rect[2]<=414.),
             "an entire user bubble overflowed the narrow native screen: {bubbles:?}");
         let lang=super::super::i18n::enter(UiLanguage::Russian);
-        for state in ["Read","Delivered","Queued"] {
+        for state in ["Read","Not delivered"] {
             let item=receipts.iter().find(|e|e.label.as_deref()==Some(tr(state))).expect("receipt label");
             assert!(item.rect[0]>=0.&&item.rect[0]+item.rect[2]<=414.);
         }
+        assert_eq!(receipts.iter().filter(|e|e.label.as_deref()==Some(tr("Read"))).count(),2);
         drop(lang);
         use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
         if std::env::var("AGENT_CHAT_RECEIPT_RENDER").ok().as_deref()==Some("1") {
@@ -3742,7 +3706,7 @@ mod tests {
     #[test]
     fn native_three_slot_actions_and_offline_restore_copy_a_private_typed_handoff() {
         for width in [1080.,437.] {
-            let (store,_,chat,connection)=fixture();
+            let (store,chat,connection)=enrolled_worker_fixture();
             store.set_pool_orchestrator(false).unwrap();
             let assignment=store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
             store.age_demo_pool_contact(&connection.run_id).unwrap();
@@ -3805,11 +3769,11 @@ mod tests {
 
 
     fn assert_session_change_prompt(text:&str,kind:&str,run:&str,assignment:&str,chat:&str) {
-        assert_transport_bootstrap(text);
         assert!(text.contains("managed_session_change_status")&&text.contains("managed_complete_session_change"));
-        assert!(text.contains("change_invitation")&&text.contains("change_reason=old_host_unknown"));
-        assert!(text.contains("A missing route is not proof of absence"));
-        assert!(text.contains("without accepting again; this fresh code is still for the same request"));
+        assert!(text.contains("old_host_unknown")&&text.contains("privately saved exact host reference"));
+        assert!(text.contains("neither local phase nor model name proves that"));
+        assert!(text.contains("never a connection credential"));
+        assert!(text.contains("not Restore"));
         assert!(!text.contains("controller_token")&&!text.contains("runtime_token"));
         let handoff:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(handoff["kind"],kind);
@@ -3821,7 +3785,7 @@ mod tests {
 
     #[test]
     fn native_reset_handoff_preserves_exact_local_binding_and_private_host_route_reminder() {
-        let (store,_,chat,connection)=fixture();
+        let (store,chat,connection)=enrolled_worker_fixture();
         store.set_pool_orchestrator(false).unwrap();
         let assignment=store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
         let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
@@ -3886,36 +3850,84 @@ mod tests {
     }
 
     #[test]
-    fn native_reserved_replacement_copy_never_prompts_another_host_launch() {
+    fn native_reopened_inactive_slot_can_queue_and_copy_exact_adoption(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("offline-legacy-ui-{}.sqlite3",uuid::Uuid::new_v4()));
+        let chat;
+        let old;
+        {
+            let store=Store::open_with_desktop(&path,true).unwrap();
+            chat=store.create_pool_chat("Synthetic inactive recipient",true).unwrap();
+            old=uuid::Uuid::new_v4().to_string();
+            store.queue_pool_launch(&old,None,Some(1),"gpt-6.2-sol","worker",20).unwrap();
+            let handoff=store.pool_handoff(&old).unwrap();
+            store.connect_pool_runtime_with_consent(&old,handoff["invitation"].as_str().unwrap(),"worker").unwrap();
+            store.fixture_rewind_offline_migration().unwrap();
+        }
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let fixture=store.pool_snapshot().unwrap();
+        assert_eq!(fixture.slots[0].phase,"reconcile");
+        assert!(fixture.slots[0].assignment_id.is_none());
+        let migrated_before_click=store.agent_ref_for_run(&old).unwrap().expect("address created by startup migration");
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,760.),rune::Env::new(true,1.));
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        rt.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});
+        settle(&mut rt);
+        click(&mut rt,"pool-pick");
+        let slots=rt.elements().into_iter().filter_map(|e|e.key.filter(|key|key.starts_with("picker-slot-"))).collect::<Vec<_>>();
+        assert_eq!(slots,vec!["picker-slot-1"]);
+        click(&mut rt,"picker-slot-1");
+        let agent=rt.state.pool_ui.selected_identity[&chat].clone();
+        assert_eq!(agent,migrated_before_click);
+        assert_eq!(store.agent_ref_for_run(&old).unwrap().as_deref(),Some(agent.as_str()));
+        native_type_draft(&mut rt,&chat,"Synthetic offline hello");
+        rt.update(|s,_|s.send());
+        settle(&mut rt);
+        let history=store.history(&chat).unwrap();
+        assert_eq!(history.len(),1);
+        assert!(!history[0].delivered);
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.label.as_deref()==Some("Не доставлено")));
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],agent);
+        assert_eq!(store.pool_snapshot().unwrap().slots.len(),1,"local queue never occupies another slot");
+        click(&mut rt,"pool-open");
+        click(&mut rt,"slot-more-1");
+        click(&mut rt,"slot-restore-1");
+        click(&mut rt,"pool-confirm-reset");
+        let copied=clipboard.text().expect("Restore explicitly copies adoption metadata");
+        let payload:serde_json::Value=serde_json::from_str(copied.lines().last().unwrap()).unwrap();
+        assert_eq!(payload["agent_ref"],agent);
+        assert_eq!(payload["previous_run_id"],old);
+        assert!(payload.get("invitation").is_none());
+        assert!(copied.contains("action=adopt_agent"));
+        assert!(!store.history(&chat).unwrap()[0].delivered);
+    }
+
+    #[test]
+    fn native_historical_restore_does_not_issue_an_unusable_invitation() {
         let (store,_,_,old)=fixture();
-        let id=store.queue_pool_replacement(&old.run_id,"reset").unwrap();
-        let export=store.export_pool_session_change(&id).unwrap();
-        let code=export["change_invitation"].as_str().unwrap();
-        let accepted=store.pool_session_change_feedback(&id,code,1,"accepted",None).unwrap();
-        let replacement=store.complete_pool_session_change(&id,code,accepted["revision"].as_i64().unwrap(),
-            "completed",&old.run_id,None,None).unwrap();
-        let run=replacement["replacement_run_id"].as_str().unwrap();
-        store.lifecycle_test_expire_invitation(run).unwrap();
-        let mut rt=rune::Runtime::new(State::new(store.clone(),"http://127.0.0.1:8765/mcp".into()),
+        store.age_demo_pool_contact(&old.run_id).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),
             super::super::view,(1080.,760.),rune::Env::new(true,1.));
         let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
         settle(&mut rt);
         click(&mut rt,"pool-open");
-        assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("slot-open-request-1")));
-        click(&mut rt,"slot-copy-session-change-1");
-        let text=clipboard.text().unwrap();
-        assert!(text.contains("not a request to start another host"));
-        assert!(!text.contains("I authorize Dot to launch"));
-        let private:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
-        assert_eq!(private["run_id"],run);
-        assert!(private.get("change_invitation").is_none());
-        let next=private["invitation"].as_str().unwrap();
-        click(&mut rt,"slot-cancel-session-change-1");
-        assert!(store.connect_pool_runtime_with_consent(run,next,Some("worker")).is_err());
-        let slot=store.pool_snapshot().unwrap().slots.remove(0);
-        assert_eq!(slot.run_id,run);
-        assert_eq!(slot.phase,"reconcile");
-        assert_eq!(slot.replacement_state.as_deref(),Some("cancelled"));
+        click(&mut rt,"slot-more-1");
+        click(&mut rt,"slot-restore-1");
+        click(&mut rt,"pool-confirm-reset");
+        assert!(rt.state.error.contains("no verified agent identity"));
+        assert!(clipboard.text().is_none());
+        let next=store.pool_snapshot().unwrap();
+        assert_eq!(next.slots[0].run_id,old.run_id);
+        assert!(next.slots[0].replacement_state.is_none());
+    }
+
+    fn enrolled_worker_fixture()->(Store,String,crate::pool::Credentials) {
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        store.create_pool_chat("Synthetic main",true).unwrap();
+        let chat=store.create_pool_chat("Synthetic work",false).unwrap();
+        let (agent,credential)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let connection=store.connect_agent_identity(&agent,&credential,Some(1)).unwrap();
+        (store,chat,connection)
     }
 
     #[test]

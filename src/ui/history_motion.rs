@@ -18,20 +18,21 @@ struct ScrollSignal {
     direction:Option<HistoryEdge>,
     pending:Option<HistoryEdge>,
     checked:bool,
+    compact_exhaustion:bool,
 }
 impl ScrollSignal {
     fn sync(&mut self,scope:Scope) {
         if self.scope!=Some(scope) {*self=Self{scope:Some(scope),..Self::default()};}
     }
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     fn observe_exhaustion(&mut self,scope:Scope,delta:f32)->bool {
         if self.scope!=Some(scope)||!delta.is_finite()||delta==0.{return false;}
         let Some((y,max,_))=self.previous else{return false;};
-        if max<=2.*EDGE_GAP{return false;}
         let edge=if delta<0.{HistoryEdge::Older}else{HistoryEdge::Newer};
         if !match edge{HistoryEdge::Older=>scope.source.has_older&&y.abs()<=0.75,HistoryEdge::Newer=>scope.source.has_newer&&(max-y).abs()<=0.75}{return false;}
         if self.pending!=Some(edge){self.checked=false;}
         self.direction=Some(edge);self.pending=Some(edge);
+        self.compact_exhaustion=max<=2.*EDGE_GAP;
         true
     }
     fn observe(&mut self,scope:Scope,y:f32,max:f32,height:f32,motion:Motion) {
@@ -43,7 +44,15 @@ impl ScrollSignal {
         let dy=y-old_y;
         let moved=dy.abs()>0.01;
         if !moved&&max==old_max&&height==old_height {return;}
-        self.checked=false;
+        // A better estimate of the distant tail does not invalidate an
+        // already-confirmed physical start edge. Keep requiring a second poll
+        // for fresh intent, movement, viewport change, or a changing end gap.
+        let stable_start=motion==Motion::Other
+            && self.pending==Some(HistoryEdge::Older)
+            && y.abs()<=0.01&&old_y.abs()<=0.01
+            && (height-old_height).abs()<=0.01;
+        if !stable_start{self.checked=false;}
+        if moved || max>2.*EDGE_GAP { self.compact_exhaustion=false; }
         let direction=if dy<0.{HistoryEdge::Older}else{HistoryEdge::Newer};
         let armed=self.pending;
         self.direction=match motion {
@@ -51,7 +60,7 @@ impl ScrollSignal {
             Motion::Momentum if moved&&self.direction==Some(direction)=>Some(direction),
             _=>None,
         };
-        self.pending=self.direction.or_else(||if motion==Motion::Other{armed}else{None}).filter(|edge|max>2.*EDGE_GAP&&match edge {
+        self.pending=self.direction.or_else(||if motion==Motion::Other{armed}else{None}).filter(|edge|(max>2.*EDGE_GAP||self.compact_exhaustion)&&match edge {
             HistoryEdge::Older=>y<=EDGE_GAP,
             HistoryEdge::Newer=>max-y<=EDGE_GAP,
         });
@@ -84,7 +93,7 @@ impl HistoryMotion {
     #[cfg(test)]
     pub(super) fn pending_edge_for_test(&self)->Option<HistoryEdge>{self.scroll.borrow().pending}
     pub(super) fn discard_intent(&mut self) {
-        let mut scroll=self.scroll.borrow_mut();scroll.pending=None;scroll.direction=None;scroll.checked=false;
+        let mut scroll=self.scroll.borrow_mut();scroll.pending=None;scroll.direction=None;scroll.checked=false;scroll.compact_exhaustion=false;
     }
     pub(super) fn observe_range(&mut self,view:ViewToken,entries:&[Entry],rows:&[Message]) {
         self.visible=entries.first().zip(entries.last()).map(|(first,last)|(view,VisibleSpan{
@@ -98,20 +107,20 @@ impl HistoryMotion {
             scroll.borrow_mut().observe(scope,pos.offset[1],pos.max[1],pos.viewport[1],motion);
         }
     }
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     pub(super) fn exhaustion_observer(&self,view:ViewToken,source:HistoryBounds,allowed:bool)->impl Fn(f32)->bool+'static {
         let scroll=self.scroll.clone();let scope=Scope{view,source};
         move|delta|allowed&&scroll.borrow_mut().observe_exhaustion(scope,delta)
     }
     pub(super) fn candidate(&mut self,view:ViewToken,source:HistoryBounds,entries:&[Entry],rows:&[Message])->Option<HistorySlide> {
-        let edge={
+        let (edge, compact)={
             let mut scroll=self.scroll.borrow_mut();
             if scroll.scope!=Some(Scope{view,source}){return None;}
             // The Runtime can queue a momentum range after the frame's poll. One
             // subsequent poll with unchanged geometry lets that report land first.
             let edge=scroll.pending?;
             if !scroll.checked {scroll.checked=true;return None;}
-            scroll.pending=None;edge
+            scroll.pending=None;(edge,std::mem::take(&mut scroll.compact_exhaustion))
         };
         let (token,span)=self.visible.as_ref()?;
         if *token!=view{return None;}
@@ -121,7 +130,6 @@ impl HistoryMotion {
             HistoryEdge::Older=>source.has_older&&first<=EDGE_ROWS,
             HistoryEdge::Newer=>source.has_newer&&entries.len()-last-1<=EDGE_ROWS,
         }{return None;}
-        let first_visible=span.first;
         let last_visible=raw_end(&entries[last],rows);
         // A live tool run may extend after this observation, but its original
         // end must still belong to the same group. Protect the entire new run.
@@ -129,6 +137,14 @@ impl HistoryMotion {
             Entry::Message(_)=>last_visible!=span.raw_last,
             Entry::Tools(group)=>group.calls.binary_search_by_key(&span.raw_last,|c|c.id).is_err(),
         }{return None;}
+        // A physically short projection (possibly all its logical rows are
+        // visible) must move with real wheel intent as well. Keep the durable
+        // boundary row/group rather than requiring the new bounded window to
+        // retain the entire outgoing page. Actual anchor geometry is Rune's.
+        let (first_visible,last_visible)=if compact {
+            let at=match edge {HistoryEdge::Older=>first,HistoryEdge::Newer=>last};
+            (entries[at].id(rows),raw_end(&entries[at],rows))
+        }else{(span.first,last_visible)};
         let slide=HistorySlide{source,first_visible,last_visible,edge};
         if self.attempted==Some((view,slide)){return None;}
         self.attempted=Some((view,slide));
@@ -140,8 +156,8 @@ impl HistoryMotion {
 mod tests {
     use super::*;
     use crate::{history_visibility::HistoryVisibility,tool_timeline};
-    fn row(id:i64,role:&str)->Message {Message{id,role:role.into(),text:String::new(),read:false,delivered:false,signature_check:None,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}}
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    fn row(id:i64,role:&str)->Message {Message{reply_to:None,id,role:role.into(),text:String::new(),read:false,delivered:false,signature_check:None,kind:"final".into(),sent_at_local:None,image:None,attachments:vec![],question_answer:None,origin:None,document:None}}
+    #[cfg(feature="rune-native-history")]
     #[test]
     fn continuous_history_exhaustion_obeys_scope_geometry_and_dedup() {
         let visibility=HistoryVisibility::default();let view=visibility.view_token(1);
@@ -151,7 +167,10 @@ mod tests {
         let scope=Scope{view,source};let event=m.exhaustion_observer(view,source,true);
         assert!(!event(-80.));assert_eq!(m.pending_edge_for_test(),None,"no measured geometry");
         m.scroll.borrow_mut().observe(scope,0.,100.,400.,Motion::Other);
-        assert!(!event(-80.));assert_eq!(m.pending_edge_for_test(),None,"short list");
+        assert!(event(-80.),"explicit wheel starts from a short viewport");
+        assert_eq!(m.candidate(view,source,&entries,&rows),None);
+        assert!(m.candidate(view,source,&entries,&rows).is_some());
+        m.attempted=None;
         m.scroll.borrow_mut().observe(scope,100.,2000.,400.,Motion::Other);
         assert!(!event(-80.));assert_eq!(m.pending_edge_for_test(),None,"not physically at edge");
         m.scroll.borrow_mut().observe(scope,0.,2000.,400.,Motion::Other);
@@ -201,6 +220,8 @@ mod tests {
         signal(&m,150.,2000.,Motion::Other);signal(&m,0.,2000.,Motion::Direct);assert_eq!(m.candidate(next,source,&entries,&rows),None,"stale handler");
         let scope=Scope{view:next,source};m.scroll.borrow_mut().observe(scope,150.,2000.,400.,Motion::Other);m.scroll.borrow_mut().observe(scope,0.,2000.,400.,Motion::Direct);
         assert_eq!(m.candidate(next,source,&entries,&rows),None);
-        assert!(m.candidate(next,source,&entries,&rows).is_some());
+        m.scroll.borrow_mut().observe(scope,0.,2020.,400.,Motion::Other);
+        assert!(m.candidate(next,source,&entries,&rows).is_some(),
+            "a revised estimate at the opposite edge must not disarm a confirmed start");
     }
 }

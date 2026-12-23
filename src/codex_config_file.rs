@@ -120,9 +120,39 @@ fn exact(table:&dyn TableLike,names:&[&str])->bool{
         && table.get("enabled_tools").and_then(Item::as_array).is_some_and(|tools|
             tools.len()==names.len()&&names.iter().all(|name|tools.iter().any(|entry|entry.as_str()==Some(*name))))
 }
-fn old_tool_names(n:usize)->Vec<&'static str>{
-    TOOLS.iter().copied().filter(|name|*name!="managed_report_signature_check").take(41).chain(["managed_dot_dispatch","managed_pair_controller","managed_dot_lifecycle"][..n].iter().copied()).collect()
+fn previous_experiment_names(names:impl IntoIterator<Item=&'static str>)->Vec<&'static str>{
+    names.into_iter().chain(["diagnostic_ping_readonly","diagnostic_ping_conservative","diagnostic_ping_default"]).collect()
 }
+// Only recognize the exact previously emitted owned catalog so Configure
+// can replace it. The removed route names are never registered on the server.
+const LEGACY_SIGNED_DOT_TOOLS:[&str;8]=["managed_dot_access_challenge","managed_dot_access_submit","managed_dot_access_status","managed_dot_access_action","managed_dot_chat_action","managed_dot_slot_action","managed_host_bind_sender","managed_host_send_signed"];
+fn previous_receipt_catalog()->Vec<&'static str>{
+    TOOLS.iter().copied().filter(|name|*name!="managed_admin_action").chain(LEGACY_SIGNED_DOT_TOOLS).chain(["managed_ack_message","managed_verify_owner_message","managed_verify_dot_message"]).collect()
+}
+fn previous_document_catalog()->Vec<&'static str>{
+    previous_receipt_catalog().into_iter().chain(["managed_read_markdown_attachment"]).collect()
+}
+fn previous_artifact_catalog()->Vec<&'static str>{
+    previous_document_catalog().into_iter().filter(|n|!matches!(*n,
+        "managed_list_artifacts"|"managed_read_artifact"|"managed_publish_artifact")).collect()
+}
+fn previous_history_catalog()->Vec<&'static str>{
+    previous_artifact_catalog().into_iter().filter(|name|!matches!(*name,"managed_preview_ui"|"managed_search_files"|"managed_report_signature_check")).map(|name|match name{"managed_read_history"=>"managed_read_conversation","managed_get_operation"=>"managed_project_operation_result",_=>name})
+        .chain(["managed_finish_task","managed_read_prior_history","managed_project_read_result","managed_read_project_file","managed_request_patch","managed_read_image"]).collect()
+}
+fn previous_signature_catalog()->Vec<&'static str>{
+    previous_artifact_catalog().into_iter().filter(|n|*n!="managed_report_signature_check").collect()
+}
+// Exact signature emitted by the retired diagnostic build, not a pattern
+// for accepting arbitrary extra tools. Stock builds migrate it without
+// exposing the diagnostic tools again.
+fn previous_diagnostic_catalog()->Vec<&'static str>{
+    previous_history_catalog().into_iter()
+        .chain(["diagnostic_ping_readonly","diagnostic_ping_conservative","diagnostic_ping_default"])
+        .collect()
+}
+fn configured_tool_set(table:&dyn TableLike)->bool{exact(table,&TOOLS)}
+
 fn classify(doc:&DocumentMut)->Status{
     // Do not overwrite an exact-looking user entry shadowed by a known
     // profile override in the same TOML. External project/policy layers are
@@ -136,13 +166,14 @@ fn classify(doc:&DocumentMut)->Status{
     let Some(servers)=servers.as_table_like() else{return Status::Conflict;};
     let Some(item)=servers.get(NAME) else{return Status::NotConnected;};
     let Some(table)=item.as_table_like() else{return Status::Conflict;};
-    if exact(table,&TOOLS){
+    if configured_tool_set(table){
         return if table.get(PARALLEL).and_then(Item::as_bool)==Some(true){Status::Configured}else{Status::UpgradeAvailable};
     }
-    let previous:Vec<_>=TOOLS.iter().copied().filter(|name|*name!="managed_report_signature_check").collect();
-    if exact(table,&previous){return Status::UpgradeAvailable;}
-    if [19,25,34,38,41,46,50,52].into_iter().any(|n|n<previous.len()&&exact(table,&previous[..n]))
-        ||(1..=3).any(|n|exact(table,&old_tool_names(n))){return Status::UpgradeAvailable;}
+    if exact(table,&previous_experiment_names(previous_artifact_catalog()))
+        ||exact(table,&previous_experiment_names(previous_document_catalog())) {return Status::UpgradeAvailable;}
+    if exact(table,&previous_receipt_catalog())||exact(table,&previous_document_catalog())||exact(table,&previous_artifact_catalog())||exact(table,&previous_signature_catalog())||exact(table,&previous_history_catalog())||exact(table,&previous_diagnostic_catalog()){
+        return Status::UpgradeAvailable;
+    }
     Status::Conflict
 }
 
@@ -168,9 +199,10 @@ fn update(doc:&mut DocumentMut,status:Status,action:Action)->FResult<()> {
         }
         (Action::Connect,Status::UpgradeAvailable)=>{
             let entry=servers.get_mut(NAME).and_then(Item::as_table_like_mut).ok_or(Fault::Conflict)?;
-            if !exact(entry,&TOOLS){
+            if !configured_tool_set(entry){
                 let tools=entry.get_mut("enabled_tools").and_then(Item::as_value_mut).ok_or(Fault::Conflict)?;
-                let mut next=owned_tools();*next.decor_mut()=tools.decor().clone();*tools=next;
+                let mut next=owned_tools();
+                *next.decor_mut()=tools.decor().clone();*tools=next;
             }
             if let Some(flag)=entry.get_mut(PARALLEL).and_then(Item::as_value_mut){
                 if flag.as_bool()!=Some(true){
@@ -368,9 +400,10 @@ mod tests{
     }
 
     #[test]
-    fn configure_upgrades_previous_managed_catalog(){
-        {
-            let names=TOOLS[..52].to_vec();
+    fn configure_upgrades_only_recognized_catalog_with_optional_experiment_names(){
+        let catalogs=[previous_receipt_catalog(),previous_document_catalog(),previous_artifact_catalog(),previous_signature_catalog(),previous_history_catalog(),previous_diagnostic_catalog()];
+        let catalogs=catalogs.into_iter().chain([previous_experiment_names(previous_artifact_catalog()),previous_experiment_names(previous_document_catalog())]);
+        for names in catalogs {
             let input=format!("[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = true\n",
                 serde_json::to_string(&names).unwrap());
             let mut doc=input.parse::<DocumentMut>().unwrap();
@@ -379,10 +412,36 @@ mod tests{
             assert_eq!(classify(&doc),Status::Configured);
             let actual=doc["mcp_servers"]["agent_chat"]["enabled_tools"].as_array().unwrap().iter()
                 .map(|v|v.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
-            let expected=names.into_iter().chain(["managed_dot_chat_action","managed_dot_slot_action"])
+            let expected=TOOLS.iter().copied()
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(actual,expected);
         }
+    }
+
+    #[test]
+    fn direct_configure_migrates_exact_retired_diagnostic_catalog_only(){
+        let folder=Fixture::new();
+        assert_eq!(run_at(&folder.0,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
+        let other="[mcp_servers.other] # untouched\nurl = 'https://example.test/mcp'\n";
+        let names=previous_diagnostic_catalog();
+        let base=format!("{other}\n[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = true\n",
+            serde_json::to_string(&names).unwrap());
+        for custom in [
+            base.replace("diagnostic_ping_default","diagnostic_ping_custom"),
+            format!("{base}startup_timeout_sec = 10\n"),
+        ]{
+            fs::write(folder.config(),&custom).unwrap();
+            assert_eq!(run_at(&folder.0,Action::Connect,true).status,Status::Conflict);
+            assert_eq!(fs::read_to_string(folder.config()).unwrap(),custom);
+        }
+        fs::write(folder.config(),&base).unwrap();
+        assert_eq!(run_at(&folder.0,Action::Inspect,false).status,Status::UpgradeAvailable);
+        assert_eq!(run_at(&folder.0,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
+        let changed=fs::read_to_string(folder.config()).unwrap();
+        assert!(changed.starts_with(other));
+        assert!(changed.contains("managed_read_history"));
+        assert!(!changed.contains("managed_read_prior_history"));
+        assert!(!changed.contains("diagnostic_ping_default"));
     }
 
     #[test]
@@ -393,7 +452,7 @@ mod tests{
         assert_eq!(run_at(&folder.0,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
         let isolated=folder.config();
         let other="# preserved profile comment\r\nmodel = 'fixture-model'\r\n\r\n[mcp_servers.other] # neighboring server\r\nurl = 'https://example.test/mcp'\r\n# neighboring line stays\r\nenabled = false\r\n";
-        let old=format!("{other}\r\n[mcp_servers.agent_chat] # existing Agent Chat entry\r\nurl = '{ENDPOINT}'\r\nenabled = true\r\nenabled_tools = {} # owned allowlist note\r\n",serde_json::to_string(&old_tool_names(3)).unwrap());
+        let old=format!("{other}\r\n[mcp_servers.agent_chat] # existing Agent Chat entry\r\nurl = '{ENDPOINT}'\r\nenabled = true\r\nenabled_tools = {} # owned allowlist note\r\n",serde_json::to_string(&previous_history_catalog()).unwrap());
         fs::write(&isolated,&old).unwrap();
         assert_eq!(run_at(&folder.0,Action::Inspect,false).status,Status::UpgradeAvailable);
         assert_eq!(run_at(&folder.0,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
@@ -408,7 +467,7 @@ mod tests{
         assert!(detached.contains(other));
         assert!(!detached.contains("[mcp_servers.agent_chat]"));
         let stale=format!("{other}\r\n[mcp_servers.agent_chat]\r\nurl = '{ENDPOINT}'\r\nenabled = true\r\nenabled_tools = {}\r\n",
-            serde_json::to_string(&TOOLS[..50]).unwrap());
+            serde_json::to_string(&previous_history_catalog()).unwrap());
         fs::write(&isolated,&stale).unwrap();
         assert_eq!(run_at(&folder.0,Action::Verify,true).status,Status::UpgradeAvailable);
         assert_eq!(fs::read_to_string(&isolated).unwrap(),stale);

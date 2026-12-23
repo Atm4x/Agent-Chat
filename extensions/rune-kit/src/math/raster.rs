@@ -174,9 +174,9 @@ fn to_paint(item_color: [u8; 4], default_ink: Color) -> Paint<'static> {
     // while preserving explicit `\color{...}` colours.
     let [r, g, b, a] = if item_color == [0, 0, 0, 255] {
         [
-            (default_ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (default_ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (default_ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            theme_channel(default_ink.r),
+            theme_channel(default_ink.g),
+            theme_channel(default_ink.b),
             (default_ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
         ]
     } else {
@@ -184,6 +184,13 @@ fn to_paint(item_color: [u8; 4], default_ink: Color) -> Paint<'static> {
     };
     paint.set_color_rgba8(r, g, b, a);
     paint
+}
+
+// Rune Color is linear light. Tiny-skia's bytes are passed to Rune Pixels as
+// straight sRGB; writing linear components directly lets the renderer decode
+// already-linear color as sRGB, darkening the original theme ink.
+pub(super) fn theme_channel(linear: f32) -> u8 {
+    (rune::color::extended_srgb_encode(linear.clamp(0.0,1.0))*255.).round() as u8
 }
 
 /// Rasterised equation ready for GPU upload, with exact `1 / scale` logical dimensions.
@@ -200,7 +207,7 @@ pub(super) struct Rasterized {
 
 /// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
 /// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
-pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32, inline_ink:bool) -> Option<Rasterized> {
     let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
     let scale = scale.clamp(0.5, 3.0);
     let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
@@ -374,6 +381,12 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
     let src = pixmap.data();
     let byte_len = src.len();
     let mut out = vec![0u8; byte_len];
+    let ink_rgb=[theme_channel(ink.r),theme_channel(ink.g),theme_channel(ink.b)];
+    // On dark themes partially covered pixels dominate small italic glyphs and
+    // subscripts. Use a single stronger coverage curve for opaque, light,
+    // neutral theme ink only; preserve full pixels and authored accent colors.
+    let strengthen=inline_ink && ink.a==1.0 && ink_rgb[0]>=205
+        && ink_rgb[0].abs_diff(ink_rgb[1])<=3 && ink_rgb[0].abs_diff(ink_rgb[2])<=3;
     for (s, d) in src.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
         let a = s[3];
         if a == 0 {
@@ -386,7 +399,10 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
             d[0] = ((f32::from(s[0]) * 255.0 / af).round() as u32).min(255) as u8;
             d[1] = ((f32::from(s[1]) * 255.0 / af).round() as u32).min(255) as u8;
             d[2] = ((f32::from(s[2]) * 255.0 / af).round() as u32).min(255) as u8;
-            d[3] = a;
+        d[3] = if strengthen && a>=16 && d[..3].iter().zip(ink_rgb).all(|(v,c)|v.abs_diff(c)<=10) {
+            let a=u32::from(a);
+            (a+(a*(255-a)+255)/510) as u8
+        }else{a};
         }
     }
 

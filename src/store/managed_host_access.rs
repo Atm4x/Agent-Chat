@@ -78,7 +78,7 @@ impl Store {
         for chat in old{
             tx.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[&chat]).map_err(err)?;
             Self::advance_managed_execution_epoch(&tx,&chat)?;
-            Self::expire_queued_managed_host_operations(&tx,&chat,"Legacy command profile replaced by Restricted")?;
+            Self::expire_queued_managed_host_operations(&tx,&chat,"Command profile changed to Restricted")?;
             Self::audit(&tx,&chat,"managed_host.legacy_profile_retired",None,None,"default_off")?;
         }
         tx.commit().map_err(err)
@@ -141,7 +141,7 @@ impl Store {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer a WHERE a.chat=?1
             AND a.provisioned_name IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pool_default_windows_isolation w WHERE w.root=a.root AND w.sid=a.sid))",
             [chat],|r|r.get::<_,bool>(0)).map_err(err)? {
-            return Err("A legacy isolated workspace has competing registrations; no profile change applied".into());
+            return Err("Multiple registrations refer to this isolated workspace. The profile was not changed.".into());
         }
         db.execute("DELETE FROM pool_host_appcontainer WHERE chat=?1",[chat]).map_err(err)?;
         db.execute("DELETE FROM pool_owner_full_host WHERE chat=?1",[chat]).map_err(err)?;

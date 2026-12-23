@@ -32,27 +32,49 @@ pub fn kit() -> Kit {
     k
 }
 pub fn label(s: impl Into<String>, size: f32, weight: f32, ink: &str) -> El {
-    text(s)
+    text(s.into())
         .font(TextStyle::new(size, weight).lh(size * 1.45))
         .color(c(ink))
         .wrap()
 }
 /// Render logical source lines with independent gutters; copy actions preserve the original bytes.
-fn numbered_code(source:&str,lang:&str)->El{
+fn numbered_rows(source:&str,lang:&str)->El{
     use rune_kit::syntax::{self,Syntax,SyntaxTheme};
     let theme=SyntaxTheme::from_kit(&kit()).with(Syntax::Keyword,c("#a7b9f1")).with(Syntax::String,c("#90cfa8")).with(Syntax::Number,c("#e4bc85")).with(Syntax::Function,c("#89c6ee")).with(Syntax::Type,c("#88d0ca"));
     let highlights=syntax::Highlighter::builtin().highlight(Some(lang),source);
     let font=TextStyle::new(12.,400.).mono().lh(18.);
     let line_count=source.lines().count();let gutter=(line_count.max(1).to_string().len() as f32)*8.+14.;
     let mut result=col().w_full().gap(0.).py(7.).fill(c("#0d1218"));let mut offset=0;
-    for (i,raw) in source.split_terminator('\n').take(1000).enumerate(){
+    for (i,raw) in source.split_terminator('\n').enumerate(){
         let line=raw.strip_suffix('\r').unwrap_or(raw);let end=offset+line.len();
         let start=highlights.partition_point(|(range,_)|range.end<=offset);
         let spans=highlights[start..].iter().take_while(|(range,_)|range.start<end).filter_map(|(range,paint)|{let a=range.start.max(offset);let b=range.end.min(end);(a<b).then(||rune::Span::new(a-offset,b-offset).color(theme.paint(*paint)))}).collect();
         let body=rune::rich(if line.is_empty(){" "}else{line},spans).font(font).color(c(INK)).wrap_anywhere().wrap_greedy().selectable(true).grow(1.).min_w(0.);
         result=result.child(row().key(format!("code-line-{i}")).w_full().items_start().gap(9.).px(9.).child(text((i+1).to_string()).font(font).color(c(MUTED)).align(rune::Align::End).w(gutter).shrink()).child(body));offset+=raw.len()+1;
     }
-    if line_count>1000{result=result.child(col().px(12.).py(6.).child(label(format!("{} additional lines · use Copy for complete source",line_count-1000),11.,400.,MUTED)));}result
+    result
+}
+fn numbered_code(source:&str,lang:&str,scope:u64,index:usize,group:usize)->El{
+    // For ordinary snippets the direct layout is faster on first show: the row count is small
+    // and no gutter-width observation is needed. The compact path handles large bodies.
+    const DIRECT_CODE_LINES:usize=64;
+    if source.lines().take(DIRECT_CODE_LINES+1).count()<=DIRECT_CODE_LINES{return numbered_rows(source,lang);}
+    use rune_kit::syntax::{Syntax,SyntaxTheme};
+    // One retained text layout and one native gutter, rather than a materialized widget pair
+    // for every logical line. by_line keeps wrapping/shaping reuse and native selection can span
+    // the whole block (including lines past the old 1,000-row cap).
+    let mut k=kit();
+    k.c.layer_01=c("#0d1218");
+    k.c.text_faint=c(MUTED);
+    let theme=SyntaxTheme::from_kit(&k).with(Syntax::Keyword,c("#a7b9f1"))
+        .with(Syntax::String,c("#90cfa8")).with(Syntax::Number,c("#e4bc85"))
+        .with(Syntax::Function,c("#89c6ee")).with(Syntax::Type,c("#88d0ca"));
+    let font=TextStyle::new(12.,400.).mono().lh(18.);
+    let gutter=(source.lines().count().max(1).to_string().len() as f32)*8.+23.;
+    rune_kit::CodeView::new(source).language(lang).syntax_theme(theme).style(font)
+        .wrap_measure_key((scope,index,group))
+        .plain().gutter_width(gutter).wrap_anywhere(true).by_line(true).padding(9.,7.)
+        .build(&k).key("numbered-code").min_w(0.).fill(c("#0d1218"))
 }
 // The by-value Rune-kit style is large. Stage the fluent builders outside the
 // recursive renderer and borrow one result per visual block (including quiz text).
@@ -105,24 +127,39 @@ fn markdown_controls(markdown: Markdown) -> Markdown {
         .scroll_wide(true)
         .wrap_code(true)
         .tasks_read_only()
-        .images(crate::inline_image::load)
 }
 #[inline(never)]
 pub fn render_markdown<H: Host>(src: &str, style: &MarkdownStyle) -> El {
-    markdown_controls(markdown_links::<H>(src))
-        .code_frame(|_card,frame| {
+    render_markdown_with_images::<H>(src, style, crate::inline_image::load)
+}
+#[inline(never)]
+pub fn render_markdown_with_images<H: Host>(
+    src: &str, style: &MarkdownStyle, resolve: impl Fn(&str) -> Option<rune::Image> + 'static,
+) -> El {
+    render_markdown_flow::<H>(src,style,resolve,false)
+}
+
+/// The same native formatter, with top-level block windowing in a timeline scrollport.
+pub fn render_markdown_flow<H:Host>(
+    src:&str, style:&MarkdownStyle, resolve:impl Fn(&str)->Option<rune::Image>+'static, windowed:bool,
+)->El {
+    use std::hash::{Hash,Hasher};
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hash);
+    let scope=hash.finish();
+    let markdown=markdown_controls(markdown_links::<H>(src)).images(resolve).virtual_blocks(windowed);
+    let replacement=move |frame:&rune_kit::markdown::CodeFrame<'_>| {
             let code=frame.source.to_owned();
             let language=frame.language.unwrap_or("text").chars().take(40).collect::<String>();
             let lines=code.lines().count();
-            let body=numbered_code(&code,&language);
+            let body=numbered_code(&code,&language,scope,frame.index,0);
             col().w_full().gap(0.).radius(10.).fill(c(SURFACE)).border(1.,c(EDGE))
                 .child(row().w_full().items_center().justify_between().px(10.).py(5.)
                     .child(label(format!("{language} · {lines} lines"),11.,550.,MUTED))
                     .child(row().padding(6.).radius(6.).hover(c(PANEL)).role("button").label("Copy code").child(label("Copy",12.,550.,ACCENT)).on_press(move |s:&mut H,tx: &mut rune::Tx|s.copy(tx,&code))))
                 .child(body)
-        })
-        .code_frame_key("agent-chat-code-v20")
-        .render(style)
+        };
+    markdown.replace_code_frame(replacement).code_frame_key("agent-chat-code-v22").render(style)
 }
 pub fn md<H: Host>(src: &str, k: &Kit) -> El {
     let style = prepare_markdown_style(k);
@@ -145,6 +182,6 @@ pub fn code_stack<H:Host>(files:&[CodeFile],message:i64,block:usize,s:&H,k:&Kit)
         if let Some(path)=file.name.as_ref().and_then(|p|crate::navigation::code_target(p).or_else(||crate::navigation::relative_target(p))){header=header.child(row().padding(6.).radius(6.).hover(c(PANEL)).help("Reveal in file manager").role("button").child(label("Reveal",12.,550.,ACCENT)).on_press(move|s:&mut H,tx: &mut rune::Tx|s.navigate(&path,tx)));}
         let source=file.source.clone();header=header.child(row().padding(8.).radius(6.).hover(c(PANEL)).role("button").focusable(true).help("Copy complete file").child(label("Copy",12.,550.,ACCENT)).on_press(move|s:&mut H,tx: &mut rune::Tx|s.copy(tx,&source)));
         if idx>0||files.len()>1{stack=stack.child(col().w_full().h(1.).fill(c(EDGE)));}
-        stack=stack.child(header);if open{stack=stack.child(col().w_full().px(6.).pb(6.).child(numbered_code(&file.source,&file.language)));}
+        stack=stack.child(header);if open{stack=stack.child(col().w_full().px(6.).pb(6.).child(numbered_code(&file.source,&file.language,message as u64,idx,block)));}
     }stack
 }

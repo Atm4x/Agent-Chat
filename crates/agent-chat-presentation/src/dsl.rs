@@ -1067,6 +1067,15 @@ pub enum Node {
         #[serde(default = "image_height")]
         height: f32,
     },
+    ArtifactImage {
+        artifact_id: String,
+        #[serde(default)]
+        alt: String,
+        #[serde(default)]
+        caption: String,
+        #[serde(default = "image_height")]
+        height: f32,
+    },
     Scene {
         width: f32,
         height: f32,
@@ -1121,6 +1130,12 @@ impl Node {
         }
     }
 }
+pub fn valid_artifact_image_id(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i,b)| {
+        if matches!(i,8|13|18|23) { b == b'-' }
+        else { b.is_ascii_digit() || matches!(b,b'a'..=b'f') }
+    })
+}
 
 fn one() -> Expr {
     crate::numeric_prop::literal(1.)
@@ -1162,23 +1177,40 @@ pub fn parse(src: &str) -> Result<Node, String> {
     Ok(node)
 }
 pub fn validated_node(src:&str)->Result<Node,String>{
+    validated_node_with_budget(src).map(|(node,_)|node)
+}
+
+#[derive(serde::Serialize)]
+pub struct VisualBudget {
+    pub source_bytes: usize,
+    pub lowered_bytes: usize,
+    pub expanded_bytes: usize,
+    pub layout_nodes: usize,
+    pub evaluation_cost: usize,
+}
+
+pub fn validated_node_with_budget(src:&str)->Result<(Node,VisualBudget),String>{
     let v = authoring_source(src)?;
     bound(&v, 0, &mut 0)?;
-    if (src.len() > 32768 || (crate::ui_jsx::recognizes(src) && v.encoded_size()? > 32768)) && v.get("type").and_then(crate::ui_source::Source::as_str) != Some("diff") {
-        return Err("Visual block limit (32 KiB); standalone diff reviews may use the message byte budget".into());
+    let lowered_bytes=if crate::ui_jsx::recognizes(src){v.encoded_size()?}else{src.len()};
+    if src.len().max(lowered_bytes)>32768 && v.get("type").and_then(crate::ui_source::Source::as_str) != Some("diff") {
+        return Err(format!("Visual block limit (32 KiB): source {} bytes, lowered {} bytes, limit 32768; standalone diff reviews may use the message byte budget",src.len(),lowered_bytes));
     }
     let v=crate::components::compile(v)?;
     bound(&v,0,&mut 0)?;
-    if v.encoded_size()?>65536{return Err("Expanded visual document size limit".into());}
+    let expanded_bytes=v.encoded_size()?;
+    if expanded_bytes>65536{return Err(format!("Expanded visual document size limit: {expanded_bytes}/65536 bytes"));}
     let node: Node = v.decode()?;
     let mut count = 0;
     validate(&node, 0, &mut count, false)?;
     crate::data_ui::validate_document(&node)?;
     crate::semantic::validate(&node)?;
-    if plot_cost(&node) > 250_000 {
-        return Err("Plot computation budget exceeded".into());
+    let evaluation_cost=plot_cost(&node);
+    if evaluation_cost > 250_000 {
+        return Err(format!("Plot computation budget exceeded: {evaluation_cost}/250000"));
     }
-    Ok(node)
+    Ok((node,VisualBudget {source_bytes:src.len(),lowered_bytes,expanded_bytes,
+        layout_nodes:count,evaluation_cost}))
 }
 fn plot_cost(n: &Node) -> usize {
     let props=n.text_props().into_iter().filter_map(TextProp::expression).map(Expr::cost).sum::<usize>();
@@ -1238,7 +1270,7 @@ fn validate(n: &Node, depth: usize, count: &mut usize, in_popup: bool) -> Result
     for (expr,rule,name) in n.numeric_props(){rule.validate(expr,name)?;}
     for expr in n.domain_props(){crate::numeric_prop::validate_domain(expr)?;}
     if depth > 12 || *count > 128 {
-        return Err("Layout node limit".into());
+        return Err(format!("Layout node limit: depth {depth}/12, nodes visited {count}/128"));
     }
     let fail = || Err("Invalid visual component dimensions or count".to_string());
     if in_popup && matches!(n, Node::Popover { .. }) { return Err("Nested popovers are not supported".into()); }
@@ -1346,6 +1378,9 @@ fn validate(n: &Node, depth: usize, count: &mut usize, in_popup: bool) -> Result
         {
             return fail();
         }
+        Node::ArtifactImage {artifact_id,alt,caption,height}
+            if !valid_artifact_image_id(artifact_id) || alt.len()>512 || caption.len()>1024
+                || !(80.0..=420.0).contains(height) => return fail(),
         Node::Scene {
             width,
             height,

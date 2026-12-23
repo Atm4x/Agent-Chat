@@ -99,6 +99,8 @@ pub struct Message {
     pub origin: Option<crate::pool::Origin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<(i64,i64)>,
 }
 #[derive(Serialize)]
 pub struct Credentials {
@@ -126,6 +128,45 @@ impl Store {
     }
     pub fn open_with_desktop(path: &Path, desktop: bool) -> Result<Self> {
         let db = Connection::open(path).map_err(err)?;
+        Self::open_connection(db, path, desktop)
+    }
+
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    pub(crate) fn open_ui_turn_snapshot(path: &Path) -> Result<Self> {
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let _read_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ: reject overlap with an active writable SQLite connection.
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).map_err(|e| e.to_string())?
+        };
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        match std::fs::metadata(wal) {
+            Ok(meta) if meta.len() != 0 => return Err("Snapshot refused: close and checkpoint the stock database first".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let absolute = path.to_str().ok_or("Snapshot path is not representable")?;
+        let absolute = absolute.strip_prefix(r"\\?\").unwrap_or(absolute);
+        let filename = absolute.replace('\\', "/").replace('%', "%25").replace('#', "%23").replace('?', "%3f");
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        // Immutable read of a checkpointed closed file avoids opening or creating SHM/WAL.
+        let source = Connection::open_with_flags(format!("file:{filename}?immutable=1"), flags).map_err(err)?;
+        let mut snapshot = Connection::open_in_memory().map_err(err)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut snapshot).map_err(err)?;
+            // This diagnostic expects a closed stock app and an uncontended snapshot.
+            if backup.step(-1).map_err(err)? != rusqlite::backup::StepResult::Done {
+                return Err("Diagnostic source busy; no snapshot opened".into());
+            }
+        }
+        drop(source);
+        Self::open_connection(snapshot, Path::new(":memory:"), true)
+    }
+
+    fn open_connection(db: Connection, path: &Path, desktop: bool) -> Result<Self> {
         let old_schema: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agents') AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_config')",[],|r|r.get(0)).map_err(err)?;
         if old_schema && path != Path::new(":memory:") {
             let backup = path.with_extension(format!("pre-v05-{}.sqlite3",Uuid::new_v4()));
@@ -152,14 +193,13 @@ impl Store {
         Self::init_output(&db)?;
         Self::init_observation(&db)?;
         Self::init_checkpoints(&db)?;
+        Self::init_change_audit(&db)?;
         Self::init_composer(&db)?;
         Self::init_history_projection(&db)?;
         Self::init_pool(&db)?;
         Self::init_agent_passes(&db)?;
-        Self::init_dot_delegation(&db)?;
-        Self::init_dot_lifecycle(&db)?;
-        Self::init_dot_access(&db)?;
-        Self::init_native_dot(&db)?;
+        Self::init_artifacts(&db)?;
+        Self::init_controller_actions(&db)?;
         Self::init_host_launch(&db)?;
         Self::init_host_read(&db)?;
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
@@ -486,8 +526,14 @@ impl Store {
     pub fn incoming_head(&self)->Result<i64> {
         self.0.lock().unwrap().query_row("SELECT coalesce(max(id),0) FROM messages WHERE role='agent'",[],|r|r.get(0)).map_err(err)
     }
-    pub fn incoming_since(&self,after:i64)->Result<(i64,i64)> {
-        self.0.lock().unwrap().query_row("SELECT coalesce(max(id),?1), count(*) FROM messages WHERE role='agent' AND id>?1",[after],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)
+    pub fn incoming_since(&self,after:i64)->Result<(i64,i64,i64)> {
+        // Only a committed final reply is a production end-of-turn signal.
+        // The cursor still covers intermediate replies for their animation.
+        self.0.lock().unwrap().query_row(
+            "SELECT coalesce(max(m.id),?1), count(*), count(CASE WHEN k.kind='final' THEN 1 END)
+             FROM messages m LEFT JOIN message_kinds k ON k.message_id=m.id
+             WHERE m.role='agent' AND m.id>?1",[after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).map_err(err)
     }
     pub fn send_user(&self, id: &str, text: &str) -> Result<i64> {self.send_user_kind(id,text,None)}
     #[cfg(any(feature="desktop",test))]
@@ -550,6 +596,9 @@ impl Store {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS message_times(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, sent_at INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS message_time_insert AFTER INSERT ON messages WHEN NEW.role IN ('user','agent') BEGIN
                 INSERT INTO message_times(message_id,sent_at) VALUES(NEW.id,unixepoch());
+            END;
+            CREATE TRIGGER IF NOT EXISTS message_tool_time_insert AFTER INSERT ON messages WHEN NEW.role='tool' BEGIN
+                INSERT OR IGNORE INTO message_times(message_id,sent_at) VALUES(NEW.id,unixepoch());
             END;").map_err(err)?;
         if !existed {
             tx.execute("INSERT INTO message_times(message_id,sent_at) SELECT message_id,created_at FROM inbox_entries WHERE created_at IS NOT NULL",[]).map_err(err)?;
@@ -559,6 +608,7 @@ impl Store {
     fn message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         Ok(Message {
             id: r.get(0)?,
+            reply_to: match r.as_ref().column_index("pool_reply") {Ok(i)=>r.get::<_,Option<String>>(i)?.map(|s|composer_store::decode(s,i)).transpose()?, Err(_)=>None},
             role: r.get(1)?,
             text: r.get(2)?,
             read: r.get(3)?,
@@ -636,7 +686,7 @@ impl Store {
     pub fn history(&self, id: &str) -> Result<Vec<Message>> {
         let db = self.0.lock().unwrap();
         Self::expire_proxy(&db)?;
-        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
+        let mut q=db.prepare("SELECT m.id,m.role,m.text,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document, (SELECT json_array(target_message_id,target_revision) FROM pool_reply_references WHERE message_id=m.id) AS pool_reply FROM (SELECT id,role,text,agent FROM messages WHERE agent=?1 ORDER BY id DESC LIMIT 200) m JOIN agents a ON a.id=m.agent LEFT JOIN agent_receipts r ON r.message_id=m.id LEFT JOIN message_kinds k ON k.message_id=m.id ORDER BY m.id").map_err(err)?;
         q.query_map([id], Self::message)
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
@@ -660,6 +710,9 @@ impl Store {
     }
 }
 mod composer_store;
+pub(crate) use pool_store::AgentIdentity;
+mod artifact_store;
+pub(crate) use artifact_store::{ArtifactDraft,ArtifactKind,ArtifactSource,ChatArtifact};
 mod history_projection;
 #[cfg(feature="desktop")]
 pub(crate) use composer_store::{merge_paths, OutboundRecipient, QuestionRequest};
@@ -668,6 +721,10 @@ pub(crate) use composer_store::QuestionAnswer;
 mod history_store;
 #[cfg(any(feature="desktop",test))]
 mod history_search;
+#[cfg(feature="desktop")]
+mod global_search;
+#[cfg(feature="desktop")]
+pub(crate) use global_search::{GlobalLane, Hit, SearchGroup};
 #[cfg(any(feature="desktop",test))]
 mod history_search_index;
 #[cfg(feature="desktop")]
@@ -677,7 +734,7 @@ mod diff_store;
 pub(crate) use history_store::HistoryRequest;
 #[cfg(feature="desktop")]
 pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide, ToolDetails, MAX_LIVE_TOOL_DETAILS};
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
 mod proxy_admission;
@@ -687,12 +744,9 @@ mod agent_pass_store;
 pub(crate) use agent_pass_store::AgentPass;
 mod pool_store;
 mod pool_control;
-mod dot_delegation;
-mod dot_lifecycle;
 mod host_launch;
 mod host_read;
-pub(crate) mod dot_access;
-mod native_dot;
+mod controller_actions;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;
 pub(crate) use pool_harness::{DocumentInfo,DocumentPayload};
@@ -704,6 +758,9 @@ mod output_store;
 mod process_observation;
 pub(crate) use process_observation::ManagedProcessView;
 mod checkpoint_store;
+mod change_audit;
+#[cfg(feature="desktop")]
+pub(crate) use change_audit::{ChangeOperation, ChangeFile};
 mod observation_store;
 pub use observation_store::Observation;
 mod steering_store;
@@ -777,7 +834,7 @@ mod tests {
         let unknown_user=s.send_user("a","historical without date").unwrap();
         {
             let db=s.0.lock().unwrap();
-            db.execute_batch("DROP TRIGGER message_time_insert; DROP TABLE message_times;").unwrap();
+            db.execute_batch("DROP TRIGGER message_tool_time_insert; DROP TRIGGER message_time_insert; DROP TABLE message_times;").unwrap();
             db.execute("UPDATE inbox_entries SET created_at=1700000000 WHERE message_id=?1",[old_user]).unwrap();
             db.execute("UPDATE inbox_entries SET created_at=NULL WHERE message_id=?1",[unknown_user]).unwrap();
         }

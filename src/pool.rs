@@ -38,7 +38,6 @@ pub struct Snapshot {
     pub device: DeviceView,
     pub control: Vec<ControlEvent>,
     pub controller_paired: bool,
-    pub dot_controller_paired: bool,
     pub leader_chat_id: Option<String>,
     pub orchestrator_preference: Option<bool>,
 }
@@ -113,9 +112,6 @@ impl Slot {
             return "Stop accepted · awaiting host";
         }
         match self.phase.as_str() {
-            "legacy" if self.listening => "Listening · legacy",
-            "legacy" if self.stale => "No recent signal · legacy",
-            "legacy" => "Legacy connection",
             "pending" => "Launch pending",
             "accepted" => "Accepted · not connected",
             "reconcile" => "Connection expired",
@@ -192,6 +188,8 @@ pub struct InboxEntry {
     pub revision: Option<i64>,
     pub text: String,
     pub attachments: Vec<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub artifacts: Vec<crate::store::ChatArtifact>,
     pub image: Option<crate::attachments::ImageInfo>,
     pub(crate) question_answer: Option<crate::store::QuestionAnswer>,
 }

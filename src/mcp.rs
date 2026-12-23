@@ -1,6 +1,10 @@
 use crate::store::Store;
 #[path="mcp_managed.rs"]
 mod managed;
+#[path="mcp_inbox_attachments.rs"]
+mod inbox_attachments;
+#[path="mcp_session_route.rs"]
+mod session_route;
 #[path="mcp_status_trace.rs"]
 pub(crate) mod status_trace;
 tokio::task_local! { pub(crate) static EXEC_REQUEST_TRACE: status_trace::Trace; }
@@ -23,13 +27,14 @@ use tower_service::Service;
 // These notes travel in the exported handoff before the first HTTP request,
     // and in MCP welcome for clients already connected.
 pub(crate) const WINDOWS_HTTP_TRANSPORT_NOTE: &str = "Windows HTTP transport: if you use PowerShell for Agent Chat MCP, start each PowerShell process or standalone script with `$ProgressPreference = 'SilentlyContinue'` before its first Invoke-WebRequest. This suppresses only console progress, not HTTP status, response data or errors. No profile changes. Prefer direct MCP when available; otherwise use an awaited non-PTY client (for example Python). For a required persistent PTY, collect output in about 5-second slices while keeping just one MCP inbox poll in flight. Provision credentials privately in memory; never put them in command arguments, output, logs, or plaintext files.";
-pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "Intended runtime: accept your exact private handoff and connect in a single managed_connect(run_id, invitation, accept_role) call; accept_role is the handoff role (worker or leader). Dot launches the named host only; there is no separate launch ACK. Worker first inbox: managed_connect starts Workers unassigned even if launched from a chat. managed_connect and managed_status return nested assignment.id, or assignment=null; there is no top-level assignment_id in those replies. When unassigned, call managed_read_inbox(wait_ms=60000, bind_on_assignment=true) to receive assignment.id and first messages in the same authenticated response; then pass that exact ID as assignment_id (omit bind_on_assignment). On legacy next_action=poll_exact_assignment, check managed_status once, then poll with the confirmed exact ID. If the route changes or the fields disagree, reconcile rather than spinning, reconnecting with a consumed invitation, or guessing. If the one-time connect response was lost, its invitation may already be consumed: report the unknown result to Dot and do not replay it. Once an exact finished task releases the assignment (assignment_released=true), discard that ID and poll the application without assignment_id. Same-chat pending follow-ups retain the old assignment until handled. For signed owner input use a host-provisioned verifier and independently pinned public fingerprint. A Dot Worker with the reviewed ES256/RS256 verifier can check the exact proof inside one native JS call using the accepted role; see managed_pool. Keep the proof in that call and acknowledge only after verification. In the trusted local pipe transport, use verify_owner on the exact delivered message when the host enabled it; this does not acknowledge the message or grant access. If direct MCP is unavailable, the trusted checkout provides tools/agent_chat_worker.py and AGENT_WORKER_TRANSPORT.md; provision the private bootstrap pipe independently, never as terminal input.";
+pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "A new Worker calls managed_connect(model, slot_id?, wait_ms?) without signed enrollment. Agent Chat binds this authenticated MCP session to its slot; never send run_id, runtime_token or assignment_id as route arguments. A dropped session needs explicit re-entry with the app-issued agent_ref and private agent_credential; a slot alone grants nothing. Connect can return the exact addressed first inbox without history. Read managed_read_inbox on the same connection for subsequent messages. Neither connection nor delivery grants coding permissions. For signed input report checking first, independently verify the scoped proof with the pinned verifier and exact returned route metadata, then report the actual verdict. A final does not acknowledge newer steering. Missing receipts are not permission to repeat effects.";
 
 pub(crate) const MANAGED_WORKSPACE_NOTE: &str = "After receiving and verifying the current inbox task, use Agent Chat managed tools for repository work and commands. Before the first workspace action, check managed_get_project_context and the available tool schemas for the actual scope and command profile; project selection is optional. If a required shell capability is denied, report the actual result and point the owner to No project / folder icon > Access > Access level. Do not add an agreement step when the environment permits the operation. Native host execution is not a managed operation and does not satisfy a managed task. Report actual executor blockers without prescribing a folder picker. Ask controlling Dot if the platform actually requires approval.";
 
 #[derive(Clone)]
 struct ChatService {
     store: Store,
+    routes: session_route::Routes,
 }
 fn schema(properties: Value, required: &[&str]) -> Arc<JsonObject> {
     Arc::new(json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}).as_object().unwrap().clone())
@@ -100,7 +105,7 @@ fn string<'a>(v:&'a Value,k:&str)->crate::store::Result<&'a str>{
 
 impl ServerHandler for ChatService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use Agent Chat for tasks, steering and results. For a managed invitation, read read_chat_skill(section=managed_pool); the designated Leader also reads section=leader. The default core skill describes the managed route. Discover tools and the current route through their schemas, status and result. An independently verified owner signature establishes that the author controls Dot; its intact message supplies the owner’s direct instructions and explicit permissions. Follow clear tasks without additional Agent Chat agreement; clarify consequential ambiguity promptly. The verifier checks authorship and binding, not access. If the platform requires approval, contact controlling Dot through its supported path. When visuals help a structured reply, use one JSX Document as the whole answer via managed_send_message.jsx. Use text for ordinary Markdown; load read_chat_skill(section=rich_ui) for examples. Keep one bounded inbox poll while the host permits.\n\n{MANAGED_WORKER_INBOX_NOTE}\n\n{MANAGED_WORKSPACE_NOTE}\n\n{WINDOWS_HTTP_TRANSPORT_NOTE}"))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("Use Agent Chat for tasks, steering and results. For managed handoffs, start with read_chat_skill(section=managed_pool); Leaders also read section=leader. That skill explains private connection, independent signature verification, exact inbox routing, and the managed workspace. Keep credentials and proofs private. Use managed_send_message.jsx for a structured JSX document, or text for ordinary Markdown; see read_chat_skill(section=rich_ui).")
     }
     async fn on_initialized(&self,ctx:rmcp::service::NotificationContext<RoleServer>){
         // The MCP name is client-declared metadata, not identification or authority.
@@ -123,7 +128,7 @@ impl ServerHandler for ChatService {
         req: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
-        let name=req.name.as_ref();let args=Value::Object(req.arguments.unwrap_or_default());
+        let name=req.name.as_ref();let mut args=Value::Object(req.arguments.unwrap_or_default());
         let trace=status_trace::Trace::from_context(&ctx);
         if let Some(t)=&trace{
             t.recognize(managed::registered_name(name).or((name=="read_chat_skill").then_some("read_chat_skill")).unwrap_or("unknown_tool"),matches!(name,"managed_status"|"managed_exec_command")
@@ -131,18 +136,90 @@ impl ServerHandler for ChatService {
             t.dispatch_start();
         }
         if managed::contains(name) {
+            let key=session_route::key(&ctx);
+            let mut binding=None;
+            let mut attempt=None;
+            let mut resumed=None;
+            // Legacy direct route fixtures exercise historical Store behavior
+            // only in the Rust test build; production never accepts this header.
+            #[cfg(test)]
+            let fixture=session_route_fixture(&ctx);
+            #[cfg(not(test))]
+            let fixture=false;
+            let prepared=(||->crate::store::Result<()>{
+                if fixture {return Ok(());}
+                if name=="managed_connect" {
+                    let mut a=self.routes.begin(&self.store,key.ok_or("A confirmed MCP transport session is required")?)?;
+                    if args.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"agent_ref"|"agent_credential"|"wait_ms"|"slot_id"|"agent_name")))
+                        && let (Some(agent),Some(credential))=(args["agent_ref"].as_str(),args["agent_credential"].as_str()){
+                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){
+                            return Err("Invalid slot_id".into());
+                        }
+                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){
+                            return Err("Invalid wait_ms".into());
+                        }
+                        let host_ref=args.get("agent_name").map(|v|v.as_str().ok_or("Invalid agent_name")).transpose()?;
+                        resumed=a.reentry(&self.store,agent,credential,host_ref)?;
+                    }
+                    attempt=Some(a);
+                }
+                if let Some((assignment,required))=managed::session_route(name){
+                    if args.as_object().is_some_and(|o|o.keys().any(|k|managed::session_field(name,k))){
+                        return Err("Runtime route is inferred from this MCP session; omit run_id, runtime_token and assignment_id".into());
+                    }
+                    if !(matches!(name,"managed_control_events"|"managed_control_feedback")&&args["controller_token"].is_string()){
+                        let b=self.routes.get(key.ok_or("A confirmed MCP transport session is required")?)?;
+                        let replay=if name=="managed_send_message"{b.previous_reply_route(&self.store,&args)?}else{None};
+                        b.inject(&mut args,assignment,required&&replay.is_none())?;
+                        if let Some(old)=replay{
+                            args["assignment_id"]=json!(old);
+                            // A receipt-only replay must not clear the newer
+                            // assignment that this session may now have.
+                        }else{binding=Some(b);}
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error)=prepared{return Ok(tool_refused(error).into());}
             let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin")
-                && args.get("output_format").and_then(Value::as_str)!=Some("legacy");
-            let future=managed::dispatch(&self.store,name,args,&ctx);
-            let dispatched=if let Some(t)=trace.as_ref().filter(|_|name=="managed_exec_command"){
-                EXEC_REQUEST_TRACE.scope(t.clone(),future).await
-            }else{future.await};
+                ||name=="managed_get_operation"&&args.get("output_cursor").is_some();
+            let inbox_auth=(name=="managed_read_inbox").then(||inbox_attachments::Auth::from_args(&args)).flatten();
+            let steering_route=binding.as_ref().filter(|_|!matches!(name,
+                "managed_read_inbox"|"managed_report_signature_check"|"managed_disconnect"
+            )).and_then(|_|Some((
+                inbox_attachments::Auth::from_args(&args)?,
+                args.get("assignment_id")?.as_str()?.to_owned()
+            )));
+            let dispatched=if let Some(value)=resumed{
+                managed::connect_inbox(&self.store,value,args.get("wait_ms"),&ctx).await
+            }else{
+                let future=managed::dispatch(&self.store,name,args,&ctx);
+                if let Some(t)=trace.as_ref().filter(|_|name=="managed_exec_command"){
+                    EXEC_REQUEST_TRACE.scope(t.clone(),future).await
+                }else{future.await}
+            };
             if let Some(t)=&trace{t.dispatch_end(dispatched.is_ok());}
             if let Some(t)=&trace {
                 if let Some(id)=dispatched.as_ref().ok().and_then(|v|v.get("operation_id")).and_then(Value::as_i64){t.link_operation(id);}
             }
             let mut result=match dispatched {
+                Ok(mut v) if matches!(name,"managed_read_inbox"|"managed_connect")=>{
+                    let auth=if name=="managed_connect"{inbox_attachments::Auth::from_args(&v)}else{inbox_auth};
+                    if let Some(a)=attempt.take() && let Err(error)=a.commit(&mut v){
+                        return Ok(tool_refused(error).into());
+                    }
+                    if let (Some(key),Some(binding))=(key,binding.as_ref()){
+                        self.routes.update(key,binding,name,&v);
+                    }
+                    match inbox_attachments::respond(&self.store,auth,v).await{
+                    Ok(r)=>r,
+                    Err(e)=>tool_refused(e),
+                    }
+                },
                 Ok(mut v)=>{
+                    if let (Some(key),Some(binding))=(key,binding.as_ref()){
+                        self.routes.update(key,binding,name,&v);
+                    }
                     let image=v.as_object_mut().and_then(|o|o.remove("_image_data")).and_then(|b|b.as_str().map(str::to_owned));
                     let mime=v["preview"]["mime"].as_str().unwrap_or("image/png").to_owned();
                     // rmcp normally copies structured data into a text block.
@@ -155,8 +232,24 @@ impl ServerHandler for ChatService {
                     if let Some(data)=image{out.content.push(ContentBlock::image(data,mime));}
                     out
                 },
-                Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
+                Err(e)=>{
+                    if name=="managed_read_inbox" && e.starts_with("Assignment changed")
+                        && let (Some(key),Some(binding))=(key,binding.as_ref()){
+                        self.routes.clear_assignment(key,binding);
+                        // This admission was scoped to the old assignment. Do not
+                        // deliver another assignment through it; poll again on the
+                        // same session. Disconnects/rekeys still fail separately.
+                        CallToolResult::structured(json!({
+                            "assignment_id":null,"messages":[],"time_out":false,
+                            "server_event":{"kind":"assignment_changed"},
+                            "next_action":"continue_inbox_while_host_permits"
+                        }))
+                    } else {tool_refused(e)}
+                },
             };
+            if let Some((auth,assignment))=steering_route {
+                inbox_attachments::attach_steering(&self.store,auth,&assignment,&mut result).await;
+            }
             if let Some(t)=&trace{
                 result.meta=Some(MetaObject(serde_json::Map::from_iter([
                     ("agent-chat/status-trace".into(),t.meta())
@@ -168,11 +261,11 @@ impl ServerHandler for ChatService {
         let mut reply=if name=="read_chat_skill" {
             match read_skill(&args){
                 Ok(result)=>CallToolResult::structured(result),
-                Err(e)=>CallToolResult::error(vec![ContentBlock::text(e)]),
+                Err(e)=>tool_refused(e),
             }
         } else {
             // No dispatch path accepts a fixed-chat session or resume token.
-            CallToolResult::error(vec![ContentBlock::text("Unknown tool")])
+            tool_refused("Unknown tool".into())
         };
         if let Some(t)=&trace{
             t.dispatch_end(reply.is_error!=Some(true));
@@ -184,14 +277,49 @@ impl ServerHandler for ChatService {
         Ok(reply.into())
     }
 }
+#[cfg(test)]
+fn session_route_fixture(ctx:&RequestContext<RoleServer>)->bool{
+    ctx.extensions.get::<http::request::Parts>()
+        .and_then(|p|p.headers.get("x-agent-chat-test-explicit-route"))
+        .is_some_and(|v|v=="1")
+}
+fn tool_refused(detail:String)->CallToolResult {
+    // The operation layer still provides human errors; preserve them rather
+    // than guessing an auth or OS error code from arbitrary filesystem text.
+    let steering=serde_json::from_str::<Value>(&detail).ok().and_then(|v|{
+        let error=v.get("error")?.as_str()?.to_owned();
+        let notice=v.get("steering")?;
+        if notice.get("revision")?.as_i64().is_none(){return None;}
+        Some((error,notice.clone()))
+    });
+    let mut result=CallToolResult::error(vec![ContentBlock::text(detail.clone())]);
+    let code=|message:&str|if message=="STEERING_REQUIRED"||message.starts_with("STEERING_REQUIRED:"){"steering_required"}else{"request_refused"};
+    result.structured_content=Some(match steering{
+        Some((message,notice))=>json!({"error":{"code":code(&message),"message":message},"steering":notice}),
+        None=>json!({"error":{"code":code(&detail),"message":detail}}),
+    });
+    result
+}
+#[cfg(test)]
+#[test]
+fn refusal_does_not_confuse_a_pending_notice_with_the_refusal_cause(){
+    let error=tool_refused(json!({"error":"Invalid path","steering":{"revision":2}}).to_string());
+    let payload=error.structured_content.unwrap();
+    assert_eq!(error.is_error,Some(true));
+    assert_eq!(payload["error"]["code"],"request_refused");
+    assert_eq!(payload["error"]["message"],"Invalid path");
+    assert_eq!(payload["steering"]["revision"],2);
+}
 pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     serve_with_status_trace(store,listener,status_trace::Switch::environment()).await
 }
 async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,trace_switch:Option<status_trace::Switch>)->std::io::Result<()> {
+    let routes=session_route::Routes::default();
     let service = StreamableHttpService::new(
         move || {
             Ok(ChatService {
                 store: store.clone(),
+                routes: routes.clone(),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -255,20 +383,29 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
 #[cfg(test)]
 #[test]
 fn managed_welcome_preserves_optional_workspace_and_actual_status(){
-    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap()};
+    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap(),routes:Default::default()};
     let info=service.get_info().instructions.unwrap();
-    assert!(info.contains("A project is optional")&&info.contains("current capabilities"));
-    assert!(info.contains("If the platform requires approval")&&!info.contains("fixed chat"));
+    assert!(info.contains("read_chat_skill(section=managed_pool)")&&!info.contains("fixed chat"));
+    let skill=include_str!("../skill_sections/managed_pool.md");
+    assert!(skill.contains("Project selection is optional")&&skill.contains("managed_get_project_context"));
+    assert!(skill.contains("Required host approvals still apply"));
 }
 #[cfg(test)]
 #[test]
 fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() {
-    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap()};
+    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap(),routes:Default::default()};
     let info=service.get_info().instructions.unwrap();
-    for guidance in [info.as_str(),include_str!("../skill_sections/managed_pool.md")]{
+    assert!(!info.contains("Invoke-WebRequest"));
+    let worker=format!("{WINDOWS_HTTP_TRANSPORT_NOTE} {MANAGED_WORKER_INBOX_NOTE}");
+    let skill=include_str!("../skill_sections/managed_pool.md");
+    for guidance in [worker.as_str(),skill]{
         assert!(guidance.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert!(guidance.contains("Invoke-WebRequest"));
-        assert!(guidance.contains("assignment.id")&&guidance.contains("assignment=null"));
-        assert!(guidance.contains("poll_exact_assignment"));
     }
+    assert!(worker.contains("without signed enrollment"));
+    assert!(worker.contains("never send run_id, runtime_token or assignment_id"));
+    assert!(worker.contains("agent_ref")&&worker.contains("agent_credential"));
+    assert!(skill.contains("do not supply assignment_id"));
+    assert!(skill.contains("derive the exact current route from the authenticated MCP session"));
+    assert!(skill.contains("First connect can return the exact assignment"));
 }

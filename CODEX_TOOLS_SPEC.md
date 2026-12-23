@@ -1,6 +1,8 @@
 # AgentChat · Инструменты облачных субагентов Dot
 
-Спецификация по локальным исходникам на 17 декабря 2026 года. Статус документа — инвентаризация и предложения по развитию. Регистрацию через Configure выполняет владелец. Предлагаемые имена не входят в действующий контракт.
+Историческая спецификация по локальным исходникам на 17 декабря 2026 года, обновлённая 22 декабря 2026 года после удаления подписанного администрирования Dot. Статус документа — инвентаризация и предложения по развитию. Регистрацию локального MCP-профиля через Configure выполняет владелец. Предлагаемые и исторические имена из таблиц ниже не входят в действующий контракт.
+
+**Актуальный контракт администрирования:** любой подключённый локальный MCP-процесс, пока Agent Chat запущен, вызывает `managed_admin_action(action, parameters)` без Ed25519-ключа, challenge, nonce, гранта, подписанного конверта или runtime identity. Действуют точные allowlist-поля действия, UUID `request_id` для идемпотентных записей, ревизии, проверки активного чата, назначения и состояния хоста. Администрирование не запускает и не останавливает реальный хост, не исполняет команды и не выдаёт права ОС. Старые `managed_dot_*`, `managed_host_bind_sender` и `managed_host_send_signed` удалены. Единственная подпись авторства сообщения — Windows Hello владельца для его сообщений. Подробности: [DOT_LIFECYCLE.md](DOT_LIFECYCLE.md) и MCP `tools/list`.
 
 ## 1. Как устроена система
 
@@ -17,7 +19,7 @@
 
 ## 2. Что уже есть
 
-В Configure доступен профиль из 38 имён. К 19 исходным добавлены шесть инструментов работы с кодом, семь методов MCP Bridge, два метода Code Mode и четыре инструмента для отмены операции, изменения размера терминала, чтения и обновления плана. Владелец включает профиль вручную.
+Через Configure доступен локальный MCP-профиль Agent Chat. Его актуальный состав определяется `tools/list` и `src/codex_mcp.rs`, а не историческим счётом имён ниже. Владелец включает профиль вручную.
 
 | Инструмент | Что делает | Существенные отличия |
 |---|---|---|
@@ -36,7 +38,7 @@
 2. Перед изменениями проверить очередь владельца и ревизию. При ожидающем сообщении вернуть `STEERING_REQUIRED`. Повторить проверку при фактическом допуске к исполнению после очереди. Чтения могут вернуть результат вместе с уведомлением.
 3. Во время ожидания отслеживать завершение, тайм-аут и новое сообщение. При сообщении вернуть управление с идентификатором незавершённой операции. Запущенная команда может продолжать работу.
 4. После операции проверить очередь повторно. Сохранить результат или диагностику и передать уведомление `steering`, если оно есть. Уведомление само по себе не подтверждает доставку содержимого.
-5. Субагент вызывает `managed_read_inbox`, обрабатывает полученное, подтверждает конкретные сообщения через `managed_ack_message` и пересматривает следующие действия. ACK не подтверждает личность автора и не означает выполнение задачи.
+5. Субагент вызывает `managed_read_inbox`, обрабатывает полученное, подтверждает конкретные сообщения через `managed_report_signature_check` и пересматривает следующие действия. Это приём точной ревизии в составе вердикта, не отдельный вызов; он сам по себе не подтверждает личность и не означает выполнение задачи.
 
 Во время облачной генерации без обращения к AgentChat доставить сообщение этим механизмом невозможно. Время реакции зависит от следующего вызова или уже открытого ожидания. Система не обещает прервать рассуждение модели или возобновить завершившийся облачный ход.
 
@@ -50,7 +52,7 @@
 
 В текущем AgentChat отдельного управляемого объекта Goal, аналогичного Codex, в каталоге и коде приложения не обнаружено. Для плана он не требуется. В Codex обработчик `update_plan` разбирает `plan` и необязательное `explanation` и отправляет `PlanUpdate`. Статусы шага — `pending`, `in_progress` и `completed`. Спецификация допускает максимум один активный шаг. В специальном режиме Plan сам вызов отключён.
 
-Configure включает `managed_get_plan` и `managed_update_plan`. План хранится в чате с оптимистическим контролем ревизии; операции привязаны к текущему назначению и подтверждённому inbox. Завершение всех шагов не вызывает `managed_finish_task` и не меняет права.
+Configure включает `managed_get_plan` и `managed_update_plan`. План хранится в чате с оптимистическим контролем ревизии; операции привязаны к текущему назначению и подтверждённому inbox. Завершение всех шагов не завершает назначение и не меняет права.
 
 ## 5. Code Mode, exec и wait
 
@@ -180,24 +182,19 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | Имя | Поля запроса |
 |---|---|
 | `read_chat_skill` | `section?` |
-| `managed_connect` | `run_id`, `invitation` |
+| `managed_connect` | `agent_ref`, `agent_credential`, `slot_id?`, `wait_ms?` |
 | `managed_status` | `run_id`, `runtime_token` |
 | `managed_read_inbox` | `run_id`, `runtime_token`, `assignment_id?`, `wait_ms?` |
-| `managed_ack_message` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_conversation` | `run_id`, `runtime_token`, `assignment_id`, `before_id?`, `limit?` |
+| `managed_report_signature_check` | `run_id`, `runtime_token`, `assignment_id`, `message_id`, `expected_revision`, `signature_state` |
+| `managed_search_files` | `run_id`, `runtime_token`, `assignment_id`, `query`, `path?`, `scope?`, `limit?`, `request_id?` |
+| `managed_preview_ui` | `run_id`, `runtime_token`, `assignment_id`, `jsx`, `width?`, `height?` |
+| `managed_read_history` | `run_id`, `runtime_token`, `assignment_id`, `before_id?`, `limit?`, `scope?`, `message_id?`, `include_visuals?`, `include_document?` |
 | `managed_get_project_context` | `run_id`, `runtime_token`, `assignment_id` |
 | `managed_report_activity` | `run_id`, `runtime_token`, `detail`, `assignment_id?` |
-| `managed_send_message` | `run_id`, `runtime_token`, `assignment_id`, `text`, `request_id`, `kind?`, `document?`, `reply_to_message_id?` |
-| `managed_finish_task` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
+| `managed_send_message` | `run_id`, `runtime_token`, `assignment_id`, `text`, `request_id`, `kind?`, `document?`, `reply_to?`, `finish_through_message_id?` |
 | `managed_disconnect` | `run_id`, `runtime_token`, `disconnect_reason`, `assignment_id?` |
 | `managed_request_owner_authorization` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `message_id` |
-| `managed_verify_owner_message` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_project_file` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `path`, `owner_message_id?` |
-| `managed_project_read_result` | `run_id`, `runtime_token`, `assignment_id`, `operation_id` |
-| `managed_request_patch` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `owner_message_id`, `patch` |
-| `managed_project_operation_result` | `run_id`, `runtime_token`, `assignment_id`, `operation_id` |
-| `managed_read_markdown_attachment` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
-| `managed_read_image` | `run_id`, `runtime_token`, `assignment_id`, `message_id` |
+| `managed_get_operation` | `run_id`, `runtime_token`, `assignment_id`, `operation_id`, `output_cursor?`, `output_window_bytes?`, `yield_time_ms?`, `max_output_tokens?` |
 
 ### Дополнение Configure · 6 имён
 
@@ -206,9 +203,9 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | `managed_exec_command` | `run_id`, `runtime_token`, `assignment_id`, `owner_message_id`, `cmd`, `workdir?`, `shell?`, `login?`, `tty?`, `pipe_input?`, `cols?`, `rows?`, `yield_time_ms?`, `timeout_ms?`, `max_output_tokens?`, `request_id?`, `output_cursor?`, `output_window_bytes?` |
 | `managed_write_stdin` | `run_id`, `runtime_token`, `assignment_id`, `session_id`, `chars`, `yield_time_ms?`, `max_output_tokens?`, `output_cursor?`, `output_window_bytes?` |
 | `managed_apply_patch` | `run_id`, `runtime_token`, `assignment_id`, `patch`, `owner_message_id`, `yield_time_ms?`, `request_id?` |
-| `managed_read_file` | `run_id`, `runtime_token`, `assignment_id`, `path`, `offset?`, `limit?`, `request_id?` |
+| `managed_read_file` | `run_id`, `runtime_token`, `assignment_id`, (`path`, `offset?`, `limit?`) or `files?`, `request_id?` |
 | `managed_list_dir` | `run_id`, `runtime_token`, `assignment_id`, `path?`, `offset?`, `limit?`, `request_id?` |
-| `managed_view_image` | `run_id`, `runtime_token`, `assignment_id`, `path`, `request_id?` |
+| `managed_view_image` | `run_id`, `runtime_token`, `assignment_id`, `path` or `message_id`, `request_id?` (path only) |
 
 ### Code Mode и MCP Bridge · 9 имён
 
@@ -228,16 +225,14 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 
 | Имя | Поля запроса |
 |---|---|
-| `managed_pair_controller` | `setup_invitation` |
-| `managed_choose_leader` | `controller_token`, `request_id`, `model?` |
+| `managed_admin_action` | `action`, `parameters` (актуальный локальный административный маршрут без подписи и гранта) |
 | `managed_control_events` | `controller_token?`, `run_id?`, `runtime_token?`, `after_seq?`, `wait_ms?` |
 | `managed_control_feedback` | `request_id`, `revision`, `outcome`, `detail`, `controller_token?`, `run_id?`, `runtime_token?` |
 | `managed_control_handoff` | `controller_token`, `request_id` |
-| `managed_prepare_replacement` | `controller_token`, `request_id`, `previous` |
 | `managed_session_change_status` | `request_id`, `change_invitation` |
 | `managed_session_change_feedback` | `request_id`, `change_invitation`, `revision`, `change_outcome`, `change_reason?` |
 | `managed_complete_session_change` | `request_id`, `change_invitation`, `revision`, `old_run_id`, `previous`, `old_assignment_id?`, `old_chat_id?` |
-| `managed_ack_launch` | `run_id`, `invitation`, `accept` |
+| `managed_decline_launch` | `run_id`, `invitation` |
 | `managed_update_stop` | `run_id`, `invitation`, `disposition` |
 | `managed_wait_leader` | `run_id`, `runtime_token`, `assignment_id`, `after_seq?`, `wait_ms?` |
 | `managed_propose_allocation` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `proposal_kind`, `detail` |

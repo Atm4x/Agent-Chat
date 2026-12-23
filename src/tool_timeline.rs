@@ -47,6 +47,8 @@ impl ToolEntry {
             Some(Operation::Coding{tool})=>match tool {
                 Tool::ExecCommand{..}=>"exec_command".into(),
                 Tool::ReadFile{..}=>"read_file".into(),
+                Tool::ReadFiles{..}=>"read_file".into(),
+                Tool::Search{..}=>"search_files".into(),
                 Tool::ListDir{..}=>"list_dir".into(),
                 Tool::ApplyPatch{..}=>"apply_patch".into(),
                 Tool::ViewImage{..}=>"view_image".into(),
@@ -94,27 +96,6 @@ pub struct ToolGroup {
 }
 impl ToolGroup {
     pub fn id(&self) -> i64 { self.calls[0].id }
-    /// For a small visible group, put the actual children directly under
-    /// their exact parent even when two cells interleave. The fallback for
-    /// virtual or separately paginated runs is the always-visible parent ID.
-    pub fn display_order(&self)->Vec<usize>{
-        let roots=self.calls.iter().enumerate().filter(|(_,call)|call.is_cell())
-            .map(|(i,call)|(call.id,i)).collect::<std::collections::BTreeMap<_,_>>();
-        if roots.is_empty(){return (0..self.calls.len()).collect();}
-        let mut children=std::collections::BTreeMap::<i64,Vec<usize>>::new();
-        for (i,call) in self.calls.iter().enumerate(){
-            if let Some(parent)=call.parent().filter(|id|roots.contains_key(id)){
-                children.entry(parent).or_default().push(i);
-            }
-        }
-        let mut order=Vec::with_capacity(self.calls.len());
-        for (i,call) in self.calls.iter().enumerate(){
-            if call.parent().is_some_and(|id|roots.contains_key(&id)){continue;}
-            order.push(i);
-            if let Some(nested)=children.get(&call.id){order.extend(nested);}
-        }
-        order
-    }
     pub fn pending_count(&self) -> usize { self.pending.len() }
     pub fn running_count(&self) -> usize { self.running.len() }
     pub fn issue_count(&self) -> usize { self.issues }
@@ -261,7 +242,7 @@ mod tests {
     use super::*;
     fn msg(id: i64, role: &str, status: &str) -> Message {
         let call = Call { operation: Operation::GitStatus, root: "/test".into(), status: status.into(), expires_at: 0, stdout: "".into(), stderr: "".into(), exit_code: None, elapsed_ms: None, output: None, cancel_requested:false, trace:None,diagnostics:vec![] };
-        Message { id, role: role.into(), text: if role == "tool" { serde_json::to_string(&call).unwrap() } else { "message".into() }, read: false, delivered:false, signature_check:None, kind: "final".into(), sent_at_local:None, image: None, attachments:vec![], question_answer:None,origin:None,document:None }
+        Message { reply_to:None,id, role: role.into(), text: if role == "tool" { serde_json::to_string(&call).unwrap() } else { "message".into() }, read: false, delivered:false, signature_check:None, kind: "final".into(), sent_at_local:None, image: None, attachments:vec![], question_answer:None,origin:None,document:None }
     }
     #[test]
     fn exact_cell_links_group_interleaved_calls_without_guessing() {
@@ -277,8 +258,10 @@ mod tests {
             row(13,false,Some(10)),row(14,false,Some(9))];
         let entries=group(&messages);
         let Entry::Tools(g)=&entries[0]else{panic!("expected a tool group")};
-        let ids=g.display_order().iter().map(|&i|g.calls[i].id).collect::<Vec<_>>();
-        assert_eq!(ids,vec![10,13,11,12,14]);
+        let ids=g.calls.iter().map(|call|call.id).collect::<Vec<_>>();
+        assert_eq!(ids,vec![10,11,12,13,14]);
+        assert_eq!(g.calls[2].parent(),Some(11));
+        assert_eq!(g.calls[3].parent(),Some(10));
         assert_eq!(g.calls[4].parent(),Some(9),"out-of-page parents retain their real ID");
     }
     #[test]

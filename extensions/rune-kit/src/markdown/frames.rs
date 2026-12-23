@@ -15,6 +15,7 @@ pub(super) type DiffFrameFn = Rc<dyn Fn(El, &DiffFrame<'_>) -> El>;
 pub(super) type CodeWrapFn = Rc<dyn Fn(usize, &str) -> bool>;
 pub(super) type QuoteWire = Rc<dyn Fn(El, &QuoteFrame<'_>) -> El>;
 
+#[derive(Clone)]
 pub(crate) struct CodeWire {
     pub(super) frame: Option<CodeFrameFn>,
     pub(super) frame_key: Option<u64>,

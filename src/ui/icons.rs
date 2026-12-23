@@ -1,5 +1,5 @@
 //! App chrome icons: one 24-point outline family painted natively by Rune.
-use super::{EDGE, HOVER, MUTED, c, canvas, col};
+use super::{MUTED, c, canvas};
 use rune::{El, Shape};
 
 #[derive(Clone, Copy)]
@@ -12,6 +12,7 @@ pub(super) enum Icon {
     FolderOpen,
     Panel,
     Down,
+    Up,
     Plus,
     Check,
     More,
@@ -23,6 +24,11 @@ pub(super) enum Icon {
     Shield,
     ShieldVerified,
     File,
+    FileText,
+    FileImage,
+    FileBinary,
+    ArtifactLibrary,
+    Plan,
     Go,
     Restore,
     Reset,
@@ -77,6 +83,9 @@ impl Icon {
                 [3.5, 7.],
                 [6., 4.5],
             ]],
+            Plan => &[&[[7.,4.],[19.,4.],[19.,20.],[5.,20.],[5.,6.],[7.,4.]],
+                &[[8.,9.],[9.,10.],[11.,8.]],&[[13.,9.],[16.,9.]],
+                &[[8.,15.],[9.,16.],[11.,14.]],&[[13.,15.],[16.,15.]]],
             Search => &[
                 &[
                     [9.8, 4.],
@@ -145,6 +154,7 @@ impl Icon {
                 &[[9., 5.], [9., 19.]],
             ],
             Down => &[&[[7., 10.], [12., 15.], [17., 10.]]],
+            Up => &[&[[7., 14.], [12., 9.], [17., 14.]]],
             Check => &[&[[5., 12.], [10., 17.], [19., 7.]]],
             Plus => &[&[[6., 12.], [18., 12.]], &[[12., 6.], [12., 18.]]],
             More | MoreVertical => &[],
@@ -223,6 +233,26 @@ impl Icon {
                     [6., 3.5],
                 ],
                 &[[14., 3.5], [14., 8.5], [19., 8.5]],
+            ],
+            FileText => &[
+                &[[6., 3.5], [14., 3.5], [19., 8.5], [19., 19.5], [6., 19.5], [6., 3.5]],
+                &[[14., 3.5], [14., 8.5], [19., 8.5]],
+                &[[9., 12.], [16., 12.]],
+                &[[9., 15.5], [15., 15.5]],
+            ],
+            FileImage => &[
+                &[[4., 5.], [20., 5.], [20., 19.], [4., 19.], [4., 5.]],
+                &[[4., 16.], [9., 11.], [12., 14.], [15., 11.], [20., 16.]],
+            ],
+            FileBinary => &[
+                &[[6., 3.5], [14., 3.5], [19., 8.5], [19., 19.5], [6., 19.5], [6., 3.5]],
+                &[[14., 3.5], [14., 8.5], [19., 8.5]],
+                &[[10., 11.5], [13., 11.5], [14.5, 13.], [13., 14.5], [12., 14.5]],
+            ],
+            ArtifactLibrary => &[
+                &[[4., 8.], [20., 8.], [19., 19.], [5., 19.], [4., 8.]],
+                &[[3., 5.], [21., 5.], [21., 8.], [3., 8.], [3., 5.]],
+                &[[9.5, 12.], [14.5, 12.]],
             ],
             Go => &[
                 &[[4., 12.], [19.5, 12.]],
@@ -391,6 +421,8 @@ impl Icon {
             Bot => &[[8.7, 12.4], [15.3, 12.4]],
             Leader => &[[12., 7.6]],
             Info => &[[12., 8.5]],
+            FileImage => &[[15., 8.]],
+            FileBinary => &[[12., 17.]],
             _ => &[],
         };
         (paths, dots)
@@ -425,18 +457,17 @@ impl Icon {
     }
 
     pub(super) fn button_sized(self, label: &str, size: f32, glyph: f32) -> El {
-        col()
-            .size(size, size)
-            .shrink()
-            .radius(7.)
-            .items_center()
-            .justify_center()
-            .hover(c(HOVER))
-            .press(c(EDGE))
-            .role("button")
-            .focusable(true)
-            .label(label)
-            .help(label)
-            .child(self.draw(glyph, MUTED))
+        self.tinted_button(label,size,glyph,MUTED)
+    }
+
+    pub(super) fn header_button(self,label:&str,open:bool)->El {
+        use super::{BG,INK,PANEL};
+        self.tinted_button(label,34.,18.,if open{INK}else{MUTED})
+            .fill(c(if open{PANEL}else{BG})).focus_ring(1.,-1.,c(MUTED)).press_on_return()
+    }
+
+    fn tinted_button(self, label: &str, size: f32, glyph: f32, tint:&str) -> El {
+        super::action_style::toolbar_button(label,size)
+            .child(self.draw(glyph, tint))
     }
 }

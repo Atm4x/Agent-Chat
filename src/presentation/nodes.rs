@@ -23,6 +23,7 @@ impl Render<'_, '_> {
             Diff { .. } => self.render_diff(n, key),
             DiffRef { .. } => Err("Diff snapshot requires a stored agent message".into()),
             ImageComparison { .. } => self.render_image_comparison(n),
+            ArtifactImage { .. } => self.render_artifact_image(n),
             Icon { .. } => self.render_icon(n),
             Benchmark { .. } => self.render_benchmark(n),
             Column { .. } => self.render_column(n, path),
@@ -97,14 +98,15 @@ impl Render<'_, '_> {
             unreachable!("node dispatch")
         };
         let out = {
-            let mut elements = Vec::new();
-            for (i, n) in children.iter().enumerate() {
-                elements.push(self.node_in(
+            let elements = if matches!(style.direction,crate::layout_model::Axis::Column) {
+                self.children(children,path)
+            }else{
+                children.iter().enumerate().map(|(i,n)|self.node_in(
                     n,
                     &format!("{path}-{i}"),
                     matches!(style.direction, crate::layout_model::Axis::Row),
-                ));
-            }
+                )).collect()
+            };
             crate::layout_ui::container(resolved.ok_or("Missing resolved layout")?, elements)
                 .key(format!("{key}-box"))
         };
@@ -231,7 +233,7 @@ impl Render<'_, '_> {
         let Node::Math { tex } = n else {
             unreachable!("node dispatch")
         };
-        Ok(self.markdown(&format!("$$\n{tex}\n$$")))
+        Ok(rune_kit::math::flow_formula(tex, 16., c(INK)))
     }
 
     #[inline(never)]
@@ -1914,6 +1916,20 @@ impl Render<'_, '_> {
                 "Plot height",
             )? as f32,
         )?)
+    }
+
+    #[inline(never)]
+    fn render_artifact_image(&self,n:&Node)->Result<El,String>{
+        let Node::ArtifactImage{artifact_id,alt,caption,height}=n else{unreachable!("node dispatch")};
+        let image=chat_artifact_image(self.state.artifact_store(),self.agent,artifact_id)
+            .ok_or("Image artifact is unavailable in this chat")?;
+        if image.error().is_some(){return Err("Image artifact preview is unavailable".into());}
+        let body=col().w_full().h(*height).radius(10.).fill(c(BG))
+            .pixels_fit(image.pixels(),rune::SurfaceFit::Fit).role("image")
+            .label(if alt.is_empty(){"Image artifact".into()}else{alt.clone()});
+        let mut root=col().w_full().gap(6.).child(body);
+        if !caption.is_empty(){root=root.child(label(caption,12.,400.,MUTED));}
+        Ok(root)
     }
 
     #[inline(never)]

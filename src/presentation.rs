@@ -37,6 +37,37 @@ pub(crate) fn message_popup_host()->El {
 
 pub(crate) use agent_chat_presentation::visual_core::{visual_text,tone_color};
 fn md(src: &str, k:&Kit)->El {agent_chat_presentation::md::<State>(src,k)}
+pub(super) fn user_excerpt(src:&str,k:&Kit)->El {md(src,k)}
+fn chat_artifact_image(store:&crate::store::Store,chat:&str,artifact_id:&str)->Option<rune::Image>{
+    if !agent_chat_presentation::dsl::valid_artifact_image_id(artifact_id){return None;}
+    thread_local! {
+        static PREVIEWS: std::cell::RefCell<std::collections::VecDeque<((String,String,String),rune::Image)>> =
+            const {std::cell::RefCell::new(std::collections::VecDeque::new())};
+    }
+    let key=(store.instance_id().to_owned(),chat.to_owned(),artifact_id.to_owned());
+    PREVIEWS.with_borrow_mut(|cache|{
+        if let Some(at)=cache.iter().position(|(k,_)|k==&key){
+            let entry=cache.remove(at)?;
+            let image=entry.1.clone();
+            cache.push_back(entry);
+            return Some(image);
+        }
+        let bytes=store.chat_artifact_png(chat,artifact_id).ok()?;
+        let image=crate::inline_image::attachment_preview(bytes);
+        cache.push_back((key,image.clone()));
+        if cache.len()>8{cache.pop_front();}
+        Some(image)
+    })
+}
+fn markdown_in_chat(src:&str,style:&MarkdownStyle,store:&crate::store::Store,chat:&str)->El{
+    if !src.contains("artifact:"){return render_markdown(src,style);}
+    let store=store.clone();
+    let chat=chat.to_owned();
+    agent_chat_presentation::render_markdown_with_images::<State>(src,style,move|source|{
+        if let Some(id)=source.strip_prefix("artifact:"){chat_artifact_image(&store,&chat,id)}
+        else{crate::inline_image::load(source)}
+    })
+}
 fn render_markdown(src: &str, style:&MarkdownStyle)->El {agent_chat_presentation::render_markdown::<State>(src,style)}
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Scope {
@@ -299,7 +330,7 @@ fn static_segment(segment:&Segment)->bool {
 }
 
 impl Presentation {
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     pub(crate) fn supports_window_selection(&self)->bool {
         !self.segments.is_empty() && self.segments.iter().all(|seg|matches!(seg,Segment::Markdown(src) if static_markdown(src)))
     }
@@ -335,6 +366,26 @@ impl Presentation {
     pub(crate) fn render_chat(&self,message:i64,s:&State,k:&Kit,agent:&str)->El {
         self.render_inner(message,s,k,agent,true)
     }
+    pub(crate) fn render_long_user(&self,message:i64,s:&State,k:&Kit,agent:&str,src:&str)->El {
+        #[cfg(test)]
+        if std::env::var_os("AGENT_CHAT_MARKDOWN_FLAT").is_some(){return self.render_chat(message,s,k,agent);}
+        // Never reinterpret named file stacks, Rich UI, or persisted snapshots as Markdown.
+        if src.len()<4096 || src.contains("![") || src.contains("mermaid")
+            || rune_kit::math::may_have_math(src) || !self.segments.iter().all(|seg|match seg{
+            Segment::Markdown(_)=>true,
+            Segment::Code(files)=>files.len()==1 && files[0].name.is_none(),
+            _=>false,
+        }) { return self.render_chat(message,s,k,agent); }
+        let store=s.artifact_store().clone();
+        let chat=agent.to_owned();
+        rune::memo(format!("message-{message}-user-window"),self.generation,||{
+            col().w_full().child(agent_chat_presentation::render_markdown_flow::<State>(src,&prepare_markdown_style(k),move|source|{
+                if let Some(id)=source.strip_prefix("artifact:"){chat_artifact_image(&store,&chat,id)}
+                else{crate::inline_image::load(source)}
+            },true))
+        })
+    }
+
     fn render_inner(&self,message:i64,s:&State,k:&Kit,agent:&str,retain:bool)->El {
         col()
             .w_full()
@@ -355,7 +406,7 @@ impl Presentation {
                     Segment::Markdown(src) => col()
                         .key(format!("markdown-{i}"))
                         .w_full()
-                        .child(md(src, k)),
+                        .child(markdown_in_chat(src,&prepare_markdown_style(k),s.artifact_store(),agent)),
                     Segment::Code(files)=>code_stack(files,message,i,s,k),
                     Segment::StoredDiff(Ok((snapshot_id,manifest)),block)=>{
                         let scope=Scope{message,block:*block};
@@ -670,6 +721,8 @@ struct Render<'a, 'state> {
 }
 impl Render<'_, '_> {
     fn markdown(&self, src: &str) -> El {
+        // JSX Markdown can be interpolated from mutable state. Only the typed
+        // ArtifactImage node may reference a chat artifact in a JSX document.
         render_markdown(src, self.markdown_style.get_or_init(|| prepare_markdown_style(self.k)))
     }
     fn binding(&self,name:&str)->String{self.bindings.get(name).cloned().unwrap_or_else(||name.to_owned())}
@@ -733,9 +786,19 @@ impl Render<'_, '_> {
         Render{lexical:&lexical,..*self}.children(ns,path)
     }
     fn children(&self, ns: &[Node], path: &str) -> Vec<El> {
+        let is_math=|i:usize| matches!(ns.get(i),Some(Node::Math{..}));
         ns.iter()
             .enumerate()
-            .map(|(i, n)| self.node(n, &format!("{path}-{i}")))
+            .map(|(i, n)| {
+                let mut child=self.node(n, &format!("{path}-{i}"));
+                if is_math(i) {
+                    // About a line and a half of visible separation with the
+                    // normal document gap. Adjacent equations share one inset.
+                    child=child.pt(if i>0&&is_math(i-1){0.}else{8.})
+                        .pb(if is_math(i+1){0.}else{8.});
+                }
+                child
+            })
             .collect()
     }
     fn node(&self, n: &Node, path: &str) -> El { self.node_in(n,path,false) }
@@ -901,6 +964,56 @@ impl Render<'_, '_> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_artifact_references_paint_real_png_in_jsx_and_markdown_only_in_the_owning_chat(){
+        use super::*;
+        use image::ImageEncoder;
+        let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Artifact render fixture",true).unwrap();
+        let foreign=store.create_pool_chat("Foreign render fixture",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        store.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",30).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();
+        let invitation=handoff["invitation"].as_str().unwrap();
+        store.connect_pool_runtime_with_consent(&run,invitation,"worker").unwrap();
+        let assignment=store.assign_pool_runtime(&run,&chat).unwrap();
+        let rgba=[243,17,197,255].repeat(36*30);
+        let mut png=Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba,36,30,image::ExtendedColorType::Rgba8).unwrap();
+        let draft=crate::store::ArtifactDraft::new("reference.png",png).unwrap();
+        store.send_user_composed_with_artifacts(&chat,Some(&assignment.id),"Synthetic screenshot",&[],None,&[draft]).unwrap();
+        let id=store.list_chat_artifacts(&chat).unwrap()[0].id.clone();
+        let decoded=chat_artifact_image(&store,&chat,&id).unwrap();
+        for _ in 0..100 {
+            if decoded.is_ready(){break;}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(decoded.is_ready()&&decoded.error().is_none(),"PNG never decoded");
+        assert!(chat_artifact_image(&store,&foreign,&id).is_none());
+        let sources=[
+            crate::message_format::frame_jsx_flow(&format!("<Document><Text>Stored screenshot</Text><ArtifactImage artifactId='{id}' alt='Fixture image' height={{122}}/></Document>")).unwrap(),
+            format!("Stored screenshot\n\n![Fixture image](artifact:{id})"),
+        ];
+        for (i,source) in sources.iter().enumerate(){
+            for (owns,target) in [(true,&chat),(false,&foreign)]{
+                let state=(State::new(store.clone(),"fixture".into()),Presentation::parse(source),target.clone());
+                let mut rt=rune::Runtime::new(state,|(s,doc,chat):&(State,Presentation,String),_|
+                    col().w_full().h_full().fill(c(BG)).key("artifact-proof").child(doc.render_chat(1,s,&kit(),chat)),
+                    (420.,220.),rune::Env::new(true,1.));
+                rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                let bitmap=painter.capture_subtree(&mut rt,"artifact-proof").unwrap();
+                bitmap.with_rgba(|w,h,bytes|{
+                    let witness=bytes.chunks_exact(4).filter(|pixel|pixel[0]>220&&pixel[1]<40&&pixel[2]>175).count();
+                    assert_eq!(witness>100,owns,"artifact pixels must match the possessing chat; source {i}: {witness}");
+                    if owns&&i==0&&std::env::var_os("AGENT_CHAT_ARTIFACT_INLINE_CAPTURE").is_some(){
+                        image::save_buffer("target/artifact-inline.png",bytes,w,h,image::ColorType::Rgba8).unwrap();
+                    }
+                }).unwrap();
+            }
+        }
+    }
     use super::*;
 
     #[test]
@@ -1405,7 +1518,7 @@ mod tests {
             let nodes=rt.accessibility_tree().nodes;
             for (name,invalid) in [("Formation",formation),("Serving",serving)] {
                 let expected=format!("{name} note");
-                let (_,node)=nodes.iter().find(|(_,n)|matches!(n.role(),rune::accesskit::Role::TextInput|rune::accesskit::Role::MultilineTextInput)&&n.label()==Some(expected.as_str())).unwrap_or_else(||panic!("Missing {expected}"));
+                let (_,node)=nodes.iter().find(|(_,n)|matches!(n.role(),rune::a11y::Role::TextInput|rune::a11y::Role::MultilineTextInput)&&n.label()==Some(expected.as_str())).unwrap_or_else(||panic!("Missing {expected}"));
                 assert_eq!(node.invalid().is_some(),invalid,"{name}");
                 assert_eq!(node.description().is_some_and(|s|s.contains("needs a note")),invalid,"{name}");
             }
@@ -1427,7 +1540,7 @@ mod tests {
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..8{rt.frame(0.016);}rt.settle_all();rt.frame(0.016);};
         let verify=|rt:&rune::Runtime<State>,name:&str,invalid:Option<bool>|{
             let nodes=rt.accessibility_tree().nodes;let expected=format!("{name} note");
-            let node=nodes.iter().find(|(_,n)|matches!(n.role(),rune::accesskit::Role::TextInput|rune::accesskit::Role::MultilineTextInput)&&n.label()==Some(expected.as_str()));
+            let node=nodes.iter().find(|(_,n)|matches!(n.role(),rune::a11y::Role::TextInput|rune::a11y::Role::MultilineTextInput)&&n.label()==Some(expected.as_str()));
             assert_eq!(node.map(|(_,n)|n.invalid().is_some()),invalid,"{name}");
             if invalid==Some(true){assert!(node.unwrap().1.description().is_some_and(|s|s.contains(&format!("{name} needs a note"))));}
         };
@@ -1768,9 +1881,9 @@ mod tests {
         key(&mut rt,rune::Key::Text(" ".into()));assert_eq!(selected(&rt),"b");assert_eq!(clicks(&rt),2.);
         rt.update(|s,_|apply_visual_value(s,scope,"limit".into(),RuntimeValue::Num(6.)));settle(&mut rt);assert_eq!(actions(&rt).len(),1);
         key(&mut rt,rune::Key::Enter);assert_eq!(clicks(&rt),2.,"Removed target cannot activate the replacement");
-        assert!(!rt.accessibility_action(&scene,rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(original[1].id))));
+        assert!(!rt.accessibility_action(&scene,rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(original[1].id))));
         let remaining=actions(&rt);assert_eq!(remaining[0].id,original[0].id);
-        assert!(rt.accessibility_action(&scene,rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(remaining[0].id))));settle(&mut rt);
+        assert!(rt.accessibility_action(&scene,rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(remaining[0].id))));settle(&mut rt);
         assert_eq!(selected(&rt),"a");assert_eq!(clicks(&rt),3.);
         key(&mut rt,rune::Key::Tab);assert_ne!(rt.presented_focus_key(),Some(scene.as_str()));
         let snapshot=rt.state.visual.snapshot(77).unwrap();assert!(!snapshot.contains("keyboard_focus"));
@@ -1787,7 +1900,7 @@ mod tests {
         settle(&mut rt);let ids=scenes(&rt);assert_eq!(ids.len(),2);
         rt.update(|_,tx|tx.focus(ids[0].clone(),true));settle(&mut rt);press(&mut rt,rune::Key::Enter);
         let id=rt.accessibility_tree().nodes.into_iter().find(|(_,n)|n.author_id()==Some(&ids[1])).unwrap().1.custom_actions()[0].id;
-        assert!(rt.accessibility_action(&ids[1],rune::accesskit::Action::CustomAction,Some(rune::accesskit::ActionData::CustomAction(id))));settle(&mut rt);
+        assert!(rt.accessibility_action(&ids[1],rune::a11y::Action::CustomAction,Some(rune::a11y::ActionData::CustomAction(id))));settle(&mut rt);
         press(&mut rt,rune::Key::Enter);
         let rows=rt.state.visual.dataset_rows(scope,"runs",&datasets["runs"]);assert_eq!(rows[0].values["score"].num(),Some(5.));assert_eq!(rows[1].values["score"].num(),Some(9.));assert_eq!(rt.state.visual.vars(scope,&defaults)["changes"].num(),Some(3.));
         let payload=rt.state.visual.snapshot(77).unwrap();let persisted:serde_json::Value=serde_json::from_str(&payload).unwrap();let locals=persisted[0]["instance_vars"].as_object().unwrap();assert_eq!(locals.len(),2);assert!(locals.iter().any(|(k,v)|k.starts_with("@runs/61/")&&v.as_f64()==Some(1.)));assert!(locals.iter().any(|(k,v)|k.starts_with("@runs/62/")&&v.as_f64()==Some(2.)));
@@ -2490,4 +2603,54 @@ mod tests {
         let counts=render_build_counts();assert_eq!(counts.get("message-94-static-0"),Some(&2));assert_eq!(counts.get("message-94-static-1"),Some(&2));
     }
 
+}
+
+
+/// Static preview of one validated reply using the actual chat renderer.
+/// The runtime owns only a synthetic empty store; no UI callbacks are run.
+pub(crate) fn render_mcp_preview(source:&str,width:u32,height:u32)->Result<(Vec<u8>,usize,agent_chat_presentation::dsl::VisualBudget),String>{
+    let (framed,budget)=crate::message_format::frame_jsx_flow_with_budget(source)?;
+    let (png,cut_labels)=capture_native_message(&framed,width,height)?;
+    Ok((png,cut_labels,budget))
+}
+
+fn capture_native_message(source:&str,width:u32,height:u32)->Result<(Vec<u8>,usize),String>{
+    use image::ImageEncoder;
+    let document=Presentation::parse(source);
+    let state=State::new(crate::store::Store::open(std::path::Path::new(":memory:"))?,String::new());
+    let mut runtime=rune::Runtime::new((state,document),|(s,document):&(State,Presentation),cx|{
+        rune_kit::math::set_flow_scale(cx.env().scale);
+        col().w_full().h_full().fill(c(BG)).clip_rounded(0.).key("mcp-preview")
+            .child(document.render_chat(1,s,&kit(),"preview"))
+    },
+        (width as f32,height as f32),rune::Env::new(true,1.));
+    for _ in 0..8{runtime.frame(0.016);}
+    runtime.settle_all();runtime.frame(0.016);
+    let cut_labels=runtime.elements().iter().filter(|e|e.text_cut&&!e.exiting).count();
+    let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+    let shot=painter.capture_subtree(&mut runtime,"mcp-preview").map_err(|_|"Rune preview capture failed")?;
+    let png=shot.with_rgba(|w,h,bytes|{
+        let mut png=Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(bytes,w,h,image::ExtendedColorType::Rgba8)
+            .map(|_|png)
+    }).ok_or("Rune preview pixels unavailable")?.map_err(|_|"Rune preview PNG encoding failed")?;
+    Ok((png,cut_labels))
+}
+
+/// Debug-only regression witness. Fixed synthetic source, no user DB,
+/// MCP, window, or input path. The second capture uses the real math worker.
+#[cfg(debug_assertions)]
+pub(crate) fn inline_math_smoke(jsx:bool)->Result<Vec<u8>,String> {
+    let text=r"Inline formula $n \le p,\; p \mid m,\; \rho_i,\; a/e,\; \theta^2 + \sqrt{x}$ between words.";
+    let framed;
+    let source=if jsx {
+        framed=crate::message_format::frame_jsx_flow(&format!("<Document><Markdown text={}/></Document>",
+            serde_json::to_string(text).unwrap()))?;
+        framed.as_str()
+    }else{text};
+    let _=capture_native_message(source,500,86)?;
+    // The local worker has a 750ms upper bound. Give separate attempts
+    // to both fallback and settled math, with no delay in production.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    capture_native_message(source,500,86).map(|p|p.0)
 }

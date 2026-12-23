@@ -162,4 +162,35 @@ mod tests {
         }
         assert!(typeset(&"x".repeat(16385)).is_err());
     }
+
+    #[test]
+    fn literal_math_document_reaches_ratex_unchanged() {
+        let tex=r"\begin{aligned}
+\frac{1}{n}\sum_{i=1}^{n} x_i &< 5 \\
+\mathrm{SE}(\bar{x}) &= \frac{s}{\sqrt{n}}
+\end{aligned}";
+        let source=format!("ui;\r\n<Document><Text>Before</Text><Math>\r\n{}\r\n</Math><Text>After</Text></Document>",tex.replace('\n',"\r\n"));
+        let framed=crate::message_format::frame_jsx_flow_with_budget(&source).unwrap().0;
+        let plain=crate::message_format::jsx_flow_copy_text(&framed).unwrap();
+        assert!(plain.contains(tex),"{plain}");
+        assert!(typeset(tex).unwrap().starts_with(b"RM01"));
+    }
+
+    #[test]
+    fn independent_display_rows_center_but_explicit_alignment_keeps_equals_columns() {
+        let glyphs=|tex:&str,ch:char|{
+            let nodes=ratex_parser::parse(tex).unwrap();
+            let layout=ratex_layout::layout(&nodes,&ratex_layout::LayoutOptions::default());
+            ratex_layout::to_display_list(&layout).items.into_iter().filter_map(|item|match item {
+                DisplayItem::GlyphPath{x,char_code,..} if char_code==u32::from(ch)=>Some(x),
+                _=>None,
+            }).collect::<Vec<_>>()
+        };
+        let centered=glyphs(r"aaaaaaaaaaaa \\ a",'a');
+        assert_eq!(centered.len(),13);
+        assert!((centered[12]-(centered[0]+centered[11])/2.).abs()<0.1);
+        let aligned=glyphs(r"\begin{aligned}aaaa &= bbbb \\ a &= b\end{aligned}",'=');
+        assert_eq!(aligned.len(),2);
+        assert!((aligned[0]-aligned[1]).abs()<0.01);
+    }
 }

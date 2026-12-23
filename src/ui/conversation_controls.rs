@@ -1,3 +1,4 @@
+use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::*;
 use rune_kit::{Menu, MenuItem, Placement, headless::Popover, popover};
 
@@ -32,8 +33,8 @@ fn action(text: &str) -> El {
         .px(9.)
         .py(6.)
         .radius(6.)
-        .hover(c(EDGE))
-        .role("button")
+        .chrome_hover(HoverSkin::Edge)
+        .chrome_button()
         .focusable(true)
         .child(l(text, 12., 550., INK))
 }
@@ -45,9 +46,9 @@ pub(super) fn quiet_button(title: impl Into<String>) -> El {
         .gap(5.)
         .items_center()
         .radius(7.)
-        .hover(c(HOVER))
+        .chrome_hover(HoverSkin::Row)
         .press(c(EDGE))
-        .role("button")
+        .chrome_button()
         .focusable(true)
         .label(title)
 }
@@ -142,7 +143,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                         .gap(1.)
                         .pr(3.)
                         .radius(7.)
-                        .hover(c(HOVER))
+                        .chrome_hover(HoverSkin::Row)
                         .hover_group()
                         .child(
                             row()
@@ -155,7 +156,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                                 .px(7.)
                                 .radius(7.)
                                 .press(c(EDGE))
-                                .role("button")
+                                .chrome_button()
                                 .focusable(true)
                                 .press_on_return()
                                 .expanded(opened)
@@ -232,27 +233,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
             .items_center()
             .gap(2.)
             .child(top.grow(1.).min_w(0.))
-            .child(
-                if s.pool_ui.sidebar_search {
-                    Icon::Close
-                } else {
-                    Icon::Search
-                }
-                .button(if s.pool_ui.sidebar_search {
-                    tr("Close chat filter")
-                } else {
-                    tr("Find a chat by title")
-                })
-                .key("sidebar-filter-toggle")
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    s.pool_ui.sidebar_search = !s.pool_ui.sidebar_search;
-                    if s.pool_ui.sidebar_search {
-                        tx.focus("sidebar-chat-filter", true);
-                    } else {
-                        s.pool_ui.sidebar_filter.replace_text("");
-                    }
-                }),
-            )
+            .child(super::global_search::launcher(s))
             .child(sidebar_actions(s, k, layer))
             .children(narrow.then(|| {
                 Icon::Close
@@ -313,9 +294,11 @@ pub(super) fn header(
     s: &State,
     selected: Option<&Agent>,
     narrow: bool,
+    viewport:(f32,f32),
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let compact = narrow;
     let name = selected
         .map(|a| {
             if s.is_leader_chat(&a.id) && a.name == "Leader" {
@@ -354,7 +337,7 @@ pub(super) fn header(
                 .child(l(tr(presence(a).0), 11.5, 450., MUTED).truncate().min_w(0.))
         }
     });
-    let title = l(name, if narrow { 14. } else { 15. }, 650., INK)
+    let title = l(name, if compact { 14. } else { 15. }, 650., INK)
         .truncate()
         .min_w(0.);
     let actions = chat_actions(s, selected, narrow, k, layer);
@@ -381,7 +364,7 @@ pub(super) fn header(
                     s.pool_ui.chat_list = !s.pool_ui.chat_list;
                 })
         }));
-    let base = if narrow {
+    let base = if compact {
         base.child(col().grow(1.).min_w(0.).child(title).children(status))
             .child(actions)
     } else {
@@ -390,7 +373,11 @@ pub(super) fn header(
             .child(spacer().grow(1.))
             .children(status)
     };
-    base.child(agent_pool::pool_toggle(s))
+    base.children(selected.map(|a|goal_plan::header_button(s,&a.id,viewport,layer)))
+        .children(selected.map(|a|artifacts::header_button(s,&a.id,k,layer)))
+        .children(selected.map(|a|super::changes::header(s,&a.id)))
+        .children(selected.map(|_|super::history_search_button(s,viewport,k,layer)))
+        .child(agent_pool::pool_toggle(s))
 }
 
 fn action_row(icon: Icon, label: &str, key: &str) -> MenuItem {
@@ -413,21 +400,6 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
                     s.pool_ui.name.replace_text(&name);
                     s.open_pool_form(Form::Rename { chat: id.clone() });
                 }),
-        );
-    }
-    if header {
-        menu = menu.item(
-            action_row(
-                Icon::Search,
-                tr("Search this chat"),
-                "history-search-toggle",
-            )
-            .on_select(|s: &mut State| {
-                s.pool_ui.chat_menu = false;
-                if !s.history_search {
-                    s.toggle_history_search();
-                }
-            }),
         );
     }
     if let Some(slot) = slot
@@ -659,6 +631,13 @@ fn sidebar_actions(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.pool_ui.show_archived = !s.pool_ui.show_archived;
             }),
         )
+        .item(action_row(Icon::Search, if s.pool_ui.sidebar_search {tr("Close chat filter")}else{tr("Find a chat by title")},"sidebar-filter-toggle")
+            .on_select_tx(|s:&mut State,tx:&mut rune::Tx|{
+                s.pool_ui.sidebar_menu=false;
+                s.pool_ui.sidebar_search=!s.pool_ui.sidebar_search;
+                if s.pool_ui.sidebar_search{tx.focus("sidebar-chat-filter",true);}
+                else{s.pool_ui.sidebar_filter.replace_text("");}
+            }))
         .on_close(|s: &mut State| s.pool_ui.sidebar_menu = false)
         .build(k, layer)
 }
@@ -672,8 +651,8 @@ pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
             .view_box(16.,16.)).size(18.,18.).a11y_hidden();
         col().key("history-jump-layer").h(36.).pin(Some(0.),None,Some(0.),Some(10.)).items_center()
             .child(col().key("history-jump-latest").size(36.,36.).radius(18.).items_center().justify_center()
-            .fill(c(PANEL)).border(1.,c(EDGE)).hover(c(HOVER)).press(c(EDGE))
-            .role("button").focusable(true).press_on_return().label(label).help(label).help_above()
+            .fill(c(PANEL)).border(1.,c(EDGE)).chrome_hover(HoverSkin::Pressable)
+            .chrome_button().focusable(true).press_on_return().label(label).help(label).help_above()
             .child(glyph)
             .on_press(|s:&mut State,tx:&mut rune::Tx|{
                 if !s.live_history()||s.history.bounds.has_newer {
@@ -752,8 +731,8 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) ->
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .hover(c(EDGE))
-                .role("button")
+                .chrome_hover(HoverSkin::Edge)
+                .chrome_button()
                 .focusable(true)
                 .label(t.label())
                 .key(match t{Tab::Project=>"controls-project",Tab::Access=>"controls-access",Tab::Activity=>"controls-activity",Tab::Settings=>"controls-settings"})
@@ -805,18 +784,18 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
         body=body.child(row().w_full().min_w(0.).items_center().gap(6.).padding(6.).radius(7.).fill(c(SURFACE))
             .child(Icon::Folder.draw(15.,INK))
             .child(l(shown,12.,600.,INK).truncate().min_w(0.).grow(1.).help(root))
-            .child(agent_pool::btn("Open folder",true).key(format!("project-shortcut-open-{index}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
+            .child(action_style::text_button("Open folder",true).key(format!("project-shortcut-open-{index}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
                 match crate::project_context::canonical_directory(std::path::Path::new(&folder))
                     .and_then(|p|tx.open_path(p).map_err(|e|e.to_string())){
                     Ok(())=>s.error.clear(),Err(e)=>s.error=e,
                 }
             }))
-            .child(agent_pool::btn(if active{"Selected"}else{"Use"},false).key(format!("project-shortcut-use-{index}")).disabled(active)
+            .child(action_style::text_button(if active{"Selected"}else{"Use"},false).key(format!("project-shortcut-use-{index}")).disabled(active)
                 .on_press(move|s:&mut State|{
                     match s.store.set_project_root(&chat,Some(std::path::Path::new(&choose))){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
                     s.refresh();
                 }))
-            .child(agent_pool::btn("Remove",false).disabled(active)
+            .child(action_style::text_button("Remove",false).disabled(active)
                 .on_press(move|s:&mut State|{
                     match s.store.change_project_shortcut(&remove_chat,std::path::Path::new(&remove),false){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
                     s.refresh();
@@ -827,15 +806,15 @@ fn project(s: &State, selected: Option<&Agent>) -> El {
         .child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path")
             .label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(8.).color(c(INK)).fill(c(BG)).radius(7.)
             .on_edit(|s:&mut State|&mut s.project_draft))
-        .child(agent_pool::btn("Browse…",true).disabled(s.project_pick_open).on_press(|s:&mut State,tx:&mut rune::Tx|s.browse_project(tx)))
-        .child(agent_pool::btn("Add folder",true).key("project-shortcut-add").disabled(s.project_pick_open||s.project_draft.text.trim().is_empty())
+        .child(action_style::text_button("Browse…",true).disabled(s.project_pick_open).on_press(|s:&mut State,tx:&mut rune::Tx|s.browse_project(tx)))
+        .child(action_style::text_button("Add folder",true).key("project-shortcut-add").disabled(s.project_pick_open||s.project_draft.text.trim().is_empty())
             .on_press(move|s:&mut State|{
                 match s.store.change_project_shortcut(&chat,std::path::Path::new(s.project_draft.text.trim()),true){
                     Ok(())=>{s.project_draft.replace_text(String::new());s.error.clear();},Err(e)=>s.error=e,
                 }
                 s.refresh();
             })))
-        .child(agent_pool::btn(if a.managed{"No project"}else{"Use default"},false)
+        .child(action_style::text_button(if a.managed{"No project"}else{"Use default"},false)
             .disabled(selected.is_none()).on_press(|s:&mut State|s.save_project(true)))
 
 }
@@ -992,12 +971,12 @@ fn settings(s: &State) -> El {
             s.active
                 .as_ref()
                 .and_then(|id| s.agents.iter().find(|a| &a.id == id && !a.archived))
-                .map(|_| {
-                    action(tr("Attach image snapshot"))
-                        .disabled(s.image_pick_open || s.image_job.is_some())
+                .map(|a| {
+                    action(tr("Attach files"))
+                        .disabled(s.image_pick_open || s.artifacts.importing(&a.id))
                         .on_press(|s: &mut State, tx: &mut rune::Tx| {
                             s.close_controls();
-                            s.pick_image(tx);
+                            s.pick_artifact_files(tx);
                         })
                 }),
         )

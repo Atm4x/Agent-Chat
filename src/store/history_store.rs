@@ -161,7 +161,7 @@ const ROW_QUERY: &str = "SELECT m.id,m.role,CASE WHEN m.role='tool' AND (
            (coalesce(json_extract(v.preview,'$.status'),'')<>'running' OR
             m.id NOT IN (SELECT value FROM json_each(?4,'$.live'))))
           OR coalesce(json_extract(v.preview,'$.operation.tool.name'),'')='mcp')
-          THEN coalesce(v.preview,'{}') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot_delegated')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document,
+          THEN coalesce(v.preview,'{}') ELSE m.text END,CASE WHEN m.role='user' THEN coalesce(r.acknowledged,0) ELSE m.id<=a.seen END,coalesce((SELECT kind FROM inbox_entries WHERE message_id=m.id AND kind IN ('workspace_change','permission_decision','dot')),k.kind,'final'),(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id), (SELECT json_object('run_id',run_id,'assignment_id',assignment_id,'model',model,'role',role,'source',source) FROM pool_message_origin WHERE message_id=m.id) AS pool_origin, (SELECT info FROM pool_chat_documents WHERE message_id=m.id) AS pool_document, (SELECT json_array(target_message_id,target_revision) FROM pool_reply_references WHERE message_id=m.id) AS pool_reply,
          (SELECT CASE WHEN q.state='checking' AND NOT EXISTS(SELECT 1 FROM pool_assignments a2 WHERE a2.id=q.assignment_id AND a2.run_id=q.run_id AND a2.ended_at IS NULL) THEN 'unavailable' ELSE q.state END
             FROM managed_signature_checks q WHERE q.message_id=m.id AND q.state IS NOT NULL
               AND q.revision=coalesce((SELECT i.revision FROM inbox_entries i WHERE i.message_id=m.id),0)
@@ -239,7 +239,7 @@ pub(crate) struct HistoryProjection {
     cursor:Option<HistoryCursor>,
 }
 
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 #[derive(Debug)]
 pub(crate) struct HistorySelectionWitness {
     pub mid:i64,
@@ -249,7 +249,7 @@ pub(crate) struct HistorySelectionWitness {
     revision:i64,
 }
 
-#[cfg(feature="rune-wheel-exhaustion-preview")]
+#[cfg(feature="rune-native-history")]
 impl HistorySelectionWitness {
     pub(crate) fn unchanged(&self,store:&Store)->Result<bool> {
         let db=store.0.lock().unwrap();
@@ -271,7 +271,7 @@ impl HistoryChange {
 impl HistoryProjection {
     pub(crate) fn clear(&mut self) { *self=Self::default(); }
 
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     pub(crate) fn selection_witness(&self,mid:i64)->Option<HistorySelectionWitness> {
         let c=self.cursor.as_ref()?;
         let m=&self.rows[self.rows.binary_search_by_key(&mid,|m|m.id).ok()?];
@@ -413,7 +413,7 @@ fn merge_window(old:Vec<Message>,b:HistoryBounds,incoming:Vec<Message>)->(Vec<Me
 }
 
 impl Store {
-    #[cfg(all(test,feature="rune-wheel-exhaustion-preview"))]
+    #[cfg(all(test,feature="rune-native-history"))]
     pub(crate) fn fixture_mutate_history_message(&self,mid:i64,delete:bool) {
         let db=self.0.lock().unwrap();
         let sql=if delete{"DELETE FROM messages WHERE id=?1"}else{"UPDATE messages SET text='changed source text' WHERE id=?1"};
@@ -497,7 +497,7 @@ pub(super) fn search_matches_on(db:&Connection,agent:&str,query:&str,before:i64,
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature="rune-wheel-exhaustion-preview")]
+    #[cfg(feature="rune-native-history")]
     #[test]
     fn history_selection_witness_rejects_mutated_deleted_and_recreated_source() {
         let s=Store::open(Path::new(":memory:")).unwrap();let a=s.connect("a","A",None).unwrap();
@@ -1193,7 +1193,8 @@ mod tests {
         let dir=std::env::temp_dir().join(Uuid::new_v4().to_string());std::fs::create_dir(&dir).unwrap();let path=dir.join("chat.sqlite");
         // A pre-projection database: no revision table and no dirty row index.
         let db=Connection::open(&path).unwrap();db.execute_batch("CREATE TABLE agents(id TEXT PRIMARY KEY,name TEXT NOT NULL,resume TEXT NOT NULL,session TEXT,seen INTEGER NOT NULL DEFAULT 0); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,agent TEXT NOT NULL REFERENCES agents(id),role TEXT NOT NULL,text TEXT NOT NULL,request_id TEXT NOT NULL,UNIQUE(agent,role,request_id)); INSERT INTO agents VALUES('old','Old','resume',NULL,0); INSERT INTO messages(agent,role,text,request_id) VALUES('old','agent','saved message','old-msg');").unwrap();drop(db);
-        let s=Store::open_with_desktop(&path,true).unwrap();let a=s.connect("old","Old",Some("resume")).unwrap();let req=HistoryRequest::Latest;
+        let s=Store::open_with_desktop(&path,true).unwrap();let req=HistoryRequest::Latest;
+        assert!(s.connect("old","Old",Some("resume")).is_err(),"reopen must not revive the fixed-chat route");
         let mut p=HistoryProjection::default();p.refresh(&s,"old",req,&[],None).unwrap();assert_eq!(p.rows[0].text,"saved message");let mid=p.rows[0].id;
         assert_eq!(s.0.lock().unwrap().query_row("SELECT count(*) FROM history_changed_rows",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         let info=crate::attachments::ImageInfo{name:"fixture.png".into(),mime:"image/png".into(),width:1,height:1,size_bytes:0,sha256:"fixture".into(),local_path:None};
@@ -1201,7 +1202,7 @@ mod tests {
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert_eq!(p.rows[0].image.as_ref(),Some(&info));
         {let db=s.0.lock().unwrap();db.execute("DELETE FROM message_images WHERE message_id=?1",[mid]).unwrap();}
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert!(p.rows[0].image.is_none());
-        s.set_project_root("old",Some(&dir)).unwrap();let(call_id,_)=s.fixture_local_tool("old",&a.session_token,"managed",Operation::DeleteFile{path:"x".into()}).unwrap();
+        let call_id={let db=s.0.lock().unwrap();let mid=add(&db,"old","tool",&tool_text(2),2);db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,'fixture','succeeded',0)",[mid]).unwrap();mid};
         p.refresh(&s,"old",req,&[],None).unwrap();
         {let db=s.0.lock().unwrap();db.execute("INSERT INTO file_checkpoint_steps(operation_id,ordinal,path,state) VALUES(?1,0,'x','planned')",[call_id]).unwrap();}
         let HistoryChange::Delta{modified,loaded,..}=p.refresh(&s,"old",req,&[],None).unwrap() else{panic!()};assert_eq!(loaded,1);assert!(modified.is_empty());

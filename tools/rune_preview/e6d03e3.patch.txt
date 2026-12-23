@@ -1,0 +1,810 @@
+--- a/rune-0.0.1/src/runtime/scroll/x_tests.rs
++++ b/rune-0.0.1/src/runtime/scroll/x_tests.rs
+@@ -403,7 +403,7 @@
+ fn owner_kind(owner: &WheelOwner) -> Option<DevOwner> {
+     match owner {
+         WheelOwner::Unpicked { .. } => Some(DevOwner::Unpicked),
+-        WheelOwner::Vertical => Some(DevOwner::Vertical),
++        WheelOwner::Vertical | WheelOwner::VerticalEdgeClaimed => Some(DevOwner::Vertical),
+         WheelOwner::Horizontal(_) => Some(DevOwner::Horizontal),
+         // A handler owns the gesture only after `run_wheel` took a delta, which this walk
+         // never drives.
+@@ -838,3 +838,39 @@
+     let r3 = cache.get_or_query(false, 3, || { queries += 1; Some(1) });
+     assert_eq!((r1, r2, r3, queries), (4, 8, 8, 7));
+ }
++
++#[test]
++fn vertical_exhaustion_consumes_only_fresh_phased_owner_after_rekey() {
++    use crate::{GesturePhase, WheelEvent};
++    use std::{cell::RefCell, rc::Rc};
++    struct Edge { calls: Rc<RefCell<Vec<f32>>>, key: &'static str }
++    fn view(s: &Edge, _: &mut Cx<Edge>) -> El {
++        let calls = s.calls.clone();
++        crate::col().key(s.key).size(240.0, 240.0)
++            .scroll(crate::ScrollSpec { stick_bottom: false })
++            .on_vertical_wheel_exhausted(move |dy| { calls.borrow_mut().push(dy); true })
++            .child(crate::el().size(240.0, 900.0))
++    }
++    let calls = Rc::new(RefCell::new(Vec::new()));
++    let mut rt = Runtime::new(Edge { calls: calls.clone(), key: "edge" }, view, (240.0, 240.0), Env::new(true, 1.0));
++    rt.set_trackpad_momentum(true);
++    rt.frame(0.0);
++    let at = |dy, phase| WheelEvent::new(0.0, dy).at(120.0, 105.0).precise(true).phase(phase);
++    rt.wheel_event(at(35.0, GesturePhase::Began));
++    rt.frame(0.016);
++    assert_eq!(&*calls.borrow(), &[-35.0]);
++    assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::VerticalEdgeClaimed);
++    rt.update(|s, _| s.key = "replacement");
++    rt.frame(0.016);
++    for ev in [
++        at(-70.0, GesturePhase::Moved),
++        at(-80.0, GesturePhase::Moved).momentum(true),
++        at(-90.0, GesturePhase::Ended),
++    ] { rt.wheel_event(ev); rt.frame(0.016); }
++    assert_eq!(rt.scroll_offset_f64("replacement").unwrap().1, 0.0);
++    assert_eq!(&*calls.borrow(), &[-35.0]);
++    rt.wheel_event(at(-70.0, GesturePhase::Began));
++    rt.frame(0.016);
++    assert!(rt.scroll_offset_f64("replacement").unwrap().1 > 0.0);
++    assert_eq!(&*calls.borrow(), &[-35.0], "the fresh gesture in a direction with room scrolls normally");
++}
+--- a/rune-el-0.0.1/src/el/handler_set.rs
++++ b/rune-el-0.0.1/src/el/handler_set.rs
+@@ -309,6 +309,7 @@
+     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
+     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
+     pub on_scroll_offset: Option<ScrollOffsetFn>,
++    pub on_vertical_wheel_exhausted: Option<std::rc::Rc<dyn Fn(f32) -> bool>>,
+     pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>,
+     pub selection_copy: Option<SelectionCopy>,
+     pub selection_copy_html: Option<SelectionCopy>,
+@@ -771,6 +772,7 @@
+         drawn_layout_width: None,
+         reveal_caret: None,
+         on_scroll_offset: None,
++        on_vertical_wheel_exhausted: None,
+         on_scroll_offset_tx: None,
+         selection_copy: None,
+         selection_copy_html: None,
+--- a/rune-el-0.0.1/src/el/handlers/closure_bytes.rs
++++ b/rune-el-0.0.1/src/el/handlers/closure_bytes.rs
+@@ -300,6 +300,7 @@
+         count_opt_rc(&self.on_mount, seen, &mut sealed_bytes, &mut sealed_count);
+         count_opt_rc(&self.on_unmount, seen, &mut sealed_bytes, &mut sealed_count);
+         count_opt_rc(&self.on_scroll_offset, seen, &mut sealed_bytes, &mut sealed_count);
++        count_opt_rc(&self.on_vertical_wheel_exhausted, seen, &mut sealed_bytes, &mut sealed_count);
+         count_opt_rc(&self.on_scroll_offset_tx, seen, &mut sealed_bytes, &mut sealed_count);
+         count_opt_rc(&self.selection_copy, seen, &mut sealed_bytes, &mut sealed_count);
+         count_opt_rc(&self.selection_copy_html, seen, &mut sealed_bytes, &mut sealed_count);
+--- a/rune-el-0.0.1/src/el/layout_watch.rs
++++ b/rune-el-0.0.1/src/el/layout_watch.rs
+@@ -740,6 +740,16 @@
+         self.set_on_scroll_offset_inner(Rc::new(f))
+     }
+ 
++    /// Observes a fresh unconsumed vertical wheel motion when the routed scroll chain
++    /// is physically clamped. Only the terminal scrollable viewport hears the signed content
++    /// delta (positive toward the end). No callback for momentum, terminal phases or gestures
++    /// that already latched a scrolling viewport. For a fresh elastic pull, returning true
++    /// claims its native wheel owner until the gesture ends.
++    pub fn on_vertical_wheel_exhausted(mut self, f: impl Fn(f32) -> bool + 'static) -> Self {
++        self.handlers.on_vertical_wheel_exhausted = Some(Rc::new(f));
++        self
++    }
++
+     /// Like [`El::on_scroll_offset`], but preserves any previously installed scroll-offset
+     /// observer on this element instead of overwriting it.
+     ///
+--- a/rune-el-0.0.1/src/memo/verify/diff/handlers.rs
++++ b/rune-el-0.0.1/src/memo/verify/diff/handlers.rs
+@@ -375,6 +375,7 @@
+         drawn_layout_width,
+         reveal_caret,
+         on_scroll_offset,
++        on_vertical_wheel_exhausted,
+         on_scroll_offset_tx,
+         selection_copy,
+         selection_copy_html,
+@@ -603,6 +604,7 @@
+         && a.on_mount.is_some() == on_mount.is_some()
+         && a.on_unmount.is_some() == on_unmount.is_some()
+         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
++        && a.on_vertical_wheel_exhausted.is_some() == on_vertical_wheel_exhausted.is_some()
+         && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
+         && a.selection_copy.is_some() == selection_copy.is_some()
+         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+--- a/rune-runtime-0.0.1/src/runtime/commit/apply/keep_epoch/handler_eq.rs
++++ b/rune-runtime-0.0.1/src/runtime/commit/apply/keep_epoch/handler_eq.rs
+@@ -368,6 +368,7 @@
+         drawn_layout_width,
+         reveal_caret,
+         on_scroll_offset,
++        on_vertical_wheel_exhausted,
+         on_scroll_offset_tx,
+         selection_copy,
+         selection_copy_html,
+@@ -487,6 +488,7 @@
+             _ => false,
+         }
+         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
++        && a.on_vertical_wheel_exhausted.is_some() == on_vertical_wheel_exhausted.is_some()
+         && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
+         && a.selection_copy.is_some() == selection_copy.is_some()
+         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
+--- a/rune-runtime-0.0.1/src/runtime/commit/memo_reuse/same/handlers.rs
++++ b/rune-runtime-0.0.1/src/runtime/commit/memo_reuse/same/handlers.rs
+@@ -126,6 +126,7 @@
+         drawn_layout_width,
+         reveal_caret,
+         on_scroll_offset,
++        on_vertical_wheel_exhausted,
+         on_scroll_offset_tx,
+         selection_copy,
+         selection_copy_html,
+@@ -263,6 +264,7 @@
+             _ => false,
+         }
+         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
++        && opt_rc_eq(&a.on_vertical_wheel_exhausted, on_vertical_wheel_exhausted)
+         && opt_rc_eq(&a.on_scroll_offset_tx, on_scroll_offset_tx)
+         && opt_rc_eq(&a.selection_copy, selection_copy)
+         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
+--- a/rune-runtime-0.0.1/src/runtime/input/gesture/wheel.rs
++++ b/rune-runtime-0.0.1/src/runtime/input/gesture/wheel.rs
+@@ -384,7 +384,7 @@
+             return Some(start);
+         }
+         let (scrolls, handled) = match self.scroll.wheel_owner() {
+-            WheelOwner::Vertical | WheelOwner::Horizontal(_) => (true, false),
++            WheelOwner::Vertical | WheelOwner::VerticalEdgeClaimed | WheelOwner::Horizontal(_) => (true, false),
+             WheelOwner::Handler(_) => (false, true),
+             WheelOwner::Unpicked { .. } => (false, false),
+         };
+@@ -554,7 +554,7 @@
+                 let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
+                 // Queued from an earlier frame: what lies under the pointer may have moved since.
+                 let scroll_ev = event.as_deref().copied().unwrap_or(ev);
+-                self.wheel_scroll_for(gesture, scroll_ev, phased, start, sub_detent);
++                self.wheel_scroll_for_policy(gesture, scroll_ev, phased, start, sub_detent, policy.is_none());
+                 if let Some((handler_path, target_id)) = policy {
+                     self.scroll.wheel_lock.set_forward_curve(gesture, None);
+                     self.scroll.wheel_lock.park_policy_handler(gesture, target_id, handler_path);
+--- a/rune-runtime-0.0.1/src/runtime/input/gesture.rs
++++ b/rune-runtime-0.0.1/src/runtime/input/gesture.rs
+@@ -172,7 +172,7 @@
+         if ev.momentum { return None; }
+         let owner_allows = (matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
+             && !(phased && self.scroll.wheel_forward_of(gesture).is_some()))
+-            || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
++            || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::VerticalEdgeClaimed | WheelOwner::Horizontal(_)));
+         if !owner_allows { return None; }
+         if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
+             && self.tree.node(i).handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
+--- a/rune-runtime-0.0.1/src/runtime/input/pointer/wheel.rs
++++ b/rune-runtime-0.0.1/src/runtime/input/pointer/wheel.rs
+@@ -1,6 +1,7 @@
+ //! Wheel, notch, glide and fling entry, and the scroll chain they target.
+ 
+ use super::*;
++use crate::machine::Attempt;
+ use crate::runtime::scroll::snap as scroll_snap;
+ 
+ /// The viewport a wheel delta scrolls (`id`) at `now`, whether it continues the run, and whether it sticks to its bottom.
+@@ -114,24 +115,30 @@
+     /// up from it as a wheel over the viewport itself does. One hand-off, so it can't loop.
+     #[doc(hidden)] pub fn scroll_in_chain(
+         &self,
+-        mut at: Option<usize>,
++        at: Option<usize>,
+         horizontal: bool,
+         has_room: impl Fn(usize, &ScrollState) -> bool,
+     ) -> Option<NodeId> {
++        let mut target = None;
++        self.visit_scroll_chain(at, horizontal, |i, st| {
++            if !has_room(i, st) { return true; }
++            target = Some(self.tree.node(i).id);
++            false
++        });
++        target
++    }
++
++    fn visit_scroll_chain(
++        &self, mut at: Option<usize>, horizontal: bool,
++        mut visit: impl FnMut(usize, &ScrollState) -> bool,
++    ) {
+         let mut handed = false;
+         while let Some(i) = at {
+             if self.is_scroll_viewport(i, horizontal) {
+-                if self
+-                    .scroll
+-                    .scrolls
+-                    .get(&self.tree.node(i).id)
+-                    .is_some_and(|st| has_room(i, st))
+-                {
+-                    return Some(self.tree.node(i).id);
+-                }
+-                if self.node_overscroll(i, horizontal).stops_chaining() {
+-                    return None;
+-                }
++                if let Some(st) = self.scroll.scrolls.get(&self.tree.node(i).id)
++                    && !visit(i, st)
++                { return; }
++                if self.node_overscroll(i, horizontal).stops_chaining() { return; }
+             }
+             let hand = (!handed)
+                 .then(|| self.tree.node(i).wheel_scrolls.as_deref())
+@@ -141,7 +148,6 @@
+             handed |= hand.is_some();
+             at = hand.or_else(|| self.tree.node(i).parent());
+         }
+-        None
+     }
+ 
+     /// The element keyed `key` that a wheel over element `from` naming it (`El::wheel_scrolls`)
+@@ -334,15 +340,47 @@
+         dy: f32,
+         start: crate::runtime::gesture_dispatch::WheelStart,
+     ) -> Option<NodeId> {
+-        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return None; }
++        self.vertical_wheel_route(x, y, dy, start).0
++    }
++
++    pub(in crate::runtime) fn vertical_wheel_route(
++        &self, x: f32, y: f32, dy: f32, start: crate::runtime::gesture_dispatch::WheelStart,
++    ) -> (Option<NodeId>, Option<usize>) {
++        if !x.is_finite() || !y.is_finite() || !dy.is_finite() || dy == 0.0 { return (None, None); }
+         let at = match start {
+             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+         };
+-        self.scroll_in_chain(at, false, |_, st| {
++        let mut target = None;
++        let mut terminal = None;
++        let mut clamped = true;
++        self.visit_scroll_chain(at, false, |i, st| {
+             let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
+-            st.max > 0.0 && if dy > 0.0 { cur > 0.0 } else { cur < st.max }
+-        })
++            if st.max > 0.0 {
++                let edge = if dy > 0.0 { 0.0 } else { st.max };
++                if if dy > 0.0 { cur > 0.0 } else { cur < st.max } {
++                    target = Some(self.tree.node(i).id);
++                    return false;
++                }
++                terminal = Some(i);
++                clamped &= st.offset == edge;
++            } else if self.tree.node(i).handlers.get()
++                .is_some_and(|h| h.on_vertical_wheel_exhausted.is_some())
++            {
++                // A virtual document can have loaded neighbors even when the
++                // currently mounted slice does not overflow. Only a viewport
++                // that explicitly opts in can own this otherwise empty edge.
++                terminal = Some(i);
++            }
++            true
++        });
++        (target, if target.is_none() && clamped { terminal } else { None })
++    }
++
++    pub(in crate::runtime) fn notify_vertical_exhaustion(&self, terminal: usize, dy: f32) -> bool {
++        self.tree.node(terminal).handlers.get()
++            .and_then(|h| h.on_vertical_wheel_exhausted.as_ref())
++            .is_some_and(|callback| callback(-dy))
+     }
+ 
+     /// Wheel or trackpad delta in points (positive `dy` moves content down, like a browser's
+@@ -386,7 +424,15 @@
+         momentum: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart,
+     ) {
+-        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false, None);
++        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false, None, !momentum, None);
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn wheel_from_event(
++        &mut self, gesture: Attempt, x: f32, y: f32, dy: f32, mods: crate::Mods,
++        phased: bool, momentum: bool, report_exhaustion: bool, start: crate::runtime::gesture_dispatch::WheelStart,
++    ) {
++        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false, None, report_exhaustion, phased.then_some(gesture));
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -399,11 +445,11 @@
+         phased: bool,
+         momentum: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart,
+-        snap_rigid: bool, ticks: Option<f32>,
++        snap_rigid: bool, ticks: Option<f32>, report_exhaustion: bool, gesture: Option<Attempt>,
+     ) {
+         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+         if phased && !snap_rigid && self.uses_host_trackpad()
+-            && self.host_trackpad_wheel_y(x, y, dy, mods, momentum, start)
++            && self.host_trackpad_wheel_y_reporting(x, y, dy, mods, momentum, start, report_exhaustion, gesture)
+         {
+             return;
+         }
+@@ -413,7 +459,7 @@
+             id,
+             held,
+             stick,
+-        }) = self.wheel_run(x, y, dy, mods, phased, start)
++        }) = self.wheel_run(x, y, dy, mods, phased, start, report_exhaustion)
+         else {
+             if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
+                 self.cancel_and_halt_glide_reveal_for(id);
+@@ -582,6 +628,7 @@
+         mods: crate::Mods,
+         phased: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart,
++        report_exhaustion: bool,
+     ) -> Option<WheelPick> {
+         let now = self.now_clock();
+         let held = self
+@@ -595,7 +642,13 @@
+             });
+         let picked = held
+             .map(|id| (id, true))
+-            .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)));
++            .or_else(|| {
++                let (target, exhausted) = self.vertical_wheel_route(x, y, dy, start);
++                if report_exhaustion && let Some(i) = exhausted {
++                    self.notify_vertical_exhaustion(i, dy);
++                }
++                target.map(|id| (id, false))
++            });
+         let Some((id, held)) = picked else {
+             self.clear_blocked_wheel_snaps(x, y, false, start, None, f64::from(dy), false);
+             self.scroll.end_wheel_vertical();
+@@ -674,20 +727,20 @@
+     #[doc(hidden)] pub fn wheel_notch(
+         &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+         phased: bool, start: crate::runtime::gesture_dispatch::WheelStart,
+-    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve(), None); }
++    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve(), None, false, true); }
+     #[allow(clippy::too_many_arguments)]
+     pub(crate) fn wheel_notch_with(
+         &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+-        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve, ticks: Option<f32>,
++        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve, ticks: Option<f32>, momentum: bool, report_exhaustion: bool,
+     ) {
+         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+-        if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true, ticks); return; }
++        if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, true, ticks, report_exhaustion, None); return; }
+         let Some(WheelPick {
+             now,
+             id,
+             held,
+             stick,
+-        }) = self.wheel_run(x, y, dy, mods, phased, start)
++        }) = self.wheel_run(x, y, dy, mods, phased, start, report_exhaustion)
+         else {
+             if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
+                 self.cancel_and_halt_glide_reveal_for(id);
+--- a/rune-runtime-0.0.1/src/runtime/scroll/trackpad/host.rs
++++ b/rune-runtime-0.0.1/src/runtime/scroll/trackpad/host.rs
+@@ -466,6 +466,14 @@
+         momentum: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart,
+     ) -> bool {
++        self.host_trackpad_wheel_y_reporting(x, y, dy, mods, momentum, start, false, None)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn host_trackpad_wheel_y_reporting(
++        &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, momentum: bool,
++        start: crate::runtime::gesture_dispatch::WheelStart, report_exhaustion: bool, gesture: Option<Attempt>,
++    ) -> bool {
+         if !x.is_finite() || !y.is_finite() || !dy.is_finite() {
+             return true;
+         }
+@@ -488,10 +496,23 @@
+                 .scroll
+                 .wheel_vertical_run(now, x, y, dy, mods, true)
+                 .filter(|&id| self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, false)));
+-            let Some((id, held)) = run
+-                .map(|id| (id, true))
+-                .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)))
+-                .or_else(|| self.scroll_at_axis_from(x, y, false, start).map(|id| (id, false)))
++            let Some((id, held)) = (if let Some(id)=run { Some((id, true)) } else {
++                let (target, exhausted) = self.vertical_wheel_route(x, y, dy, start);
++                if report_exhaustion && !momentum
++                    && let Some(gesture) = gesture.filter(|g| *g == self.scroll.wheel_gesture())
++                    && matches!(self.scroll.trackpad_state().host(), HostOverscroll::Idle | HostOverscroll::Armed { .. })
++                    && self.pointer.touch_scroll().is_none()
++                    && let Some(terminal) = exhausted
++                    && self.notify_vertical_exhaustion(terminal, dy)
++                {
++                    self.scroll.set_wheel_owner(gesture, crate::runtime::scroll::x::WheelOwner::VerticalEdgeClaimed);
++                    self.scroll.end_wheel_vertical();
++                    self.host_trackpad_ended(input_now, true, false);
++                    return true;
++                }
++                target.map(|id| (id, false))
++                    .or_else(|| self.scroll_at_axis_from(x, y, false, start).map(|id| (id, false)))
++            })
+             else {
+                 self.scroll.end_wheel_vertical();
+                 return true;
+--- a/rune-runtime-0.0.1/src/runtime/scroll/trackpad.rs
++++ b/rune-runtime-0.0.1/src/runtime/scroll/trackpad.rs
+@@ -598,6 +598,7 @@
+         dy: f32,
+         mods: crate::Mods,
+         horizontal: bool,
++        claimable: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart,
+     ) {
+         let delta = if horizontal { dx } else { dy };
+@@ -627,11 +628,24 @@
+         } else {
+             let held = self.scroll.wheel_vertical_run(now, x, y, dy, mods, true)
+                 .filter(|&id| live_id(self, id, false));
+-            let picked = held.map(|id| (id, true))
+-                .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)))
+-                // When already at an end and no outer ancestor has room, pick the innermost
+-                // scrollable viewport so pulling past the top or bottom rubber-bands cleanly.
+-                .or_else(|| self.scroll_at_axis_from(x, y, false, start).map(|id| (id, false)));
++            let picked = if let Some(id) = held {
++                Some((id, true))
++            } else {
++                let (target, exhausted) = self.vertical_wheel_route(x, y, dy, start);
++                if claimable && gesture == self.scroll.wheel_gesture()
++                    && matches!(self.scroll.trackpad_state().pan, PanState::Idle | PanState::Armed { .. })
++                    && self.pointer.touch_scroll().is_none()
++                    && let Some(terminal) = exhausted
++                    && self.notify_vertical_exhaustion(terminal, dy)
++                {
++                    self.scroll.set_wheel_owner(gesture, scroll_x::WheelOwner::VerticalEdgeClaimed);
++                    self.scroll.end_wheel_vertical();
++                    self.trackpad_lost();
++                    return;
++                }
++                target.map(|id| (id, false))
++                    .or_else(|| self.scroll_at_axis_from(x, y, false, start).map(|id| (id, false)))
++            };
+             let Some((id, held)) = picked else {
+                 self.scroll.end_wheel_vertical();
+                 return;
+--- a/rune-runtime-0.0.1/src/runtime/scroll/x/lock.rs
++++ b/rune-runtime-0.0.1/src/runtime/scroll/x/lock.rs
+@@ -186,6 +186,8 @@
+     Handler(String),
+     /// Scrolling vertically.
+     Vertical,
++    /// The terminal viewport claimed the entire exhausted elastic attempt.
++    VerticalEdgeClaimed,
+     /// Scrolling the horizontal viewport the gesture began on, latched through the gesture
+     /// and its momentum.
+     Horizontal(NodeId),
+@@ -201,7 +203,7 @@
+     /// Horizontal (`true`) or vertical, once a delta picked an axis.
+     #[doc(hidden)] pub fn horizontal(&self) -> Option<bool> {
+         match self {
+-            WheelOwner::Vertical => Some(false),
++            WheelOwner::Vertical | WheelOwner::VerticalEdgeClaimed => Some(false),
+             WheelOwner::Horizontal(_) => Some(true),
+             WheelOwner::Unpicked { .. } | WheelOwner::Handler(_) => None,
+         }
+--- a/rune-runtime-0.0.1/src/runtime/scroll/x.rs
++++ b/rune-runtime-0.0.1/src/runtime/scroll/x.rs
+@@ -386,10 +386,20 @@
+     #[doc(hidden)] pub fn wheel_scroll_for(
+         &mut self,
+         gesture: Attempt,
+-        mut ev: crate::WheelEvent,
++        ev: crate::WheelEvent,
+         phased: bool,
+         start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
+     ) {
++        self.wheel_scroll_for_policy(gesture, ev, phased, start, sub_detent, true);
++    }
++
++    pub(crate) fn wheel_scroll_for_policy(
++        &mut self, gesture: Attempt, mut ev: crate::WheelEvent, phased: bool,
++        start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
++        permit_edge: bool,
++    ) {
++        // Queued or redirected input from a claimed attempt stays consumed after rekeying.
++        if matches!(self.scroll.wheel_owner_of(gesture), Some(WheelOwner::VerticalEdgeClaimed)) { return; }
+         let (x, y) = (ev.x, ev.y);
+         if !ev.dx.is_finite() { ev.dx = 0.0; }
+         if !ev.dy.is_finite() { ev.dy = 0.0; }
+@@ -413,13 +423,13 @@
+             if apply_delta {
+                 if self.reduced_motion || self.settled {
+                     self.cancel_trackpad_pan_clamped();
+-                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
++                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent, permit_edge);
+                 } else {
+                     self.scroll.wheel_lock.sync_gesture(gesture);
+                     if let Some((horizontal, dx, dy)) =
+                         self.wheel_scroll_pick(gesture, ev, phased, true, start)
+                     {
+-                        self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
++                        self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, permit_edge && !ev.cancelled && ev.phase != crate::GesturePhase::Ended && deferred_end.is_none(), start);
+                     }
+                 }
+             }
+@@ -431,7 +441,7 @@
+             return;
+         }
+         if apply_delta {
+-            self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
++            self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent, permit_edge);
+         }
+         if phased && self.uses_host_trackpad() {
+             if ev.phase == crate::GesturePhase::Ended {
+@@ -450,7 +460,7 @@
+         y: f32,
+         ev: crate::WheelEvent,
+         phased: bool,
+-        start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
++        start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool, permit_edge: bool,
+     ) {
+         self.scroll.wheel_lock.sync_gesture(gesture);
+         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
+@@ -470,10 +480,11 @@
+                 self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start, sub_detent.then(|| ev.ticks_x.filter(|&t| t != 0.0).or(ev.ticks)).flatten());
+             }
+         } else if dy != 0.0 {
++            let report_exhaustion = permit_edge && !ev.momentum && !ev.cancelled && ev.phase != crate::GesturePhase::Ended;
+             if ev.notch {
+-                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture), if sub_detent { ev.ticks } else { None })
++                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture), if sub_detent { ev.ticks } else { None }, ev.momentum, report_exhaustion)
+             } else {
+-                self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
++                self.wheel_from_event(gesture, x, y, dy, ev.mods, phased, ev.momentum, report_exhaustion, start)
+             }
+         }
+     }
+
+diff --git a/rune-el-0.0.1/src/el/tx/cold.rs b/rune-el-0.0.1/src/el/tx/cold.rs
+--- a/rune-el-0.0.1/src/el/tx/cold.rs
++++ b/rune-el-0.0.1/src/el/tx/cold.rs
+@@ -194,6 +194,7 @@
+             scroll_stops: Vec<String>,
+             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
+             scroll_releases: Vec<String>,
++            retain_window_selection: Vec<crate::VirtualDocumentCopyRange>,
+             /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
+             keep_on_screen: Vec<String>,
+             /// `Tx::fly_text`: (source, destination).
+diff --git a/rune-el-0.0.1/src/el/tx/focus.rs b/rune-el-0.0.1/src/el/tx/focus.rs
+--- a/rune-el-0.0.1/src/el/tx/focus.rs
++++ b/rune-el-0.0.1/src/el/tx/focus.rs
+@@ -220,6 +220,16 @@
+             .map(|v| &v.range)
+     }
+ 
++    /// Keep a settled selection in one keyed virtual row across a temporary window eviction.
++    /// Call in the transaction removing a still-existing row, using that transaction's exact
++    /// selection range. The caller must clear selection or replace the list identity when the
++    /// backing row changes or is deleted. This cannot retain secure text, active drags,
++    /// cross-row selections or a removed list. Retention is bounded and may be declined.
++    /// The native selection owns the detached copy data; reentry uses normal endpoint validation.
++    pub fn retain_virtual_selection_for_window(&mut self, range: crate::VirtualDocumentCopyRange) {
++        self.cold_mut().retain_window_selection.push(range);
++    }
++
+     /// Select bytes `range` of the [`El::selectable`] text named `key` (a key, path or key
+     /// path, as [`Cx::layout`](crate::Cx::layout) takes), as if dragged across, after this
+     /// handler's commit: an element the same change builds can be selected, and an unbuilt
+diff --git a/rune-el-0.0.1/src/runtime/pins.rs b/rune-el-0.0.1/src/runtime/pins.rs
+--- a/rune-el-0.0.1/src/runtime/pins.rs
++++ b/rune-el-0.0.1/src/runtime/pins.rs
+@@ -40,6 +40,7 @@
+     pub key: Option<String>,
+     pub group_path: Option<String>,
+     pub spec: TextSpec,
++    pub secure_revealed: bool,
+     /// True when this text and the previous selectable text in the same row share a horizontal
+     /// (`FlexDirection::Row | FlexDirection::RowReverse`) lowest common ancestor (table cells).
+     pub tab_before: bool,
+diff --git a/rune-runtime-0.0.1/src/runtime/commit.rs b/rune-runtime-0.0.1/src/runtime/commit.rs
+--- a/rune-runtime-0.0.1/src/runtime/commit.rs
++++ b/rune-runtime-0.0.1/src/runtime/commit.rs
+@@ -601,6 +601,8 @@
+         }
+         self.track_focused_rows();
+         self.commit.prev_virtual_focus = self.commit.virtual_focus.clone();
++        #[cfg(any(feature = "text-selection", test, feature = "test-helpers"))]
++        self.prepare_window_selection(app, tx);
+         self.note_drawn_rows();
+         self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
+         self.commit.apply_scratch.released_layouts.clear(); self.commit.apply_scratch.departing_glides.clear();
+diff --git a/rune-runtime-0.0.1/src/runtime/selection/phase.rs b/rune-runtime-0.0.1/src/runtime/selection/phase.rs
+--- a/rune-runtime-0.0.1/src/runtime/selection/phase.rs
++++ b/rune-runtime-0.0.1/src/runtime/selection/phase.rs
+@@ -194,12 +194,19 @@
+     /// endpoints stay symbolic (never pinned/built per commit) and kept/reused row keys clamp on
+     /// mount or copy instead of dropping on content edits.
+     #[doc(hidden)] pub host_owned: bool,
++    pub(in crate::runtime) window_retained: Option<Box<WindowSelection>>,
++}
++
++pub(in crate::runtime) struct WindowSelection {
++    pub(in crate::runtime) range: crate::VirtualDocumentCopyRange,
++    pub(in crate::runtime) selection: crate::TextSelection,
++    pub(in crate::runtime) copy: (String, Option<String>),
+ }
+ 
+ impl Selection {
+     /// `anchor..focus` in text `path` reading `content`, made from the unit range `origin`.
+     #[doc(hidden)] pub fn new(path: String, content: String, (anchor, focus): (usize, usize), origin: (usize, usize)) -> Self {
+-        Self { path, content, anchor, focus, origin, anchor_end: None, far: None, between: 0, host_owned: false }
++        Self { path, content, anchor, focus, origin, anchor_end: None, far: None, between: 0, host_owned: false, window_retained: None }
+     }
+ }
+ 
+diff --git a/rune-runtime-0.0.1/src/runtime/selection/selectable.rs b/rune-runtime-0.0.1/src/runtime/selection/selectable.rs
+--- a/rune-runtime-0.0.1/src/runtime/selection/selectable.rs
++++ b/rune-runtime-0.0.1/src/runtime/selection/selectable.rs
+@@ -305,6 +305,7 @@
+     /// 4 MiB of UTF-8 text; past either cap, collection stops building further unbuilt rows and
+     /// truncates the returned string on a character boundary.
+     #[doc(hidden)] pub fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
++        if let Some(saved) = self.retained_window_selection() { return Some(saved.selection.text().to_owned()); }
+         if self.is_host_selection() {
+             return self.collect_host_selection_text(app);
+         }
+@@ -317,6 +318,7 @@
+ 
+     /// The selection as [`Tx::text_selection`] reads it, `None` with nothing selected.
+     #[doc(hidden)] pub fn selection(&self, app: &dyn ViewDriver) -> Option<TextSelection> {
++        if let Some(saved) = self.retained_window_selection() { return Some(saved.selection.clone()); }
+         if self.is_host_selection() {
+             if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
+                 && let Some(sel) = lazy.try_provider_selection()
+@@ -369,6 +371,7 @@
+     /// drawn text when only `selection_copy_html` is set, and the drawn HTML when only
+     /// `selection_copy` is set), else the text as drawn and its HTML.
+     #[doc(hidden)] pub fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
++        if let Some(saved) = self.retained_window_selection() { return Some(saved.copy.clone()); }
+         if self.is_host_selection() {
+             return self.copy_host_content(app);
+         }
+@@ -467,6 +470,9 @@
+ 
+     /// Steps the selection's phase and carries out what it asks for.
+     #[doc(hidden)] pub fn select_step(&mut self, event: phase::Event<'_>) {
++        if !matches!(event, phase::Event::Release) && let Some(sel) = self.edit.selectable.phase.selection_mut() {
++            sel.window_retained = None;
++        }
+         // Plain tap / click release with no active selection, edge scroll, pending virtual caret
+         // seek, or frozen text snapshot is a no-op outside sticky caret metadata.
+         if matches!(event, phase::Event::Release)
+@@ -657,6 +663,10 @@
+         let key_platform = self.kbd.key_platform;
+         let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
+         if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
++        if c == 'c' && let Some(saved) = self.retained_window_selection() {
++            tx.copy_text_or_html(saved.copy.0.clone(), saved.copy.1.clone());
++            return true;
++        }
+         if c == 'c' && self.is_host_selection() {
+             if !self.has_nonempty_host_selection() {
+                 return false;
+diff --git a/rune-runtime-0.0.1/src/runtime/virtual_list/document_copy.rs b/rune-runtime-0.0.1/src/runtime/virtual_list/document_copy.rs
+--- a/rune-runtime-0.0.1/src/runtime/virtual_list/document_copy.rs
++++ b/rune-runtime-0.0.1/src/runtime/virtual_list/document_copy.rs
+@@ -352,6 +352,7 @@
+     /// Ordered logical endpoints of the active selection inside a virtual list, without building
+     /// intermediate offscreen rows or invoking any copy callback.
+     #[doc(hidden)] pub fn virtual_document_selection(&self) -> Option<VirtualDocumentCopyRange> {
++        if let Some(saved) = self.retained_window_selection() { return Some(saved.range.clone()); }
+         let resolved = self.resolve_virtual_document_ends()?;
+         let (revision, base_path) = if resolved.inner_selection_copy {
+             (0, None)
+@@ -395,6 +396,7 @@
+     /// pinned endpoint pieces so neither intermediate rows nor the full selected string are built
+     /// unless a handler explicitly calls `Tx::text_selection` / `SelectionChange::selection`.
+     #[doc(hidden)] pub fn lazy_virtual_selection(&self) -> Option<LazyVirtualSelection> {
++        if let Some(saved) = self.retained_window_selection() { return Some(LazyVirtualSelection::range_only(saved.range.clone())); }
+         let resolved = self.resolve_virtual_document_ends()?;
+         if !resolved.inner_selection_copy
+             && let Some((p, provider)) = self.tree.virtual_document_copy_provider(resolved.list_node)
+diff --git a/rune-runtime-0.0.1/src/runtime/virtual_list/selection.rs b/rune-runtime-0.0.1/src/runtime/virtual_list/selection.rs
+--- a/rune-runtime-0.0.1/src/runtime/virtual_list/selection.rs
++++ b/rune-runtime-0.0.1/src/runtime/virtual_list/selection.rs
+@@ -349,6 +349,7 @@
+ 
+     /// True when the current selection is non-empty (mounted or offscreen).
+     #[doc(hidden)] pub fn has_nonempty_selection(&self) -> bool {
++        if self.retained_window_selection().is_some() { return true; }
+         if self.is_host_selection() { return self.has_nonempty_host_selection(); }
+         let Some(h) = self.selection_holder_end() else { return false };
+         let Some(f) = self.focus_holder_end(h) else { return false };
+@@ -504,9 +505,69 @@
+         hits.next().is_none().then_some(first)
+     }
+ 
++    fn window_scope_live(&self, range: &crate::VirtualDocumentCopyRange) -> bool {
++        self.virtual_list_allowed(range.list_path()) && self.commit.virtuals.get(range.list_path()).is_some_and(|v| {
++            !v.selection.scope.selection_off && !v.selection.scope.in_secure && !v.selection.scope.freeze_while_selected
++        })
++    }
++
++    pub(in crate::runtime) fn retained_window_selection(&self) -> Option<&phase::WindowSelection> {
++        let saved = self.edit.selectable.phase.selection()?.window_retained.as_deref()?;
++        (self.window_scope_live(&saved.range)
++            && self.commit.virtuals.get(saved.range.list_path())?.index_of(saved.range.start().row_key()).is_none()).then_some(saved)
++    }
++
++    pub(in crate::runtime) fn prepare_window_selection(&mut self, app: &dyn crate::runtime::ViewDriver, tx: &crate::Tx) {
++        let Some(cold) = tx.cold() else { return };
++        if cold.retain_window_selection.is_empty() || cold.select.is_some() { return; }
++        let (phase::Phase::Placed(sel) | phase::Phase::Keyboard(sel)) = &self.edit.selectable.phase else { return };
++        if sel.host_owned || sel.window_retained.is_some() { return; }
++        let Some(range) = self.virtual_document_selection() else { return };
++        if !cold.retain_window_selection.contains(&range) || range.start().row_key() != range.end().row_key()
++            || self.has_virtual_document_copy_selection() || !self.window_scope_live(&range)
++            || sel.anchor_end.as_ref().is_none_or(|a| a.list_path != range.list_path()) { return; }
++        let Some(h) = self.selection_holder_end() else { return };
++        let Some(f) = self.focus_holder_end(h) else { return };
++        // Same-row and bounded preflight before running copy providers. Secure ancestors and
++        // redacted content are already excluded by the current offscreen row walker.
++        let Some(list) = self.commit.virtuals.get(range.list_path()) else { return };
++        let mut bytes = sel.content.len().saturating_add(sel.far.as_ref().map_or(0, |f| f.content.len()));
++        let mut count = 0usize;
++        const MAX: usize = 256 * 1024;
++        if matches!(h, EndRef::Offscreen(..)) || matches!(f, EndRef::Offscreen(..)) {
++            for t in list.selection.pins.texts().iter().filter(|t| t.row_key == range.start().row_key()) {
++                if t.secure_revealed { return; }
++                bytes = bytes.saturating_add(t.spec.content_str().len()).saturating_add(t.path.len());
++                count += 1;
++                if bytes > MAX || count > 1024 { return; }
++            }
++        } else {
++            for (i, _, _) in self.selection_ranges() {
++                let n = &self.tree.nodes[i];
++                if n.in_secure() || n.is_secure() || n.text().is_none_or(|t| t.redacted || t.cold.secure_revealed) { return; }
++                bytes = bytes.saturating_add(self.content_of(i).len()).saturating_add(n.path.len());
++                count += 1;
++                if bytes > MAX || count > 1024 { return; }
++            }
++        }
++        let Some(selection) = self.selection(app) else { return };
++        let Some(copy) = self.copy_content(app) else { return };
++        if selection.truncated() || selection.text().is_empty()
++            || copy.0.len().saturating_add(copy.1.as_ref().map_or(0, String::len)).saturating_add(bytes.saturating_mul(3)) > MAX { return; }
++        if let Some(sel) = self.edit.selectable.phase.selection_mut() {
++            sel.window_retained = Some(Box::new(phase::WindowSelection { range, selection, copy }));
++        }
++    }
++
+     /// After a commit: drop a selection whose texts went away, stopped being selectable or
+     /// changed what it selected, or whose texts between its ends changed.
+     #[doc(hidden)] pub fn prune_text_selection_impl(&mut self) {
++        if let Some(saved) = self.edit.selectable.phase.selection().and_then(|s| s.window_retained.as_deref()) {
++            if !self.window_scope_live(&saved.range) { self.clear_text_selection(); return; }
++            if self.retained_window_selection().is_some() { return; }
++            // The returning key must pass the ordinary content/endpoint checks below.
++            if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.window_retained = None; }
++        }
+         if self.is_host_selection() { self.prune_host_selection(); return; }
+         if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
+         let mut rebind = false;
+diff --git a/rune-runtime-0.0.1/src/runtime/virtual_list/selection/row_walk.rs b/rune-runtime-0.0.1/src/runtime/virtual_list/selection/row_walk.rs
+--- a/rune-runtime-0.0.1/src/runtime/virtual_list/selection/row_walk.rs
++++ b/rune-runtime-0.0.1/src/runtime/virtual_list/selection/row_walk.rs
+@@ -273,6 +273,7 @@
+                     key: el.key.to_string_opt(),
+                     group_path: group.map(str::to_owned),
+                     spec,
++                    secure_revealed: t.cold.secure_revealed,
+                     tab_before: false,
+                 });
+                 *order_in_row += 1;
+diff --git a/rune-runtime-0.0.1/src/runtime/virtual_list/selection_collect/pinned.rs b/rune-runtime-0.0.1/src/runtime/virtual_list/selection_collect/pinned.rs
+--- a/rune-runtime-0.0.1/src/runtime/virtual_list/selection_collect/pinned.rs
++++ b/rune-runtime-0.0.1/src/runtime/virtual_list/selection_collect/pinned.rs
+@@ -598,6 +598,7 @@
+             key: None,
+             group_path: Some(String::from("/g")),
+             spec: TextSpec::new(TextStr::from("")),
++            secure_revealed: false,
+             tab_before: false,
+         }
+     }

@@ -11,6 +11,8 @@ pub(crate) enum Status {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Step {
     pub step: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub description: Option<String>,
     pub status: Status,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -19,13 +21,19 @@ pub(crate) struct Plan {
     pub explanation: Option<String>,
     pub steps: Vec<Step>,
     #[serde(default, skip_serializing_if="Option::is_none")]
+    pub work_context: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub verification_note: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
     pub owner_message_id: Option<i64>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub task_state: Option<TaskState>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub cancelled_at: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum TaskState { Active, NewerInstruction, Finished, AssignmentEnded }
+pub(crate) enum TaskState { Active, NewerInstruction, Finished, AssignmentEnded, Cancelled }
 
 fn text(s: &str, n: usize) -> bool {
     !s.is_empty()
@@ -40,14 +48,19 @@ impl Plan {
         expected: i64,
         explanation: Option<String>,
         steps: Vec<Step>,
+        work_context: Option<String>,
+        verification_note: Option<String>,
     ) -> Result<Self, String> {
         if expected < 0 || expected == i64::MAX || steps.is_empty() || steps.len() > 16 {
             return Err("Supply an exact nonnegative plan revision and 1–16 steps".into());
         }
         if explanation.as_ref().is_some_and(|x| !text(x, 400))
-            || steps.iter().any(|s| !text(&s.step, 160))
+            || steps.iter().any(|s| !text(&s.step, 160) || s.description.as_ref().is_some_and(|d| !text(d,320)))
         {
             return Err("Plan labels must be bounded, single-line plain text".into());
+        }
+        if [&work_context,&verification_note].iter().any(|v| v.as_ref().is_some_and(|s| !text(s,1200))) {
+            return Err("Work context and verification note must be single-line plain text, at most 1200 characters".into());
         }
         if steps
             .iter()
@@ -65,8 +78,11 @@ impl Plan {
             revision: expected + 1,
             explanation,
             steps,
+            work_context,
+            verification_note,
             owner_message_id:None,
             task_state:None,
+            cancelled_at:None,
         })
     }
 }

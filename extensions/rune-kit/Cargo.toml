@@ -14,11 +14,11 @@ serde = ["rune-headless/serde"]
 frame-profile = ["rune/frame-profile"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586", default-features = false }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586", optional = true }
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
-rune-headless = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e", default-features = false }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e", optional = true }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e" }
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e" }
+rune-headless = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e" }
 icu_normalizer = { version = "2", features = ["compiled_data"], default-features = false }
 unicode-segmentation = "1.13"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }

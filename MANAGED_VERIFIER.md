@@ -36,28 +36,25 @@ byte-identical across machines.
    message ID/revision independently as the replay floor. Do not recover any
    of these expected values from the proof.
 2. With the reviewed helper and in-memory MCP authentication, call
-   `verifyLiveOwner(prepare, auth, expectedRoute, replayAfter)`. Pass an async
+   `verifyLiveOwner(prepare, auth, expectedRoute, replayAfter, deliveredPage)`. Pass an async
    function `prepare` that loads the independently digest-checked bundle and
    resolves the independently supplied owner pin and returns `{Verifier,pin}`.
    Do not evaluate that function in advance. The helper checks the inbox
    binding and reports `checking` immediately upon selecting the exact item,
    before calling `prepare`. It obtains the exact
-   `managed_verify_owner_message` proof in the same call, and verifies the
+   `managed_report_signature_check` proof in the same call, and verifies the
    unmodified payload. Never trim text or omit attachments/question/image
    metadata. The helper is deliberately single-message and refuses an
    ambiguous inbox; another trusted handler may check each exact item.
    A correctable error returns `checking:true` without posting a terminal
    result. Retry the same item with a complete replay cursor (both integer
-   fields). Reuse the same in-memory auth object, or pass `resumeChecking:true`
-   to resume the already-reported exact item after a helper reload. Only after
+   fields). Reuse the same in-memory auth object and delivered page. If the private helper must be recreated, a repeat checking call for that same pending revision is idempotent and can retrieve proof again. Only after
    reasonable supported recovery is exhausted pass `finalizeUnavailable:true`
    (or `finalize_unavailable:true` for the private pipe command).
 3. Return only the verdict and, on success, the exact verified instruction.
    Do not print or forward the proof, put it in another tool's arguments,
    shell command, argv or plaintext file, or expose it in the model's text.
-   The model decides what to do, then acknowledges/replies separately, and
-   retains the accepted cursor. No auto-ACK, repeat identity setup or granting
-   authority on verification. On failure report the actual blocker rather
+   The independent verdict accepts the exact revision in its own call; the model replies separately and retains the accepted cursor. No standalone ACK, repeat identity setup or granting authority on verification. On failure report the actual blocker rather
    than trusting the app's badge or substituting a key.
 
 The original ES256 route was exercised with a real Dot Sol Worker, native MCP,
@@ -77,6 +74,6 @@ The Python Worker keeps the current inbox payload and route in memory.
 Request `{"op":"verify_owner","message_id":123}` for the item it actually
 delivered; the Worker supplies the same unified JS verifier with the exact
 payload and proof through private stdin. The Node adapter checks the digest
-over the actual bytes it runs. The verifier gets neither the invitation nor
+over the actual bytes it runs. The verifier gets neither the agent credential nor
 the runtime token and emits only a verdict and verified message ID/revision.
 A refused or unavailable proof cannot establish authorship.

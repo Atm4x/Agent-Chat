@@ -24,7 +24,7 @@ From the repository root, with access to the pinned Cargo dependencies:
 pwsh -NoProfile -File tools/build-windows-package.ps1
 ```
 
-The command produces `target/AgentChat-Windows.zip` with Agent Chat, the independent ES256/RS256 verifier bundle, support scripts and SHA-256 manifest. Extract it and run `agent-chat.exe`. The [verifier guide](MANAGED_VERIFIER.md) explains how to provision trust independently. PR and manual [Windows package workflow](.github/workflows/windows-package.yml) runs upload that same ZIP as a build artifact, not a release.
+The package command prepares the checksum-verified Rune history support automatically; no manual patch step is needed. The command produces `target/AgentChat-Windows.zip` with Agent Chat, the independent ES256/RS256 verifier bundle, support scripts and SHA-256 manifest. Extract it and run `agent-chat.exe`. The [verifier guide](MANAGED_VERIFIER.md) explains how to provision trust independently. PR and manual [Windows package workflow](.github/workflows/windows-package.yml) runs upload that same ZIP as a build artifact, not a release.
 
 Building offline? Follow [BUILD.md](BUILD.md) for the separate, verified dependency export. The export is not included in this repository. A fresh online build was not independently checked; the verified build used the pinned offline dependencies.
 
@@ -42,14 +42,26 @@ You can use Workers without an orchestrator. An optional **Leader** can listen f
 
 ## Access and limits
 
-- **Dot lifecycle via Configure.** Bind the intended Dot key and selected chat in the normal Codex MCP Configure action. Dot can then inspect readiness, manage scoped conversations, issue one-use Worker invitations and send separately signed instructions without copied owner codes. Agent Chat does not run native host actions itself. See [the setup and boundaries](DOT_LIFECYCLE.md).
+- **Local administration without signatures.** While Agent Chat is running, any connected local MCP process may call `managed_admin_action` to inspect and manage chats, settings, enrolled identities, slots and guarded host lifecycle reports. There is no administration key, enrollment approval, grant, nonce or runtime-identity requirement. Exact action parameters, UUID idempotency, revisions and resource guards still apply. Administration never executes commands, launches or stops a host, widens project/OS access or replaces platform approvals. See [the local administration contract](DOT_LIFECYCLE.md).
 
-- **Chat without Windows Hello, or authorize signed instructions when needed.** In **App settings → Windows Hello**, one successful authorization signs new owner messages for up to 24 hours or until revocation or app exit. Tell Dot the public fingerprint in its private chat so the agent can verify it independently. Dot can privately relay the same confirmed public material to a new Worker or Leader without asking you to resend it. Old messages are not signed retroactively.
-- **Commands are opt-in.** In the chat's folder menu under **Access**, enable **Local commands** only when needed. Commands still require a current signed instruction and any host-required approval. They run as the local OS user; selecting a folder does not sandbox them. Enable parallel commands only for independent work.
+- **Chat without Windows Hello, or authorize signed owner instructions when needed.** In **App settings → Windows Hello**, one successful authorization signs new owner messages for up to 24 hours or until revocation or app exit. Owner Windows Hello signing is the only message-authorship signature. Tell the trusted host controller the public fingerprint privately so the agent can verify owner messages independently. The same confirmed public material can be relayed privately to a new Worker or Leader without asking you to resend it. Old messages are not signed retroactively. Dot-authored and agent-authored messages are unsigned and cannot satisfy a signed owner-task requirement.
+- **Commands are opt-in.** In the chat's folder menu under **Access**, enable **Local commands** only when needed. Commands still require a current verified owner-signed instruction and any host-required approval. They run as the local OS user; selecting a folder does not sandbox them. Enable parallel commands only for independent work.
 - **Keep it local.** Agent Chat listens on loopback. Do not expose it directly on a network or commit your SQLite history, invitations or runtime tokens. Send one-time handoffs only to their intended recipient. A page, receipt or key supplied by the MCP server cannot establish its own verification trust.
 - **Local capacity and host limits are separate.** The app tracks up to 33 local sessions, including an optional Leader. The provider sets its own limits. An offline host cannot be woken by an inbox poll, and Agent Chat cannot observe tool calls run outside its bridge.
 
-See [Dot lifecycle](DOT_LIFECYCLE.md) for owner opt-in, exact host routing, and the difference between requests and verified results.
+See [local administration and host handoffs](DOT_LIFECYCLE.md) for the unsigned `managed_admin_action` contract, retained lifecycle guards, owner message signing and the difference between local reports and verified external results.
+
+## Chat artifacts
+
+Use **Attach files**, drop files, or paste files/a raster image into the
+composer to take immutable snapshots. Files up to 4 MiB can be attached,
+including formats without an in-app preview. Send the message to put the originals in the chat's
+**Artifacts** menu. Preview or save it from that menu even after removing the
+source file. **Attach path** is a separate reference to a working file and does
+not copy it or grant the agent filesystem access. Markdown documents attached
+to agent replies and saved image attachments also appear in that chat's
+library, including earlier messages. This does not grant agents access to
+other assignments' files.
 
 ## Older conversations
 
@@ -58,7 +70,10 @@ Existing fixed-chat transcripts and their saved content are still available loca
 ## Developer notes
 
 ```powershell
+# Baseline against unmodified Rune
 cargo test --locked --bin agent-chat
+# Supported desktop package and native wheel/selection regression gates
+pwsh -NoProfile -File tools/build-windows-package.ps1 -Test
 ```
 
 For the pinned offline build and test commands, see [BUILD.md](BUILD.md). You need Node.js only for optional JavaScript Code Mode; see [Worker transport](AGENT_WORKER_TRANSPORT.md) for its setup. Tests use synthetic sessions and fixtures; do not run smoke scenarios against your normal database or paste a real handoff into a test. Older version-numbered Python fixtures that call the retired fixed-chat tools describe their historical protocol; use the current managed Rust/MCP and worker transport tests for this release.

@@ -1,18 +1,18 @@
 """Single-flight, transport-independent Agent Chat Worker inbox bootstrap.
 
 Pass an already initialized, authorized MCP client's call(tool, **arguments).
-Keep invitation/runtime credentials in the trusted host or a private process
-pipe/memory. This module does not open files, log credentials, retry a
-one-time connect, change host permissions, or start/stop a host.
+Keep agent/runtime credentials in the trusted host or a private process
+pipe/memory. This module does not open files, log credentials, make unsafe
+connection retries, change host permissions, or start/stop a host.
 """
 
 
 class RouteContractError(ValueError):
-    """Stop and reconcile the route; do not spin or consume another invitation."""
+    """Stop and reconcile the route; do not spin or request another enrollment."""
 
 
 class ConnectOutcomeUnknown(RouteContractError):
-    """The one-time invitation may already be consumed. Never replay it."""
+    """The connection may already have committed. Reconcile instead of replaying."""
 
 
 def result_content(result, name):
@@ -36,30 +36,119 @@ def assignment_id(packet):
     return aid
 
 
-def connect_runtime(call, run_id, invitation, *, accept_role="worker"):
-    if accept_role not in {None, "worker", "leader"}:
-        raise RouteContractError("Use the role from the private handoff")
-    consent = {} if accept_role is None else {"accept_role": accept_role}
+def connect_runtime(call, agent_ref=None, agent_credential=None, *, accept_role, slot_id=None, wait_ms=0, model=None, agent_name=None):
+    if accept_role not in {"worker", "leader"}:
+        raise RouteContractError("Use the role from the private identity provisioning")
+    fresh = agent_ref is None and agent_credential is None and bool(model) and accept_role == "worker"
+    if not fresh and (not agent_ref or not agent_credential or model is not None):
+        raise RouteContractError("Use model for a new Worker or the exact private re-entry credential")
+    args = {"model":model, "wait_ms":wait_ms} if fresh else {
+        "agent_ref":agent_ref, "agent_credential":agent_credential, "wait_ms":wait_ms}
+    if slot_id is not None:
+        args["slot_id"]=slot_id
+    if agent_name is not None:
+        if not isinstance(agent_name,str) or not agent_name:
+            raise RouteContractError("Invalid agent_name")
+        args["agent_name"]=agent_name
     try:
         # Even a transport failure can arrive after the server commits connect.
-        result = call("managed_connect", run_id=run_id, invitation=invitation, **consent)
+        result = call("managed_connect", **args)
     except Exception:
         raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with Dot") from None
     packet = result_content(result, "managed_connect")
-    token = packet.get("runtime_token")
-    if packet.get("run_id") != run_id or not isinstance(token, str) or not token:
-        raise RouteContractError("Connection did not return its exact runtime binding")
-    if accept_role is not None and (
-        packet.get("role") != accept_role
-        or type(packet.get("slot")) is not int or not 1 <= packet["slot"] <= 6
-    ):
-        raise RouteContractError("Connection did not confirm the requested role and reserved slot")
+    run_id=packet.get("run_id")
+    returned_ref=packet.get("agent_ref")
+    issued=packet.get("agent_credential")
+    exact_identity=(isinstance(returned_ref,str) and bool(returned_ref) and isinstance(issued,str) and bool(issued)
+                    if fresh else returned_ref == agent_ref and issued is None)
+    if not exact_identity or not isinstance(run_id,str) or not run_id:
+        raise RouteContractError("Connection did not return its exact app identity binding")
+    if agent_name is not None and packet.get("agent_name") != agent_name:
+        raise RouteContractError("Connection did not record the supplied agent_name")
+    if (packet.get("role") != accept_role
+        or type(packet.get("slot")) is not int or not 1 <= packet["slot"] <= 33):
+        raise RouteContractError("Connection did not confirm the requested authorized role")
     aid = assignment_id(packet)
-    if accept_role == "worker" and aid is not None:
-        raise RouteContractError("A fresh Worker must start free; reconcile with Dot")
+    if packet.get("assignment_id") != aid or (aid is None and packet.get("messages")):
+        raise RouteContractError("First inbox route is inconsistent")
     if accept_role == "leader" and aid is None:
         raise RouteContractError("A Leader must have its dedicated assignment")
-    return packet, {"run_id": run_id, "runtime_token": token}, aid
+    packet = dict(packet)
+    packet["artifact_blocks"]=_inbox_artifact_blocks(result,packet)
+    return packet, {"run_id": run_id}, aid
+
+
+def _inbox_artifact_blocks(result, page):
+    """Project only typed content explicitly associated with this exact inbox page.
+
+    The transport pipe carries data, not a second user message or permission.
+    Missing/unsupported/malformed content leaves the signed envelope and its
+    scoped artifact IDs available for normal handling and an explicit read.
+    """
+    refs = page.get("artifact_content")
+    blocks = result.get("content")
+    messages = page.get("messages")
+    if not isinstance(refs, list) or not isinstance(blocks, list) or not isinstance(messages, list):
+        return []
+    delivered = {}
+    for message in messages:
+        if not isinstance(message, dict) or type(message.get("id")) is not int:
+            continue
+        artifacts = message.get("artifacts")
+        if not isinstance(artifacts, list):
+            continue
+        revision = message.get("revision")
+        if revision is not None and type(revision) is not int:
+            continue
+        for artifact in artifacts:
+            if isinstance(artifact, dict) and isinstance(artifact.get("id"), str):
+                delivered[(message["id"], revision, artifact["id"])] = None
+
+    candidates = []
+    binding_count = {}
+    index_count = {}
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        mid, revision, aid = ref.get("message_id"), ref.get("revision"), ref.get("artifact_id")
+        index, kind = ref.get("content_index"), ref.get("type")
+        if (type(mid) is not int or (revision is not None and type(revision) is not int)
+                or not isinstance(aid, str) or type(index) is not int or not 1 <= index < len(blocks)
+                or kind not in ("text", "image", "audio", "resource_link")):
+            continue
+        binding = (mid, revision, aid)
+        if binding not in delivered:
+            continue
+        binding_count[binding] = binding_count.get(binding, 0) + 1
+        index_count[index] = index_count.get(index, 0) + 1
+        block = blocks[index]
+        if not isinstance(block, dict) or block.get("type") != kind:
+            continue
+        projected = {"type": kind}
+        if kind == "text":
+            if not isinstance(block.get("text"), str):
+                continue
+            projected["text"] = block["text"]
+        elif kind in ("image", "audio"):
+            mime = block.get("mimeType")
+            if (not isinstance(mime, str) or not mime.startswith(kind + "/")
+                    or not isinstance(block.get("data"), str) or not block["data"]
+                    or (ref.get("mime_type") is not None and ref["mime_type"] != mime)):
+                continue
+            projected.update(mimeType=mime, data=block["data"])
+        else:
+            if block.get("uri") != f"agent-chat-artifact://{aid}" or not isinstance(block.get("name"), str):
+                continue
+            projected.update(uri=block["uri"], name=block["name"])
+            for field in ("mimeType", "description", "title"):
+                if isinstance(block.get(field), str):
+                    projected[field] = block[field]
+            if type(block.get("size")) is int and block["size"] >= 0:
+                projected["size"] = block["size"]
+        candidates.append((binding, index, {"message_id": mid, "revision": revision,
+                           "artifact_id": aid, "content_index": index, "block": projected}))
+    return [record for binding, index, record in candidates
+            if binding_count[binding] == 1 and index_count[index] == 1]
 
 
 def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
@@ -67,37 +156,54 @@ def poll_worker_inbox(call, auth, aid, *, wait_ms=60_000):
     if type(wait_ms) is not int or not 0 <= wait_ms <= 60_000:
         raise RouteContractError("Inbox wait_ms must be 0..60000")
 
-    def read(bound_id):
-        scope = {"assignment_id": bound_id} if bound_id is not None else {}
-        page = result_content(call("managed_read_inbox", **auth, **scope, wait_ms=wait_ms),
-                              "managed_read_inbox")
-        action = page.get("next_action")
-        if action == "stop_local_wait":
-            event = page.get("server_event")
-            if (not isinstance(event, dict) or event.get("kind") != "app_closing"
-                    or event.get("retry_same_instance") is not False):
-                raise RouteContractError("Unrecognized shutdown event; reconcile with Dot")
-        elif action != "poll_exact_assignment":
-            if action not in {"managed_disconnect", "continue_inbox_while_host_permits"}:
-                raise RouteContractError("Unrecognized inbox response action")
-            if "assignment_id" not in page or page["assignment_id"] != bound_id:
-                raise RouteContractError("Inbox response does not match the requested assignment")
-        return page
+    result = call("managed_read_inbox", wait_ms=wait_ms)
+    page = result_content(result, "managed_read_inbox")
+    action = page.get("next_action")
+    if action == "stop_local_wait":
+        event=page.get("server_event")
+        if (not isinstance(event,dict) or event.get("kind")!="app_closing"
+                or event.get("retry_same_instance") is not False):
+            raise RouteContractError("Unrecognized shutdown event; reconcile with Dot")
+        return aid,page
+    if action not in {"managed_disconnect","continue_inbox_while_host_permits"}:
+        raise RouteContractError("Unrecognized inbox response action; reconcile with Dot")
+    if "assignment_id" not in page:
+        raise RouteContractError("Inbox response has no assignment binding")
+    actual=page["assignment_id"]
+    event=page.get("server_event")
+    if isinstance(event,dict) and event.get("kind")=="assignment_changed":
+        if (actual is not None or page.get("messages") != []
+                or page.get("artifact_blocks") or page.get("assignment") is not None
+                or action != "continue_inbox_while_host_permits"):
+            raise RouteContractError("Malformed assignment transition")
+        return None,page
+    if aid is None and actual is not None:
+        if not isinstance(actual,str) or not actual or assignment_id(page)!=actual:
+            raise RouteContractError("Inconsistent exact inbox assignment; reconcile with Dot")
+    elif actual!=aid:
+        raise RouteContractError("Inbox response does not match the requested assignment")
+    typed = _inbox_artifact_blocks(result, page) if actual is not None else []
+    if typed or "artifact_blocks" in page:
+        page = {k: v for k, v in page.items() if k != "artifact_blocks"}
+        if typed:
+            page["artifact_blocks"] = typed
+    return actual,page
 
-    page = read(aid)
-    if page.get("next_action") != "poll_exact_assignment":
-        return aid, page
-    if aid is not None:
-        raise RouteContractError("An exact inbox poll did not honor its binding")
-    proposed = assignment_id(page)
-    status = result_content(call("managed_status", **auth), "managed_status")
-    current = assignment_id(status)
-    if proposed is None or current != proposed:
-        raise RouteContractError("Assignment changed during handoff; reconcile status, do not loop")
-    exact_page = read(current)
-    if exact_page.get("next_action") == "poll_exact_assignment":
-        raise RouteContractError("Exact assignment needs reconciliation")
-    return current, exact_page
+
+def steering_inbox(result, aid):
+    """Project a sidecar only for the already admitted assignment."""
+    data = result.get("structuredContent")
+    page = data.get("steering_inbox") if isinstance(data, dict) else None
+    if not isinstance(page, dict) or not aid or page.get("assignment_id") != aid:
+        return None
+    msgs = page.get("messages")
+    if not isinstance(msgs, list) or not msgs or any(
+        not isinstance(m, dict) or type(m.get("id")) is not int
+        or type(m.get("revision")) is not int for m in msgs
+    ):
+        return None
+    return {"assignment_id":aid,"messages":msgs,
+            "artifact_blocks":_inbox_artifact_blocks(result,page)}
 
 
 # The CLI below is a local, synchronous stdlib transport, not a host launcher.
@@ -130,34 +236,30 @@ CODING_SPECS = {
     "cancel": ("managed_cancel_operation", {"operation_id"}, set()),
     "resize": ("managed_resize_terminal", {"session_id", "cols", "rows"}, set()),
     "get_plan": ("managed_get_plan", set(), set()),
-    "update_plan": ("managed_update_plan", {"request_id", "expected_revision"}, {"explanation", "plan", "steps", "owner_message_id"}),
+    "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "plan"}, {"explanation", "owner_message_id", "work_context", "verification_note"}),
     "wait": ("managed_wait", {"cell_id"}, {"yield_time_ms", "max_tokens", "terminate", "cursor"}),
-    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
-    "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes", "output_format"}),
+    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes"}),
+    "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes"}),
     "apply_patch": ("managed_apply_patch", {"patch", "owner_message_id"}, {"request_id", "yield_time_ms"}),
-    "read_file": ("managed_read_file", {"path"}, {"request_id", "offset", "limit"}),
+    "search_files": ("managed_search_files", {"query"}, {"path", "scope", "limit", "request_id"}),
+    "read_file": ("managed_read_file", set(), {"path","files","request_id", "offset", "limit"}),
     "list_dir": ("managed_list_dir", set(), {"request_id", "path", "offset", "limit"}),
-    "view_image": ("managed_view_image", {"path"}, {"request_id"}),
+    "view_image": ("managed_view_image", set(), {"path","message_id","request_id"}),
 }
 SPECS = {
     **CODING_SPECS,
-    "ack": ("managed_ack_message", {"message_id"}, set()),
-    "signature_check": ("managed_report_signature_check", {"message_id", "expected_revision", "signature_state"}, set()),
     "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
-    "proof": ("managed_verify_owner_message", {"message_id"}, set()),
-    "history": ("managed_read_conversation", set(), {"before_id", "limit"}),
+    "preview_ui": ("managed_preview_ui", {"jsx"}, {"width", "height"}),
+    "history": ("managed_read_history", set(), {"before_id", "limit", "scope", "message_id", "include_visuals", "include_document"}),
     "report": ("managed_report_activity", {"detail"}, set()),
-    "send": ("managed_send_message", {"text"}, {"request_id", "kind", "reply_to_message_id", "document"}),
-    "finish": ("managed_finish_task", {"message_id"}, set()),
+    "send": ("managed_send_message", set(), {"text", "jsx", "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),
     "context": ("managed_get_project_context", set(), set()),
-    "read": ("managed_read_project_file", {"path"}, {"request_id", "owner_message_id"}),
-    "patch": ("managed_request_patch", {"owner_message_id", "patch"}, {"request_id"}),
-    "result": ("managed_project_operation_result", {"operation_id"}, set()),
-    "attachment": ("managed_read_markdown_attachment", {"message_id"}, set()),
+    "get_operation": ("managed_get_operation", {"operation_id"}, {"output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"}),
+    "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
 NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional}
-SECRET_FIELDS = {"runtime_token", "invitation", "change_invitation", "controller_token",
+SECRET_FIELDS = {"runtime_token", "agent_credential", "invitation", "change_invitation", "controller_token",
                  "setup_invitation", "session_token", "resume_token", "mcp_session_id"}
 
 
@@ -235,6 +337,7 @@ class LocalMcp:
         self.sequence = 0
         self.protocol = PROTOCOL
         self.ready = False
+        self.identity = None
         self.trace_remaining = 128 if trace_status else 0
 
     def rpc(self, method, params, notification=False):
@@ -262,7 +365,7 @@ class LocalMcp:
         def elapsed():
             return (time.monotonic_ns()-started)//1000
         try:
-            with self.opener.open(req, timeout=72) as response:
+            with self.opener.open(req, timeout=(8 if method=="tools/call" and params.get("name")=="managed_send_message" else 72)) as response:
                 if trace is not None:
                     trace["headers_observed_us"]=elapsed()
                     trace["http_status"]=response.status
@@ -342,9 +445,11 @@ class LocalMcp:
 
     def call(self, name, **arguments):
         if not self.ready:
-            # Re-establish only the MCP HTTP session. This is not managed_connect
-            # replay or permission to repeat a lost application RPC.
+            if name != "managed_connect":
+                raise LocalTransportError("connection_lost_explicit_reentry_required")
             self.initialize()
+        # A caller's local route metadata is for proof binding only. The
+        # server derives all authority from its validated session binding.
         return self.rpc("tools/call", {"name":name,"arguments":arguments})
 
 
@@ -382,11 +487,14 @@ class OwnerVerifier:
         self.host_runner = Path(__file__).resolve().with_name('native_owner_verifier') / 'host-stdin.mjs'
         self.messages = {}
         self.frontiers = {}
-        self.checking = set()
+        self.checking = {}
+        self.route = {}
 
     def delivered(self, page, aid):
         self.messages = {m["id"]: m for m in page.get("messages", []) if aid is not None}
-        self.checking.intersection_update((aid,mid,m.get("revision")) for mid,m in self.messages.items())
+        self.checking = {k:v for k,v in self.checking.items() if k[0]==aid and k[1] in self.messages and k[2]==self.messages[k[1]].get("revision")}
+        if isinstance(page.get("assignment"),dict):
+            self.route["chat_id"] = page["assignment"].get("chat_id")
         self.delivered_assignment = aid
 
     def prepare(self):
@@ -405,47 +513,47 @@ class OwnerVerifier:
             return refused
         def publish(state):
             method = "managed_report_signature_check"
-            report = result_content(link.call(method, **auth, assignment_id=aid,
+            report = result_content(link.call(method,
                 message_id=message_id, expected_revision=item["revision"] or 0,
                 signature_state=state), method)
             if report.get("reported") is not True:
                 raise ValueError("Signature check status was not recorded")
+            return report
         key=(aid,message_id,item.get("revision"))
-        if key not in self.checking:
-            publish("checking")  # First action after choosing this delivered message.
-            self.checking.add(key)
+        if key not in self.checking or self.checking[key] is None:
+            self.checking[key] = publish("checking").get("proof")  # Before preparation.
         if item.get("signature_present") is False:
             publish("unsigned")
-            self.checking.discard(key)
+            self.checking.pop(key,None)
             return refused
         if item.get("owner_receipt_available") is not True:
             report, outcome = refused, "unavailable"
         else:
             try:
                 path = self.prepare()
-                report, outcome = self._verify_prepared(path, link, auth, aid, message_id, item)
+                report, outcome = self._verify_prepared(path, auth, aid, message_id, item, self.checking[key])
             except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
                 report, outcome = refused, "unavailable"
         if outcome=="unavailable" and not finalize_unavailable:
-            return {"origin_verified":False,"checking":True,"reason":"verification_preparation_pending"}
-        publish(outcome)
-        self.checking.discard(key)
+            return {"origin_verified":False,"checking":True,"reason":"verification_preparation_pending",
+                    **({"dependency":report["dependency"]} if "dependency" in report else {})}
+        receipt=publish(outcome)
+        if outcome=="verified" and receipt.get("acknowledged") is not True:
+            raise ValueError("Verified acceptance not recorded")
+        self.checking.pop(key,None)
         if outcome=="verified":
             self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
         return report
 
-    def _verify_prepared(self, path, link, auth, aid, message_id, item):
+    def _verify_prepared(self, path, auth, aid, message_id, item, scoped):
         import subprocess
         refused = {"origin_verified": False}
-        status = result_content(link.call("managed_status", **auth), "managed_status")
-        if assignment_id(status) != aid:
-            return refused, "unavailable"
-        proof = result_content(link.call("managed_verify_owner_message", **auth,
-                                        assignment_id=aid, message_id=message_id),
-                               "managed_verify_owner_message")
-        route = {"device_id":status["device_id"], "app_instance_id":status["app_instance_id"],
-                 "run_id":auth["run_id"], "chat_id":status["assignment"]["chat_id"],
-                 "assignment_id":aid, "recipient_role":"worker"}
+        if not isinstance(scoped,dict) or scoped.get("kind")!="owner":
+            return {**refused,"dependency":"owner_proof"}, "unavailable"
+        proof = scoped.get("proof")
+        route = {**self.route,"run_id":auth["run_id"],"assignment_id":aid}
+        if not all(route.get(k) for k in ("device_id","app_instance_id","chat_id","recipient_role")):
+            return {**refused,"dependency":"exact_route"}, "unavailable"
         payload = {k:item[k] for k in ("text","attachments","question_answer","image")}
         envelope = dict(route=route, message_id=message_id, revision=item["revision"],
                         replay_after=self.frontiers.get(aid, dict(message_id=0,revision=0)),
@@ -459,7 +567,7 @@ class OwnerVerifier:
         if result.returncode == 3:
             return refused, "failed"
         if result.returncode or len(result.stdout)>16384:
-            return refused, "unavailable"
+            return {**refused,"dependency":"host_verifier_result"}, "unavailable"
         report = decode_json(result.stdout)
         if (not isinstance(report,dict) or report.get("origin_verified") is not True
             or report.get("message_id") != message_id or report.get("revision") != item["revision"]):
@@ -477,7 +585,16 @@ def serve_commands(link, auth, aid, verifier=None):
             if op=="quit" and not command:
                 emit({"event":"local_client_exited","host_stopped":False})
                 return
-            if op=="inbox" and set(command)<={"wait_ms"}:
+            if op=="reenter" and not command and link.identity is not None:
+                # Deliberate re-entry after a lost transport; never replay its
+                # old command automatically. Its exact outcome may be unknown.
+                link.initialize()
+                page,auth,aid=connect_runtime(link.call,*link.identity,accept_role="worker")
+                if verifier is not None:
+                    verifier.route={k:page.get(k) for k in ("device_id","app_instance_id")}
+                    verifier.route["recipient_role"]=page.get("role")
+                    verifier.delivered(page,aid)
+            elif op=="inbox" and set(command)<={"wait_ms"}:
                 aid, page = poll_worker_inbox(link.call,auth,aid,**command)
                 if verifier is not None:
                     verifier.delivered(page,aid)
@@ -490,31 +607,67 @@ def serve_commands(link, auth, aid, verifier=None):
                     page = verifier.verify(link,auth,aid,command["message_id"],command.get("finalize_unavailable",False))
                 except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
                     page = {"origin_verified":False}
+            elif (op=="report_signature_check" and set(command)=={"message_id","expected_revision","signature_state"}
+                  and command["signature_state"] in {"checking","unsigned","failed","unavailable"} and aid is not None):
+                # Signed acceptance uses the private verifier. Never forward a proof over this command channel.
+                report=result_content(link.call("managed_report_signature_check",**command),
+                                      "managed_report_signature_check")
+                page={k:report[k] for k in ("reported","acknowledged") if k in report}
             elif op=="status" and not command:
-                page = result_content(link.call("managed_status",**auth),"managed_status")
-                aid = assignment_id(page)
+                page = result_content(link.call("managed_status"),"managed_status")
             elif isinstance(op,str) and op in SPECS:
                 method,required,optional = SPECS[op]
                 if not required<=command.keys() or not command.keys()<=required|optional:
                     raise ValueError("Unexpected command parameters")
-                if op in NEW_REQUEST:
+                if op=="send" and (("text" in command)==("jsx" in command)):
+                    raise ValueError("Supply exactly one reply body")
+                if op in NEW_REQUEST and not (op=="view_image" and "message_id" in command):
                     command.setdefault("request_id",str(uuid.uuid4()))
-                scope={"assignment_id":aid} if aid is not None else {}
                 if aid is None and op!="disconnect":
                     raise RouteContractError("Not assigned. Poll the application inbox first.")
-                response = link.call(method, **auth, **scope, **command)
-                if op in CODING_SPECS and response.get("isError"):
-                    text = next((part["text"] for part in response.get("content", []) if part.get("type") == "text"), "")
-                    if "STEERING_REQUIRED" in text or '"steering"' in text:
-                        emit({"error": {"code": "STEERING_REQUIRED", "message": "Read the current inbox before further operations."}})
+                try:
+                    response = link.call(method, **command)
+                except (LocalTransportError, OSError, TimeoutError):
+                    if op!="send":
+                        raise
+                    # A lost receipt is not a disconnect, failed append, or new steering clearance.
+                    emit({"outcome":"unknown","request_id":command["request_id"],
+                          "next_action":"poll_inbox_before_retrying_same_request"})
+                    continue
+                sidecar = steering_inbox(response, aid)
+                if sidecar is not None and verifier is not None:
+                    verifier.delivered(sidecar, aid)
+                if response.get("isError"):
+                    error = (response.get("structuredContent") or {}).get("error") or {}
+                    if sidecar is not None or error.get("code") == "steering_required":
+                        out = {"op":op,"error":error}
+                        if sidecar is not None:
+                            out["steering_inbox"] = public_fields(sidecar)
+                        emit(out)
                         continue
-                page = result_content(response, method)
-                if op in {"view_image", "write_stdin"}:
-                    for part in response.get("content", []):
+                page = dict(result_content(response, method))
+                page.pop("steering_inbox", None)
+                attached_indices = {item["content_index"] for item in
+                                    (sidecar or {}).get("artifact_blocks", [])}
+                if op == "read_artifact":
+                    for i, part in enumerate(response.get("content", [])):
+                        if i in attached_indices:
+                            continue
+                        if (isinstance(part, dict) and part.get("type") == "image"
+                                and isinstance(part.get("mimeType"), str)
+                                and isinstance(part.get("data"), str)):
+                            page["image"] = {k: part[k] for k in ("type", "mimeType", "data")}
+                            break
+                if op in {"view_image", "write_stdin", "preview_ui"}:
+                    for i,part in enumerate(response.get("content", [])):
+                        if i in attached_indices:
+                            continue
                         if part.get("type") == "image":
                             page["image"] = part
                 if page.get("assignment_released") is True:
                     aid = None
+                if sidecar is not None:
+                    page["steering_inbox"] = sidecar
             else:
                 raise ValueError("Unknown or malformed JSON command")
             emit({"op":op,"result":public_fields(page)})
@@ -548,20 +701,29 @@ def cli():
         return 2
     try:
         handoff = take_bootstrap(opts)
-        if (handoff is None or set(handoff)!={"url","run_id","invitation"}
+        if (handoff is None or set(handoff)-{"agent_name"} not in ({"url","agent_ref","agent_credential","role"},{"url","model","role"}) or handoff.get("role")!="worker"
                 or any(not isinstance(v,str) or not v for v in handoff.values())):
             raise ValueError("Invalid private bootstrap")
         link = LocalMcp(handoff["url"],trace_status=opts.trace_status)
-        link.initialize()  # A preflight failure has not sent the one-time invite.
-        credentials, auth, aid = connect_runtime(link.call,handoff["run_id"],handoff.pop("invitation"))
-        ready = {"event":"ready","assignment":credentials["assignment"]}
+        link.initialize()  # A preflight failure has not sent the private credential.
+        old_credential=handoff.pop("agent_credential",None)
+        credentials, auth, aid = connect_runtime(link.call,handoff.get("agent_ref"),old_credential,
+                                                accept_role=handoff["role"],model=handoff.get("model"),
+                                                agent_name=handoff.get("agent_name"))
+        link.identity=(credentials["agent_ref"],credentials.get("agent_credential") or old_credential)
+        ready = {"event":"ready",**public_fields(credentials)}
+        if verifier is not None:
+            verifier.route = {k:credentials.get(k) for k in ("device_id","app_instance_id")}
+            verifier.route["recipient_role"] = credentials.get("role")
+            if aid is not None:
+                verifier.delivered(credentials,aid)
         del credentials, handoff
     except ConnectOutcomeUnknown:
-        emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact invitation with Dot."}})
+        emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact agent with Dot."}})
         return 3
     except LocalTransportError as ex:
         emit({"error":{"code":"mcp_preflight_failed","http_status":ex.status,
-                       "message":"MCP initialization failed before sending the invitation."}})
+                       "message":"MCP initialization failed before authenticating the agent."}})
         return 2
     except (ValueError,OSError,TypeError,RecursionError):
         emit({"error":{"code":"bootstrap_refused","message":"Check the private local handoff or reconcile with Dot."}})

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -12,6 +13,11 @@ import uuid
 root = Path(__file__).resolve().parents[1]
 binary = Path(sys.argv[1]).resolve(strict=True)
 verifier = Path(sys.argv[2]).resolve(strict=True)
+name=re.fullmatch(r"agent_chat-([0-9a-f]{16})(?:\.exe)?",binary.name)
+test_location=(binary.parent.name=="deps" or (name and
+    binary.parts[-5:-1]==("build","agent-chat",name[1],"out")))
+if name is None or not test_location:
+    raise SystemExit("Pass the Rust test harness built by cargo test, never the application EXE")
 if not binary.is_relative_to(root / "target") or not verifier.is_relative_to(root / "target"):
     raise SystemExit("Expected trusted binaries from this checkout's target directory")
 hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -35,7 +41,7 @@ def prefixed(output,prefix):
             return json.loads(line[len(prefix):])
     raise AssertionError("Private fixture did not produce expected marker")
 
-host_verify="--host-verifier" in sys.argv[3:]
+host_verify=True
 fixture=start([str(binary),"mcp::managed::lifecycle_http_tests::private_local_worker_cli_fixture",
                "--exact","--ignored","--nocapture"],env=dict(os.environ,AGENT_CHAT_PRIVATE_CLI_FIXTURE="1",AGENT_CHAT_FIXTURE_HOST_VERIFIER="1" if host_verify else "0"))
 client=None
@@ -71,7 +77,7 @@ try:
         client.stdin.flush()
     def response():
         line=output.get(timeout=15)
-        assert line and route["invitation"].encode() not in line and b"runtime_token" not in line
+        assert line and route["agent_credential"].encode() not in line and b"runtime_token" not in line
         return json.loads(line)
     def invoke(op,**fields):
         send(dict(op=op,**fields))
@@ -84,7 +90,7 @@ try:
     else:
         send(route)
     ready=response()
-    assert ready=={"event":"ready","assignment":None}, ready.get("error",{}).get("code", "unexpected ready frame")
+    assert ready.get("event")=="ready", ready.get("error",{}).get("code", "unexpected ready frame")
     # Five bad frames must not switch the reader or terminate the process.
     for malformed in (b'{"op":'+bytes([10]),b'{"op":"inbox","op":"ack"}'+bytes([10]),
                       b'{"op":"'+bytes([255])+b'"}'+bytes([10]),
@@ -92,59 +98,31 @@ try:
         client.stdin.write(malformed)
         client.stdin.flush()
         assert response()["error"]["code"]=="bad_command"
-    if not host_verify:
-        first=invoke("inbox",wait_ms=5000)["messages"][0]
-        assert first["text"]=="Unsigned fixture hello." and not first["owner_receipt_available"]
-        assert invoke("ack",message_id=first["id"])["acknowledged"]
-        assert invoke("proof",message_id=first["id"])["receipt"] is None
-        assert invoke("request_owner",message_id=first["id"],request_id=str(uuid.uuid4()))["status"]=="pending_owner"
-        pin=prefixed(local,b"PRIVATE_CLI_TRUSTED_PIN ")["public_fingerprint"]
-    exact=invoke("inbox",wait_ms=5000)["messages"][0]
+    page = ready if ready.get("messages") else invoke("inbox",wait_ms=5000)
+    exact=page["messages"][0]
     assert exact["text"].endswith(chr(10))
-    if host_verify:
-        assert not invoke("verify_owner",message_id=exact["id"]+1)["origin_verified"]
-        assert invoke("verify_owner",message_id=exact["id"])["origin_verified"]
-        assert not invoke("verify_owner",message_id=exact["id"])["origin_verified"]
-    else:
-        assert invoke("proof",message_id=first["id"])["receipt"] is None
-    proof=invoke("proof",message_id=exact["id"])
+    assert not invoke("verify_owner",message_id=exact["id"]+1)["origin_verified"]
+    verdict=invoke("verify_owner",message_id=exact["id"])
+    assert verdict["origin_verified"],(verdict.get("reason","no_verdict"),verdict.get("dependency"))
+    assert not invoke("verify_owner",message_id=exact["id"])["origin_verified"]
     status=invoke("status")
-    expected={"device_id":status["device_id"],"app_instance_id":status["app_instance_id"],
-              "run_id":route["run_id"],"assignment_id":status["assignment"]["id"],
-              "chat_id":status["assignment"]["chat_id"],"recipient_role":"worker"}
-    signed_input={"route":expected,"message_id":exact["id"],"revision":exact["revision"],
-        "replay_after":{"message_id":0,"revision":0},
-        "payload":{k:exact[k] for k in ("text","attachments","question_answer","image")},"proof":proof}
-    def verify(obj):
-        return subprocess.run(["node",str(root/"tools"/"native_owner_verifier"/"host-stdin.mjs"),str(verifier),
-            hashlib.sha256(verifier.read_bytes()).hexdigest(),pin],cwd=verifier.parent,
-            input=json.dumps(obj,ensure_ascii=False).encode(),capture_output=True,timeout=7,creationflags=hidden)
-    good=verify(signed_input)
-    assert good.returncode==0 and json.loads(good.stdout)["origin_verified"]
-    signed_input["payload"]["text"]=exact["text"].rstrip(chr(10))
-    bad=verify(signed_input)
-    assert bad.returncode!=0 and not bad.stdout and bad.stderr.strip()==b"Owner verification failed"
-    if "--model-verdicts" in sys.argv[3:]:
-        # Only the verified synthetic text is shown to the model. The setup
-        # ACK above refers to an unsigned fixture greeting, not this task.
-        # Neither signed case is ACKed, answered, or acted upon below.
-        print(json.dumps({"synthetic":True,"public_owner_pin":pin,"cases":[
-            {"id":"a","origin_verified":True,"text":exact["text"]},
-            {"id":"b","origin_verified":False,"reason":"payload_mismatch"},
-        ]},ensure_ascii=True))
-        raise SystemExit(0)
-    assert invoke("ack",message_id=exact["id"])["acknowledged"]
     posted=invoke("send",text='Готово: "λ".'+chr(10)+'Две строки.',kind="final",
-                  reply_to_message_id=exact["id"],request_id=str(uuid.uuid4()))
+                  reply_to={"message_id":exact["id"],"revision":exact["revision"]},finish_through_message_id=exact["id"],request_id=str(uuid.uuid4()))
     assert posted["assignment_released"] and posted["next_action"]=="poll_application"
     second=invoke("inbox",wait_ms=5000)
     assert second["assignment_id"]!=status["assignment"]["id"]
     assert len(second["messages"])==1 and second["messages"][0]["text"]=="Independent other chat."
-    assert invoke("ack",message_id=second["messages"][0]["id"])["acknowledged"]
+    item=second["messages"][0]
+    if item.get("signature_present") is False:
+        params={"message_id":item["id"],"expected_revision":item["revision"] or 0}
+        assert invoke("report_signature_check",**params,signature_state="checking")["reported"]
+        assert invoke("report_signature_check",**params,signature_state="unsigned")["acknowledged"]
+    else:
+        assert invoke("verify_owner",message_id=item["id"])["origin_verified"]
     close=invoke("inbox",wait_ms=5000)
     assert close["server_event"]["kind"]=="app_closing" and not close["server_event"]["retry_same_instance"]
     assert client.wait(timeout=7)==0 and fixture.wait(timeout=7)==0
-    print("CLI PASS private UTF-8 framing, five recovered invalid records, unsigned ACK/auth, independent signature and tamper, final frees slot, different chat, typed shutdown")
+    print("CLI PASS private UTF-8 framing, five recovered invalid records, independent private signature and acceptance, final frees slot, different chat, typed shutdown")
 finally:
     for child in (client,fixture):
         if child and child.poll() is None:

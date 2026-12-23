@@ -69,7 +69,7 @@ pub(super) fn eval_wire(source: &str) -> Option<Vec<u8>> {
 }
 fn render(job: &Job) -> Option<Rasterized> {
     let dl = wire::decode(&eval_wire(&job.key.src)?)?;
-    raster::rasterize(&dl, job.em_pt, job.ink, job.scale)
+    raster::rasterize(&dl, job.em_pt, job.ink, job.scale, job.key.inline_ink)
 }
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
 pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {

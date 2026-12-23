@@ -1,4 +1,5 @@
 //! Presentation-only pass viewport and retained clocks.
+use crate::ui::action_style::ChromeControl;
 use super::{State, UiLanguage, tr, l, c, MUTED, INK};
 use crate::store::AgentPass;
 use rune::{El, Shape, TextStyle, canvas, col, row};
@@ -56,9 +57,18 @@ impl PassClocks {
         }
     }
 }
+impl State {
+    /// Activity stays expanded by default while running. A completed pass
+    /// starts closed, regardless of its previous running disclosure.
+    pub(super) fn pass_is_closed(&self,p:&AgentPass)->bool {
+        if p.ended_ms.is_some(){!self.expanded_completed_passes.contains(&p.id)}
+        else{self.collapsed_passes.contains(&p.id)}
+    }
+}
+
 pub(super) fn header(s:&State,p:&AgentPass)->El {
     let id=p.id;
-    let closed=s.collapsed_passes.contains(&id);
+    let closed=s.pass_is_closed(p);
     let running=p.ended_ms.is_none();
     let ink=if s.pass_clocks.hovered==Some(id){INK}else{MUTED};
     let label=tr(if running{"Working for"}else{"Worked for"});
@@ -83,7 +93,7 @@ pub(super) fn header(s:&State,p:&AgentPass)->El {
         .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
         .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
         .child(row().key(format!("pass-toggle-{id}")).min_w(0.).h(26.).items_center().gap(4.)
-            .role("button").focusable(true).press_on_return()
+            .chrome_button().focusable(true).press_on_return()
             .label(tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}))
             .child(l(label,12.,500.,ink).shrink()).child(clock).child(arrow)
             .on_hover_change(move|s:&mut State,on,_|{
@@ -93,8 +103,13 @@ pub(super) fn header(s:&State,p:&AgentPass)->El {
             .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                 s.history_motion.discard_intent();
                 tx.keep_on_screen(format!("pass-header-{id}"));
-                if !s.collapsed_passes.remove(&id){
-                    s.collapsed_passes.insert(id);
+                let newly_closed=if running{
+                    if s.collapsed_passes.remove(&id){false}else{s.collapsed_passes.insert(id);true}
+                }else if s.expanded_completed_passes.remove(&id){true}else{
+                    s.expanded_completed_passes.insert(id);
+                    false
+                };
+                if newly_closed{
                     s.tool_viewport.retain(|surface|!s.pass_by_row.get(&surface.message).is_some_and(|p|p.id==id));
                 }
                 s.visual.active_popup=None;
@@ -126,7 +141,8 @@ mod tests{
     #[test]
     fn native_pass_groups_progress_across_steering_and_keeps_final_visible(){
         use crate::store::Store;
-        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let fixture=std::env::current_dir().unwrap().join("target").join(format!("pass-collapse-{}.sqlite3",uuid::Uuid::new_v4()));
+        let store=Store::open_with_desktop(&fixture,true).unwrap();
         let chat=store.create_pool_chat("Pass fixture",true).unwrap();
         let other=store.create_pool_chat("Other fixture",false).unwrap();
         let run=uuid::Uuid::new_v4().to_string();
@@ -161,23 +177,29 @@ mod tests{
         assert!(store.agent_passes_for_rows(&other,&ids).unwrap().is_empty());
 
         let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
-        state.virtual_history=false;state.continuous_history=false;state.active=Some(chat.clone());state.refresh();
+        state.active=Some(chat.clone());state.refresh();
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
         let key=format!("pass-header-{id}");
         let exists=|rt:&rune::Runtime<State>,key:&str|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key));
         let rect=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        let click=|rt:&mut rune::Runtime<State>|{
+            let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(&format!("pass-toggle-{id}"))).unwrap().rect;
+            rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);
+        };
         settle(&mut rt);
         assert!(exists(&rt,&format!("entry-{p1}"))&&exists(&rt,&format!("entry-{p2}")));
         assert_eq!(rt.elements().iter().filter(|e|!e.exiting&&e.text.as_deref()==Some("GPT-6.2 Sol \u{00b7} Worker")).count(),1);
         assert!(exists(&rt,&format!("tool-group-{tool}")));
         let before=rect(&rt);
-        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(&format!("pass-toggle-{id}"))).unwrap().rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
+        click(&mut rt);
         assert!(rt.state.collapsed_passes.contains(&id));
         assert!(!exists(&rt,&format!("entry-{p1}"))&&!exists(&rt,&format!("entry-{p2}")));
         assert!(!exists(&rt,&format!("tool-group-{tool}")));
         assert!(exists(&rt,&format!("entry-{first}"))&&exists(&rt,&format!("entry-{next}")));
         assert_eq!(rect(&rt)[3],before[3]);
+        click(&mut rt);
+        assert!(exists(&rt,&format!("entry-{p2}")),"the pass is open just before terminal transition");
         let (answer,_)=store.send_pool_composed_bound(&run,auth,&a.id,"Actual final answer","actual-final","final",None,Some(next)).unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
         assert!(exists(&rt,&format!("entry-{answer}"))&&!exists(&rt,&format!("entry-{p2}")));
@@ -185,6 +207,24 @@ mod tests{
         assert_eq!(done.final_message_id,Some(answer));
         assert!(done.ended_ms.is_some());
         assert_eq!(rect(&rt)[3],before[3]);
+        let before_reopen=rect(&rt);
+        click(&mut rt);
+        assert!((rect(&rt)[1]-before_reopen[1]).abs()<1.,"manual toggle preserves the visible header anchor");
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        assert!(exists(&rt,&format!("entry-{p2}")),"every refresh must not re-collapse the finished pass");
+        assert!(exists(&rt,&format!("entry-{next}"))&&exists(&rt,&format!("entry-{answer}")));
+        drop(rt);
+        drop(store);
+
+        let reopened=Store::open_with_desktop(&fixture,true).unwrap();
+        let mut state=State::new(reopened,"http://127.0.0.1:0/mcp".into());
+        state.active=Some(chat);state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
+        settle(&mut rt);
+        assert!(!exists(&rt,&format!("entry-{p2}")),"history starts closed on reopen");
+        assert!(exists(&rt,&format!("entry-{next}"))&&exists(&rt,&format!("entry-{answer}")));
+        click(&mut rt);
+        assert!(exists(&rt,&format!("entry-{p2}")));
     }
 
 
@@ -234,7 +274,13 @@ mod tests{
         };
         let has=|rt:&rune::Runtime<State>, key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
         settle(&mut rt);
-        assert!(has(&rt,format!("entry-{progress}"))&&has(&rt,format!("entry-{answer}"))&&has(&rt,format!("tool-group-{tool}")));
+        assert!(!has(&rt,format!("entry-{progress}"))&&has(&rt,format!("entry-{answer}"))&&!has(&rt,format!("tool-group-{tool}")));
+        capture(&mut rt,"Agent-Chat-pass-collapsed.png",&mut renderer);
+        let toggle=format!("pass-toggle-{id}");
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
+        settle(&mut rt);
+        assert!(has(&rt,format!("entry-{progress}"))&&has(&rt,format!("tool-group-{tool}")));
         assert!(!has(&rt,format!("copy-reply-{progress}")));
         assert!(!has(&rt,format!("copy-reply-{tool}")));
         assert!(!has(&rt,format!("copy-reply-{first}")));
@@ -250,13 +296,11 @@ mod tests{
         assert_eq!(board.text().as_deref().map(String::as_str),Some(expected.text.as_str()));
 
         capture(&mut rt,"Agent-Chat-final-copy-only.png",&mut renderer);
-        let toggle=format!("pass-toggle-{id}");
         let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
         rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
         settle(&mut rt);
-        assert!(rt.state.collapsed_passes.contains(&id));
+        assert!(!rt.state.expanded_completed_passes.contains(&id));
         assert!(!has(&rt,format!("entry-{progress}"))&&!has(&rt,format!("tool-group-{tool}"))&&has(&rt,format!("entry-{answer}")));
-        capture(&mut rt,"Agent-Chat-pass-collapsed.png",&mut renderer);
     }
 
     #[test]
@@ -284,8 +328,7 @@ mod tests{
                 (store.agent_passes_without_members(&chat,&[mid]).unwrap()[&mid].clone(),None)
             };
             let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
-            state.active=Some(chat.clone());state.continuous_history=true;state.virtual_history=true;
-            state.collapsed_passes.insert(pass.id);
+            state.active=Some(chat.clone());
             state.refresh();
             let mut rt=rune::Runtime::new(state,super::super::view,(600.,780.),rune::Env::new(true,1.));
             for _ in 0..28{rt.frame(0.016);}

@@ -115,8 +115,10 @@ impl<'a> Parser<'a> {
     }
     fn step(&mut self, depth: usize) -> Result<()> {
         self.steps += 1;
-        if depth > 40 || self.steps > MAX_MARKUP_STEPS {
-            self.fail("Markup complexity limit")
+        if depth > 40 {
+            self.fail(&format!("Markup complexity limit: parser nesting depth {depth}/40 ({} source bytes)",self.source.len()))
+        } else if self.steps > MAX_MARKUP_STEPS {
+            self.fail(&format!("Markup complexity limit: parser steps {}/{MAX_MARKUP_STEPS} ({} source bytes)",self.steps,self.source.len()))
         } else {
             Ok(())
         }
@@ -938,6 +940,22 @@ impl<'a> Parser<'a> {
             }
             return Ok(Value::Object(m));
         }
+        if kind == "math" {
+            if m.contains_key("tex") {
+                return self.fail("Use either a literal Math body or the tex attribute, not both");
+            }
+            const END: &str = "</Math>";
+            let Some(end) = self.rest().find(END) else {
+                return self.fail("Expected </Math> after literal TeX");
+            };
+            let tex = self.rest()[..end].trim().replace("\r\n", "\n");
+            if tex.is_empty() {
+                return self.fail("Math body must contain TeX");
+            }
+            self.at += end + END.len();
+            self.put(&mut m, "tex", Value::from(tex))?;
+            return Ok(Value::Object(m));
+        }
         let mut children = Vec::new();
         let mut body = None;
         let mut text_expr = None;
@@ -953,7 +971,7 @@ impl<'a> Parser<'a> {
             }
             if self.rest().starts_with('<') {
                 if body.is_some()
-                    || matches!(kind.as_str(), "text" | "markdown" | "math" | "button" | "scene_label" | "scene_block" | "typography")
+                    || matches!(kind.as_str(), "text" | "markdown" | "button" | "scene_label" | "scene_block" | "typography")
                 {
                     return self.fail("Literal text tags cannot have children");
                 }
@@ -961,11 +979,11 @@ impl<'a> Parser<'a> {
                 self.push_view(&mut children, c)?;
             } else if self.modern
                 && self.rest().starts_with('{')
-                && !matches!(kind.as_str(), "text" | "markdown" | "math" | "button" | "scene_label" | "scene_block" | "typography")
+                && !matches!(kind.as_str(), "text" | "markdown" | "button" | "scene_label" | "scene_block" | "typography")
             {
                 let c = self.conditional_child(depth + 1, &kind)?;
                 self.push_view(&mut children, c)?;
-            } else if matches!(kind.as_str(), "text" | "markdown" | "math" | "button" | "scene_label" | "scene_block" | "typography")
+            } else if matches!(kind.as_str(), "text" | "markdown" | "button" | "scene_label" | "scene_block" | "typography")
                 && body.is_none()
                 && text_expr.is_none()
             {
@@ -991,7 +1009,6 @@ impl<'a> Parser<'a> {
             self.put(
                 &mut m,
                 match kind.as_str() {
-                    "math" => "tex",
                     "button" => "label",
                     _ => "text",
                 },
@@ -1444,6 +1461,7 @@ fn builtin_name(s: &str) -> bool {
             | "Diff"
             | "DiffRef"
             | "ImageComparison"
+            | "ArtifactImage"
             | "Icon"
             | "Benchmark"
             | "Column"

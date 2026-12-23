@@ -155,7 +155,7 @@ fn visit_shapes<'a>(leaves:Vec<ShapeLeaf<'a>>,root:&dyn VarRead,selection:bool,m
             // without calling this builder again. Do not leave a compound fill
             // unprepared solely because its world key is still on probation.
             let area=if opaque_fill{retained_area.or_else(||world.and_then(|key|cache.as_deref_mut().and_then(|cache|cache.area(key)))).or_else(|| {
-                (cache.is_some() && !geometry_cache::certified_simple_contour(&mark.points)).then(|| {
+                (cache.is_some() && prepare_cold_compound() && !geometry_cache::certified_simple_contour(&mark.points)).then(|| {
                     rune::Area::new(&rune::Path::new().polygon(mark.points.to_vec()),rune::FillRule::EvenOdd)
                 })
             })}else{None};
@@ -169,6 +169,16 @@ fn visit_shapes<'a>(leaves:Vec<ShapeLeaf<'a>>,root:&dyn VarRead,selection:bool,m
         }
     }
     Ok(())
+}
+fn prepare_cold_compound()->bool{
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *ENABLED.get_or_init(|| !(std::env::args().any(|a| a=="--ui-turn-snapshot")
+            && std::env::var_os("AGENT_CHAT_TURN_BASELINE").is_some()));
+    }
+    #[cfg(not(feature="ui-turn-diagnostic-snapshot"))]
+    true
 }
 #[derive(Clone,Copy)]
 enum Activation { Pointer { point:Point, scene:[f32;2] }, Keyboard }
@@ -372,6 +382,11 @@ pub fn render(spec:&GraphicsSpec,scope:Scope,path:&str,vars:&dyn VarRead,state:&
     let label_scale=if dag_viewport.is_some()||spec.all_labels().next().is_none(){1.}else{rune::memo::layout_with(&focus_id,move |rect|(rect[2]/w).clamp(0.,1.)).unwrap_or(1.)};
     let intrinsic=spec.intrinsic_tile_label().is_some()||spec.dag.is_some();
     let mut names=HashMap::new();
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    if std::env::args().any(|a|a=="--ui-turn-snapshot")
+        && std::env::var_os("AGENT_CHAT_TURN_PLACEHOLDER").is_some()
+        && std::env::var("AGENT_CHAT_TURN_SCENE").ok().and_then(|v|v.parse::<i64>().ok())==Some(scope.message)
+    { shape=Shape::new(); }
     let mut body=if dag_viewport.is_some(){col().size(w,h).min_w(w).min_h(h)}else{col().w_full().max_w(w).aspect_ratio(w/h)}.clip_rounded(8.);if !spec.transparent{body=body.fill(c(BG));}body=body.child(canvas(shape.view_box(w,h)).absolute(0.,0.).w_full().h_full());for (l,transform,local,keys) in leaves.labels{
         let vars=local.as_deref().map(|frame|frame as &dyn VarRead).unwrap_or(vars);
         let count=l.repeat.as_ref().map(|r|r.count(vars)).transpose()?.unwrap_or(1);

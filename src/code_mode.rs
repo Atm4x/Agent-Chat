@@ -20,6 +20,7 @@ pub(crate) const NESTED: &[&str] = &[
     "managed_exec_command",
     "managed_write_stdin",
     "managed_read_file",
+    "managed_search_files",
     "managed_list_dir",
     "managed_view_image",
     "managed_apply_patch",

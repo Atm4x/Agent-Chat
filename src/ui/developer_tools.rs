@@ -1,117 +1,8 @@
-use super::{ACCENT, BG, EDGE, INK, MUTED, PANEL, SURFACE, State, c, history_button, l, tr};
-use crate::{compiler_diagnostics as diag, task_plan::{Status,TaskState}};
-use rune::{El, ScrollSpec, TextStyle, col, row, spacer};
-
-pub(super) fn plan(s: &State) -> Option<El> {
-    let plan = &s.task_plan;
-    if plan.steps.is_empty() {
-        return None;
-    }
-    let done = plan
-        .steps
-        .iter()
-        .filter(|step| step.status == Status::Completed)
-        .count();
-    let mut surface = col()
-        .key("chat-task-plan")
-        .w_full()
-        .min_w(0.)
-        .px(8.)
-        .py(3.)
-        .gap(2.)
-        .radius(7.)
-        .fill(c(PANEL));
-    let head = row()
-        .w_full()
-        .min_w(0.)
-        .items_center()
-        .gap(8.)
-        .h(28.)
-        .child(l(tr("Task plan"), 12., 600., INK).shrink())
-        .child(l(format!("{done}/{}", plan.steps.len()), 11., 500., ACCENT).shrink());
-    let mut head = head;
-    if let Some(label)=match plan.task_state {
-        Some(TaskState::NewerInstruction)=>Some("Newer instruction"),
-        Some(TaskState::Finished)=>Some("Task finished"),
-        Some(TaskState::AssignmentEnded)=>Some("Assignment ended"),
-        _=>None,
-    } {
-        head=head.child(l(tr(label),10.5,500.,MUTED).truncate().min_w(0.).key("task-plan-state"));
-    }
-    if !s.plan_open && !matches!(plan.task_state,Some(TaskState::Finished|TaskState::AssignmentEnded|TaskState::NewerInstruction))
-        && let Some(active) = plan
-            .steps
-            .iter()
-            .find(|step| step.status == Status::InProgress)
-    {
-        head = head.child(
-            l(&active.step, 11., 450., MUTED)
-                .truncate()
-                .grow(1.)
-                .min_w(0.),
-        );
-    } else {
-        head = head.child(spacer().grow(1.));
-    }
-    surface = surface.child(
-        head.child(
-            history_button(tr(if s.plan_open {
-                "Hide plan"
-            } else {
-                "Show plan"
-            }))
-            .key("task-plan-toggle")
-            .on_press(|s: &mut State| {
-                s.plan_open = !s.plan_open;
-            }),
-        ),
-    );
-    if s.plan_open {
-        let body = col()
-            .w_full()
-            .min_w(0.)
-            .gap(4.)
-            .padding(5.)
-            .children(
-                plan.explanation
-                    .as_ref()
-                    .map(|text| l(text, 11., 400., MUTED).wrap()),
-            )
-            .children(plan.steps.iter().enumerate().map(|(i, step)| {
-                let (status, color) = match step.status {
-                    Status::Completed => (tr("Completed"), "#a7c996"),
-                    Status::InProgress => (tr("In progress"), ACCENT),
-                    Status::Pending => (tr("Pending"), MUTED),
-                };
-                row()
-                    .w_full()
-                    .min_w(0.)
-                    .key(format!("task-plan-step-{i}"))
-                    .gap(7.)
-                    .items_start()
-                    .child(l(format!("{}.", i + 1), 11., 500., MUTED).shrink())
-                    .child(l(&step.step, 12., 450., INK).wrap().grow(1.).min_w(0.))
-                    .child(l(status, 10.5, 500., color).shrink())
-            }));
-        surface = surface.child(
-            col()
-                .w_full()
-                .max_h(172.)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(body),
-        );
-    }
-    Some(
-        col()
-            .w_full()
-            .px(14.)
-            .py(3.)
-            .items_center()
-            .child(surface.max_w(super::CONTENT_WIDTH)),
-    )
-}
+use super::{ACCENT, BG, EDGE, INK, MUTED, SURFACE, State, c, history_button, l, tr};
+use crate::compiler_diagnostics as diag;
+#[cfg(test)]
+use crate::task_plan::{Status,TaskState};
+use rune::{El, ScrollSpec, TextStyle, col, row};
 
 pub(super) fn show_diagnostic(
     s: &mut State,
@@ -320,13 +211,21 @@ mod tests {
             .call("managed_list_dir", extras(&auth, json!({"path":"."})))
             .await;
         assert_eq!(empty["directory_listing"], "no_visible_entries");
-        assert_eq!(empty["stdout"], "");
+        assert_eq!(empty["directory_entries"],json!([]));
         fs::write(root.join("visible.txt"), "fixture data").unwrap();
         let list = client
             .call("managed_list_dir", extras(&auth, json!({"path":"."})))
             .await;
         assert_eq!(list["directory_listing"], "entries");
-        assert_eq!(list["stdout"], "visible.txt");
+        assert_eq!(list["directory_entries"],json!(["visible.txt"]));
+        fs::write(root.join("z-second.txt"), "fixture data").unwrap();
+        let first=client.call("managed_list_dir",extras(&auth,json!({"path":".","limit":1}))).await;
+        assert_eq!(first["directory_entries"],json!(["visible.txt"]));
+        assert_eq!(first["next_offset"],2);
+        let second=client.call("managed_list_dir",extras(&auth,json!({"path":".","offset":first["next_offset"]}))).await;
+        assert_eq!(second["directory_entries"],json!(["z-second.txt"]));
+        assert!(second["next_offset"].is_null());
+        fs::remove_file(root.join("z-second.txt")).unwrap();
         let missing = client
             .call(
                 "managed_list_dir",
@@ -374,8 +273,8 @@ mod tests {
         gate.release();
         client.call("managed_read_inbox", auth.clone()).await;
         client
-            .call(
-                "managed_ack_message",
+            .accept_fixture(
+
                 extras(&auth, json!({"message_id":newer})),
             )
             .await;
@@ -407,7 +306,7 @@ mod tests {
         assert!(raw.stdout.is_empty());
 
         let mut state = State::new(s.clone(), "synthetic MCP".into());
-        state.virtual_history = false;
+
         state.focused = false;
         let gid = empty["operation_id"].as_i64().unwrap();
         let mut rt = rune::Runtime::new(
@@ -471,13 +370,11 @@ mod tests {
     }
     async fn fixture_http_worker(s:&Store,client:&mut crate::mcp::TestMcpClient)->serde_json::Value {
         use serde_json::json;
-        let run=uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",20).unwrap();
-        let invite=s.pool_handoff(&run).unwrap();
+        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let reply=client.call("managed_connect",
-            json!({"run_id":run,"invitation":invite["invitation"],"accept_role":"worker"})).await;
+            json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
         assert!(reply["assignment"].is_null());
-        json!({"run_id":run,"runtime_token":reply["runtime_token"]})
+        json!({"run_id":reply["run_id"],"runtime_token":reply["runtime_token"]})
     }
     async fn fixture_http_task(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,worker:&serde_json::Value,text:&str)
         ->(serde_json::Value,i64) {
@@ -488,23 +385,23 @@ mod tests {
         let auth=extras(worker,json!({"assignment_id":state["assignment"]["id"]}));
         let got=client.call("managed_read_inbox",auth.clone()).await;
         assert_eq!(got["messages"][0]["id"],mid);
-        assert_eq!(client.call("managed_ack_message",extras(&auth,json!({"message_id":mid}))).await["acknowledged"],true);
+        assert_eq!(client.accept_fixture(extras(&auth,json!({"message_id":mid}))).await["acknowledged"],true);
         (auth,mid)
     }
     async fn fixture_http_followup(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,auth:&serde_json::Value,text:&str)->i64 {
         use serde_json::json;
         let mid=s.send_user_composed_to(chat,auth["assignment_id"].as_str(),text,&[],None).unwrap();
         client.call("managed_read_inbox",auth.clone()).await;
-        assert_eq!(client.call("managed_ack_message",extras(auth,json!({"message_id":mid}))).await["acknowledged"],true);
+        assert_eq!(client.accept_fixture(extras(auth,json!({"message_id":mid}))).await["acknowledged"],true);
         mid
     }
     async fn fixture_finish(s:&mut crate::mcp::TestMcpClient,auth:&serde_json::Value,mid:i64) {
-        let out=s.call("managed_finish_task",extras(auth,serde_json::json!({"message_id":mid}))).await;
+        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","finish_through_message_id":mid}))).await;
         assert_eq!(out["assignment_released"],true,"{out}");
     }
     fn fixture_access_runtime(s:&Store,chat:&str)->rune::Runtime<State> {
         let mut state=State::new(s.clone(),"synthetic MCP".into());
-        state.virtual_history=false;
+
         state.focused=false;
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         rt.update(|st,_|st.select(chat.into()));
@@ -684,7 +581,7 @@ mod tests {
         assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
         assert_eq!(ctx["managed_shell_grant_scope"],"current_chat");
         assert_eq!(ctx["managed_read_only_shell"],false);
-        let receipt=client.call("managed_verify_owner_message",extras(&auth,json!({"message_id":mid}))).await;
+        let receipt=client.proof_fixture(extras(&auth,json!({"message_id":mid}))).await;
         assert_eq!(receipt["current_owner_message"],true);
         assert!(receipt["receipt"].is_object());
         let out=client.call("managed_exec_command",args).await;
@@ -737,7 +634,7 @@ mod tests {
         assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(profile_id.as_str()));
         let stale=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":mid}))),false).await;
         assert_eq!(stale["isError"],true,"the saved profile is not a replay permission");
-        let receipt=client.call("managed_verify_owner_message",extras(&second,json!({"message_id":second_mid}))).await;
+        let receipt=client.proof_fixture(extras(&second,json!({"message_id":second_mid}))).await;
         assert_eq!(receipt["current_owner_message"],true);
         let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows)}))).await;
         assert_eq!(out["exit_code"],7,"{out}");
@@ -873,14 +770,11 @@ mod tests {
         let s = Store::open_with_desktop(Path::new(":memory:"), true).unwrap();
         let chat = s.create_pool_chat("Developer tools fixture", true).unwrap();
         s.set_project_root(&chat, Some(&root)).unwrap();
-        let run = uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run, Some(&chat), None, "gpt-6.2-sol", "worker", 20)
-            .unwrap();
-        let h = s.pool_handoff(&run).unwrap();
-        let invite = h["invitation"].as_str().unwrap();
-        s.ack_pool_launch(&run, invite, true).unwrap();
-        let worker = s.connect_pool_runtime_fixture(&run, invite).unwrap();
-        let aid = worker.assignment.as_ref().unwrap().id.as_str();
+        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let worker=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+        let run=worker.run_id.clone();
+        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
+        let aid = assignment.id.as_str();
         let token = &worker.runtime_token;
         s.fixture_grant_managed_host(&chat, "host").unwrap();
         s.authorize_synthetic_owner_for_acceptance();
@@ -904,10 +798,12 @@ mod tests {
             Some("Bounded native test".into()),
             vec![
                 crate::task_plan::Step {
+                    description: None,
                     step: "Inspect fixture".into(),
                     status: Status::Completed,
                 },
                 crate::task_plan::Step {
+                    description: None,
                     step: "Verify diagnostic".into(),
                     status: Status::InProgress,
                 },
@@ -951,7 +847,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(12));
         }
         let mut state = State::new(s.clone(), "http://127.0.0.1:0/mcp".into());
-        state.virtual_history = false;
+
         let mut rt = rune::Runtime::new(
             state,
             super::super::view,
@@ -959,13 +855,14 @@ mod tests {
             rune::Env::new(true, 1.),
         );
         settle(&mut rt);
-        click(&mut rt, "task-plan-toggle");
+        click(&mut rt, "chat-plan");
         assert!(rt.state.plan_open);
         assert!(
             rt.elements()
                 .iter()
-                .any(|e| e.key.as_deref() == Some("task-plan-step-1"))
+                .any(|e| e.key.as_deref() == Some("chat-plan-step-1"))
         );
+        click(&mut rt, "chat-plan");
         click(&mut rt, &format!("tool-group-header-{cell}"));
         click(&mut rt, &format!("tool-line-{cell}"));
         click(&mut rt, &format!("tool-cancel-{cell}"));
@@ -1011,7 +908,9 @@ mod tests {
         assert!(steering>task);
         rt.update(|s,_|{s.refresh();});
         settle(&mut rt);
-        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("task-plan-state")));
+        click(&mut rt, "chat-plan");
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("chat-plan-state")));
+        click(&mut rt, "chat-plan");
         assert_eq!(rt.state.task_plan.task_state,Some(TaskState::NewerInstruction));
         fs::remove_file(root.join("fixture.rs")).unwrap();
         fs::remove_dir(root).unwrap();

@@ -6,27 +6,22 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 55] = [
+pub(crate) const TOOLS: [&str; 43] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
     "managed_read_inbox",
-    "managed_ack_message",
     "managed_report_signature_check",
-    "managed_read_conversation",
+    "managed_read_history",
     "managed_get_project_context",
     "managed_report_activity",
     "managed_send_message",
-    "managed_finish_task",
     "managed_disconnect",
     "managed_request_owner_authorization",
-    "managed_verify_owner_message",
-    "managed_read_project_file",
-    "managed_project_read_result",
-    "managed_request_patch",
-    "managed_project_operation_result",
-    "managed_read_markdown_attachment",
-    "managed_read_image",
+    "managed_get_operation",
+    "managed_list_artifacts",
+    "managed_read_artifact",
+    "managed_publish_artifact",
     "managed_exec_command",
     "managed_write_stdin",
     "managed_apply_patch",
@@ -53,24 +48,17 @@ pub(crate) const TOOLS: [&str; 55] = [
     "managed_complete_session_change",
     "managed_host_launch_handoff",
     "managed_host_read",
-    "managed_host_bind_sender",
-    "managed_host_send_signed",
-    "managed_verify_dot_message",
-    "managed_dot_access_challenge",
-    "managed_dot_access_submit",
-    "managed_dot_access_status",
-    "managed_dot_access_action",
-    "managed_read_prior_history",
+    "managed_admin_action",
     "managed_find_repository",
-    "managed_dot_chat_action",
-    "managed_dot_slot_action",
+    "managed_preview_ui",
+    "managed_search_files",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status { Unknown, NotConnected, UpgradeAvailable, Configured, Conflict, CliUnavailable, CheckFailed }
+pub(crate) enum Status { Unknown, NotConnected, UpgradeAvailable, Configured, Conflict, CheckFailed }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Detail { None, Connected, Disconnected, ToolsVerified, ToolsUnverified, WrongEndpoint, ReadUnconfirmed, WriteRejected }
+pub(crate) enum Detail { None, Connected, Disconnected, ToolsUnverified, WrongEndpoint, ReadUnconfirmed, WriteRejected }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Report { pub status: Status, pub detail: Detail }
 impl Report {

@@ -1,3 +1,4 @@
+mod change_capture;
 mod project_context;
 mod terminal;
 #[cfg(any(windows, test))]
@@ -36,7 +37,6 @@ use agent_chat_presentation::image_comparison;
 mod image_comparison_ui;
 mod approval;
 mod identity;
-mod dot_signature;
 mod message_signing;
 mod owner_platform;
 #[cfg(any(feature="desktop",test))]
@@ -93,9 +93,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(windows_process::run_child(std::env::args_os().skip(2)));
     }
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature="ui-turn-diagnostic-snapshot")]
+    if args.iter().any(|a| a == "--ui-turn-snapshot") {
+        if std::env::var_os("AGENT_CHAT_TURN_TRACE").is_none() {
+            return Err(std::io::Error::other("Set a new AGENT_CHAT_TURN_TRACE path").into());
+        }
+        let source = std::env::var_os("AGENT_CHAT_UI_SNAPSHOT_SOURCE")
+            .ok_or_else(|| std::io::Error::other("Set an explicit read-only snapshot source"))?;
+        let store = store::Store::open_ui_turn_snapshot(std::path::Path::new(&source))
+            .map_err(std::io::Error::other)?;
+        // Never start the live MCP server, shared preferences or workspace in this mode.
+        ui::run(store, String::new(), false);
+        return Ok(());
+    }
     #[cfg(feature = "desktop")]
     if args.iter().any(|a| a == "--math-worker") {
         return math_worker::run();
+    }
+    #[cfg(all(feature="desktop",debug_assertions))]
+    if let Some(mode)=args.iter().find(|a|matches!(a.as_str(),"--inline-math-smoke-plain"|"--inline-math-smoke-jsx")) {
+        use std::io::Write;
+        let png=presentation::inline_math_smoke(mode=="--inline-math-smoke-jsx").map_err(std::io::Error::other)?;
+        std::io::stdout().write_all(&png)?;
+        return Ok(());
     }
     let path = std::env::var_os("AGENT_CHAT_DB").unwrap_or_else(|| "agent-chat.sqlite3".into());
     let harness = args.iter().position(|a|matches!(a.as_str(),"--harness-smoke"|"--owner-auth-smoke"|"--tool-observability-smoke"))
