@@ -76,89 +76,87 @@ impl Store{
         Ok(response)
     }
 
+    pub(super) fn public_snapshot_in(tx:&Connection)->Result<Value>{
+        let mut stmt=tx.prepare("SELECT r.slot,r.model,r.role,r.phase,
+            CASE WHEN r.phase='connected' AND r.lease_expires_at>unixepoch()
+                AND r.last_seen>=unixepoch()-?1 THEN 1 ELSE 0 END,
+            a.id IS NOT NULL,coalesce(w.state='working',0)
+          FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
+          LEFT JOIN pool_worker_idle w ON w.run_id=r.id
+          WHERE r.phase IN ('pending','accepted','connected','reconcile')
+          ORDER BY r.slot LIMIT ?2").map_err(err)?;
+        let slots=stmt.query_map(params![crate::pool::HEARTBEAT_SECONDS,crate::pool::SLOT_COUNT],|r|{
+            let model:String=r.get(1)?;
+            let phase:String=r.get(3)?;
+            let connected:bool=r.get(4)?;
+            let inbox:bool=r.get(5)?;
+            let working=connected&&inbox&&r.get::<_,bool>(6)?;
+            let readiness=if connected{if inbox{"assigned"}else{"available"}}
+                else if matches!(phase.as_str(),"pending"|"accepted"){"starting"}else{"offline_or_unconfirmed"};
+            let state=if connected{if working{"working"}else if inbox{"connected_idle"}else{"no_inbox"}}
+                else if matches!(phase.as_str(),"pending"|"accepted"){"reserved"}
+                else{"reconcile"};
+            let model=crate::pool::MODELS.iter().find(|(id,_)|*id==model.as_str()).map_or("unknown",|(id,_)|*id);
+            Ok(json!({"slot":r.get::<_,i64>(0)?,"model":model,"role":r.get::<_,String>(2)?,"phase":phase,
+                "connected":connected,"has_inbox":connected&&inbox,"working":working,"readiness":readiness,
+                "state":state}))
+        }).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        let ready=slots.iter().filter(|s|s["readiness"]=="available").count();
+        let connected=slots.iter().filter(|s|s["connected"]==true).count();
+        let assigned=slots.iter().filter(|s|s["has_inbox"]==true).count();
+        let working=slots.iter().filter(|s|s["working"]==true).count();
+        let available_slots=(crate::pool::SLOT_COUNT as usize).saturating_sub(slots.len());
+        Ok(json!({"view":"device_local_readiness","slot_count":crate::pool::SLOT_COUNT,
+            "counts":{"occupied":slots.len(),"available":ready,"available_agents":ready,"available_slots":available_slots,
+                "connected":connected,"assigned":assigned,"working":working},"slots":slots,
+            "working_is_local_task_state":true,"host_state_verified":false}))
+    }
+
+    pub(super) fn public_history_in(tx:&Connection,chat:&str,before:Option<i64>,limit:Option<i64>)->Result<Value>{
+        let cap=limit.unwrap_or(8);
+        if !(1..=MAX_PAGE).contains(&cap)||before.is_some_and(|id|id<1){return Err("Use a positive before_id and a page size from 1 to 16".into());}
+        let mut stmt=tx.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?4),k.kind,o.source,
+                          length(CAST(m.text AS BLOB))>?5
+            FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
+            LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
+            WHERE m.agent=?1 AND m.id<?2 AND m.role IN ('user','agent')
+            AND (e.kind IS NULL OR e.kind IN ('message','dot'))
+            AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
+            ORDER BY m.id DESC LIMIT ?3").map_err(err)?;
+        let mut rows=stmt.query(params![chat,before.unwrap_or(i64::MAX),cap+1,MAX_TEXT as i64+4,MAX_TEXT as i64]).map_err(err)?;
+        let mut messages=Vec::new();
+        let mut cursor=None;
+        let mut more=false;
+        while let Some(row)=rows.next().map_err(err)?{
+            if messages.len()==cap as usize{more=true;break;}
+            let id=row.get::<_,i64>(0).map_err(err)?;
+            let role=row.get::<_,String>(1).map_err(err)?;
+            let raw=row.get::<_,Vec<u8>>(2).map_err(err)?;
+            let kind=row.get::<_,Option<String>>(3).map_err(err)?;
+            let source=row.get::<_,Option<String>>(4).map_err(err)?;
+            let cropped=row.get::<_,bool>(5).map_err(err)?;
+            let (text,trimmed)=public_text(&raw);
+            let author=if source.as_deref()==Some("dot"){"dot"}else if role=="user"{"owner"}else{"agent"};
+            messages.push(json!({"id":id,"author":author,
+                "kind":if kind.as_deref()==Some("intermediate"){"intermediate"}else{"message"},
+                "text":text,"omitted_or_truncated":cropped||trimmed}));
+            cursor=Some(id);
+        }
+        Ok(json!({"view":"chat_public_transcript","chat_id":chat,"messages":messages,
+            "next_before_id":if more{cursor}else{None},"has_more":more}))
+    }
+
     pub(super) fn scoped_host_read_in(tx:&Connection,grant:(String,i64),action:&str,chat:Option<&str>,before:Option<i64>,limit:Option<i64>)->Result<Value>{
         Ok(match action{
             "snapshot" if chat.is_none()&&before.is_none()&&limit.is_none()=>{
-                let mut stmt=tx.prepare("WITH retained_ranked AS (
-                    SELECT l.current_run,row_number() OVER(PARTITION BY l.slot ORDER BY g.granted_at DESC,g.id DESC) AS rank
-                    FROM pool_dot_lifecycle l
-                    JOIN pool_dot_grants_live g ON g.id=l.grant_id
-                    WHERE NOT EXISTS(SELECT 1 FROM pool_runs newer
-                        WHERE newer.slot=l.slot AND newer.id<>l.current_run
-                        AND newer.phase IN ('pending','accepted','connected','reconcile'))),
-                  retained AS (SELECT current_run FROM retained_ranked WHERE rank=1)
-                  SELECT r.slot,r.model,r.role,r.phase,
-                    CASE WHEN r.phase='connected' AND r.lease_expires_at>unixepoch()
-                        AND r.last_seen>=unixepoch()-?1 THEN 1 ELSE 0 END,
-                    a.id IS NOT NULL, coalesce(w.state='working',0), retained.current_run IS NOT NULL,
-                    EXISTS(SELECT 1 FROM pool_launch_host_claims c JOIN pool_events ev ON ev.run_id=c.run
-                        WHERE c.run=r.id AND ev.event='runtime.disconnected')
-                  FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
-                  LEFT JOIN pool_worker_idle w ON w.run_id=r.id LEFT JOIN retained ON retained.current_run=r.id
-                  WHERE r.phase IN ('pending','accepted','connected','reconcile')
-                    OR (r.phase='disconnected' AND retained.current_run IS NOT NULL)
-                  ORDER BY r.slot LIMIT ?2").map_err(err)?;
-                let slots=stmt.query_map(params![crate::pool::HEARTBEAT_SECONDS,crate::pool::SLOT_COUNT],|r|{
-                    let model:String=r.get(1)?;
-                    let phase:String=r.get(3)?;
-                    let connected:bool=r.get(4)?;
-                    let inbox:bool=r.get(5)?;
-                    let working=connected&&inbox&&r.get::<_,bool>(6)?;
-                    let retained:bool=r.get(7)?;
-                    let readiness=if connected{if inbox{"assigned"}else{"available"}}
-                        else if matches!(phase.as_str(),"pending"|"accepted"){"starting"}else{"offline_or_unconfirmed"};
-                    let state=if connected{if working{"working"}else if inbox{"connected_idle"}else{"no_inbox"}}
-                        else if matches!(phase.as_str(),"pending"|"accepted"){"reserved"}
-                        else if phase=="reconcile"{if r.get::<_,bool>(8)?{"offline_reserved"}else{"reconcile"}}
-                        else if retained{"offline_reserved"}else{"offline"};
-                    let model=crate::pool::MODELS.iter().find(|(id,_)|*id==model.as_str()).map_or("unknown",|(id,_)|*id);
-                    Ok(json!({"slot":r.get::<_,i64>(0)?,"model":model,"role":r.get::<_,String>(2)?,"phase":phase,
-                        "connected":connected,"has_inbox":connected&&inbox,"working":working,"readiness":readiness,
-                        "state":state,"lifecycle_slot_retained":retained}))
-                }).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
-                let ready=slots.iter().filter(|s|s["readiness"]=="available").count();
-                let connected=slots.iter().filter(|s|s["connected"]==true).count();
-                let assigned=slots.iter().filter(|s|s["has_inbox"]==true).count();
-                let working=slots.iter().filter(|s|s["working"]==true).count();
-                let available_slots=(crate::pool::SLOT_COUNT as usize).saturating_sub(slots.len());
-                json!({"view":"device_local_readiness","slot_count":crate::pool::SLOT_COUNT,
-                    "counts":{"occupied":slots.len(),"available":ready,"available_agents":ready,"available_slots":available_slots,
-                        "connected":connected,"assigned":assigned,"working":working},"slots":slots,
-                    "working_is_local_task_state":true,"host_state_verified":false,"expires_at":grant.1})
+                let mut view=Self::public_snapshot_in(tx)?;
+                view["expires_at"]=json!(grant.1);
+                view
             }
             "history" if chat==Some(grant.0.as_str())=>{
-                let cap=limit.unwrap_or(8);
-                if !(1..=MAX_PAGE).contains(&cap)||before.is_some_and(|id|id<1){return Err("Use a positive before_id and a page size from 1 to 16".into());}
-                let mut stmt=tx.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?4),k.kind,o.source,
-                                  length(CAST(m.text AS BLOB))>?5
-                    FROM messages m LEFT JOIN pool_message_origin o ON o.message_id=m.id
-                    LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
-                    WHERE m.agent=?1 AND m.id<?2 AND m.role IN ('user','agent')
-                    AND (e.kind IS NULL OR e.kind IN ('message','dot_delegated'))
-                    AND NOT EXISTS(SELECT 1 FROM pool_dot_suppressed q WHERE q.message_id=m.id)
-                    AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
-                    ORDER BY m.id DESC LIMIT ?3").map_err(err)?;
-                let mut rows=stmt.query(params![grant.0,before.unwrap_or(i64::MAX),cap+1,MAX_TEXT as i64+4,MAX_TEXT as i64]).map_err(err)?;
-                let mut messages=Vec::new();
-                let mut cursor=None;
-                let mut more=false;
-                while let Some(row)=rows.next().map_err(err)?{
-                    if messages.len()==cap as usize{more=true;break;}
-                    let id=row.get::<_,i64>(0).map_err(err)?;
-                    let role=row.get::<_,String>(1).map_err(err)?;
-                    let raw=row.get::<_,Vec<u8>>(2).map_err(err)?;
-                    let kind=row.get::<_,Option<String>>(3).map_err(err)?;
-                    let source=row.get::<_,Option<String>>(4).map_err(err)?;
-                    let cropped=row.get::<_,bool>(5).map_err(err)?;
-                    let (text,trimmed)=public_text(&raw);
-                    let author=if source.as_deref()==Some("dot_delegated"){"dot"}else if role=="user"{"owner"}else{"agent"};
-                    messages.push(json!({"id":id,"author":author,
-                        "kind":if kind.as_deref()==Some("intermediate"){"intermediate"}else{"message"},
-                        "text":text,"omitted_or_truncated":cropped||trimmed}));
-                    cursor=Some(id);
-                }
-                json!({"view":"chat_public_transcript","chat_id":grant.0,"messages":messages,
-                    "next_before_id":if more{cursor}else{None},"has_more":more,"expires_at":grant.1})
+                let mut view=Self::public_history_in(tx,&grant.0,before,limit)?;
+                view["expires_at"]=json!(grant.1);
+                view
             }
             "history"=>return Err(DENIED.into()),
             _=>return Err("Invalid host-read action or arguments".into())
@@ -251,14 +249,12 @@ mod tests{
         let active=s.create_pool_chat("Active runtime",false).unwrap();
         let recon=s.create_pool_chat("Needs reconciliation",false).unwrap();
         let old=s.create_pool_chat("Released history",false).unwrap();
-        let setup=s.dot_controller_invitation().unwrap();
-        s.pair_pool_controller(setup["setup_invitation"].as_str().unwrap()).unwrap();
-        let reserved=s.desktop_reserve_controller_lifecycle(&held,"gpt-6.2-sol").unwrap();
         let new_run=|chat:&str|{
             let run=uuid::Uuid::new_v4().to_string();
             s.queue_pool_launch(&run,Some(chat),None,"gpt-6.3-astra","worker",20).unwrap();
             run
         };
+        let reserved=new_run(&held);
         let current=new_run(&active);
         let waiting=new_run(&recon);
         let prior=new_run(&old);
@@ -292,18 +288,22 @@ mod tests{
         let msg=s.send_user_composed_to(&active,Some(&assignment.id),"Start the isolated fixture.",&[],None).unwrap();
         s.managed_inbox(&current,&worker.runtime_token,&assignment.id).unwrap();
         s.ack_managed_message(&current,&worker.runtime_token,&assignment.id,msg).unwrap();
-        {
-            let db=s.0.lock().unwrap();
-            db.execute("UPDATE pool_runs SET phase='disconnected' WHERE id=?1",[&reserved]).unwrap();
-        }
         let retained=snapshot();
         assert_eq!(count(&retained,"connected"),1);
         assert_eq!(count(&retained,"assigned"),1);
         assert_eq!(count(&retained,"working"),1);
         assert_eq!(count(&retained,"occupied"),3);
-        assert_eq!(state_count(&retained,"offline_reserved"),1);
+        assert_eq!(state_count(&retained,"reserved"),1);
         assert_eq!(state_count(&retained,"working"),1);
         assert_eq!(retained["host_state_verified"],false);
+        {
+            let db=s.0.lock().unwrap();
+            db.execute("UPDATE pool_runs SET phase='disconnected' WHERE id=?1",[&reserved]).unwrap();
+        }
+        let after_disconnect=snapshot();
+        assert_eq!(count(&after_disconnect,"occupied"),2);
+        assert_eq!(state_count(&after_disconnect,"reserved"),0);
+        assert!(!after_disconnect.to_string().contains(&reserved));
         for id in [scoped,held,active,recon,old,reserved,current,waiting,prior] {
             assert!(!retained.to_string().contains(&id));
         }

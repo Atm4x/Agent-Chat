@@ -125,8 +125,9 @@ fn previous_experiment_names(names:impl IntoIterator<Item=&'static str>)->Vec<&'
 }
 // Only recognize the exact previously emitted owned catalog so Configure
 // can replace it. The removed route names are never registered on the server.
+const LEGACY_SIGNED_DOT_TOOLS:[&str;8]=["managed_dot_access_challenge","managed_dot_access_submit","managed_dot_access_status","managed_dot_access_action","managed_dot_chat_action","managed_dot_slot_action","managed_host_bind_sender","managed_host_send_signed"];
 fn previous_receipt_catalog()->Vec<&'static str>{
-    TOOLS.iter().copied().chain(["managed_ack_message","managed_verify_owner_message","managed_verify_dot_message"]).collect()
+    TOOLS.iter().copied().filter(|name|*name!="managed_admin_action").chain(LEGACY_SIGNED_DOT_TOOLS).chain(["managed_ack_message","managed_verify_owner_message","managed_verify_dot_message"]).collect()
 }
 fn previous_document_catalog()->Vec<&'static str>{
     previous_receipt_catalog().into_iter().chain(["managed_read_markdown_attachment"]).collect()
