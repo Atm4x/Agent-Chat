@@ -706,7 +706,7 @@ fn status_color(r: &Slot) -> &'static str {
         GOOD
     }
 }
-fn slot_status(r: &Slot, word: bool) -> El {
+fn slot_status_description(r:&Slot)->(String,String,&'static str){
     let status = tr(r.status());
     let detail = r.working_detail().map(|detail| {
         if r.active_tool.is_some() {
@@ -734,7 +734,18 @@ fn slot_status(r: &Slot, word: bool) -> El {
     } else {
         caption.clone()
     };
-    status_indicator(caption,hint,status_color(r),word)
+    (caption,hint,status_color(r))
+}
+fn slot_status(r:&Slot,word:bool)->El{let (caption,hint,color)=slot_status_description(r);status_indicator(caption,hint,color,word)}
+const SLOT_READY_BG:&str="#36432b";
+const SLOT_OFFLINE_BG:&str="#4a3034";
+const SLOT_WARN_BG:&str="#443a29";
+fn recipient_number(slot:i64,color:&str,caption:&str,hint:&str)->El{
+    let bg=match color{GOOD=>SLOT_READY_BG,WARN=>SLOT_WARN_BG,_=>SLOT_OFFLINE_BG};
+    col().key("recipient-slot-badge").size(24.,22.).shrink_by(0.).radius(6.).fill(c(bg))
+        .items_center().justify_center().label(format!("{slot:02} · {caption}")).help(hint)
+        .motion(rune::Spring::new(0.18,0.))
+        .child(composer_label(format!("{slot:02}"),12.5,600.,color).key("recipient-slot-number").shrink())
 }
 fn status_indicator(caption:String,hint:String,color:&str,word:bool)->El {
     row().key("slot-status").items_center().gap(5.).min_w(0.).max_w(240.)
@@ -906,20 +917,14 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         .map(|p| pool::model_label(&p.model))
         .or_else(||exact.map(|identity|pool::model_label(&identity.model)))
         .unwrap_or_else(|| if selected_identity.is_some(){tr("Worker disconnected")}else{tr("Choose agent")});
-    let trigger = quiet_button(format!("Recipient: {title}"))
-        .key("pool-pick")
-        .gap(3.)
-        .px(0.)
-        .pr(2.)
-        .max_w(189.)
-        .shrink()
-        .help(
-            shown
-                .map(|p| p.status())
-                .unwrap_or(if saved_offline {tr("Inactive")}else{tr("Select an available Worker or request a new one")}),
-        )
+    let status=shown.map(slot_status_description).or_else(||saved_offline.then(||(tr("Inactive").into(),tr("Worker disconnected").into(),OFFLINE)));
+    let hint=status.as_ref().map(|(_,hint,_)|hint.as_str()).unwrap_or(tr("Select an available Worker or request a new one"));
+    let trigger = action_style::composer_surface(quiet_button(format!("Recipient: {title} · {hint}")))
+        .key("pool-pick").h(action_style::COMPOSER_SECONDARY).min_h(action_style::COMPOSER_SECONDARY)
+        .gap(3.).pl(3.).pr(2.).max_w(196.).min_w(0.)
+        .shrink_by(1.).help(hint)
         .child(
-            l(
+            composer_label(
                 title,
                 12.5,
                 600.,
@@ -932,11 +937,10 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .key("recipient-label")
             .truncate()
             .min_w(0.)
-            .max_w(148.),
+            .max_w(148.).shrink_by(1.),
         )
-        .children(shown.map(|p|p.slot).or_else(||exact.and_then(|i|i.last_slot)).map(|slot|composer_label(format!("{slot:02}"),11.5,500.,MUTED).key("recipient-slot-number").shrink()))
-        .children(shown.map(|p| slot_status(p, false)).or_else(||saved_offline.then(||status_indicator(tr("Inactive").into(),tr("Worker disconnected").into(),OFFLINE,false))))
-        .child(Icon::Down.composer_glyph(14., MUTED).key("recipient-chevron"))
+        .children(shown.map(|p|p.slot).or_else(||exact.and_then(|i|i.last_slot)).zip(status.as_ref()).map(|(slot,(caption,hint,color))|recipient_number(slot,color,caption,hint)))
+        .child(Icon::Down.composer_glyph(16., MUTED).key("recipient-chevron"))
         .on_press(move |s: &mut State| {
             s.close_controls();
             s.pool_ui.chat_menu = false;
@@ -1039,7 +1043,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             popover::raised(k, scroller, 10.).fill(c(PANEL))
         })
         .build(layer);
-    picker
+    picker.min_w(0.).max_w(196.).shrink_by(1.)
 }
 
 pub(super) fn draft_confirm(s:&State,a:&Agent)->Option<El> {
@@ -2683,8 +2687,8 @@ mod tests {
         native_type_draft(&mut rt,&chat,"Synthetic unsent draft");
         store.lifecycle_test_age_contact(&route.run_id).unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
-        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("slot-status-dot")).expect("one mounted status indicator");
-        let before=dot(&rt);assert_eq!(before.fill,c(OFFLINE));
+        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-slot-badge")).expect("one mounted status indicator");
+        let before=dot(&rt);assert_eq!(before.fill,c(SLOT_OFFLINE_BG));
         let (fresh,next)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
         assert_eq!(next.slot,4);assert_ne!(fresh,old);
         assert_eq!(store.chat_recipient_selections().unwrap()[&chat],fresh);
@@ -2692,8 +2696,8 @@ mod tests {
         assert!(store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::SelectedIdentity(&old)),"stale target",&[],None).is_err());
         assert!(store.history(&chat).unwrap().is_empty());
         rt.update(|s,_|{s.refresh();});rt.frame(0.016);
-        let intermediate=dot(&rt);assert_eq!(intermediate.rect,before.rect);assert_ne!(intermediate.fill,c(GOOD),"paint must not jump to the final color");assert_ne!(intermediate.fill,before.fill,"paint should already be transitioning");
-        settle(&mut rt);let after=dot(&rt);assert_eq!(after.fill,c(GOOD));assert_eq!(after.rect,before.rect);
+        let intermediate=dot(&rt);assert_eq!(intermediate.rect,before.rect);assert_ne!(intermediate.fill,c(SLOT_READY_BG),"paint must not jump to the final color");assert_ne!(intermediate.fill,before.fill,"paint should already be transitioning");
+        settle(&mut rt);let after=dot(&rt);assert_eq!(after.fill,c(SLOT_READY_BG));assert_eq!(after.rect,before.rect);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
         assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
         if let Some(path)=std::env::var_os("AGENT_CHAT_RECONNECT_PICKER_PNG"){
@@ -2716,7 +2720,7 @@ mod tests {
         rt.update(|s,_|{s.set_ui_language(super::super::UiLanguage::Russian);s.select(chat.clone());});settle(&mut rt);
         click(&mut rt,"pool-pick");click(&mut rt,"picker-slot-4");
         native_type_draft(&mut rt,&chat,"Synthetic unsent draft");
-        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("slot-status-dot")).expect("one mounted status indicator");
+        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-slot-badge")).expect("one mounted status indicator");
         let identity=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-label")).unwrap();
         let capture=|rt:&mut rune::Runtime<State>,name:&str| {
             if let Some(dir)=std::env::var_os("AGENT_CHAT_DISCONNECT_PICKER_PNG_DIR"){
@@ -2726,21 +2730,21 @@ mod tests {
             }
         };
         let before=dot(&rt);let title=identity(&rt);
-        assert_eq!(before.fill,c(GOOD));capture(&mut rt,"slot-connected.png");
+        assert_eq!(before.fill,c(SLOT_READY_BG));capture(&mut rt,"slot-connected.png");
         store.disconnect_managed_runtime(&route.run_id,&route.runtime_token,None,"host_ending").unwrap();
         assert!(store.pool_snapshot().unwrap().slots.is_empty());
         rt.update(|s,_|{s.refresh();});rt.frame(0.016);
-        let fading=dot(&rt);assert_eq!(fading.rect,before.rect);assert_ne!(fading.fill,before.fill);assert_ne!(fading.fill,c(OFFLINE));
+        let fading=dot(&rt);assert_eq!(fading.rect,before.rect);assert_ne!(fading.fill,before.fill);assert_ne!(fading.fill,c(SLOT_OFFLINE_BG));
         capture(&mut rt,"slot-disconnecting.png");settle(&mut rt);
-        let offline=dot(&rt);assert_eq!(offline.fill,c(OFFLINE));assert_eq!(offline.rect,before.rect);
+        let offline=dot(&rt);assert_eq!(offline.fill,c(SLOT_OFFLINE_BG));assert_eq!(offline.rect,before.rect);
         assert_eq!(identity(&rt).text,title.text);assert_eq!(identity(&rt).rect,title.rect);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],old);
         assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
         capture(&mut rt,"slot-disconnected.png");
         let (fresh,next)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
         rt.update(|s,_|{s.refresh();});rt.frame(0.016);
-        let rising=dot(&rt);assert_eq!(rising.rect,before.rect);assert_ne!(rising.fill,offline.fill);assert_ne!(rising.fill,c(GOOD));
-        settle(&mut rt);assert_eq!(dot(&rt).fill,c(GOOD));assert_eq!(dot(&rt).rect,before.rect);
+        let rising=dot(&rt);assert_eq!(rising.rect,before.rect);assert_ne!(rising.fill,offline.fill);assert_ne!(rising.fill,c(SLOT_READY_BG));
+        settle(&mut rt);assert_eq!(dot(&rt).fill,c(SLOT_READY_BG));assert_eq!(dot(&rt).rect,before.rect);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
         assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
         capture(&mut rt,"slot-reconnected.png");
@@ -2748,14 +2752,14 @@ mod tests {
         store.disconnect_managed_runtime(&next.run_id,&next.runtime_token,None,"idle_timeout").unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
-        assert_eq!(dot(&rt).fill,c(OFFLINE));assert_eq!(dot(&rt).rect,before.rect);
+        assert_eq!(dot(&rt).fill,c(SLOT_OFFLINE_BG));assert_eq!(dot(&rt).rect,before.rect);
         capture(&mut rt,"slot-idle-timeout.png");
         let (third,third_route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
         store.lifecycle_test_age_contact(&third_route.run_id).unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
-        assert_eq!(dot(&rt).fill,c(OFFLINE));assert_eq!(dot(&rt).rect,before.rect);
+        assert_eq!(dot(&rt).fill,c(SLOT_OFFLINE_BG));assert_eq!(dot(&rt).rect,before.rect);
         rt.update(|s,_|s.send());settle(&mut rt);
         let history=store.history(&chat).unwrap();assert_eq!(history.len(),1);assert!(!history[0].delivered);
         assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
@@ -3223,6 +3227,75 @@ mod tests {
         );
     }
 
+    /// Reproducible, real Rune raster probe: same exact fixture for the baseline
+    /// and final design. The optional directory records pixels plus logical
+    /// geometry; normal regression runs need no screenshots.
+    #[test]
+    fn native_composer_studio_geometry_hover_and_cursor(){
+        use serde_json::json;
+        let dir=std::env::var_os("AGENT_CHAT_COMPOSER_STUDIO").map(std::path::PathBuf::from);
+        let baseline=std::env::var_os("AGENT_CHAT_COMPOSER_STUDIO_BASELINE").is_some();
+        let keys=["composer-frame","composer-actions","attach-files","composer-attach-glyph","composer-send-glyph","speech-mic-glyph","composer-access","composer-access-glyph","composer-access-label","composer-signing","composer-signing-glyph","composer-hello-badge","pool-pick","recipient-label","recipient-slot-number","recipient-slot-badge","slot-status-dot","recipient-chevron","composer-microphone","send-message"];
+        let controls=["attach-files","composer-access","composer-signing","pool-pick","composer-microphone","send-message"];
+        let mut results=Vec::new();
+        for (model_tag,model) in [("sol","gpt-6.2-sol"),("astra","gpt-6.3-astra"),("long","GPT-6.3 Astra Long Regional Label: Extended Context Test")] {
+            let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+            let chat=store.create_pool_chat("Composer studio",false).unwrap();
+            let (identity,_)=store.connect_fresh_worker(model,Some(4),None,None).unwrap();
+            store.select_chat_recipient(&chat,&identity).unwrap();
+            let mut state=State::new(store,"studio fixture".into());state.language=UiLanguage::Russian;state.select(chat.clone());
+            state.draft.replace_text("Composer studio");
+            let mut rt=rune::Runtime::new(state,super::super::view,(1200.,720.),rune::Env::new(true,1.));settle(&mut rt);
+            for (width,scale) in [(1200.,1.),(664.,1.),(371.,1.),(1200.,1.25),(430.,1.5),(430.,2.)]{
+                rt.set_viewport((width,720.),scale);rt.pointer_move(5.,5.);settle(&mut rt);
+                let case=format!("{model_tag}-{width}-{scale}");
+                let elements=rt.elements();
+                let rect=|key:&str|elements.iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap().rect;
+                let geometry=keys.iter().filter_map(|key|elements.iter().find(|e|!e.exiting&&e.key.as_deref()==Some(*key)).map(|e|((*key).to_owned(),json!({"rect":e.rect,"text":e.text,"fill":format!("{:?}",e.fill)})))).collect::<serde_json::Map<_,_>>();
+                let capture=|rt:&mut rune::Runtime<State>,suffix:&str|{if let Some(dir)=&dir{let mut p=rune::render::cpu_boot::CpuPainter::new(1);p.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(dir.join(format!("{case}-{suffix}.png")),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();}};
+                capture(&mut rt,"rest");
+                let frame=rect("composer-frame");let send=rect("send-message");let slot=rect("recipient-slot-number");let name=rect("recipient-label");
+                let center=|r:[f32;4]|r[1]+r[3]/2.;
+                let mut hovers=serde_json::Map::new();
+                if model_tag=="sol"&&(width==1200.&&scale==1.||width==430.&&scale==1.5){
+                    for key in controls {
+                        let r=rect(key);rt.pointer_move(r[0]+r[2]/2.,r[1]+r[3]/2.);settle(&mut rt);
+                        let state=rt.elements();let e=state.iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap();
+                        assert_eq!(e.rect,r,"hover shifted {key}");
+                        let cursor=rt.cursor();hovers.insert(key.into(),json!({"cursor":format!("{cursor:?}"),"fill":format!("{:?}",e.fill)}));
+                        capture(&mut rt,key);
+                        if !baseline{assert_eq!(cursor,rune::Cursor::Pointer,"{case}: {key} has wrong cursor");}
+                    }
+                    if !baseline {
+                        for key in ["recipient-slot-badge","recipient-slot-number","recipient-label","recipient-chevron","composer-hello-badge"]{
+                            let r=rect(key);rt.pointer_move(r[0]+r[2]/2.,r[1]+r[3]/2.);settle(&mut rt);
+                            assert_eq!(rt.cursor(),rune::Cursor::Pointer,"{case}: nested {key} is not clickable");
+                        }
+                        let r=rect(&format!("composer-{chat}"));rt.pointer_move(r[0]+5.,r[1]+r[3]/2.);settle(&mut rt);assert_eq!(rt.cursor(),rune::Cursor::Text);
+                        rt.pointer_move(5.,5.);settle(&mut rt); // plain window background
+                        rt.update(|s,_|s.draft.replace_text(""));settle(&mut rt);let r=rect("send-message");
+                        capture(&mut rt,"disabled-send-rest");rt.pointer_move(r[0]+r[2]/2.,r[1]+r[3]/2.);settle(&mut rt);
+                        assert_ne!(rt.cursor(),rune::Cursor::Pointer,"disabled send advertises a click");capture(&mut rt,"disabled-send-hover");
+                        rt.update(|s,_|s.draft.replace_text("Composer studio"));settle(&mut rt);
+                    }
+                }
+                if !baseline {
+                    for key in ["attach-files","composer-signing","composer-microphone","send-message"]{let r=rect(key);let size=if key=="send-message"{action_style::COMPOSER_CONTROL}else{action_style::COMPOSER_SECONDARY};assert!((r[2]-size).abs()<0.1&&(r[3]-size).abs()<0.1,"{case}: {key} shrank {r:?}");}
+                    for key in ["composer-access","pool-pick"]{let r=rect(key);assert!((r[3]-action_style::COMPOSER_SECONDARY).abs()<0.1&&r[2]>=24.,"{case}: secondary target {key} {r:?}");}
+                    assert!((rect("recipient-slot-badge")[2]-24.).abs()<0.1);
+                    let mic=rect("composer-microphone");assert!((send[0]-mic[0]-mic[2]-6.).abs()<0.1,"{case}: primary action separation");
+                    for pair in controls.windows(2){let a=rect(pair[0]);let b=rect(pair[1]);assert!(a[0]+a[2]<=b[0]+0.5,"{case}: overlap {:?} {:?}",a,b);}
+                    assert!((center(slot)-center(name)).abs()<=0.5,"{case}: text layout center mismatch");
+                    let right=frame[0]+frame[2]-send[0]-send[2];let bottom=frame[1]+frame[3]-send[1]-send[3];
+                    assert!((right-bottom).abs()<=0.5&&((right+send[2]/2.)-action_style::COMPOSER_RADIUS).abs()<=0.5,"{case}: nonconcentric send right={right} bottom={bottom}");
+                    assert!(geometry.contains_key("recipient-slot-badge")&&!geometry.contains_key("slot-status-dot"));
+                }
+                results.push(json!({"case":case,"scale":scale,"width":width,"height":720.,"geometry":geometry,"hovers":hovers}));
+            }
+        }
+        if let Some(dir)=dir{std::fs::write(dir.join("geometry.json"),serde_json::to_string_pretty(&results).unwrap()).unwrap();}
+    }
+
     #[test]
     fn graphite_composer_keeps_a_left_edge_and_a_shared_toolbar_baseline() {
         let (s, main, _, worker) = fixture();
@@ -3270,7 +3343,7 @@ mod tests {
                 let controls=[attach,access,sign,model,microphone,send];
                 for pair in controls.windows(2){assert!(pair[0].rect[0]+pair[0].rect[2]<=pair[1].rect[0]+0.5,"{width}: toolbar overlaps: {:?}, {:?}",pair[0].rect,pair[1].rect);}
                 let left_gap=attach.rect[0]-frame.rect[0];let right_gap=frame.rect[0]+frame.rect[2]-send.rect[0]-send.rect[2];
-                assert!((left_gap-right_gap).abs()<=0.05&&left_gap>=15.,"asymmetric composer margins {left_gap} {right_gap}");
+                assert!((left_gap-right_gap).abs()<=0.05&&(left_gap-action_style::COMPOSER_INSET).abs()<=0.05,"asymmetric composer margins {left_gap} {right_gap}");
                 assert!(
                     name.rect[2] <= 149.,
                     "{width}: model label is not constrained"
@@ -3286,7 +3359,7 @@ mod tests {
                 for e in elements.iter().filter(|e| !e.exiting&&e.path.contains("composer-actions")&&!e.path.contains("composer-hello-badge")&&e.rect[3]>0.){
                     assert!((center(e)-center(send)).abs()<=1.05,"{width}@{scale}: displaced {} {:?}, target={}",e.path,e.rect,center(send));
                 }
-                for key in ["composer-access-glyph","recipient-chevron","recipient-slot-number","slot-status-dot","composer-signing-glyph","composer-hello-badge","composer-hello-exclamation"]{let _=by_key(key);}
+                for key in ["composer-access-glyph","recipient-chevron","recipient-slot-number","recipient-slot-badge","composer-signing-glyph","composer-hello-badge","composer-hello-exclamation"]{let _=by_key(key);}
                 assert!(center(by_key("composer-hello-badge"))<center(sign)-7.);
 
 

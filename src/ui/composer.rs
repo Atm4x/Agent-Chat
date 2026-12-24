@@ -94,12 +94,14 @@ pub(super) fn files(paths: &[String], draft: bool) -> El {
 pub(super) fn send_button(enabled: bool) -> El {
     col()
         .key("send-message")
-        .size(33., 33.)
-        .shrink()
-        .radius(16.5)
+        .size(action_style::COMPOSER_CONTROL,action_style::COMPOSER_CONTROL)
+        .shrink_by(0.)
+        .radius(action_style::COMPOSER_CONTROL/2.)
         .fill(c(if enabled { ACCENT } else { EDGE }))
-        .hover(c(if enabled { INK } else { EDGE }))
-        .press(c(MUTED))
+        .hover(c(if enabled { "#f5f5f5" } else { EDGE }))
+        .press(c(if enabled{MUTED}else{EDGE}))
+        .cursor(if enabled{rune::Cursor::Pointer}else{rune::Cursor::Default})
+        .focus_ring(1.,-1.,c(INK))
         .items_center()
         .justify_center()
         .chrome_button()
@@ -108,7 +110,7 @@ pub(super) fn send_button(enabled: bool) -> El {
         .help(tr("Send · Enter"))
         .help_above()
         .disabled(!enabled)
-        .child(Icon::Send.composer_glyph(19., if enabled { BG } else { DIM }))
+        .child(Icon::Send.composer_glyph(21., if enabled { BG } else { DIM }).key("composer-send-glyph"))
         .on_press(|s: &mut State| s.send())
 }
 
@@ -202,7 +204,7 @@ pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&m
     use rune_kit::{headless::Popover,Placement,popover};
     use super::{Icon,conversation_controls::menu_item};
     let allowed=selected.is_some_and(|a|!a.archived && !s.artifacts.importing(&a.id)) && !s.image_pick_open;
-    let trigger=super::action_style::toolbar_button(tr("Attach files"),33.).child(Icon::Plus.composer_glyph(17.,MUTED)).key("attach-files")
+    let trigger=super::action_style::composer_icon(tr("Attach files")).child(Icon::Plus.composer_glyph(action_style::COMPOSER_GLYPH,MUTED).key("composer-attach-glyph")).key("attach-files")
         .help(tr("Attach files or paste a clipboard image")).help_above()
         .disabled(!allowed).press_on_return()
         .on_press(|s:&mut State|{
@@ -225,5 +227,5 @@ pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&m
                     .on_press(|s:&mut State,tx:&mut rune::Tx|s.paste_current_clipboard_image(tx)));
             popover::raised(kit,menu,9.).fill(c(PANEL))
         })
-        .build(layer)
+        .build(layer).shrink_by(0.)
 }

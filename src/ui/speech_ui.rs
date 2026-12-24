@@ -405,7 +405,7 @@ pub(super) fn microphone(s: &State, enabled: bool, k: &Kit, layer: &mut Vec<El>)
         Phase::Idle if s.speech.installed => ("Speech model not initialized", "#e8ae72", false),
         Phase::Idle => ("Speech model not installed", DIM, false),
     };
-    let mut button = action_style::toolbar_button(tr(label), 32.)
+    let mut button = action_style::composer_icon(tr(label))
         .key("composer-microphone")
         .cursor(rune::Cursor::Pointer)
         .help(s.speech.error.as_deref().unwrap_or(tr(label)))
@@ -427,7 +427,7 @@ pub(super) fn microphone(s: &State, enabled: bool, k: &Kit, layer: &mut Vec<El>)
     if loading {
         button = button.child(
             rune_kit::Loader::new()
-                .size(17.)
+                .size(action_style::COMPOSER_GLYPH)
                 .color(c(ink))
                 .build(k)
                 .key("speech-loading"),
@@ -435,7 +435,7 @@ pub(super) fn microphone(s: &State, enabled: bool, k: &Kit, layer: &mut Vec<El>)
     } else {
         button = button.child(
             Icon::Microphone
-                .composer_glyph(17., ink)
+                .composer_glyph(action_style::COMPOSER_GLYPH, ink)
                 .key("speech-mic-glyph"),
         );
     }
@@ -476,7 +476,7 @@ pub(super) fn microphone(s: &State, enabled: bool, k: &Kit, layer: &mut Vec<El>)
                 });
             popover::raised(k, body, 9.).fill(c(PANEL))
         })
-        .build(layer)
+        .build(layer).shrink_by(0.)
 }
 pub(super) fn settings(s: &State) -> El {
     let busy = matches!(s.speech.phase, Phase::Installing | Phase::Cancelling);

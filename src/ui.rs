@@ -1260,7 +1260,7 @@ fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
 // Tight toolbar text uses the same optical center as the icon ink. Rune
 // centers line boxes; the UI font's cap/digit ink sits about 1 pt higher.
 fn composer_label(value:impl Into<String>,size:f32,weight:f32,ink:&str)->El{
-    l(value,size,weight,ink).pt(2.)
+    l(value,size,weight,ink).pt(1.)
 }
 fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
     let active=remaining>0;
@@ -1276,16 +1276,14 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
         }))
     });
     let (button,tip)=if let Some(hint)=attention {
-        let warning=col().size(11.,11.).absolute(19.,2.).radius(5.5).fill(c("#d71935"))
+        let warning=col().size(11.,11.).absolute(action_style::COMPOSER_SECONDARY-12.,1.).radius(5.5).fill(c("#d71935"))
             .items_center().justify_center().key("composer-hello-badge").a11y_hidden()
             .child(rune::canvas(rune::Shape::new()
                 .stroke(vec![[5.5,2.8],[5.5,6.1]],1.2,c("#ffffff"))
                 .rounded_rect([4.9,7.2,1.2,1.2],0.6,c("#ffffff")).view_box(11.,11.))
                 .size(11.,11.).key("composer-hello-exclamation").a11y_hidden());
-        let button=col().size(32.,32.).shrink().radius(7.).items_center().justify_center()
-            .chrome_hover(HoverSkin::Pressable).chrome_button().focusable(true)
-            .label(format!("{}: {hint}",tr("Message signing")))
-            .child(Icon::Shield.composer_glyph(17.,"#ff565f").key("composer-signing-glyph")).child(warning);
+        let button=action_style::composer_icon(&format!("{}: {hint}",tr("Message signing")))
+            .child(Icon::Shield.composer_glyph(action_style::COMPOSER_GLYPH,"#ff565f").key("composer-signing-glyph")).child(warning);
         (button,hint.to_owned())
     }else{
         let tip=if active {
@@ -1803,20 +1801,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.speech.recording() && !s.image_pick_open && !importing_artifacts
         && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || !artifact_drafts.is_empty());
     let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
-    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).px(11.).py(8.).gap(3.).radius(20.)
+    use action_style::{COMPOSER_CONTROL,COMPOSER_GAP,COMPOSER_INSET,COMPOSER_RADIUS,COMPOSER_VERTICAL_GAP};
+    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).pt(10.).pb(COMPOSER_INSET).gap(COMPOSER_VERTICAL_GAP).radius(COMPOSER_RADIUS)
         .fill(c(PANEL)).border(1., c(if s.drop_over { ACCENT } else { EDGE }))
-        .child(col().min_h(33.).min_w(0.).px(2.).pt(3.).child(rune::auto_grow(input, 1, 6)))
-        .children((!s.draft_attachments.is_empty()||!artifact_drafts.is_empty()||importing_artifacts).then(||col().w_full().max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
+        .child(col().min_h(34.).min_w(0.).px(13.).pt(3.).child(rune::auto_grow(input, 1, 6)))
+        .children((!s.draft_attachments.is_empty()||!artifact_drafts.is_empty()||importing_artifacts).then(||col().w_full().px(13.).max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
             .children(importing_artifacts.then(||l(tr("Preparing attachments"),11.,400.,MUTED)))
             .children((!artifact_drafts.is_empty()).then(||artifacts::draft_strip(agent,artifact_drafts)))
             .child(composer::files(&s.draft_attachments,true))))
-        .child(row().key("composer-actions").w_full().min_w(0.).h(34.).px(5.).items_center().gap(1.)
+        .child(row().key("composer-actions").w_full().min_w(0.).h(COMPOSER_CONTROL).px(COMPOSER_INSET).items_center().gap(COMPOSER_GAP)
             .child(attach)
             .children(selected.filter(|a|a.managed&&!a.archived&&!s.is_leader_chat(&a.id)).map(|a|conversation_controls::composer_access(s,a,width<610.,&k,&mut overlays)))
             .child(spacer().grow(1.))
             .child(signing_icon(s.owner_signing_remaining,selected.filter(|a|a.managed).map(|_|&s.pool_ui.snapshot.device)))
             .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
             .child(speech_ui::microphone(s,selected.is_some_and(|a|a.managed&&!a.archived),&k,&mut overlays))
+            .child(col().w(6.).min_w(6.).h(0.).shrink_by(0.))
             .child(composer::send_button(can_send)));
     let composer = col().w_full().px(if narrow { 14. } else { 32. }).pt(7.).pb(10.).items_center().gap(4.)
         .children(composer_requests(s,agent))

@@ -665,20 +665,22 @@ pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
 pub(super) fn composer_access(s:&State,a:&Agent,compact:bool,k:&Kit,overlays:&mut Vec<El>)->El{
     let full=a.managed&&s.managed_access_full;
     let label=tr(if full{"Full Access"}else{"Restricted"});
-    let trigger=quiet_button(label).key("composer-access").gap(3.).px(4.).shrink()
-        .child((if full{Icon::ShieldVerified}else{Icon::Shield}).composer_glyph(17.,if full{"#e8ae72"}else{MUTED}).key("composer-access-glyph"))
-        .children((!compact).then(||l(label,11.5,550.,if full{"#e8ae72"}else{MUTED}).pt(if s.language==UiLanguage::Russian{0.}else{2.}).key("composer-access-label").truncate()))
+    let trigger=action_style::composer_surface(quiet_button(label)).key("composer-access").h(action_style::COMPOSER_SECONDARY).min_h(action_style::COMPOSER_SECONDARY).gap(4.).px(if compact{0.}else{3.}).shrink();
+    let trigger=if compact{trigger.w(action_style::COMPOSER_SECONDARY).justify_center()}else{trigger};
+    let trigger=trigger.shrink_by(0.);
+    let trigger=trigger.child((if full{Icon::ShieldVerified}else{Icon::Shield}).composer_glyph(action_style::COMPOSER_GLYPH,if full{"#e8ae72"}else{MUTED}).key("composer-access-glyph"))
+        .children((!compact).then(||composer_label(label,12.,550.,if full{"#e8ae72"}else{MUTED}).key("composer-access-label").truncate()))
         .cursor(rune::Cursor::Pointer).press_on_return().help(label).on_press(|s:&mut State|{
             s.open_controls(Tab::Access);s.attachment_menu=false;s.pool_ui.pick_chat=None;
         });
     let mut children=Vec::new();
     let trigger=Popover::new("chat-access-controls").trigger(trigger).open(s.controls.is_some_and(|t|t!=Tab::Project)).placement(Placement::TopStart).gap(7.)
         .on_close(|s:&mut State|s.close_controls()).content_with(||panel(s,Some(a),k,&mut children)).build(overlays);
-    overlays.extend(children);trigger
+    overlays.extend(children);trigger.shrink_by(0.)
 }
 pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<El>) -> El {
     let label=a.project_root.as_deref().map(|root|s.projects.catalog.iter().find(|p|p.root==root).map(|p|p.title.clone()).unwrap_or_else(||project_name(root).to_owned())).unwrap_or_else(||tr("Choose project").to_owned());
-    let trigger = quiet_button(format!("Project: {label}"))
+    let trigger = action_style::composer_surface(quiet_button(format!("Project: {label}"))).fill(c(BG))
         .key("composer-project")
         .px(13.)
         .help(

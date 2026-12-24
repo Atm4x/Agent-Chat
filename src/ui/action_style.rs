@@ -61,6 +61,28 @@ pub(super) fn toolbar_button(label:&str,size:f32)->El {
         .chrome_hover(HoverSkin::Pressable).chrome_button().focusable(true).label(label).help(label)
 }
 
+/// Composer-specific compact interactive surface. Its rest paint matches the
+/// editor, but the hover layer must be visibly different on that exact surface.
+/// Do not apply a global row hover token (#222222) to the same-colored editor.
+// Secondary pointer targets stay at 28 logical points; the main action is
+// 32. Adjacent ghost hit areas do not overlap, and their large ink and rounded
+// hover surfaces provide separation without adding artificial empty gutters.
+pub(super) const COMPOSER_CONTROL:f32=32.;
+pub(super) const COMPOSER_GAP:f32=0.;
+pub(super) const COMPOSER_VERTICAL_GAP:f32=4.;
+pub(super) const COMPOSER_GLYPH:f32=21.;
+pub(super) const COMPOSER_SECONDARY:f32=28.;
+pub(super) const COMPOSER_RADIUS:f32=24.;
+pub(super) const COMPOSER_INSET:f32=COMPOSER_RADIUS-COMPOSER_CONTROL/2.;
+pub(super) fn composer_surface(el:El)->El{
+    el.radius(8.).fill(c(PANEL)).hover(c("#383838")).press(c("#444444"))
+        .cursor(rune::Cursor::Pointer).focus_ring(1.,-1.,c(INK))
+}
+pub(super) fn composer_icon(label:&str)->El{
+    composer_surface(col().size(COMPOSER_SECONDARY,COMPOSER_SECONDARY).shrink_by(0.).items_center().justify_center())
+        .chrome_button().focusable(true).label(label).help(label)
+}
+
 pub(super) fn danger_button(label:&str)->El {
     let title=tr(label);
     danger_surface(col().min_h(28.).items_center().justify_center().px(9.).py(5.).radius(7.))

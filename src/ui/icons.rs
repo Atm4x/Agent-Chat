@@ -475,10 +475,10 @@ impl Icon {
         for path in paths {for p in *path {min=min.min(p[1]);max=max.max(p[1]);}}
         for p in dots {min=min.min(p[1]-1.15);max=max.max(p[1]+1.15);}
         let dy=if min<=max {(12.-(min+max)*0.5)*size/24.}else{0.};
-        self.draw(size,ink).transform_matrix([1.,0.,0.,1.,0.,dy])
+        self.draw(size,ink).transform_matrix([1.,0.,0.,1.,0.,dy]).shrink_by(0.)
     }
     pub(super) fn composer_button(self,label:&str)->El{
-        super::action_style::toolbar_button(label,32.).child(self.composer_glyph(17.,MUTED))
+        super::action_style::composer_icon(label).child(self.composer_glyph(super::action_style::COMPOSER_GLYPH,MUTED))
     }
 
     pub(super) fn button(self, label: &str) -> El {
