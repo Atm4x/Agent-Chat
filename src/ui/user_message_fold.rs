@@ -25,10 +25,10 @@ pub(super) fn preview_end(text:&str)->Option<usize> {
     cut.then_some(last)
 }
 
-pub(super) fn long_user(m:&Message)->bool {
+pub(super) fn long_user(m:&Message,display:&str)->bool {
     m.role=="user" && m.question_answer.is_none() &&
         !matches!(m.kind.as_str(),"workspace_change"|"permission_decision") &&
-        preview_end(&m.text).is_some()
+        preview_end(display).is_some()
 }
 
 pub(super) fn disclosure(m:&Message,expanded:bool)->El {
@@ -71,9 +71,9 @@ pub(super) fn copy_control(m:&Message)->El {
         })
 }
 
-pub(super) fn excerpt(m:&Message,k:&Kit)->El {
-    let end=preview_end(&m.text).unwrap_or(m.text.len());
-    let preview=m.text[..end].trim_end();
+pub(super) fn excerpt(m:&Message,display:&str,k:&Kit)->El {
+    let end=preview_end(display).unwrap_or(display.len());
+    let preview=display[..end].trim_end();
     // Markdown sees only this bounded prefix. Do not frame it as an interactive
     // Rich UI document: an incomplete fence is just preview content.
     presentation::user_excerpt(&format!("{preview}…"),k)

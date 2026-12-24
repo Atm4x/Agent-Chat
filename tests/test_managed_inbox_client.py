@@ -238,55 +238,156 @@ class BootstrapContract(unittest.TestCase):
         self.assertEqual(page["next_action"], "stop_local_wait")
         broker.assert_called_once()
 
-    def test_worker_self_accept_is_one_exact_call(self):
-        broker = Mock(return_value=result(run_id="r", agent_ref="ref", runtime_token="fixture-token", role="worker",
-                                           slot=33, assignment=None,assignment_id=None))
-        proof, auth, aid = connect_runtime(broker, "ref", "fixture-credential", accept_role="worker")
-        broker.assert_called_once_with("managed_connect", agent_ref="ref", agent_credential="fixture-credential", wait_ms=0)
-        self.assertEqual(proof["slot"], 33)
+    def test_worker_fresh_preference_cannot_reuse_old_identity(self):
+        broker=Mock(return_value=result(run_id="r",agent_ref="new-ref",role="worker",
+                                        slot=33,assignment=None,assignment_id=None))
+        page,auth,aid=connect_runtime(broker,agent_ref="old-ref",accept_role="worker")
+        broker.assert_called_once_with("managed_connect",agent_ref="old-ref",wait_ms=0)
+        self.assertEqual(page["agent_ref"],"new-ref")
+        self.assertEqual(page["slot"],33)
         self.assertIsNone(aid)
-        self.assertEqual(auth["run_id"], "r")
-
-    def test_fresh_connect_uses_only_model_and_keeps_app_credential_private(self):
-        response=result(run_id="r",agent_ref="fresh",agent_credential="fixture-issued",
-                        runtime_token="fixture-token",role="worker",slot=1,assignment=None,
-                        assignment_id=None,messages=[])
-        call=Mock(return_value=response)
-        packet,auth,assignment=connect_runtime(call,accept_role="worker",model="gpt-6.2-sol")
-        call.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0)
-        self.assertIsNone(assignment)
-        self.assertEqual(packet["agent_credential"],"fixture-issued")
         self.assertEqual(auth,{"run_id":"r"})
-        self.assertNotIn("agent_credential",public_fields(packet))
+        broker.return_value=result(run_id="r",agent_ref="old-ref",role="worker",
+                                   slot=33,assignment=None,assignment_id=None)
+        with self.assertRaises(RouteContractError):
+            connect_runtime(broker,agent_ref="old-ref")
+
+    def test_fresh_connect_model_optional(self):
+        call=Mock(return_value=result(run_id="r",agent_ref="fresh",role="worker",
+                                      slot=1,assignment=None,assignment_id=None,messages=[]))
+        packet,auth,assignment=connect_runtime(call)
+        call.assert_called_once_with("managed_connect",wait_ms=0)
+        self.assertIsNone(assignment)
+        self.assertEqual(packet["agent_ref"],"fresh")
+        self.assertEqual(auth,{"run_id":"r"})
+        call.reset_mock()
+        connect_runtime(call,model="gpt-6.2-sol")
+        call.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0)
 
     def test_fresh_host_address_is_passthrough_metadata_only(self):
         label="/root/synthetic-worker"
         request=Mock(return_value=result(run_id="r",agent_ref="local-id",
-            agent_credential="fixture-issued",role="worker",slot=1,assignment=None,
-            assignment_id=None,messages=[],agent_name=label))
-        page,_,_=connect_runtime(request,accept_role="worker",model="gpt-6.2-sol",agent_name=label)
+            role="worker",slot=1,assignment=None,assignment_id=None,messages=[],agent_name=label))
+        page,_,_=connect_runtime(request,model="gpt-6.2-sol",agent_name=label)
         request.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0,agent_name=label)
         self.assertEqual(page["agent_ref"],"local-id")
-        request.reset_mock()
-        request.return_value["structuredContent"].pop("agent_credential")
-        connect_runtime(request,"local-id","fixture-issued",accept_role="worker",agent_name=label)
-        request.assert_called_once_with("managed_connect",agent_ref="local-id",
-            agent_credential="fixture-issued",wait_ms=0,agent_name=label)
+
+    def test_worker_reenter_keeps_live_transport_or_explicitly_connects_fresh(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands, LocalTransportError
+        link=Mock()
+        link.ready=False;link.session="old-transport";link.connect_unknown=False
+        link.connect_hints={"agent_ref":"old-ref","slot_id":2,"agent_name":"/root/example","model":"test"}
+        link.rpc.side_effect=[result(run_id="old-run"),LocalTransportError("http_error",404)]
+        link.call.return_value=result(run_id="new-run",agent_ref="fresh",role="worker",slot=3,
+            agent_name="/root/example",assignment=None,assignment_id=None,messages=[])
+        with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
+            serve_commands(link,{"run_id":"old-run"},"old-assignment")
+        self.assertEqual(link.rpc.call_count,2)
+        link.initialize.assert_called_once()
+        link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old-ref",slot_id=2,agent_name="/root/example",model="test")
+        self.assertEqual(link.connect_hints["slot_id"],3)
+        self.assertEqual(link.connect_hints["agent_ref"],"fresh")
+        self.assertEqual(emit.call_args_list[1].args[0]["result"]["run_id"],"new-run")
+
+    def test_worker_reenter_retired_binding_uses_same_transport(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands
+        for message in ("Invalid, expired or closed managed runtime session",
+                        "This MCP session is not connected; call managed_connect"):
+            link=Mock();link.ready=True;link.session="same";link.connect_unknown=False
+            link.connect_hints={"agent_ref":"old","slot_id":2}
+            link.rpc.return_value={"isError":True,**result(error={"code":"request_refused","message":message})}
+            link.call.return_value=result(run_id="new",agent_ref="fresh",role="worker",slot=3,
+                assignment=None,assignment_id=None,messages=[])
+            verifier=Mock()
+            with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
+                serve_commands(link,{"run_id":"old"},"old-assignment",verifier)
+            link.initialize.assert_not_called()
+            link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old",slot_id=2)
+            self.assertEqual(link.connect_hints["slot_id"],3)
+            verifier.frontiers.clear.assert_called_once()
+            verifier.checking.clear.assert_called_once()
+            self.assertEqual(emit.call_args_list[0].args[0]["result"]["run_id"],"new")
+
+    def test_worker_reenter_rejects_other_errors_and_unknown_connect(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands
+        exact="This MCP session is not connected; call managed_connect"
+        for code,message,unknown in [("request_refused",exact+" (unknown)",False),
+                                     ("steering_required",exact,False),
+                                     ("request_refused",exact,True)]:
+            link=Mock();link.ready=True;link.session="same";link.connect_unknown=unknown
+            link.rpc.return_value={"isError":True,**result(error={"code":code,"message":message})}
+            with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit"):
+                serve_commands(link,{"run_id":"old"},"a")
+            link.initialize.assert_not_called();link.call.assert_not_called()
+
+    def test_worker_reenter_timeout_is_not_proof_of_loss(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands, LocalTransportError
+        link=Mock();link.ready=False;link.session="old";link.connect_unknown=False
+        link.rpc.side_effect=LocalTransportError("transport_or_frame_error")
+        with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit"):
+            serve_commands(link,{"run_id":"old"},"a")
+        link.initialize.assert_not_called();link.call.assert_not_called()
+
+    def test_designated_leader_separate_approval(self):
+        broker=Mock(side_effect=[
+            result(state="pending_owner",recovery_request_id="rr",agent_ref="ref"),
+            result(state="connected",recovery_request_id="rr",run_id="new-run",agent_ref="ref",role="leader",slot=2,assignment={"id":"a"},assignment_id="a")])
+        args=dict(accept_role="leader",agent_ref="ref",restore=True)
+        page,auth,aid=connect_runtime(broker,**args)
+        self.assertEqual(page["state"],"pending_owner");self.assertIsNone(auth)
+        page,auth,aid=connect_runtime(broker,**args)
+        self.assertEqual(auth,{"run_id":"new-run"});self.assertEqual(aid,"a")
+        self.assertEqual(broker.call_args_list[0],broker.call_args_list[1])
+
+    def test_obsolete_secret_response_is_refused_not_used_for_reentry(self):
+        broker=Mock(return_value=result(run_id="r",agent_ref="ref",agent_credential="obsolete-fixture",
+            role="worker",slot=1,assignment=None,assignment_id=None))
+        with self.assertRaisesRegex(RouteContractError,"Obsolete identity-secret"):
+            connect_runtime(broker)
+        broker.assert_called_once()
+
+    def test_leader_decline_terminal_and_worker_cannot_request_approval(self):
+        declined=result(state="declined",recovery_request_id="rr",agent_ref="ref")
+        page,auth,aid=connect_runtime(Mock(return_value=declined),accept_role="leader",agent_ref="ref",restore=True)
+        self.assertEqual(page["state"],"declined");self.assertIsNone(auth);self.assertIsNone(aid)
+        broker=Mock()
+        with self.assertRaises(RouteContractError):
+            connect_runtime(broker,agent_ref="ref",restore=True)
+        broker.assert_not_called()
+
+    def test_unknown_model_is_optional_metadata_not_role(self):
+        broker=Mock(return_value=result(run_id="r",agent_ref="fresh",role="worker",slot=1,assignment=None,assignment_id=None,model="unknown"))
+        page,auth,aid=connect_runtime(broker,model="unknown")
+        broker.assert_called_once_with("managed_connect",model="unknown",wait_ms=0)
+        self.assertEqual(page["model"],"unknown")
+        self.assertEqual(auth,{"run_id":"r"});self.assertIsNone(aid)
+
+    def test_pending_owner_never_grants_runtime(self):
+        for other in ({"run_id":"forged"},{"assignment":{"id":"foreign"}},{"messages":[{"id":1}]},{"agent_ref":"foreign"}):
+            packet=dict(state="pending_owner",recovery_request_id="rr",agent_ref="ref");packet.update(other)
+            broker=Mock(return_value=result(**packet))
+            with self.assertRaises(RouteContractError):
+                connect_runtime(broker,accept_role="leader",agent_ref="ref",restore=True)
+        with self.assertRaises(RouteContractError):
+            connect_runtime(Mock(return_value=result(state="pending_owner",recovery_request_id="rr")))
 
     def test_connect_returns_first_exact_typed_page_without_poll_or_secret(self):
         from agent_chat_worker import public_fields
         msg={"id":9,"revision":3,"signature_present":True,"artifacts":[{"id":"png"}]}
-        packet=result(run_id="r",agent_ref="ref",runtime_token="fixture-token",role="worker",
+        packet=result(run_id="r",agent_ref="fresh",runtime_token="fixture-token",role="worker",
             slot=2,assignment={"id":"a","chat_id":"chat"},assignment_id="a",messages=[msg],
             artifact_content=[{"message_id":9,"revision":3,"artifact_id":"png","type":"image","content_index":1}])
         packet["content"]=[{"type":"text","text":"fixture"},{"type":"image","mimeType":"image/png","data":"AA=="}]
         broker=Mock(return_value=packet)
-        page,auth,aid=connect_runtime(broker,"ref","fixture-credential",accept_role="worker")
+        page,auth,aid=connect_runtime(broker,agent_ref="ref")
         self.assertEqual(aid,"a")
         self.assertEqual(page["messages"],[msg])
         self.assertEqual(page["artifact_blocks"][0]["block"]["type"],"image")
         self.assertNotIn("runtime_token",public_fields(page))
-        self.assertNotIn("agent_credential",public_fields({"agent_credential":"fixture-credential"}))
         self.assertEqual(auth,{"run_id":"r"})
         broker.assert_called_once()
 
@@ -296,21 +397,22 @@ class BootstrapContract(unittest.TestCase):
             packet.update(other)
             broker = Mock(return_value=result(**packet))
             with self.assertRaises(RouteContractError):
-                connect_runtime(broker, "ref", "fixture-credential", accept_role="worker")
+                connect_runtime(broker,accept_role="worker")
             broker.assert_called_once()
 
-    def test_invalid_or_unset_role_does_not_send_invitation(self):
-        for role in (None, "unknown"):
-            broker = Mock()
+    def test_invalid_or_unset_role_and_restore_errors_do_not_call(self):
+        for args in ({"accept_role":None},{"accept_role":"unknown"},{"restore":True},
+                     {"accept_role":"leader"},{"slot_id":True},{"restore":"true"}):
+            broker=Mock()
             with self.assertRaises(RouteContractError):
-                connect_runtime(broker, "ref", "fixture-credential", accept_role=role)
+                connect_runtime(broker,**args)
             broker.assert_not_called()
 
     def test_connect_transport_failure_is_unknown_and_never_replayed(self):
         broker = Mock(side_effect=ConnectionResetError("should not appear in client report"))
         with self.assertRaisesRegex(ConnectOutcomeUnknown, "do not replay") as fault:
-            connect_runtime(broker, "synthetic-run", "fixture-only", accept_role="worker")
-        self.assertNotIn("fixture-only", str(fault.exception))
+            connect_runtime(broker,agent_ref="synthetic-run")
+        self.assertNotIn("should not appear",str(fault.exception))
         broker.assert_called_once()
 
 

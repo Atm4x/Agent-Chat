@@ -306,13 +306,24 @@ impl Store {
             let mut q=db.prepare("SELECT p.message_id,m.text FROM proxy_calls p JOIN messages m ON m.id=p.message_id
               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_proxy'
               WHERE p.status IN ('pending','queued','running')
-                AND (?1 IS NULL OR json_extract(m.text,'$.root')=?1)").map_err(err)?;
+                AND (?1 IS NULL OR CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.root')=?1
+                    OR json_extract(m.text,'$.operation.tool.name')='lsp' ELSE 0 END)").map_err(err)?;
             q.query_map([root],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))
                 .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
         for (mid,raw) in rows {
             let mut call:crate::local_tool::Call=from_json(&raw)?;
             if call.operation.read_only() {continue;}
+            if let Some(blocked)=root
+                && call.root!=blocked {
+                // A detached LSP host effect has a signed *base* directory
+                // and a distinct admitted target. Only that LSP target's
+                // exact overlap broadens this cancellation, not generic ops.
+                let crate::local_tool::Operation::Coding{tool:crate::coding::Tool::Lsp{project:Some(project),..}}=&call.operation else{continue};
+                let target=Path::new(project);
+                let blocked=Path::new(blocked);
+                if !crate::managed_path::path_contains(target,blocked)&&!crate::managed_path::path_contains(blocked,target){continue;}
+            }
             if call.status=="running" {
                 // In-flight checkpoint executor rechecks before every effect.
                 // Keep its actual receipt, including any earlier applied prefix.

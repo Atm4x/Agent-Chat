@@ -11,6 +11,8 @@ mod artifacts;
 mod goal_plan;
 mod action_style;
 mod user_message_fold;
+mod reply_reference;
+mod local_navigation;
 #[cfg(test)]
 mod switch_profile;
 mod history_motion;
@@ -18,6 +20,7 @@ mod agent_pool;
 mod icons;
 mod i18n;
 mod codex_mcp_settings;
+mod settings_page;
 use i18n::{UiLanguage, tr};
 use icons::Icon;
 use conversation_controls::Tab as ControlTab;
@@ -67,6 +70,7 @@ pub(crate) struct State {
     question_drafts: HashMap<String,(String,String)>,
     error: String,
     parsed: HashMap<i64, Presentation>,
+    reply_references: reply_reference::Projection,
     expanded_user_messages: HashSet<i64>,
     image_previews: HashMap<i64, rune::Image>,
     expanded_image: Option<i64>,
@@ -194,13 +198,12 @@ impl State {
     pub(crate) fn artifact_store(&self) -> &Store { &self.store }
     pub(crate) fn copy_review_hunks(&mut self,message:i64,key:&str,index:usize,tx:&mut rune::Tx){match self.review_file(message,key,index){Ok(f)=>tx.copy(f.patch),Err(e)=>self.error=e}}
     pub(crate) fn navigate(&mut self, url:&str,tx:&mut rune::Tx) {
-        use crate::navigation::{target,Target};
-        let result=match target(url){Some(Target::Web(u))=>tx.open_url(&u).map_err(|e|e.to_string()),Some(Target::Reveal(p)) if std::path::Path::new(&p).is_absolute()=>tx.reveal_path(p).map_err(|e|e.to_string()),Some(Target::Relative(p))=>(||{let id=self.active.as_deref().ok_or("No conversation selected")?;let context=self.store.local_project_context(id)?;if !context.available{return Err(context.detail.unwrap_or_else(||"Choose a project first".into()));}let root=std::path::PathBuf::from(context.root.ok_or("Choose a project first")?);let resolved=crate::project_context::resolve_relative(&root,&p)?;tx.reveal_path(resolved).map_err(|e|e.to_string())})(),_=>Err("Unsupported link destination".into())};
-        if let Err(e)=result{self.error=e;}
+        local_navigation::navigate(self,url,tx);
     }
 
     fn open_controls(&mut self, tab:ControlTab) {
         self.pool_ui.access_picker=false;
+        self.pool_ui.timeout_picker=false;
         self.visual.active_popup=None;
         if self.controls.is_none() {
             let path=self.active.as_ref().and_then(|id|self.store.local_project_context(id).ok()).and_then(|c|c.root).unwrap_or_default();
@@ -210,6 +213,7 @@ impl State {
     }
     fn close_controls(&mut self) {
         self.pool_ui.access_picker=false;
+        self.pool_ui.timeout_picker=false;
         self.controls=None;
     }
     fn save_project(&mut self,clear:bool) {
@@ -249,6 +253,7 @@ impl State {
             draft_attachments:vec![],attachment_drafts:HashMap::new(),artifacts:artifacts::Artifacts::default(),questions:vec![],question_draft:TextEdit::new(""),question_draft_id:None,question_drafts:HashMap::new(),
             error: String::new(),
             parsed: HashMap::new(),
+            reply_references: Default::default(),
             expanded_user_messages: HashSet::new(),
             image_previews: HashMap::new(),
             expanded_image: None,
@@ -357,7 +362,7 @@ impl State {
             let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.pass_is_closed(p))).then_some(*id)).collect::<Vec<_>>();
             self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
             let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
-            let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none());
+            let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none()&&self.pool_ui.settings_page.is_none());
             let policy=if !force_follow&&(self.history_visibility.preserve_window()
                 ||(self.live_history()&&self.history.bounds.has_newer)) {LiveWindowPolicy::Preserve}else{LiveWindowPolicy::FollowTail};
             // The observed outer edge is consumed once per refresh, never inside layout feedback.
@@ -490,15 +495,17 @@ impl State {
             HistoryChange::Replaced|HistoryChange::Rebased{..}=>true,
             HistoryChange::Delta{previous_len,modified,..}=>self.history.rows[*previous_len..].iter().any(|m|m.role!="tool")||modified.iter().any(|i|self.history.rows[*i].role!="tool"),
         };
+        if content_changed||passes_changed {
+            self.reply_references.refresh(&self.store,self.active.as_deref(),&self.history.rows);
+            self.refresh_pass_summaries();
+        }
         if content_changed {
             let _presentation_profile=crate::history_profile::phase("presentation");
             self.refresh_images();
             for m in &self.history.rows {
-                if m.role!="tool" && !self.parsed.contains_key(&m.id)
-                    && (!user_message_fold::long_user(m)||self.expanded_user_messages.contains(&m.id)){
-                    let display=if let Some(chat)=self.active.as_deref().filter(|_|m.role=="user") {
-                        artifacts::owner_display_text(&self.store,chat,m.id,&m.text)
-                    }else{&m.text};
+                if m.role!="tool" && !self.parsed.contains_key(&m.id){
+                    let display=self.message_display_text(m);
+                    if user_message_fold::long_user(m,display)&&!self.expanded_user_messages.contains(&m.id){continue;}
                     self.parsed.insert(m.id,Presentation::parse_for_message(display,m.id,&self.store));
                     if let Ok(Some(state))=self.store.load_visual(m.id){self.visual.restore(m.id,&state);}
                 }
@@ -575,11 +582,15 @@ impl State {
         let agent=self.active.as_deref().unwrap_or("empty");
         format!("history-{agent}-continuous-{}",self.history_view_epoch)
     }
+    fn message_display_text<'a>(&self,m:&'a Message)->&'a str{
+        self.active.as_deref().filter(|_|m.role=="user").map_or(m.text.as_str(),|chat|
+            artifacts::owner_display_text(&self.store,chat,m.id,&m.text))
+    }
     fn parse_expanded_user_message(&mut self,mid:i64) {
         if !self.expanded_user_messages.contains(&mid)||self.parsed.contains_key(&mid){return;}
-        let Some(m)=self.history.rows.iter().find(|m|m.id==mid && user_message_fold::long_user(m))else{return;};
-        let display=self.active.as_deref().map_or(m.text.as_str(),|chat|
-            artifacts::owner_display_text(&self.store,chat,mid,&m.text));
+        let Some(m)=self.history.rows.iter().find(|m|m.id==mid)else{return;};
+        let display=self.message_display_text(m);
+        if !user_message_fold::long_user(m,display){return;}
         self.parsed.insert(mid,Presentation::parse_for_message(display,mid,&self.store));
         if let Ok(Some(state))=self.store.load_visual(mid){self.visual.restore(mid,&state);}
     }
@@ -613,7 +624,7 @@ impl State {
             else{self.collapsed_passes.remove(&pass.id);}
         }
         let long_user=self.history.rows.binary_search_by_key(&mid,|m|m.id).ok()
-            .is_some_and(|i|user_message_fold::long_user(&self.history.rows[i]));
+            .is_some_and(|i|{let m=&self.history.rows[i];user_message_fold::long_user(m,self.message_display_text(m))});
         let mut target=if long_user {
             format!("history-rows/entry-{mid}/user-message-start-{mid}")
         } else {format!("history-rows/entry-{mid}")};
@@ -1034,13 +1045,13 @@ fn message_receipt_footer(m:&Message)->El {
     row().key("message-receipt-footer").w_full().min_w(0.).items_center().justify_end().child(receipt(m))
 }
 fn user_message_bubble(m:&Message,content:El,compact:bool)->El {
-    user_message_bubble_with_footer(m,content,compact,message_receipt_footer(m))
+    user_message_bubble_with_footer(m,content,compact,message_receipt_footer(m),user_message_fold::long_user(m,&m.text))
 }
-fn user_message_bubble_with_footer(m:&Message,content:El,compact:bool,footer:El)->El {
+fn user_message_bubble_with_footer(m:&Message,content:El,compact:bool,footer:El,long:bool)->El {
     let bubble=col().key("outgoing-message-bubble").min_w(0.).max_w_full().shrink().gap(3.)
         .px(13.).pt(8.).pb(6.).radius(15.).fill(c(BUBBLE));
     let bubble=if compact {bubble}else{bubble.w_full()};
-    bubble.children(user_message_fold::long_user(m).then(||col().key(format!("user-message-start-{}",m.id)).min_w(0.).w_full().h(1.)))
+    bubble.children(long.then(||col().key(format!("user-message-start-{}",m.id)).min_w(0.).w_full().h(1.)))
         .child(col().key("outgoing-message-body").min_w(0.).w_full().child(content))
         .child(footer)
 }
@@ -1074,7 +1085,7 @@ fn outgoing_user(m:&Message,s:&State,agent:&str,body:El,compact:bool,long:bool,e
     row().key(format!("msg-{}",m.id)).w_full().justify_end().items_start()
         .child(column.children(chips)
             .children(native_image.map(|info|attachment_card(m.id,info,s)))
-            .child(global_search::emphasize(s,m.id,user_message_bubble_with_footer(m,content,compact,footer)))
+            .child(global_search::emphasize(s,m.id,user_message_bubble_with_footer(m,content,compact,footer,long)))
             .children(long.then(||user_message_fold::copy_control(m))))
 }
 fn plain_user_text(text:&str)->bool {
@@ -1103,15 +1114,16 @@ fn reply_copy_button(m:&Message,language:UiLanguage)->Option<El>{
             if !content.is_empty(){tx.copy(content);}
         }))
 }
-fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool) -> El {
+fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent:bool, in_pass:bool, reference_hoisted:bool) -> El {
     let user = m.role == "user";
-    let long=user_message_fold::long_user(m);
+    let display=s.message_display_text(m);
+    let long=user_message_fold::long_user(m,display);
     let expanded=long&&s.expanded_user_messages.contains(&m.id);
     if user && m.kind=="dot" && m.origin.as_ref().is_some_and(|o|o.source=="dot") {
         let content=col().w_full().min_w(0.).gap(4.)
             .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
                 .help(tr("Message from Dot. Not signed by the owner.")))
-            .child(if long&&!expanded {user_message_fold::excerpt(m,k)} else {
+            .child(if long&&!expanded {user_message_fold::excerpt(m,display,k)} else {
                 l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere()
             });
         return outgoing_user(m,s,agent,content,false,long,expanded);
@@ -1119,7 +1131,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     let runtime = user && matches!(m.kind.as_str(),"workspace_change"|"permission_decision");
     let choice = (user&&!long).then(||crate::choice_ui::response_summary(&m.text)).flatten();
     let body = if long&&!expanded {
-        user_message_fold::excerpt(m,k)
+        user_message_fold::excerpt(m,display,k)
     }else if let Some(reveal)=s.reply_reveals.get(&m.id).filter(|_|!user) {
         l("",14.,400.,INK).live_text_reflow(&reveal.live).key(format!("reply-reveal-{}",m.id)).wrap_anywhere().selectable(true).min_w(0.)
     } else if let Some(answer)=m.question_answer.as_ref() {
@@ -1129,10 +1141,9 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     } else {
         s.parsed.get(&m.id).map(|p|{
             if user&&expanded {
-                let display=artifacts::owner_display_text(&s.store,agent,m.id,&m.text);
                 p.render_long_user(m.id,s,k,agent,display)
             }else{p.render_chat(m.id,s,k,agent)}
-        }).unwrap_or_else(||l(&m.text,14.,400.,INK).selectable(true))
+        }).unwrap_or_else(||l(display,14.,400.,INK).selectable(true))
     };
     if runtime {
         let mid=m.id;
@@ -1150,11 +1161,11 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
                 .child(l(&m.text,12.,400.,MUTED).selectable(true))));
     }
     if user {
-        let compact=!long&&choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(&m.text)
+        let compact=!long&&choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(display)
             &&s.artifacts.for_message(agent,m.id).next().is_none();
         let body=if compact {
-            l(&m.text,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
-        }else if !long && (m.text.trim().is_empty()||m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
+            l(display,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
+        }else if !long && (display.trim().is_empty()||m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
             .is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256)))) {
             col()
         }else{
@@ -1163,41 +1174,38 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         return outgoing_user(m,s,agent,body,compact,long,expanded);
     }
     let body=global_search::emphasize(s,m.id,body);
-    let reference=m.reply_to.map(|(target,revision)|{
-        let chat=agent.to_owned();
-        action_style::text_button(&format!("{} #{}",tr("Reply to"),target),false)
-            .key(format!("reply-reference-{}",m.id)).press_on_return()
-            .help(format!("{} #{} · {} {}",tr("Reply to"),target,tr("Revision"),revision))
-            .on_press(move|s:&mut State,tx:&mut rune::Tx|{
-                if s.active.as_deref()==Some(chat.as_str()){s.reveal_history_search_result(target,tx);}
-            })
-    });
+    let reference=if reference_hoisted{None}else{reply_reference::render(m,s,agent)};
     let response_files=s.artifacts.for_message(agent,m.id).collect::<Vec<_>>();
     let legacy_image=m.image.as_ref().filter(|i|!response_files.iter().any(|a|a.sha256==i.sha256));
     let legacy_document=m.document.as_ref().filter(|d|!response_files.iter().any(|a|a.sha256==d.sha256));
     let response_chips=(!response_files.is_empty()).then(||row().min_w(0.).w_full()
         .key(format!("response-chips-{}",m.id)).gap(6.).items_center().flex_wrap()
         .children(response_files.into_iter().map(|a|artifacts::message_link(agent,a))));
+    let standalone_final=m.kind=="final"&&!in_pass;
     if in_pass {
         return row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
-            .child(col().size(27.,1.).shrink())
-            .child(col().grow(1.).min_w(0.).gap(5.)
-                .children(reference)
+            .child(col().key("work-message-gutter").size(27.,1.).shrink())
+            .child(col().key("work-message-content").grow(1.).min_w(0.).gap(5.)
                 .child(body)
                 .children(response_chips)
+                .children(changes::pass_diff_attachment(s,m.id))
                 .children(legacy_image.map(|info|attachment_card(m.id,info,s)))
                 .children(legacy_document.map(|info|document_card(m.id,agent,info)))
                 .children(reply_copy_button(m,s.language).map(|button|row().child(button))));
     }
-    row().key(format!("msg-{}",m.id)).w_full().gap(10.).items_start()
+    let first_agent=first_agent||standalone_final;
+    col().key(format!("msg-{}",m.id)).w_full().min_w(0.).gap(5.)
+        .children(reference.map(|link|row().key("message-reply-wrap").w_full().min_w(0.).pl(38.).child(link)))
+        .child(row().key("message-identity-content-row").w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
         .child(col().grow(1.).min_w(0.).gap(6.)
-            .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,crate::pool::role_label(&o.role)),11.5,650.,ACCENT)))
-            .children(reference).child(body).children(response_chips)
+            .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,tr(crate::pool::role_label(&o.role))),11.5,650.,ACCENT).key(format!("message-author-{}",m.id))))
+            .child(body).children(response_chips)
+            .children(changes::pass_diff_attachment(s,m.id))
             .children(legacy_image.map(|info|attachment_card(m.id,info,s)))
             .children(legacy_document.map(|info|document_card(m.id,agent,info)))
-            .children(message_time(m))
-            .children(reply_copy_button(m,s.language).map(|button|row().child(button))))
+            .children((!in_pass).then(||message_time(m)).flatten())
+            .children(reply_copy_button(m,s.language).map(|button|row().child(button)))))
 }
 fn document_card(mid:i64,chat:&str,info:&crate::store::DocumentInfo)->El{
     let chat=chat.to_owned();
@@ -1244,7 +1252,7 @@ fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
     if let Some(image)=s.image_previews.get(&mid).filter(|image|image.is_ready()&&image.error().is_none()) {
         let image=image.clone();actions=actions.child(action_style::owner_confirmation(if expanded{"Collapse"}else{"Expand"},false).on_press(move|s:&mut State|{s.expanded_image=if s.expanded_image==Some(mid){None}else{Some(mid)};s.refresh_images();})).child(action_style::owner_confirmation("Copy preview",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy_image(&image)));
     }
-    if let Some(path)=&info.local_path{let path=path.clone();let nav=path.clone();actions=actions.child(action_style::owner_confirmation("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(action_style::owner_confirmation("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
+    if let Some(path)=&info.local_path{let path=path.clone();let nav=crate::navigation::code_target(&path).unwrap_or_else(||path.clone());actions=actions.child(action_style::owner_confirmation("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(action_style::owner_confirmation("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
     root.child(l(&info.name,13.,550.,INK)).child(l(format!("{} × {} · {} · {}",info.width,info.height,size,info.mime),11.,400.,MUTED)).child(actions)
 }
 fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
@@ -1280,7 +1288,7 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
     };
     button.key("composer-signing").help(tip).help_above().on_press(|s: &mut State| {
             if s.active.as_ref().is_some_and(|chat|s.agents.iter().any(|a|a.id==*chat&&a.managed)){
-                s.open_pool_form(agent_pool::Form::Preferences);
+                s.open_settings(settings_page::Section::Signatures);
             } else if s.controls == Some(ControlTab::Settings) {
                 s.close_controls();
             } else {
@@ -1411,7 +1419,7 @@ fn managed_hello_card(s:&State,agent:&str,request:&crate::store::DeviceSignReque
                 .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                     if has_lease {tx.focus(target.clone(),true);}
                     else if s.pin.is_some(){s.authorize_device();}
-                    else{s.open_pool_form(agent_pool::Form::Preferences);}
+                    else{s.open_settings(settings_page::Section::Signatures);}
                 })))
 }
 fn composer_requests(s:&State,agent:&str)->Option<El> {
@@ -1488,7 +1496,7 @@ fn observe_history_row(s:&State,m:&Message,entry:El)->El {
         tx.live_only();
     })
 }
-fn history_message_row(s:&State,index:usize,i:usize,k:&Kit)->El {
+fn history_message_row(s:&State,index:usize,i:usize,k:&Kit,reference_hoisted:bool)->El {
     use crate::tool_timeline::Entry;
     let m=&s.history.rows[i];
     let agent=s.active.as_deref().unwrap_or("");
@@ -1496,7 +1504,7 @@ fn history_message_row(s:&State,index:usize,i:usize,k:&Kit)->El {
     let previous_agent=index.checked_sub(1).is_some_and(|prev|match &s.tool_timeline[prev] {
         Entry::Message(i)=>s.history.rows[*i].role=="agent"&&s.history.rows[*i].origin.as_ref().map(|o|o.assignment_id.as_str())==m.origin.as_ref().map(|o|o.assignment_id.as_str()),Entry::Tools(_)=>false,
     });
-    let bubble=message(m,name,s,k,agent,!previous_agent,s.pass_by_row.contains_key(&m.id));
+    let bubble=message(m,name,s,k,agent,!previous_agent,s.pass_by_row.contains_key(&m.id),reference_hoisted);
     observe_history_row(s,m,col().key(format!("entry-{}",m.id)).w_full().gap(8.).child(bubble))
 }
 
@@ -1525,24 +1533,24 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 /// Compact prefix sums map a single visual list onto the logical timeline.
 /// No per-call presentation descriptors are allocated here.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
-struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool }
+struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, reference:Option<usize>, hoisted:bool }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
 #[derive(Clone,Copy)]
-enum FlatPart { Header(i64), Footer(i64), Body(usize) }
+enum FlatPart { Reference(usize), Header(i64), Footer(i64), Body(usize) }
 impl FlatHistoryRows {
     fn new(s:&State)->Self {
         let grouped=!s.pass_by_row.is_empty()||!s.quiet_passes.is_empty();
         let mut seen=HashSet::new();
         let mut end=0;
         let mut pass=Vec::new();
-        let ends=s.tool_timeline.iter().map(|entry|{
+        let mut ends:Vec<usize>=s.tool_timeline.iter().map(|entry|{
             let id=entry.id(&s.history.rows);
             let mut overlay=PassOverlay::default();
             if let Some(p)=s.pass_by_row.get(&id){
                 if seen.insert(p.id){overlay.head=Some(id);}
                 let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
-                if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id==Some(last){overlay.tail=Some(id);}
+                if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id.max(p.last_steering_id)==Some(last){overlay.tail=Some(id);}
                 overlay.hidden=s.pass_is_closed(p)&&p.final_message_id!=Some(id);
             }
             overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
@@ -1552,7 +1560,24 @@ impl FlatHistoryRows {
             }
             if grouped {pass.push(overlay);}
             end
-        }).collect();Self{ends,pass}
+        }).collect();
+        // Every completed pass hoists its final reference above the single shared author,
+        // independently of disclosure.
+        let mut hoists=Vec::new();
+        for (i,p) in pass.iter().enumerate(){
+            let Some(head)=p.head else{continue;};
+            let record=&s.pass_by_row[&head];
+            let candidate=record.final_message_id.and_then(|id|s.tool_timeline.binary_search_by_key(&id,|entry|entry.id(&s.history.rows)).ok());
+            let Some(j)=candidate else{continue;};
+            let crate::tool_timeline::Entry::Message(msg)=s.tool_timeline[j] else{continue;};
+            if s.history.rows[msg].role=="agent" && s.history.rows[msg].kind=="final" && s.history.rows[msg].reply_to.is_some(){
+                hoists.push((i,j,msg));
+            }
+        }
+        for (i,j,msg) in hoists{pass[i].reference=Some(msg);pass[j].hoisted=true;}
+        let mut refs=0;
+        for (i,p) in pass.iter().enumerate(){refs+=usize::from(p.reference.is_some());ends[i]+=refs;}
+        Self{ends,pass}
     }
     fn len(&self)->usize {self.ends.last().copied().unwrap_or(0)}
     fn base(&self,logical:usize)->usize{logical.checked_sub(1).map_or(0,|i|self.ends[i])}
@@ -1563,10 +1588,11 @@ impl FlatHistoryRows {
     }
     fn part(&self,i:usize,mut n:usize)->FlatPart{
         let p=self.overlay(i);
+        if let Some(msg)=p.reference{if n==0{return FlatPart::Reference(msg);}n-=1;}
         if let Some(id)=p.head{
             if n==0{return FlatPart::Header(id);} n-=1;
         }
-        let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())
+        let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())-usize::from(p.reference.is_some())
             -usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some());
         if n<length{return FlatPart::Body(n);}
         n-=length;
@@ -1587,7 +1613,7 @@ impl FlatHistoryRows {
         let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
         let p=self.overlay(i);
         if p.hidden{return None;}
-        let base=self.base(i)+usize::from(p.head.is_some());
+        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some());
         if surface.headline{return Some(base);}
         let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
         let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
@@ -1597,7 +1623,8 @@ impl FlatHistoryRows {
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
         match self.part(i,sub) {
-            FlatPart::Header(id)=>format!("pass-header-{}",self.record(s,id).id),
+            FlatPart::Reference(msg)=>format!("pass-reply-row-{}",s.history.rows[msg].id),
+            FlatPart::Header(id)=>pass_ui::header_key(self.record(s,id).id,self.overlay(i).reference.is_some()),
             FlatPart::Footer(id)=>format!("pass-footer-{}",self.record(s,id).id),
             FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
         }
@@ -1605,13 +1632,19 @@ impl FlatHistoryRows {
     fn build(&self,s:&State,index:usize,k:&Kit)->El {
         let (i,sub)=self.at(index);
         match self.part(i,sub){
-            FlatPart::Header(id)=>pass_ui::header(s,self.record(s,id)).mb(4.),
-            FlatPart::Footer(id)=>pass_ui::footer(self.record(s,id)).mb(13.),
+            FlatPart::Reference(msg)=>row().w_full().min_w(0.).pl(37.)
+                .children(reply_reference::render(&s.history.rows[msg],s,s.active.as_deref().unwrap_or(""))),
+            FlatPart::Header(id)=>pass_ui::header(s,self.record(s,id),self.overlay(i).reference.is_some()),
+            FlatPart::Footer(id)=>{
+                let record=self.record(s,id);
+                col().w_full().min_w(0.).child(pass_ui::footer(record))
+                    .children(changes::ended_pass_diff_attachment(s,record.id)).mb(13.)
+            },
             FlatPart::Body(sub)=>{
                 let row=match &s.tool_timeline[i]{
                     crate::tool_timeline::Entry::Tools(g) if sub==0=>tool_timeline_ui::flat_header(g,s),
                     crate::tool_timeline::Entry::Tools(g)=>tool_timeline_ui::flat_call(g,sub-1,s),
-                    crate::tool_timeline::Entry::Message(msg)=>history_message_row(s,i,*msg,k),
+                    crate::tool_timeline::Entry::Message(msg)=>history_message_row(s,i,*msg,k,self.overlay(i).hoisted),
                 };
                 // Margin was not part of Rune's measured virtual row height. Keep the
                 // intended spacing in both mounted geometry and offscreen estimates.
@@ -1636,7 +1669,7 @@ impl FlatHistoryRows {
     fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
         match self.part(i,sub){
-            FlatPart::Header(_)=>32.,FlatPart::Footer(_)=>38.,
+            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,
             FlatPart::Body(sub)=>{
                 let height=match &s.tool_timeline[i]{
                     crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
@@ -1703,6 +1736,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let agent = s.active.as_deref().unwrap_or("");
     let mut overlays=Vec::new();
     let (width, height)=cx.window_size();
+    if let Some(section)=s.pool_ui.settings_page {
+        let page=settings_page::view(s,section,width,&k,&mut overlays);
+        return rune_kit::root(page,overlays);
+    }
     let narrow=width<870.;
     let header = conversation_controls::header(s,selected,narrow,(width,height),&k,&mut overlays);
     drop(phase);
@@ -1789,7 +1826,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_drop_hover(|s:&mut State,over,_|s.drop_over=over&&s.active.is_some());
     let workspace = col().grow(1.).min_w(0.).h_full().child(header)
         .child(row().key("chat-workspace").w_full().grow(1.).min_h(0.).clip_x()
-            .child(center).child(changes::dock(s,width,if narrow {0.} else {272.})));
+            .child(center).child(changes::dock(s,width,if narrow {0.} else {272.},&mut overlays)));
     let base=row().key("chat-shell").w_full().h_full().fill(c(BG))
         .children(sidebar).child(workspace);
 
@@ -2348,19 +2385,60 @@ mod owner_card_tests {
         rt.frame(0.016);
         let trigger=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("chat-artifacts")).unwrap();
         assert!(trigger.rect[2]<=36.,"artifact trigger must be an icon, not a text button");
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|{
+            let Some(dir)=std::env::var_os("AGENT_CHAT_ARTIFACT_CAPTURE_DIR") else{return};
+            let dir=std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(dir.join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        };
+        let settle_overlay=|rt:&mut rune::Runtime<State>|{
+            for _ in 0..50{rt.frame(0.025);}
+            rt.settle_all();rt.frame(0.025);
+        };
+        let closed_list=|rt:&mut rune::Runtime<State>|{
+            settle_overlay(rt);
+            let key=rune_kit::headless::content_key("chat-artifact-browser");
+            assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some(key.as_str())),"artifact list must be absent, even as an exiting overlay");
+        };
         click(&mut rt,"chat-artifacts");
+        settle_overlay(&mut rt);
+        capture(&mut rt,"artifact-list.png");
+        click(&mut rt,&format!("artifact-actions-row-{opaque_id}-trigger"));
+        click(&mut rt,&format!("artifact-actions-row-{opaque_id}-open"));
+        let requests=rt.take_path_requests();
+        assert_eq!(requests.len(),1,"Open file must queue exactly one Explorer reveal");
+        assert_eq!(requests[0].action,rune::PathAction::Reveal);
+        assert_eq!(std::fs::read(&requests[0].path).unwrap(),opaque_bytes);
+        assert!(std::fs::metadata(&requests[0].path).unwrap().permissions().readonly());
+        if !rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(&format!("preview-artifact-{opaque_id}"))){
+            click(&mut rt,"chat-artifacts");
+        }
         click(&mut rt,&format!("preview-artifact-{opaque_id}"));
         assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("artifact-opaque-preview")));
         assert!(!rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("hidden-binary-fixture"))));
-        click(&mut rt,&format!("preview-artifact-{opaque_id}"));
+        assert!(artifacts::preview_tab_open(&rt.state,&opaque_id));
+        assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("save-preview-artifact")));
+        click(&mut rt,"chat-artifacts");
         rt.update(|_,tx|tx.scroll_into_view(format!("preview-artifact-{}",projected.id)));rt.settle_all();rt.frame(0.016);
         click(&mut rt,&format!("preview-artifact-{}",projected.id));
+        assert!(artifacts::preview_tab_open(&rt.state,&opaque_id));
+        assert!(artifacts::preview_tab_open(&rt.state,&projected.id));
         assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("Exact report"))));
-        // Close the text preview before switching to the older projected
-        // snapshot in the scrollable library.
-        click(&mut rt,&format!("preview-artifact-{}",projected.id));
+        closed_list(&mut rt);
+        let visible=rt.elements();
+        assert!(visible.iter().any(|e|e.text.as_deref()==Some("Persist these snapshots.")));
+        assert!(!visible.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("sha256")||t.contains("agent-chat-artifacts"))));
+        capture(&mut rt,"artifact-text.png");
+        // Opening another artifact starts at the library; the previous
+        // preview stays in the shared dock until the user picks a new file.
+        click(&mut rt,"chat-artifacts");
         rt.update(|_,tx|tx.scroll_into_view(format!("preview-artifact-{image_id}")));rt.settle_all();rt.frame(0.016);
         click(&mut rt,&format!("preview-artifact-{image_id}"));
+        assert!(artifacts::preview_tab_open(&rt.state,&opaque_id));
+        assert!(artifacts::preview_tab_open(&rt.state,&projected.id));
+        assert!(artifacts::preview_tab_open(&rt.state,&image_id));
         let deadline=std::time::Instant::now()+Duration::from_secs(8);
         while !rt.elements().iter().any(|e|e.key.as_deref()==Some("artifact-image-preview")) {
             rt.update(|_,_|{});
@@ -2369,17 +2447,41 @@ mod owner_card_tests {
             std::thread::sleep(Duration::from_millis(6));
         }
         rt.settle_all();rt.frame(0.20);
+        closed_list(&mut rt);
         let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
-        let panel_key=rune_kit::headless::content_key("chat-artifact-browser");
-        painter.capture_subtree(&mut rt,&panel_key).unwrap().with_rgba(|w,h,rgba|{
+        click(&mut rt,&format!("artifact-actions-preview-{image_id}-trigger"));
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(&format!("artifact-actions-preview-{image_id}-open"))));
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(&format!("artifact-actions-preview-{image_id}-download"))));
+        capture(&mut rt,"artifact-preview-menu.png");
+        rt.key(rune::KeyEvent{key:rune::Key::Escape,mods:Default::default()});
+        settle_overlay(&mut rt);
+        let menu_key=format!("artifact-actions-preview-{image_id}-download");
+        assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some(menu_key.as_str())),"preview menu must be absent, even as an exiting overlay");
+        assert!(artifacts::preview_open(&rt.state),"dismissing the menu must leave the dock preview");
+        capture(&mut rt,"artifact-image.png");
+        painter.capture_subtree(&mut rt,"chat-changes-panel").unwrap().with_rgba(|w,h,rgba|{
             if let Some(path)=std::env::var_os("AGENT_CHAT_ARTIFACT_UI_PNG") {
                 image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap();
             }
             let witness=rgba.chunks_exact(4).filter(|p|p[1]>180&&p[0]<32&&p[2]>100).count();
             assert!(witness>100,"Expected green bitmap pixels, not placeholder; panel {w}×{h}, witness={witness}");
         }).unwrap();
+        let report_tab=format!("t-artifact-{}",projected.id);
+        let image_tab=format!("t-artifact-{image_id}");
+        let opaque_tab=format!("t-artifact-{opaque_id}");
+        for key in [&report_tab,&image_tab,&opaque_tab]{
+            assert!(rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str())),"Retained document tab {key}");
+        }
+        click(&mut rt,&report_tab);
+        settle_overlay(&mut rt);
+        assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("Exact report"))));
+        click(&mut rt,&opaque_tab);
+        settle_overlay(&mut rt);
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("artifact-opaque-preview")));
+        assert!(artifacts::preview_tab_open(&rt.state,&image_id));
         rt.update(|s,_|s.select(foreign.clone()));
         rt.frame(0.016);
+        assert!(!artifacts::preview_open(&rt.state));
         assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("artifact-image-preview")));
     }
 
@@ -2843,7 +2945,7 @@ mod history_ui_tests {
     fn native_dot_message_marks_runtime_provenance_not_text() {
         fn view(s:&(State,Message),_:&mut rune::Cx<(State,Message)>)->El {
             // The body shares the same presentation path as the real transcript.
-            message(&s.1,"unused",&s.0,&presentation::kit(),"fixture",false,false)
+            message(&s.1,"unused",&s.0,&presentation::kit(),"fixture",false,false,false)
         }
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
         let s=State::new(store,"fixture".into());

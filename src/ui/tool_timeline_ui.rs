@@ -11,6 +11,12 @@ fn glyph(kind: ToolKind, ink: &str) -> El {
         ToolKind::Git=>Shape::new().stroke(vec![[4.,3.],[4.,16.]],1.6,color).stroke(vec![[4.,11.],[8.,11.],[13.,6.],[13.,3.]],1.6,color).stroke(vec![[2.,2.],[6.,2.],[6.,5.],[2.,5.],[2.,2.]],1.2,color).stroke(vec![[11.,1.],[15.,1.],[15.,4.],[11.,4.],[11.,1.]],1.2,color).stroke(vec![[2.,15.],[6.,15.],[6.,18.],[2.,18.],[2.,15.]],1.2,color),
         ToolKind::File=>Shape::new().stroke(vec![[3.,5.],[8.,5.],[10.,8.],[18.,8.],[18.,17.],[3.,17.],[3.,5.]],1.5,color),
         ToolKind::Build=>Shape::new().stroke(vec![[3.,7.],[10.,3.],[17.,7.],[17.,15.],[10.,19.],[3.,15.],[3.,7.]],1.5,color).stroke(vec![[3.,7.],[10.,11.],[17.,7.]],1.4,color).line([10.,11.],[10.,19.],1.4,LineCap::Round,color),
+        // LSP semantic navigation: three linked symbol nodes, distinct from
+        // a folder or a shell. Same optical weight as the other outline icons.
+        ToolKind::Lsp=>Shape::new().stroke(vec![[5.,10.],[10.,5.],[16.,5.]],1.5,color).stroke(vec![[5.,10.],[10.,15.],[16.,15.]],1.5,color)
+            .stroke(vec![[3.,8.],[7.,8.],[7.,12.],[3.,12.],[3.,8.]],1.3,color)
+            .stroke(vec![[14.,3.],[18.,3.],[18.,7.],[14.,7.],[14.,3.]],1.3,color)
+            .stroke(vec![[14.,13.],[18.,13.],[18.,17.],[14.,17.],[14.,13.]],1.3,color),
         ToolKind::Code=>Shape::new().stroke(vec![[6.,4.],[2.,10.],[6.,16.]],1.5,color).stroke(vec![[14.,4.],[18.,10.],[14.,16.]],1.5,color).line([8.,17.],[12.,3.],1.5,LineCap::Round,color),
         ToolKind::Terminal=>Shape::new().stroke(vec![[3.,5.],[8.,10.],[3.,15.]],1.6,color).line([11.,15.],[18.,15.],1.6,LineCap::Round,color),
     };
@@ -44,6 +50,9 @@ fn compact_title(entry:&ToolEntry)->String {
     let context=command.and_then(|cmd|cmd.lines().find(|line|!line.trim().is_empty()));
     if let Some(context)=context {
         format!("{title}  {}",context.trim().chars().take(240).collect::<String>())
+    }else if let Some(Operation::Coding{tool:Tool::Lsp{queries,..}})=entry.call.as_ref().map(|c|&c.operation){
+        let kinds=queries.iter().map(|q|q.kind.as_str()).collect::<Vec<_>>().join(", ");
+        format!("{title}  {kinds}")
     }else{title}
 }
 fn compact_line(entry:&ToolEntry,expanded:bool,meta:El)->El {
@@ -151,10 +160,32 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     if expanded{body.child(expanded_details(entry,s))}else{body}
 }
 
-fn code_block(value:&str,cap:f32,live:bool,fixed:bool)->El {
-    let height=(value.split('\n').count().max((value.chars().count()+79)/80).max(1) as f32*17.+18.).clamp(31.,cap);
-    col().w_full().min_w(0.).h(if fixed{cap}else{height}).radius(5.).fill(c(BG)).scroll(ScrollSpec{stick_bottom:live})
-        .child(col().w_full().min_w(0.).padding(6.).child(rune::text(value).font(TextStyle::new(12.,400.).mono().lh(17.)).color(c(INK)).wrap_anywhere().selectable(true)))
+fn code_block(value:&str,cap:f32)->El {
+    // Natural height before the cap, not a per-stream fixed textarea. Long
+    // input/output remains independently scrollable and selectable.
+    let rows=value.trim_end_matches('\n').split('\n').map(|line|line.chars().count().max(1).div_ceil(65)).sum::<usize>().max(1);
+    let height=(rows as f32*17.+14.).clamp(31.,cap);
+    col().w_full().min_w(0.).h(height).radius(6.).fill(c(BG)).scroll(ScrollSpec{stick_bottom:false})
+        .child(col().w_full().min_w(0.).padding(7.).child(rune::text(value).font(TextStyle::new(12.,400.).mono().lh(17.)).color(c(INK)).wrap_anywhere().selectable(true)))
+}
+const MAX_INPUT_RENDER:usize=16*1024;
+fn input_preview(value:&str)->(&str,bool){
+    let mut end=value.len().min(MAX_INPUT_RENDER);while !value.is_char_boundary(end){end-=1;}
+    (&value[..end],end<value.len())
+}
+fn input_source(entry:&ToolEntry,s:&State)->Option<(&'static str,&'static str,String)> {
+    let call=entry.call.as_ref()?;
+    if let Some(cmd)=command_source(call){return Some(("Command","Copy command",cmd.to_owned()));}
+    if entry.is_cell(){
+        let source=s.active.as_deref().and_then(|chat|s.store.owner_code_mode_source(chat,entry.id).ok().flatten())?;
+        return Some(("Code","Copy code",source));
+    }
+    if external(call){return None;} // Existing external payload boundary.
+    let value=match &call.operation {
+        Operation::Coding{tool}=>serde_json::to_string_pretty(tool).ok()?,
+        op=>serde_json::to_string_pretty(op).ok()?,
+    };
+    Some(("Input","Copy input",value))
 }
 fn external(call:&Call)->bool{matches!(call.operation,Operation::Coding{tool:Tool::Mcp{..}})}
 fn terminal(call:&Call)->bool{matches!(call.operation,Operation::Coding{tool:Tool::ExecCommand{terminal_size:Some(_),..}})}
@@ -205,8 +236,10 @@ fn result_text(entry:&ToolEntry)->String{
 fn result_row(entry:&ToolEntry,s:&State)->El{
     let mid=entry.id;
     let mut result=row().key(format!("tool-result-{mid}")).min_w(0.).w_full().items_center().gap(5.);
-    result=result.child(l(tr("Output"),11.5,550.,MUTED).shrink()).child(l(result_text(entry),11.5,450.,status_ink(entry.status()))
-        .truncate().grow(1.).min_w(0.).key(format!("tool-outcome-{mid}")));
+    let raw_visible=entry.call.as_ref().is_some_and(|call|(command_source(call).is_some()||entry.is_cell())&&(!call.stdout.trim().is_empty()||!call.stderr.trim().is_empty()));
+    result=result.child(l(tr("Output"),11.5,550.,MUTED).shrink());
+    if raw_visible {result=result.child(row().grow(1.).min_w(0.));}
+    else {result=result.child(l(result_text(entry),11.5,450.,status_ink(entry.status())).truncate().grow(1.).min_w(0.).key(format!("tool-outcome-{mid}")));}
     if let Some(call)=&entry.call{
         let cancel=(call.status=="queued"&&call.expires_at>crate::approval::now())
             ||(entry.running()&&call.operation.supports_running_cancel()&&!call.cancel_requested);
@@ -218,12 +251,9 @@ fn result_row(entry:&ToolEntry,s:&State)->El{
         }
         let can_copy=!external(call)&&(entry.has_stdout()||entry.has_stderr()
             ||call.output.as_ref().is_some_and(|o|o.stdout.stored_bytes>0||o.stderr.stored_bytes>0));
-        if let Some(chat)=s.active.clone(){
-            let copy=if can_copy{history_button(tr("Copy output"))}else{
-                col().px(9.).py(5.).chrome_button().child(l(tr("Copy output"),12.,550.,"#707783"))
-            };
-            result=result.child(copy.key(format!("tool-copy-{mid}")).disabled(!can_copy)
-                .help(tr(if can_copy{"Copy captured output; mixed streams and binary data keep their encoding."}else{"No captured output to copy."}))
+        if can_copy && let Some(chat)=s.active.clone(){
+            result=result.child(history_button(tr("Copy output")).key(format!("tool-copy-{mid}"))
+                .help(tr("Copy captured output; mixed streams and binary data keep their encoding."))
                 .on_press(move|s:&mut State,tx:&mut rune::Tx|match s.store.local_copy_tool_result(&chat,mid){
                     Ok(data)=>tx.copy(data),Err(e)=>s.error=tr(&e).into()
                 }));
@@ -262,14 +292,17 @@ fn expanded_details(entry:&ToolEntry,s:&State)->El {
     let mid=entry.id;
     let mut inner=col().w_full().min_w(0.).pl(23.).gap(3.).key(format!("tool-details-{mid}"));
     let Some(call)=&entry.call else{return inner.child(result_row(entry,s));};
-    if let Some(command)=command_source(call) {
-        let copy=command.to_owned();
-        inner=inner
-            .child(row().w_full().min_w(0.).items_center().gap(5.)
-                .child(l(tr("Input / Command"),11.5,550.,MUTED).truncate().grow(1.).min_w(0.))
-                .child(history_button(tr("Copy command")).key(format!("tool-copy-command-{mid}"))
-                    .on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(copy.clone()))))
-            .child(code_block(command,112.,false,true).key(format!("tool-command-{mid}")));
+    if let Some((label,copy_label,source))=input_source(entry,s) {
+        let key=if command_source(call).is_some(){format!("tool-command-{mid}")}else{format!("tool-input-{mid}")};
+        let copy_key=if command_source(call).is_some(){format!("tool-copy-command-{mid}")}else{format!("tool-copy-input-{mid}")};
+        let (shown,shortened)=input_preview(&source);let input=code_block(shown,112.).key(key);
+        inner=inner.child(row().w_full().min_w(0.).items_center().gap(5.)
+            .child(l(tr(label),11.5,550.,MUTED).truncate().grow(1.).min_w(0.))
+            .child(history_button(tr(copy_label)).key(copy_key).on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(source.clone()))))
+            .child(input);
+        if shortened{inner=inner.child(l(tr("Input preview shortened. Copy for the exact full text."),10.5,450.,MUTED).wrap());}
+    }else if entry.is_cell(){
+        inner=inner.child(l(tr("Source was not retained for this earlier call"),11.,450.,MUTED).wrap());
     }
     inner=inner.child(result_row(entry,s)).children(diagnostics(entry));
     if external(call){return inner;}
@@ -281,7 +314,8 @@ fn expanded_details(entry:&ToolEntry,s:&State)->El {
             .and_then(|chat|s.store.owner_tool_output_page(chat,mid,stream,offset).ok()).flatten();
         let show_raw=page.as_ref().filter(|p|!p.text.is_empty());
         let shown=show_raw.map_or(preview,|p|p.text.as_str());
-        if shown.is_empty()&&!call.operation.captures_process_output(){continue;}
+        let missing=page.as_ref().is_some_and(|p|p.start>offset);
+        if shown.trim().is_empty()&&!missing{continue;}
         let plain=if terminal(call)&&stream=="stdout"&&show_raw.is_none_or(|p|!p.binary){
             std::borrow::Cow::Owned(crate::local_tool::vt_preview(shown))
         }else{std::borrow::Cow::Borrowed(shown)};
@@ -305,14 +339,12 @@ fn expanded_details(entry:&ToolEntry,s:&State)->El {
                 }));
             }
         }
-        let missing=page.as_ref().is_some_and(|p|p.start>offset);
-        inner=inner.child(toolbar);
+        // Output already has its summary/copy row. A plain stdout stream
+        // needs no second label unless paging metadata or another stream exists.
+        if stream=="stderr"||show_raw.is_some()||entry.has_stderr()||missing{inner=inner.child(toolbar);}
         if missing {inner=inner.child(l(tr("Some output was not retained"),11.,450.,MUTED));}
-        let shell=command_source(call).is_some();
         let height=if stream=="stdout"{158.}else{108.};
-        if !plain.is_empty()||shell {
-            inner=inner.child(code_block(&plain,height,false,shell).key(format!("tool-{stream}-{mid}")));
-        }
+        if !plain.is_empty(){inner=inner.child(code_block(&plain,height).key(format!("tool-{stream}-{mid}")));}
     }
     inner
 }
@@ -322,6 +354,52 @@ fn expanded_details(entry:&ToolEntry,s:&State)->El {
 mod anchoring_tests {
     use super::*;
     use crate::{local_tool::{Call,Operation},store::Store};
+
+    #[test]
+    fn native_expanded_tool_details_use_exact_input_and_no_empty_streams(){
+        fn fixture(s:&State,_:&mut rune::Cx<State>)->El{
+            let mut out=col().key("tool-card-fixture").w_full().min_w(0.).padding(12.).gap(3.).fill(c("#202329"));
+            for entry in &s.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{
+                out=out.child(flat_header(g,s));
+                if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.calls.len(){out=out.child(flat_call(g,i,s));}}
+            }}out
+        }
+        fn settle(rt:&mut rune::Runtime<State>){for _ in 0..24{rt.frame(0.016);}}
+        fn click(rt:&mut rune::Runtime<State>,key:&str){let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);}
+        fn capture(rt:&mut rune::Runtime<State>,name:&str){if let Some(dir)=std::env::var_os("AGENT_CHAT_TOOL_UI_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
+            painter.capture_subtree(rt,"tool-card-fixture").unwrap().with_rgba(|w,h,rgba|image::save_buffer(std::path::PathBuf::from(dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }}
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        store.connect("a","Synthetic tool visual",None).unwrap();store.connect("b","Synthetic failed tool",None).unwrap();store.connect("c","Synthetic LSP",None).unwrap();
+        let shell=|err:&str|Call{operation:Operation::Terminal{backend:crate::terminal::Backend::PowerShell,command:"Write-Output 'Hello from fixture'".into(),timeout_seconds:60},root:"fixture".into(),status:if err.is_empty(){"succeeded"}else{"failed"}.into(),expires_at:0,stdout:"Hello from fixture".into(),stderr:err.into(),exit_code:Some(if err.is_empty(){0}else{1}),elapsed_ms:Some(48),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
+        let ok=store.fixture_history_tool_run("a",&serde_json::to_string(&shell("")).unwrap(),1)[0];
+        let bad=store.fixture_history_tool_run("b",&serde_json::to_string(&shell("Fixture compilation error")).unwrap(),1)[0];
+        let lsp=Call{operation:Operation::Coding{tool:Tool::Lsp{server:crate::coding::lsp::Server::RustAnalyzer,project:Some("C:/fixture/project".into()),queries:vec![crate::coding::lsp::Query{kind:"definition".into(),path:Some("src/lib.rs".into()),line:Some(1),column_utf16:Some(8),query:None,path_prefix:None,limit:None,cursor:None}],timeout_seconds:60}},root:"fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"{\"items\":[{\"path\":\"src/lib.rs\"}]}".into(),stderr:String::new(),exit_code:None,elapsed_ms:Some(35),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
+        let nav=store.fixture_history_tool_run("c",&serde_json::to_string(&lsp).unwrap(),1)[0];
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),fixture,(540.,620.),rune::Env::new(true,1.));settle(&mut rt);
+        let clip=rune::clipboard::memory();rt.use_clipboard(&clip);
+        // Real singleton group expansion through its production header.
+        rt.update(|s,_|{s.select("a".into());s.refresh();});settle(&mut rt);
+        click(&mut rt,&format!("tool-group-header-{ok}"));
+        assert!(rt.find(&format!("tool-command-{ok}")).is_some());assert!(rt.find(&format!("tool-stdout-{ok}")).is_some());assert!(rt.find(&format!("tool-stderr-{ok}")).is_none());
+        let output_key=format!("tool-stdout-{ok}");let h=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(output_key.as_str())).unwrap().rect[3];assert!(h<60.,"short output should not reserve 158px: {h}");
+        click(&mut rt,&format!("tool-copy-command-{ok}"));assert_eq!(clip.text().as_ref().map(|t|t.as_str()),Some("Write-Output 'Hello from fixture'"));capture(&mut rt,"tool-success.png");
+        rt.update(|s,_|{s.select("b".into());s.refresh();});settle(&mut rt);click(&mut rt,&format!("tool-group-header-{bad}"));assert!(rt.find(&format!("tool-stderr-{bad}")).is_some());capture(&mut rt,"tool-error.png");
+        rt.update(|s,_|{s.select("c".into());s.refresh();});settle(&mut rt);click(&mut rt,&format!("tool-group-header-{nav}"));assert!(rt.find(&format!("tool-input-{nav}")).is_some());
+        assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("LSP")&&t.contains("rust-analyzer"))));capture(&mut rt,"tool-lsp.png");
+        // A real managed Code Mode observation retains only the original caller code.
+        let chat=store.create_pool_chat("Synthetic Code Mode input",false).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let (_,runtime)=store.connect_fresh_worker("fixture",Some(1),None,None).unwrap();let assignment=store.assign_pool_runtime(&runtime.run_id,&chat).unwrap();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();store.set_project_root(&chat,Some(&root)).unwrap();
+        let owner=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),"Synthetic task",&[],None).unwrap();
+        store.managed_inbox(&runtime.run_id,&runtime.runtime_token,&assignment.id).unwrap();store.ack_managed_message(&runtime.run_id,&runtime.runtime_token,&assignment.id,owner).unwrap();
+        let scope=store.code_scope(&runtime.run_id,&runtime.runtime_token,&assignment.id).unwrap();let js="const result = await tools.list_dir({path: '.'});\nreturn result;";
+        let cell=store.begin_code_observation(&runtime.run_id,&runtime.runtime_token,&assignment.id,"native-source",js,&scope).unwrap();store.publish_code_observation(cell,"native-source","Fixture result".into(),72,Some(("completed",None))).unwrap();
+        rt.update(|s,_|{s.select(chat.clone());s.refresh();});settle(&mut rt);
+        click(&mut rt,&format!("tool-group-header-{cell}"));assert!(rt.find(&format!("tool-input-{cell}")).is_some());assert!(rt.find(&format!("tool-stderr-{cell}")).is_none());
+        click(&mut rt,&format!("tool-copy-input-{cell}"));assert_eq!(clip.text().as_ref().map(|t|t.as_str()),Some(js));capture(&mut rt,"tool-code-mode.png");
+    }
 
     #[test]
     fn native_tool_folds_hold_clicked_pixel_when_history_was_following_tail() {

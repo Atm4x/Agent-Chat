@@ -61,15 +61,31 @@ impl Backend {
     }
 }
 
+pub(crate) const DEFAULT_SHELL_TIMEOUT_SECONDS:u64=1800;
+
 pub fn validate(command: &str, timeout_seconds: u64) -> Result<(), String> {
+    validate_with_timeout_limit(command, timeout_seconds, 600)
+}
+
+pub(crate) fn validate_managed(command:&str,timeout_seconds:u64)->Result<(),String>{
+    // Zero is the internal no-timer sentinel, never an implicit authorization.
+    // The exact chat-specific ceiling is enforced by Store at queue and spawn admission.
+    let _=timeout_seconds;
+    validate_command_text(command)
+}
+
+fn validate_with_timeout_limit(command:&str,timeout_seconds:u64,max:u64)->Result<(),String>{
+    validate_command_text(command)?;
+    if !(1..=max).contains(&timeout_seconds) {return Err(format!("Timeout must be between 1 and {max} seconds"));}
+    Ok(())
+}
+
+fn validate_command_text(command:&str)->Result<(),String>{
     if command.trim().is_empty() {
         return Err("Command must not be empty".into());
     }
     if command.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')) {
         return Err("Command contains unsupported invisible control characters".into());
-    }
-    if !(1..=600).contains(&timeout_seconds) {
-        return Err("Timeout must be between 1 and 600 seconds".into());
     }
     Ok(())
 }
@@ -154,6 +170,61 @@ pub fn command(backend: Backend, root: &Path, script: &str) -> Result<Command, S
     Ok(cmd)
 }
 
+// EncodedCommand on Windows PowerShell 5.1 can serialize redirected error and
+// warning streams as CLIXML. This is deliberately NOT a general XML parser:
+// only the exact, flat PowerShell text-stream envelope is accepted. No object
+// materialization, DTD, external entity, nesting or recursive expansion.
+pub(crate) fn clixml_text(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 128*1024 { return None; }
+    let text=std::str::from_utf8(bytes).ok()?;
+    let text=text.strip_prefix("#< CLIXML\r\n").or_else(||text.strip_prefix("#< CLIXML\n"))?;
+    let mut body=text.strip_prefix("<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">")?
+        .trim_end().strip_suffix("</Objs>")?;
+    let mut out=String::new();
+    let mut records=0;
+    while !body.is_empty(){
+        let b=body.strip_prefix("<S S=\"")?;
+        let (kind,rest)=b.split_once("\">")?;
+        if !["error","warning","verbose","debug","information"].iter().any(|k|kind.eq_ignore_ascii_case(k)){return None;}
+        let (encoded,next)=rest.split_once("</S>")?;
+        if encoded.contains('<'){return None;}
+        records+=1;
+        if records>1024{return None;}
+        let mut xml=String::new();
+        let mut input=encoded;
+        while let Some((prefix,entity))=input.split_once('&'){
+            xml.push_str(prefix);
+            let (entity,rest)=entity.split_once(';')?;
+            let c=match entity {
+                "amp"=>'&',"lt"=>'<',"gt"=>'>',"quot"=>'"',"apos"=>'\'',
+                numeric if numeric.starts_with("#x")=>char::from_u32(u32::from_str_radix(&numeric[2..],16).ok()?)?,
+                numeric if numeric.starts_with('#')=>char::from_u32(numeric[1..].parse().ok()?)?,
+                _=>return None,
+            };
+            xml.push(c);input=rest;
+        }
+        xml.push_str(input);
+        // PowerShell escapes UTF-16 code units, including surrogate pairs.
+        // Consume once: an escaped underscore must not introduce another escape.
+        let mut units=Vec::new();
+        let mut input=xml.as_str();
+        while !input.is_empty(){
+            let b=input.as_bytes();
+            if b.len()>=7 && b.starts_with(b"_x") && b[6]==b'_' && b[2..6].iter().all(u8::is_ascii_hexdigit){
+                units.push(u16::from_str_radix(&input[2..6],16).ok()?);
+                input=&input[7..];
+            }else{
+                let c=input.chars().next()?;
+                units.extend(c.encode_utf16(&mut [0;2]).iter().copied());
+                input=&input[c.len_utf8()..];
+            }
+        }
+        out.push_str(&String::from_utf16(&units).ok()?);
+        body=next;
+    }
+    (records>0).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -173,6 +244,57 @@ mod tests {
         assert!(validate("x", 0).is_err());
         assert!(validate("x", 601).is_err());
         assert!(validate(&format!("{}\nx", "# x\n".repeat(1800)), 1).is_ok());
+    }
+    #[test]
+    fn clixml_never_interprets_objects_or_entities(){
+        let prefix="#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">";
+        let raw=format!("{prefix}<S S=\"Error\">Ошибка &lt; &amp; _xD83D__xDE42__x000D__x000A_</S></Objs>");
+        assert_eq!(clixml_text(raw.as_bytes()).as_deref(),Some("Ошибка < & 🙂\r\n"));
+        for invalid in [format!("{prefix}<S S=\"Error\">&xxe;</S></Objs>"),format!("{prefix}<Obj/></Objs>"),
+            format!("{prefix}<S S=\"Error\">x"),"#< CLIXML ordinary text".into()]{
+            assert!(clixml_text(invalid.as_bytes()).is_none());
+        }
+        let huge=format!("{prefix}<S S=\"Error\">{}</S></Objs>","a".repeat(130*1024));
+        assert!(clixml_text(huge.as_bytes()).is_none());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn encoded_windows_powershell_emits_real_clixml(){
+        let root=std::env::temp_dir();
+        let output=command(Backend::PowerShell,&root,"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Write-Error 'Ошибка 🙂'; exit 7")
+            .unwrap().output().unwrap();
+        assert_eq!(output.status.code(),Some(7));
+        assert!(output.stderr.starts_with(b"#< CLIXML"));
+        let preview=clixml_text(&output.stderr).expect("flat real error stream");
+        assert!(preview.contains("Ошибка 🙂"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn managed_windows_powershell_utf8_read_and_exit_status(){
+        let root=std::env::temp_dir().join(format!("agent-chat-utf8-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let plain=root.join("plain [test].txt");
+        let bom=root.join("BOM [test].txt");
+        let phrase="Кириллица 🙂";
+        std::fs::write(&plain,phrase).unwrap();
+        let with_bom=[b"\xef\xbb\xbf".as_slice(),phrase.as_bytes()].concat();
+        std::fs::write(&bom,&with_bom).unwrap();
+        let script="Get-Content -LiteralPath 'plain [test].txt' -Encoding UTF8; Get-Content -LiteralPath 'BOM [test].txt' -Encoding UTF8; exit 7";
+        for shell in [None,Some("pwsh.exe")] {
+            if shell.is_some() && std::process::Command::new("pwsh.exe").arg("-Version").output().is_err(){continue;}
+            let result=crate::coding::command(&root,script,shell,false).unwrap().output().unwrap();
+            assert_eq!(result.status.code(),Some(7));
+            let text=String::from_utf8(result.stdout).unwrap();
+            assert_eq!(text.lines().collect::<Vec<_>>(),[phrase,phrase]);
+            let warn=crate::coding::command(&root,"[Console]::Error.WriteLine('warning'); exit 0",shell,false).unwrap().output().unwrap();
+            assert!(warn.status.success());
+            assert!(String::from_utf8_lossy(&warn.stderr).contains("warning"));
+        }
+        assert_eq!(std::fs::read(&plain).unwrap(),phrase.as_bytes());
+        assert_eq!(std::fs::read(&bom).unwrap(),with_bom);
+        std::fs::remove_file(plain).unwrap();
+        std::fs::remove_file(bom).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
     #[cfg(unix)]
     #[test]

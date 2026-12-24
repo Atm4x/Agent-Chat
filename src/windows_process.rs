@@ -1,14 +1,14 @@
 use std::{
     ffi::OsString,
     io::Write,
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{io::{AsRawHandle,FromRawHandle,OwnedHandle}, process::CommandExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE},
+        Foundation::HANDLE,
         System::JobObjects::*,
     },
     core::PCWSTR,
@@ -21,25 +21,18 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("AGENT_CHAT_WINDOWS_JOB_OBJECTS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
-pub(crate) struct Job(HANDLE);
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
+// Owned kernel handles can safely move between worker/watchdog threads.
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
     pub(crate) fn new() -> Result<Self, String> {
-        let job =
-            Self(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| e.to_string())?);
+        let handle=unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| e.to_string())?;
+        let job=Self(unsafe{OwnedHandle::from_raw_handle(handle.0)});
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         unsafe {
             SetInformationJobObject(
-                job.0,
+                HANDLE(job.0.as_raw_handle()),
                 JobObjectExtendedLimitInformation,
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of_val(&limits) as u32,
@@ -50,9 +43,9 @@ impl Job {
     }
 
     pub(crate) fn assign(&self,process:HANDLE)->Result<(),String>{
-        unsafe{AssignProcessToJobObject(self.0,process)}.map_err(|e|format!("Windows Job Object assignment failed: {e}"))
+        unsafe{AssignProcessToJobObject(HANDLE(self.0.as_raw_handle()),process)}.map_err(|e|format!("Windows Job Object assignment failed: {e}"))
     }
-    pub(crate) fn signal(&self)->bool{unsafe{TerminateJobObject(self.0,CANCEL_EXIT_CODE)}.is_ok()}
+    pub(crate) fn signal(&self)->bool{unsafe{TerminateJobObject(HANDLE(self.0.as_raw_handle()),CANCEL_EXIT_CODE)}.is_ok()}
     pub(crate) fn spawn(
         command: &Command,
         executable: &Path,
@@ -107,7 +100,7 @@ impl Job {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         unsafe {
             QueryInformationJobObject(
-                Some(self.0),
+                Some(HANDLE(self.0.as_raw_handle())),
                 JobObjectBasicAccountingInformation,
                 (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                 std::mem::size_of_val(&info) as u32,

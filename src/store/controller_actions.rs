@@ -188,8 +188,8 @@ impl Store{
 
     fn apply_admin_write(&self,action:&str,v:&Value)->Result<Value>{
         let keys:&[&str]=match action{
-            "adopt_agent"=>&["request_id","agent_ref","previous_run_id","previous","credential_hash"],
-            "enroll_agent"|"rotate_agent"=>&["request_id","agent_ref","credential_hash","role","model"],
+            "adopt_agent"=>&["request_id","agent_ref","previous_run_id","previous"],
+            "enroll_agent"=>&["request_id","agent_ref","role","model"],
             "request_local_stop"=>&["request_id","run_id"],
             "free_slot"=>&["request_id","run_id","confirm_local_only"],
             "release_assignment"=>&["request_id","run_id","assignment_id"],
@@ -230,8 +230,8 @@ impl Store{
             if requested.as_deref()!=chat_hint{return Err("Lifecycle chat hint does not match the exact run reservation.".into());}
         }
         let result=match action{
-            "adopt_agent"=>Self::adopt_pending_agent_in(&tx,string(v,"agent_ref")?,string(v,"previous_run_id")?,string(v,"previous")?,string(v,"credential_hash")?)?,
-            "enroll_agent"|"rotate_agent"=>Self::enroll_agent_identity_in(&tx,string(v,"agent_ref")?,string(v,"credential_hash")?,string(v,"role")?,string(v,"model")?,action=="rotate_agent")?,
+            "adopt_agent"=>Self::adopt_pending_agent_metadata_in(&tx,string(v,"agent_ref")?,string(v,"previous_run_id")?,string(v,"previous")?)?,
+            "enroll_agent"=>Self::create_agent_identity_in(&tx,string(v,"agent_ref")?,string(v,"role")?,string(v,"model")?)?,
             "free_slot"=>{
                 let run=string(v,"run_id")?;
                 let confirm=v.get("confirm_local_only").map(|v|v.as_bool().ok_or("confirm_local_only must be a boolean")).transpose()?.unwrap_or(false);
@@ -291,6 +291,7 @@ impl Store{
                 let new=format!("chat-{}",Uuid::new_v4().simple());
                 tx.execute("INSERT INTO agents(id,name,resume) VALUES(?1,?2,?3)",params![new,title,approval::nonce()?]).map_err(err)?;
                 tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,0)",[&new]).map_err(err)?;
+                Self::install_new_chat_access_defaults(&tx,&new)?;
                 json_macro!({"chat_id":new,"title":title,"created":true})
             }
             "delete_chat"=>{
@@ -505,7 +506,7 @@ impl Store{
                 if already{return Err("This agent already has an active or unreconciled local runtime".into());}
                 Ok(json_macro!({"agent_ref":identity,"previous_run_id":run,"preferred_slot_id":slot,"model":model,"role":role,
                     "host_state_reported":state,"host_started":false,"host_report_independently_verified":false,
-                    "next_action":"connect_enrolled_agent_after_verified_host_reentry"}))
+                    "next_action":if role==pool::LEADER{"request_owner_confirmed_transport_recovery"}else{"connect_new_worker"}}))
             }
             _=>unreachable!(),
         }

@@ -68,7 +68,6 @@ impl Route<'_> {
         }
     }
 }
-pub(super) const SHELL_TIMEOUT_MAX_MS:u64=600_000;
 
 fn number(v: &Value, key: &str, default: u64, min: u64, max: u64) -> StoreResult<u64> {
     match v.get(key) {
@@ -79,7 +78,56 @@ fn number(v: &Value, key: &str, default: u64, min: u64, max: u64) -> StoreResult
             .ok_or_else(|| format!("Invalid {key} ({min}..={max})")),
     }
 }
-fn operation(name: &str, v: &Value) -> StoreResult<Coding> {
+// Validate the public wire shape before serde so models see a useful
+// correction, not a generic decode failure or an echo of arbitrary input.
+fn lsp_queries(v:&Value)->StoreResult<Vec<crate::coding::lsp::Query>>{
+    let rows=v.as_array().filter(|a|(1..=8).contains(&a.len()))
+        .ok_or("managed_lsp.queries must be an array of 1–8 query objects")?;
+    for (i,row) in rows.iter().enumerate(){
+        let fail=|detail:&str|format!("managed_lsp.queries[{i}]: {detail}");
+        let obj=row.as_object().ok_or_else(||fail("expected query object"))?;
+        if obj.contains_key("column"){
+            return Err(fail("unexpected field 'column'; use 'column_utf16' (zero-based UTF-16 code units, not UTF-8 bytes)"));
+        }
+        let kind=obj.get("kind").and_then(Value::as_str).ok_or_else(||fail("missing or invalid 'kind'"))?;
+        let (required,allowed):(&[&str],&[&str])=match kind{
+            "definition"|"implementation"|"hover"|"incoming_calls"|"outgoing_calls"=>
+                (&["path","line","column_utf16"],&["kind","path","line","column_utf16"]),
+            "references"=>(&["path","line","column_utf16"],&["kind","path","line","column_utf16","path_prefix","limit","cursor"]),
+            "workspace_symbols"=>(&["query"],&["kind","query"]),
+            "diagnostics"=>(&["path"],&["kind","path"]),
+            _=>return Err(fail("unsupported 'kind'; choose definition, references, implementation, hover, incoming_calls, outgoing_calls, workspace_symbols or diagnostics")),
+        };
+        for key in required{
+            let Some(value)=obj.get(*key) else{
+                return Err(fail(&format!("missing required field '{key}'{}",if matches!(*key,"line"|"column_utf16"){" (zero-based UTF-16 position)"}else{""})));
+            };
+            let valid=match *key{
+                "line"|"column_utf16"=>value.as_u64().is_some_and(|n|n<=u32::MAX as u64),
+                "query"=>value.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=128),
+                "path"=>value.as_str().is_some_and(|s|!s.trim().is_empty()),
+                _=>false,
+            };
+            if !valid{return Err(fail(&format!("invalid '{key}'{}",if matches!(*key,"line"|"column_utf16"){"; expected nonnegative integer (zero-based UTF-16 position)"}else{"; expected nonempty string"})))}
+        }
+        for key in ["path","line","column_utf16","query","path_prefix","limit","cursor"]{
+            if obj.contains_key(key)&&!allowed.contains(&key){
+                return Err(fail(&format!("unexpected field '{key}' for this query kind; use only {}",allowed.join(", "))));
+            }
+        }
+        if kind=="references"{
+            if obj.get("path_prefix").is_some_and(|v|!v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=512)){return Err(fail("invalid 'path_prefix'; use a project-relative file/directory prefix"))}
+            if obj.get("limit").is_some_and(|v|!v.as_u64().is_some_and(|n|(1..=64).contains(&n))){return Err(fail("invalid 'limit'; expected integer 1..64"))}
+            if obj.get("cursor").is_some_and(|v|!v.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=256)){return Err(fail("invalid 'cursor'; use next_cursor from a previous references page"))}
+        }
+        if obj.keys().any(|key|!allowed.contains(&key.as_str())){
+            return Err(fail(&format!("unexpected field; allowed fields: {}",allowed.join(", "))));
+        }
+    }
+    serde_json::from_value(v.clone()).map_err(|_|"Invalid LSP query types; inspect the managed_lsp schema".into())
+}
+
+fn operation(name: &str, v: &Value, default_shell_timeout_seconds:u64) -> StoreResult<Coding> {
     let text = |key: &str| string(v, key).map(str::to_owned);
     let opt = |k: &str| v.get(k).map(|_| text(k)).transpose();
     let flag = |k: &str| {
@@ -112,11 +160,29 @@ fn operation(name: &str, v: &Value) -> StoreResult<Coding> {
             offset,
             limit,
         },
+        "managed_lsp" => {
+            let server:crate::coding::lsp::Server=serde_json::from_value(v["server"].clone()).map_err(|_|"Invalid LSP server")?;
+            let queries=lsp_queries(&v["queries"])?;
+            crate::coding::lsp::validate(server,&queries)?;
+            Coding::Lsp{server,project:opt("project")?,queries,timeout_seconds:number(v,"timeout_ms",60000,1000,120000)?.div_ceil(1000)}
+        },
         "managed_search_files" => Coding::Search {
             path: opt("path")?.unwrap_or_else(|| ".".into()),
             query: text("query")?,
             scope: opt("scope")?.unwrap_or_else(|| "path".into()),
             limit: number(v,"limit",30,1,100)? as usize,
+            options:crate::coding::SearchOptions{
+                pattern_mode:opt("pattern_mode")?.unwrap_or_else(||"literal".into()),
+                mode:opt("mode")?.unwrap_or_else(||"matches".into()),
+                case_sensitive:flag("case_sensitive")?,
+                include:v.get("include").map(|x|serde_json::from_value(x.clone()).map_err(|_|"Invalid include glob array".to_owned())).transpose()?.unwrap_or_default(),
+                exclude:v.get("exclude").map(|x|serde_json::from_value(x.clone()).map_err(|_|"Invalid exclude glob array".to_owned())).transpose()?.unwrap_or_default(),
+                before:number(v,"before",0,0,5)? as usize,
+                after:number(v,"after",0,0,5)? as usize,
+                include_ignored:flag("include_ignored")?,
+                cursor:opt("cursor")?,
+            },
+            assignment_key:crate::approval::b64(&crate::approval::hash(text("assignment_id")?.as_bytes())),
         },
         "managed_list_dir" => Coding::ListDir {
             path: opt("path")?.unwrap_or_else(|| ".".into()),
@@ -133,7 +199,7 @@ fn operation(name: &str, v: &Value) -> StoreResult<Coding> {
             login: flag("login")?,
             interactive: pty||pipe_input,
             terminal_size,
-            timeout_seconds: number(v, "timeout_ms", SHELL_TIMEOUT_MAX_MS, 1, SHELL_TIMEOUT_MAX_MS)?.div_ceil(1000),
+            timeout_seconds: if v.get("timeout_ms").is_some(){number(v,"timeout_ms",1,1,u64::MAX)?.div_ceil(1000)}else{default_shell_timeout_seconds},
         },
         n if n.contains("_mcp_") || n == "managed_tool_search" => Coding::Mcp {
             request: crate::codex_mcp::bridge::Request::parse(n, v)?,
@@ -163,6 +229,7 @@ pub(super) async fn dispatch(
             // Retain the newest signal we saw, even if it is now acknowledged.
             let latest=after?.or_else(||value.as_object_mut().and_then(|v|v.remove("steering")).filter(|v|!v.is_null())).or(before);
             if latest.is_some() && value.get("wait_reason").is_some(){value["wait_reason"]=json!("steering");}
+            if latest.is_some(){value["next_action"]=json!("steering");}
             value["steering"]=latest.unwrap_or(Value::Null);
             Ok(value)
         }
@@ -182,6 +249,8 @@ async fn execute(
 ) -> StoreResult<Value> {
     let started=Instant::now();
     let writing = name == "managed_write_stdin";
+    if name=="managed_get_operation" && v.get("output_find").is_none() && (v.get("output_find_mode").is_some()||v.get("output_find_context").is_some()){return Err("output_find_mode/context require output_find".into());}
+    if writing && string(v,"chars")?.is_empty(){return Err("No input supplied; observe with managed_get_operation(operation_id, output_cursor)".into());}
     let polling = writing || name == "managed_get_operation";
     let ms = number(
         v,
@@ -191,12 +260,22 @@ async fn execute(
         60000,
     )?;
     let until_exit=match v.get("wait_until"){
-        None=>false,
-        Some(value) if name=="managed_exec_command" && value=="output"=>false,
-        Some(value) if name=="managed_exec_command" && value=="exit"=>true,
-        Some(_)=>return Err("wait_until must be output or exit and applies only to managed_exec_command".into()),
+        None=>v.get("output_cursor").is_none()
+            && v["tty"]!=true && v["pipe_input"]!=true,
+        Some(value) if matches!(name,"managed_exec_command"|"managed_get_operation") && value=="output"=>false,
+        Some(value) if matches!(name,"managed_exec_command"|"managed_get_operation") && value=="exit"=>true,
+        Some(_)=>return Err("wait_until must be output or exit and applies only to command or operation wait".into()),
     };
-    let shell_request = name == "managed_exec_command" || polling;
+    let recorded=if polling{
+        let id=if !writing&&v.get("request_id").is_some(){
+            if v.get("operation_id").is_some(){return Err("Specify operation_id or request_id, not both".into());}
+            route.store.managed_operation_by_request(route.run,route.token,route.assignment,string(v,"request_id")?)?
+        }else{number(v,if writing{"session_id"}else{"operation_id"},0,1,i64::MAX as u64)? as i64};
+        Some((id,route.get(id)?))
+    }else{None};
+    let shell_request=name=="managed_exec_command" || recorded.as_ref().is_some_and(|(_,call)|
+        matches!(call.operation,Operation::Coding{tool:Coding::ExecCommand{..}}));
+    if writing&&!shell_request{return Err("Not a process session".into());}
     let budget = number(v, "max_output_tokens", if shell_request { DEFAULT_SHELL_OUTPUT_TOKENS } else { 65536 }, 1, 1_000_000)? as usize;
     let cursor = if let Some(value) = v.get("output_cursor") {
         let fields=value.as_object().ok_or("Invalid output_cursor")?;
@@ -205,17 +284,14 @@ async fn execute(
         }
         let offset=|key|number(value,key,0,0,MAX_OUTPUT_CURSOR);
         Some([offset("stdout")?,offset("stderr")?])
-    }else{until_exit.then_some([0,0])};
+    }else{shell_request.then_some([0,0])};
+    if cursor.is_some()&&!shell_request{return Err("Byte cursor applies only to process output".into());}
     if !polling && cursor.is_some_and(|offsets|offsets!=[0,0]) {
-        return Err("An initial output_cursor must start at zero. Poll the exact session_id to continue.".into());
+        return Err("An initial output_cursor must start at zero. Observe the exact operation_id to continue.".into());
     }
     let max_bytes=(budget*4).min(MAX_SHELL_OUTPUT_BYTES as usize);
     let limit=(number(v,"output_window_bytes",max_bytes as u64,1,MAX_SHELL_OUTPUT_BYTES)? as usize).min(max_bytes);
-    let mid = if polling {
-        let id = number(v, if writing{"session_id"}else{"operation_id"}, 0, 1, i64::MAX as u64)? as i64;
-        if !matches!(route.get(id)?.operation,Operation::Coding{tool:Coding::ExecCommand{..}}) {
-            return Err("Not a process session".into());
-        }
+    let mid = if let Some((id,_))=recorded {
         let chars = if writing{string(v,"chars")?}else{""};
         if !chars.is_empty() {
             if pending {
@@ -244,7 +320,10 @@ async fn execute(
             let task=v["owner_message_id"].as_i64().filter(|n|*n>0).ok_or("A current signed owner_message_id is required")?;
             (Operation::ApplyPatch{patch:string(v,"patch")?.to_owned()},Some(task))
         }else{
-            let tool=operation(name,v)?;
+            let default_timeout=if name=="managed_exec_command"{
+                route.store.managed_shell_timeout_for_route(route.run,route.token,route.assignment)?
+            }else{crate::terminal::DEFAULT_SHELL_TIMEOUT_SECONDS};
+            let tool=operation(name,v,default_timeout)?;
             let owner=if tool.requires_signed_owner_task(){
                 Some(v["owner_message_id"].as_i64().filter(|n|*n>0).ok_or("A current signed owner_message_id is required for this host operation")?)
             }else{None};
@@ -281,7 +360,7 @@ async fn execute(
     let mut result=json!({"operation_id":mid,"status":call.status,"exit_code":call.process_exit_code(),
         "finished":!in_flight,"error":error,"steering":notice,
         "wait_reason":reason,
-        "wall_time_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
+        "operation_elapsed_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
             "output_mode":if pty{"terminal_combined"}else if process{"separate_pipes"}else{"result"},
         "diagnostics":if shell_request { compact_diagnostics(&call) } else { json!(call.diagnostics) }});
     if shell_request {
@@ -293,7 +372,7 @@ async fn execute(
     if matches!(call.operation,Operation::Coding{tool:Coding::ListDir{..}})&&call.status=="succeeded" {
         result["directory_listing"]=json!(if call.stdout.is_empty(){"no_visible_entries"}else{"entries"});
     }
-    if process && in_flight {
+    if in_flight && matches!(call.operation,Operation::Coding{tool:Coding::ExecCommand{interactive:true,..}}) {
         result["session_id"]=json!(mid);
     }
     if matches!(
@@ -353,6 +432,10 @@ async fn execute(
         result["truncated"]=json!(truncated);
         result["next_offset"]=json!(if maybe_more&&!rows.is_empty(){Some(offset.saturating_add(rows.len()))}else{None});
     } else if !in_flight && call.status=="succeeded"
+        && matches!(call.operation,Operation::Coding{tool:Coding::Lsp{..}})
+    {
+        result["lsp"]=serde_json::from_str::<Value>(&call.stdout).map_err(|_|"Invalid structured LSP result")?;
+    } else if !in_flight && call.status=="succeeded"
         && matches!(call.operation,Operation::Coding{tool:Coding::ReadFiles{..}|Coding::Search{..}})
     {
         let payload:Value=serde_json::from_str(&call.stdout).map_err(|_|"Invalid structured workspace result")?;
@@ -361,16 +444,6 @@ async fn execute(
         }else{
             result["search"]=payload;
         }
-    } else if cursor.is_none() && shell_request {
-        // One bounded combined preview without duplicating its streams.
-        // Leave exact split output and binary data to the explicit byte cursor.
-        let empty_error_stream=call.output.is_none() && call.stderr.len()<=limit.min(4096)
-            && result["error"]["message"].as_str()==Some(call.stderr.as_str());
-        let err=if empty_error_stream { "" } else { call.stderr.as_str() };
-        let (text,cut)=shell_preview(&call.stdout,err,limit);
-        result["output"]=json!(text);
-        result["truncated"]=json!(cut||call.stdout.contains("[output truncated;")||call.stderr.contains("[output truncated;"));
-        result["output_replay"]=json!("Use managed_get_operation with this operation_id and output_cursor={stdout:0,stderr:0} to page captured bytes.");
     } else if cursor.is_none() {
         let (stdout,cut_out)=bounded(&call.stdout,budget*4);
         let (stderr,cut_err)=bounded(&call.stderr,budget*4);
@@ -383,11 +456,31 @@ async fn execute(
         result["stderr"]=json!(stderr);
         result["truncated"]=json!(cut_out||cut_err||cut_combined||output.contains("[output truncated;"));
     }
+    result["poll_wall_time_seconds"]=json!(started.elapsed().as_secs_f64());
     if let Some(shell)=shell {
-        result["poll_wall_time_seconds"]=json!(started.elapsed().as_secs_f64());
-        result["wall_time_seconds"]=result["poll_wall_time_seconds"].clone();
         shell.append(&mut result);
     }
+    if name=="managed_get_operation" && let Some(query)=v.get("output_find"){
+        let query=query.as_str().ok_or("Invalid output_find")?;
+        let mode=v.get("output_find_mode").map(|x|x.as_str().ok_or("Invalid output_find_mode")).transpose()?.unwrap_or("literal");
+        let context=number(v,"output_find_context",0,0,5)? as usize;
+        result["output_search"]=route.store.managed_find_recorded_output(
+            route.run,route.token,route.assignment,mid,query,mode,context)?;
+    }
+    if !in_flight && let Some(page)=result["output_delta"]["stderr"].as_object()
+        && page.get("offset").and_then(Value::as_u64)==Some(0)
+        && page.get("has_more")==Some(&Value::Bool(false))
+        && page.get("encoding").and_then(Value::as_str)==Some("utf8")
+        && let Some(raw)=page.get("data").and_then(Value::as_str)
+        && let Some(preview)=crate::terminal::clixml_text(raw.as_bytes()){
+        result["stderr_preview"]=json!(bounded(&preview,4096).0);
+    }
+    let more=result["has_more_output"]==true;
+    let complete=!in_flight&&!more&&result["truncated"]!=true;
+    result["output_complete"]=json!(complete);
+    result["next_action"]=json!(if !result["steering"].is_null(){"steering"}
+        else if more{"read_output"}else if in_flight{"wait"}
+        else if result["truncated"]==true{"truncated"}else{"done"});
     Ok(result)
 }
 
@@ -395,20 +488,6 @@ fn compact_diagnostics(call:&Call)->Value {
     json!(call.diagnostics.iter().take(6).map(|d|json!({"level":d.level,"code":d.code,
         "file":d.file.as_deref().map(|s|bounded(s,240).0),"line":d.line,"column":d.column,
         "message":bounded(&d.message,240).0})).collect::<Vec<_>>())
-}
-
-fn shell_preview(stdout:&str,stderr:&str,limit:usize)->(String,bool){
-    if stdout.is_empty()||stderr.is_empty(){
-        let (text,cut)=bounded(if stdout.is_empty(){stderr}else{stdout},limit);
-        return (text.into(),cut);
-    }
-    let limit=limit.saturating_sub(1); // separator
-    let tail=bounded(stderr,limit/2).0;
-    let out=bounded(stdout,limit-tail.len()).0;
-    let err=bounded(stderr,limit-out.len()).0;
-    let cut=out.len()<stdout.len()||err.len()<stderr.len();
-    let result=if out.is_empty(){err.into()}else if err.is_empty(){out.into()}else{format!("{out}\n{err}")};
-    (result,cut)
 }
 
 fn bounded(text:&str,limit:usize)->(&str,bool){

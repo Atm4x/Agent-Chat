@@ -38,6 +38,8 @@ pub enum DiffLabel<'a> {
         number: u32,
         text: &'a str,
     },
+    /// Accessible compact context row whose pre- and post-edit line numbers differ.
+    ShiftedContext { old:u32, new:u32, text:&'a str },
     /// Accessible name of the hover `+` button that triggers [`DiffView::on_comment`]
     /// (English: `"Comment on this line"`).
     ///
@@ -133,6 +135,7 @@ pub(super) fn fingerprint(namer: Option<&LabelsFn>) -> u64 {
         DiffLabel::Line { kind: LineKind::Added, number: 1, text: "" },
         DiffLabel::Line { kind: LineKind::Removed, number: 1, text: "" },
         DiffLabel::Line { kind: LineKind::Context, number: 1, text: "" },
+        DiffLabel::ShiftedContext { old:1,new:2,text:"" },
         DiffLabel::CommentLine,
         DiffLabel::NoNewlineAtEndOfFile,
         DiffLabel::UnchangedLines(1),
@@ -169,6 +172,7 @@ pub(super) fn english(label: DiffLabel<'_>) -> String {
             };
             format!("{kind} line {number}: {text}")
         }
+        DiffLabel::ShiftedContext{old,new,text} => format!("unchanged line, old {old}, new {new}: {text}"),
         DiffLabel::CommentLine => "Comment on this line".into(),
         DiffLabel::NoNewlineAtEndOfFile => "No newline at end of file".into(),
         DiffLabel::UnchangedLines(1) => "1 unchanged line".into(),

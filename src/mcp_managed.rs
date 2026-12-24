@@ -67,7 +67,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec_command", effects: ToolEffects::X("Runs process code that can overwrite files and contact external endpoints in the widest profile."),
-        description: "Start a local command for the exact Worker assignment. Supply the current authorized signed instruction ID as owner_message_id; check managed_get_project_context for the active shell profile. workdir is relative to the authorized workspace root in both profiles; in Full a command may change directory itself if the executor permits it. The working folder is not a sandbox. Pass output_cursor={stdout:0,stderr:0} for bounded new bytes and then poll the same session_id with next_output_cursor; use yield_time_ms=0 for a quick snapshot. For short noninteractive commands, set wait_until=exit to wait for terminal outcome within yield_time_ms instead of returning on the first output byte (default: output); this mode starts output at cursor zero unless supplied. Queued and launching are not started; status, queue_reason, process_elapsed_seconds and last_output_age_seconds explain what was actually observed. Check steering on every response. Terminal status is the process outcome, not the end of paged output: continue with next_output_cursor until has_more_output=false. Output uses output_delta with a cursor, otherwise one cumulative output preview; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
+        description: "Start a local command for the exact Worker assignment. Supply the current authorized signed instruction ID as owner_message_id; check managed_get_project_context for the active shell profile. workdir is relative to the authorized workspace root in both profiles; in Full a command may change directory itself if the executor permits it. The working folder is not a sandbox. For ordinary noninteractive commands wait_until=exit is the default when no cursor is supplied. Explicit wait_until=output wakes on new bytes; use yield_time_ms=0 for a snapshot. All shell responses return bounded output_delta and next_action: wait/read_output via managed_get_operation(operation_id, output_cursor=next_output_cursor), done, truncated, or steering. Cursor defaults to zero. A stable request_id lets you recover the existing operation without executing again. Queued and launching are not started. Process elapsed and this wait time are separate; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
         required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
         optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "wait_until", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes","trace_id"],
     },
@@ -92,8 +92,8 @@ const DEFS: &[Definition] = &[
         required: &["run_id","runtime_token","assignment_id","session_id","cols","rows"],optional:&[],
     },
     Definition {
-        name: "managed_write_stdin", effects: ToolEffects::X("Nonempty input can drive arbitrary behavior in the live process; empty polling is narrower."),
-        description: "Poll the same Agent Chat process with chars=\"\", passing next_output_cursor from its last processed result (or {stdout:0,stderr:0}). New raw bytes, EOF/settlement or steering can wake the poll early. output_delta has independent byte windows; read has_more_output even after finished. Reuse an uncommitted cursor to retry an empty poll; never automatically resend nonempty input. Without a cursor, output is a single cumulative preview. For tty=true or pipe_input=true, nonempty chars write UTF-8 stdin.",
+        name: "managed_write_stdin", effects: ToolEffects::X("Writes input that can drive arbitrary behavior in the exact live process."),
+        description: "Send UTF-8 input to the exact open process session (tty or pipe_input). Never automatically repeat nonempty input. Results return bounded independent stdout/stderr byte pages; omitted cursor starts at byte zero. Observe and drain existing work with managed_get_operation(operation_id, output_cursor=next_output_cursor), not repeated input. Empty input is rejected; use managed_get_operation.",
         required: &["run_id", "runtime_token", "assignment_id", "session_id", "chars"],
         optional: &["yield_time_ms", "max_output_tokens","output_cursor","output_window_bytes"],
     },
@@ -110,10 +110,16 @@ const DEFS: &[Definition] = &[
         optional: &["path","files","offset", "limit", "request_id"],
     },
     Definition {
+        name: "managed_lsp", effects: ToolEffects::X("Runs an installed language server in the authorized Full host profile; Rust analysis may invoke Cargo."),
+        description: "Batch 1-8 semantic queries with installed rust-analyzer or clangd in the exact authorized project. Explicit project or selected chat project is required; no default workspace fallback. Requires owner-selected Full and current verified signed owner_message_id. Positions zero-based UTF-16; navigation with no edits. Reuse only under unchanged authorized context; results report backend limitations. Use operation_id to wait if needed.",
+        required: &["run_id","runtime_token","assignment_id","owner_message_id","server","queries"],
+        optional: &["project","timeout_ms","yield_time_ms","request_id"],
+    },
+    Definition {
         name: "managed_search_files", effects: ToolEffects::A("Searches a bounded authorized workspace and records the managed operation."),
         description: "Search literal text or relative paths in the authorized workspace, without a shell. Returns bounded matches and whether the search completed.",
         required: &["run_id","runtime_token","assignment_id","query"],
-        optional: &["path","scope","limit","request_id"],
+        optional: &["path","scope","limit","request_id","mode","pattern_mode","case_sensitive","include","exclude","before","after","cursor","include_ignored"],
     },
     Definition {
         name: "managed_list_dir", effects: ToolEffects::A("Lists a bounded workspace directory through a recorded managed operation and heartbeat."),
@@ -201,9 +207,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "For a new Worker pass model (optional slot_id, wait_ms, agent_name). If the launcher already provided a shareable session address, agent_name records it as unverified, non-secret metadata. Agent Chat issues its own identity and credentials with no prior chat access. For re-entry pass both agent_ref and agent_credential instead of model. A supplied agent_name must match the retained label; it does not authenticate. Leader must already be authorized. Returns exact first inbox, not history or host attestation. Keep credentials private.",
+        description: "Worker connects directly; all metadata optional. agent_name and agent_ref only prefer a free or expired settled Worker slot, never authenticate. A new MCP runtime/identity receives no previous assignment or authority. No confirmation, credential or invitation. The restore flag is used only by the separately enrolled special Leader, not Workers. Returns first addressed inbox, not history or host attestation.",
         required: &[],
-        optional: &["model","agent_ref","agent_credential","slot_id","wait_ms","agent_name"],
+        optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
     Definition {
         name: "managed_status", effects: ToolEffects::A("Runtime validation can update local last_seen; does not perform external I/O."),
@@ -321,13 +327,13 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_operation", effects: ToolEffects::A("Reads an operation result with runtime validation; not a pure stateless read."),
-        description: "Inspect this assignment's recorded operation. For a process, optionally page output from a {stdout,stderr} byte cursor and wait for its next change. Does not send input, execute or retry.",
-        required: &["run_id", "runtime_token", "assignment_id", "operation_id"],
-        optional: &["output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"],
+        description: "Inspect this assignment's recorded operation by operation_id or original request_id. For a process, page output from a {stdout,stderr} byte cursor and follow next_action. A settled command accepts output_find for literal or regex retained byte-offset matches and optional bounded context. Does not send input, execute or retry.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["operation_id","request_id","output_cursor","output_window_bytes","yield_time_ms","max_output_tokens","wait_until","trace_id","output_find","output_find_mode","output_find_context"],
     },
 ];
 
-const ADMIN_ACTIONS:&[&str]=&["snapshot", "history", "list_chats", "open_chat", "create_chat", "get_settings", "get_app_settings", "find_repository", "enroll_agent", "adopt_agent", "rotate_agent", "free_slot", "request_session_change", "cancel_session_change", "release_assignment", "request_local_stop", "set_orchestrator", "archive_chat", "update_settings", "update_app_settings", "select_recipient", "delete_chat", "record_host", "stop", "settle", "restore"];
+const ADMIN_ACTIONS:&[&str]=&["snapshot", "history", "list_chats", "open_chat", "create_chat", "get_settings", "get_app_settings", "find_repository", "enroll_agent", "adopt_agent", "free_slot", "request_session_change", "cancel_session_change", "release_assignment", "request_local_stop", "set_orchestrator", "archive_chat", "update_settings", "update_app_settings", "select_recipient", "delete_chat", "record_host", "stop", "settle", "restore"];
 
 pub(super) fn registered_name(name:&str)->Option<&'static str>{
     DEFS.iter().find(|d|d.name==name).map(|d|d.name)
@@ -354,7 +360,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "reply_to" => json!({"type":"object","additionalProperties":false,"required":["message_id","revision"],"properties":{"message_id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0}}}),
                             "after_seq" => json!({"type":"integer","minimum":0}),
                             "slot_id" => json!({"type":"integer","minimum":1,"maximum":33}),
-                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id, prefer its most recent free slot, never its old inbox. On re-entry the label must match the authenticated identity. Not a credential."}),
+                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id, prefer its most recent free slot, never its old inbox. Metadata is not authority; Worker reconnect never requires approval."}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "work_context" | "verification_note" => json!({"type":"string","maxLength":1200}),
@@ -366,7 +372,47 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "description":{"type":"string","maxLength":320,"description":"Optional secondary task description; do not repeat the title."}
                                 }
                             }}),
+                            "server" if d.name=="managed_lsp"=>json!({"type":"string","enum":["rust-analyzer","clangd"]}),
+                            "project" if d.name=="managed_lsp"=>json!({"type":"string","minLength":1,"description":"Explicit project directory, canonical or relative to authorized context; otherwise selected chat project is required."}),
+                            "queries" if d.name=="managed_lsp"=>json!({
+                                "type":"array","minItems":1,"maxItems":8,
+                                "description":"Position queries require path, line and column_utf16 (zero-based UTF-16; never column). references optionally accepts path_prefix, limit (1-64) and next_cursor as cursor. workspace_symbols requires query only; diagnostics requires path only. Example: {\"kind\":\"definition\",\"path\":\"src/lib.rs\",\"line\":12,\"column_utf16\":7}.",
+                                "items":{"type":"object","oneOf":[
+                                    {"type":"object","additionalProperties":false,"required":["kind","path","line","column_utf16"],"properties":{
+                                        "kind":{"enum":["definition","implementation","hover","incoming_calls","outgoing_calls"]},
+                                        "path":{"type":"string","minLength":1,"description":"Path relative to the resolved authorized project"},
+                                        "line":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Zero-based line"},
+                                        "column_utf16":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Zero-based UTF-16 code units, NOT column or a UTF-8 byte offset"}
+                                    }},
+                                    {"type":"object","additionalProperties":false,"required":["kind","query"],"properties":{
+                                        "kind":{"enum":["workspace_symbols"]},"query":{"type":"string","minLength":1,"maxLength":128}
+                                    }},
+                                    {"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{
+                                        "kind":{"enum":["diagnostics"]},"path":{"type":"string","minLength":1,"description":"Path relative to the resolved authorized project"}
+                                     }},
+                                    {"type":"object","additionalProperties":false,"required":["kind","path","line","column_utf16"],"properties":{
+                                        "kind":{"enum":["references"]},
+                                        "path":{"type":"string","minLength":1,"description":"Symbol use/declaration path relative to project"},
+                                        "line":{"type":"integer","minimum":0,"maximum":4294967295u64},
+                                        "column_utf16":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Zero-based UTF-16 code units, never column"},
+                                        "path_prefix":{"type":"string","minLength":1,"maxLength":512,"description":"Optional exact project-relative file/directory prefix; / separators, case-sensitive, no glob"},
+                                        "limit":{"type":"integer","minimum":1,"maximum":64,"default":64},
+                                        "cursor":{"type":"string","minLength":1,"maxLength":256,"description":"Opaque next_cursor; same query, filter and limit, fresh request_id. Reruns and checks result; stale_cursor requires restart."}
+                                    }}
+                                ]}
+                            }),
+                            "timeout_ms" if d.name=="managed_lsp"=>json!({"type":"integer","minimum":1000,"maximum":120000,"default":60000}),
                             "scope" if d.name=="managed_search_files" => json!({"type":"string","enum":["path","text"],"default":"path"}),
+                            "mode" if d.name=="managed_search_files" => json!({"type":"string","enum":["matches","files","count","statistics"],"default":"matches"}),
+                            "pattern_mode" if d.name=="managed_search_files" => json!({"type":"string","enum":["literal","regex"],"default":"literal"}),
+                            "case_sensitive"|"include_ignored" if d.name=="managed_search_files" => json!({"type":"boolean","default":false}),
+                            "include"|"exclude" if d.name=="managed_search_files" => json!({"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}}),
+                            "before"|"after" if d.name=="managed_search_files" => json!({"type":"integer","minimum":0,"maximum":5}),
+                            "cursor" if d.name=="managed_search_files" => json!({"type":"string","maxLength":1024}),
+                            "chars" if d.name=="managed_write_stdin" => json!({"type":"string","minLength":1}),
+                            "output_find_mode" => json!({"type":"string","enum":["literal","regex"],"default":"literal"}),
+                            "output_find_context" => json!({"type":"integer","minimum":0,"maximum":5,"default":0,"description":"Adjacent context lines, bounded separately from raw byte matching."}),
+                            "output_find" => json!({"type":"string","minLength":1,"maxLength":256,"description":"Literal UTF-8 search over retained settled command output; returns byte offsets with explicit gaps and match limits."}),
                             "scope" if d.name=="managed_read_history" => json!({"type":"string","enum":["assignment","prior_chat"],"default":"assignment","description":"Current assignment, or previous public context of this same chat after ACKing its active task."}),
                             "before_id" => json!({"type":"integer","minimum":1}),
                             "files" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
@@ -396,6 +442,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
                             "include_document" => json!({"type":"boolean","description":"With prior_chat and message_id, include an eligible public Markdown attachment from the earlier final reply."}),
                             "include_visuals" => json!({"type":"boolean","description":"With prior_chat and message_id, include eligible static visual source published by an earlier agent."}),
+                            "restore" => json!({"type":"boolean","description":"Only for separately enrolled Leader, not Worker reconnect."}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
                             "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
@@ -420,11 +467,11 @@ pub(super) fn tools() -> Vec<Tool> {
                             "change_outcome" => json!({"enum":["accepted","refused","error"]}),
                             "change_reason" => json!({"enum":["not_authorized","old_host_unknown","host_route_unavailable","fresh_launch_failed"]}),
                             "wait_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
-                            "timeout_ms" if d.name=="managed_exec_command" => json!({"type":"integer","minimum":1,"maximum":coding::SHELL_TIMEOUT_MAX_MS,"default":coding::SHELL_TIMEOUT_MAX_MS}),
+                            "timeout_ms" if d.name=="managed_exec_command" => json!({"type":"integer","minimum":1,"description":"Optional finite command timeout in milliseconds. Omit to use the current chat owner setting (30 min by default; Unlimited means no local command timer). An explicit duration cannot exceed a finite owner limit."}),
                             "workdir" if d.name=="managed_exec_command" => json!({"type":"string","description":"Existing directory relative to the managed workspace root, even in Full. Omit or pass . for the root. Absolute, parent-traversing, or escaping paths are not accepted."}),
                             "session_id" | "offset" | "timeout_ms" | "max_output_tokens" => json!({"type":"integer","minimum":1}),
-                            "trace_id" if matches!(d.name,"managed_status"|"managed_exec_command") => json!({"type":"string","format":"uuid","maxLength":36,"description":"Random canonical lowercase UUIDv4. Never pass a run ID, token, or task identifier."}),
-                            "wait_until" => json!({"type":"string","enum":["output","exit"],"default":"output","description":"exit waits for terminal outcome, steering or the yield deadline; does not extend timeout_ms."}),
+                            "trace_id" if matches!(d.name,"managed_status"|"managed_exec_command"|"managed_get_operation") => json!({"type":"string","format":"uuid","maxLength":36,"description":"Random canonical lowercase UUIDv4. Never pass a run ID, token, or task identifier."}),
+                            "wait_until" => json!({"type":"string","enum":["output","exit"],"description":"exit waits for terminal outcome, steering or the yield deadline; output returns early on bytes. Default exit for a cursorless noninteractive call, output otherwise."}),
                             "yield_time_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
                             "cols" => json!({"type":"integer","minimum":10,"maximum":400}),
                             "rows" => json!({"type":"integer","minimum":3,"maximum":160}),
@@ -442,18 +489,12 @@ pub(super) fn tools() -> Vec<Tool> {
                 .collect();
             let public_required=d.required.iter().copied().filter(|f|!session_field(d.name,f)).collect::<Vec<_>>();
             let mut input=schema(Value::Object(properties), &public_required);
-            if d.name=="managed_connect" {
-                Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":[
-                    {"required":["model","agent_ref"]},
-                    {"required":["model","agent_credential"]},
-                    {"not":{"anyOf":[{"required":["model"]},{"required":["agent_ref","agent_credential"]}]}}
-                ]}));
-            }
             let alternatives=match d.name{
                 "managed_send_message"=>Some(("text","jsx")),
                 "managed_read_file"=>Some(("path","files")),
                 "managed_view_image"=>Some(("path","message_id")),
                 "managed_publish_artifact"=>Some(("text","content_base64")),
+                "managed_get_operation"=>Some(("operation_id","request_id")),
                 _=>None,
             };
             if let Some((a,b))=alternatives {
@@ -480,7 +521,7 @@ pub(super) fn session_field(name:&str,key:&str)->bool{
     session_route(name).is_some()&&matches!(key,"run_id"|"runtime_token"|"assignment_id")
 }
 
-fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
+pub(super) fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
     let d = DEFS
         .iter()
         .find(|d| d.name == name)
@@ -508,8 +549,10 @@ fn artifact_text_page(bytes:&[u8],start:usize,max:usize)->crate::store::Result<(
 
 pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<RoleServer>)->crate::store::Result<Value>{
     if !crate::code_mode::NESTED.contains(&name){return Err("Tool unavailable in Code Mode".into())}
-    validate_fields(name,v)?;
-    coding::dispatch(s,name,v,ctx).await
+    let observed=registered_name(name).filter(|name|s.record_mcp_tool_invocation(name,true).is_ok());
+    let result=async {validate_fields(name,v)?;coding::dispatch(s,name,v,ctx).await}.await;
+    if let Some(name)=observed{let _=s.record_mcp_tool_finished(name,result.is_err());}
+    result
 }
 
 pub(super) async fn dispatch(
@@ -650,22 +693,15 @@ pub(super) async fn dispatch(
         s.require_app_running()?;
         let slot=fields.get("slot_id").map(|v|v.as_i64().filter(|n|(1..=33).contains(n)).ok_or("Invalid slot_id")).transpose()?;
         if fields.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
-        let (id, issued, auth)=match (optional_string("agent_ref")?,optional_string("agent_credential")?,optional_string("model")?) {
-            (None,None,Some(model))=>{
-                let (id,credential,auth)=s.connect_new_worker(model,slot,optional_string("agent_name")?)?;
-                (id,Some(credential),auth)
-            }
-            (Some(id),Some(credential),None)=>(id.to_owned(),None,
-                s.connect_agent_identity_with_host_ref(id,credential,slot,optional_string("agent_name")?)?),
-            _=>return Err("Give model for a new Worker, or both agent_ref and agent_credential for re-entry".into()),
-        };
+        if fields.get("restore").is_some_and(|v|v.as_bool()!=Some(false)){return Err("Recovery must be bound to the confirmed MCP transport".into());}
+        let (id,auth)=s.connect_fresh_worker(optional_string("model")?.unwrap_or("unknown"),slot,optional_string("agent_name")?,optional_string("agent_ref")?)?;
         let mut reply=serde_json::to_value(&auth).map_err(|e|e.to_string())?;
         reply["assignment_id"]=reply["assignment"]["id"].clone();
         reply["agent_ref"]=json!(id);
-        if let Some(credential)=issued {reply["agent_credential"]=json!(credential);}
+        reply["state"]=json!("connected");
         reply["device_id"]=json!(s.device_id());
         reply["app_instance_id"]=json!(s.instance_id());
-        return connect_inbox(s,reply,fields.get("wait_ms"),ctx).await;
+        return Ok(reply);
     }
     let run = string(&v, "run_id")?;
     if s.app_shutdown_signal().is_some(){
@@ -1025,19 +1061,6 @@ pub(super) async fn dispatch(
             s.verify_managed_assignment(run, token, assignment)?;
             Ok(result)
         }
-        "managed_get_operation" => {
-            if fields.contains_key("output_cursor") {
-                return coding::dispatch(s,name,&v,ctx).await;
-            }
-            if ["output_window_bytes","yield_time_ms","max_output_tokens"].iter().any(|key|fields.contains_key(*key)){
-                return Err("Supply output_cursor to wait for or page process output".into());
-            }
-            let mid = positive("operation_id")?;
-            let (call,observed)=s.managed_coding_snapshot(run,token,assignment,mid,None,0)?;
-            let mut answer=json!({"operation_id":mid,"status":call.status,"finished":!call.in_flight(),"call":call});
-            if let Some(view)=observed{view.append(&mut answer);}
-            Ok(answer)
-        }
         _ => Err("Unknown managed tool".into()),
     }
 }
@@ -1130,7 +1153,6 @@ pub(super) mod lifecycle_http_tests {
         last_app_us:Option<u128>,
         fixture_items:std::collections::HashMap<i64,Value>,
         fixture_proofs:std::collections::HashMap<i64,Value>,
-        explicit_fixture:bool,
     }
 
     impl Client {
@@ -1138,7 +1160,7 @@ pub(super) mod lifecycle_http_tests {
         async fn connect_named(url:String,name:&str)->Self {
             let mut s=Self{
                 http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
-                url,session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,last_app_us:None,fixture_items:Default::default(),fixture_proofs:Default::default(),explicit_fixture:true,
+                url,session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,last_app_us:None,fixture_items:Default::default(),fixture_proofs:Default::default(),
             };
             let init=s.rpc("initialize",json!({"protocolVersion":s.protocol,"capabilities":{},
                 "clientInfo":{"name":name,"version":"1"}}),false).await;
@@ -1149,9 +1171,17 @@ pub(super) mod lifecycle_http_tests {
             s
         }
         pub(crate) async fn connect_strict(url:String)->Self {
-            let mut s=Self::connect_named(url,"Session-bound lifecycle acceptance").await;
-            s.explicit_fixture=false;
-            s
+            Self::connect_named(url,"Session-bound lifecycle acceptance").await
+        }
+        async fn recover_leader_fixture(&mut self,store:&Store,args:Value)->Value {
+            let pending=self.call("managed_connect",args.clone()).await;
+            assert_eq!(pending["state"],"pending_owner","{pending}");
+            assert!(pending.get("runtime_token").is_none());
+            assert!(pending.get("agent_credential").is_none());
+            let denied=self.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await;
+            assert_eq!(denied["isError"],true,"pending recovery must not bind an MCP session");
+            store.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
+            self.call("managed_connect",args).await
         }
         pub(crate) async fn close(mut self) {
             let session=self.session.take().expect("MCP session");
@@ -1160,7 +1190,8 @@ pub(super) mod lifecycle_http_tests {
             assert!(reply.status().is_success(),"MCP session DELETE failed: {}",reply.status());
         }
         pub(crate) async fn rpc(&mut self,method:&str,params:Value,notice:bool)->Value{
-            self.sequence+=1;
+            static NEXT_REQUEST_ID:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+            self.sequence=NEXT_REQUEST_ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             let mut wire=json!({"jsonrpc":"2.0","method":method,"params":params});
             if !notice {wire["id"]=json!(self.sequence);}
             let mut req=self.http.post(&self.url)
@@ -1168,7 +1199,6 @@ pub(super) mod lifecycle_http_tests {
                 .header("Accept","application/json, text/event-stream")
                 .header("MCP-Protocol-Version",&self.protocol);
             if let Some(session)=&self.session {req=req.header("Mcp-Session-Id",session);}
-            if self.explicit_fixture {req=req.header("X-Agent-Chat-Test-Explicit-Route","1");}
             let res=req.body(wire.to_string()).send().await.unwrap();
             assert!(res.status().is_success(),"MCP HTTP status {}",res.status());
             self.last_app_us=res.headers().get("x-agent-chat-fixture-app-us").and_then(|v|v.to_str().ok()).and_then(|v|v.parse().ok());
@@ -1211,7 +1241,7 @@ pub(super) mod lifecycle_http_tests {
         }
         pub(crate) async fn call(&mut self,name:&str,args:Value)->Value{
             let result=self.rpc("tools/call",json!({"name":name,"arguments":args}),false).await;
-            assert_ne!(result["isError"],true,"Managed tool {name} refused");
+            assert_ne!(result["isError"],true,"Managed tool {name} refused: {}", result["structuredContent"]["error"]);
             let value=result["structuredContent"].clone();
             if let Some(items)=value["messages"].as_array(){
                 for item in items {if let Some(id)=item["id"].as_i64(){self.fixture_items.insert(id,item.clone());}}
@@ -1223,10 +1253,6 @@ pub(super) mod lifecycle_http_tests {
     #[tokio::test(flavor="multi_thread",worker_threads=3)]
     async fn status_trace_correlates_http_frames_and_errors_without_secret_data(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let run=uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",20).unwrap();
-        let invite=s.pool_handoff(&run).unwrap();
-        let runtime=s.connect_pool_runtime_with_consent(&run,invite["invitation"].as_str().unwrap(),"worker").unwrap();
         let lines=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let target=lines.clone();
         let sink=super::super::status_trace::Switch::new(move|line|target.lock().unwrap().push(line.into()));
@@ -1235,20 +1261,23 @@ pub(super) mod lifecycle_http_tests {
         let server=tokio::spawn(super::super::serve_with_status_trace(s.clone(),listener,Some(sink)));
         let mut a=Client::connect(url.clone()).await;
         let mut b=Client::connect(url.clone()).await;
+        let connection=a.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
+        let run=connection["run_id"].as_str().unwrap();
+        lines.lock().unwrap().clear();
         let ref_a=uuid::Uuid::new_v4().to_string();
         let ref_b=uuid::Uuid::new_v4().to_string();
         let (one,two)=tokio::join!(
             a.rpc("tools/call",json!({"name":"managed_status","arguments":{
-                "run_id":run,"runtime_token":runtime.runtime_token,"trace_id":ref_a}}),false),
+                "trace_id":ref_a}}),false),
             b.rpc("tools/call",json!({"name":"managed_status","arguments":{
-                "run_id":run,"runtime_token":"redaction-test-secret-token","trace_id":ref_b}}),false)
+                "runtime_token":"redaction-test-secret-token","trace_id":ref_b}}),false)
         );
         assert_ne!(one["isError"],true);
         assert_eq!(two["isError"],true);
         assert_eq!(one["_meta"]["agent-chat/status-trace"]["trace_id"],ref_a);
-        assert_eq!(two["_meta"]["agent-chat/status-trace"]["trace_id"],ref_b);
+        // Pre-dispatch refusals must not masquerade as an authenticated status result.
         let no=a.rpc("tools/call",json!({"name":"managed_status","arguments":{
-             "run_id":run,"runtime_token":runtime.runtime_token}}),false).await;
+             }}),false).await;
         assert_eq!(no["_meta"]["agent-chat/status-trace"]["correlation_state"],"missing");
         let ref_http=uuid::Uuid::new_v4().to_string();
         let rejected=a.http.post(&url).header("Accept","application/json, text/event-stream")
@@ -1261,7 +1290,7 @@ pub(super) mod lifecycle_http_tests {
         assert!(status>=400);
         let mut rows=Vec::new();
         for _ in 0..30{
-            rows=lines.lock().unwrap().iter().map(|l|serde_json::from_str::<Value>(l.split_once(' ').unwrap().1).unwrap()).filter(|v|v["record_kind"]=="end").collect();
+            rows=lines.lock().unwrap().iter().map(|l|serde_json::from_str::<Value>(l.split_once(' ').unwrap().1).unwrap()).filter(|v|v["record_kind"]=="end"&&(v["tool"]=="managed_status"||v["correlation"]==ref_http)).collect();
             if rows.len()==4{break;}
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1273,14 +1302,14 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(row["traceparent_state"],"missing");
             assert!(row["connection_request_index"].as_u64().unwrap()>0);
             assert!(row["request_first_chunk_us"].as_u64().unwrap()<=row["request_body_end_us"].as_u64().unwrap());
-            assert_eq!(row["tool_outcome"],outcome);
+            if outcome=="ok"{assert_eq!(row["tool_outcome"],"ok");}
             assert_eq!(row["transport_outcome"],"response_body_completed_locally");
-            for (p,q) in [("request_body_end_us","tool_enter_us"),("tool_enter_us","tool_dispatch_begin_us"),
+            if outcome=="ok" { for (p,q) in [("request_body_end_us","tool_enter_us"),("tool_enter_us","tool_dispatch_begin_us"),
                 ("tool_dispatch_begin_us","tool_dispatch_end_us"),("tool_dispatch_end_us","tool_adapted_us"),
                 ("http_headers_ready_us","response_first_chunk_ready_us"),("response_first_chunk_ready_us","response_body_end_us")]{
                 assert!(row[p].as_u64().unwrap()<=row[q].as_u64().unwrap(),"{p} {q} {row}");
             }
-            assert!(row["status_store_begin_us"].is_number()&&row["status_store_end_us"].is_number());
+            assert!(row["status_store_begin_us"].is_number()&&row["status_store_end_us"].is_number()); }
             if outcome=="ok"{
                 let us=|field:&str|row[field].as_u64().unwrap();
                 eprintln!("isolated correlated status us since ingress: body_end={} tool_enter={} dispatch_begin={} store_begin={} store_end={} adapted={} headers_ready={} body_first={} body_end_reply={}",
@@ -1296,7 +1325,7 @@ pub(super) mod lifecycle_http_tests {
         assert!(http["tool_enter_us"].is_null());
         let raw=lines.lock().unwrap().join("\n");
         assert!(!raw.contains("0123456789abcdef"));
-        for secret in [runtime.runtime_token.as_str(),run.as_str(),invite["invitation"].as_str().unwrap(),
+        for secret in [run,a.session.as_ref().unwrap().as_str(),
             "redaction-test-secret-token","redaction-test-secret-header","redaction-test-secret-body","authorization","assignment"]{
             assert!(!raw.contains(secret),"leaked forbidden field");
         }
@@ -1305,8 +1334,9 @@ pub(super) mod lifecycle_http_tests {
         let off_url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let off=tokio::spawn(super::super::serve_with_status_trace(s,listener,None));
         let mut disabled=Client::connect(off_url).await;
+        disabled.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
         let plain=disabled.rpc("tools/call",json!({"name":"managed_status","arguments":{
-            "run_id":run,"runtime_token":runtime.runtime_token,"trace_id":ref_a}}),false).await;
+            "trace_id":ref_a}}),false).await;
         assert_ne!(plain["isError"],true);
         assert!(plain["_meta"]["agent-chat/status-trace"].is_null());
         off.abort();
@@ -1316,36 +1346,30 @@ pub(super) mod lifecycle_http_tests {
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn status_latency_local_boundary_cold_and_warm(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let run=uuid::Uuid::new_v4().to_string();
-        s.queue_pool_launch(&run,None,None,"gpt-6.2-sol","worker",20).unwrap();
-        let ticket=s.pool_handoff(&run).unwrap();
-        let runtime=s.connect_pool_runtime_with_consent(&run,ticket["invitation"].as_str().unwrap(),"worker").unwrap();
-        let auth=json!({"run_id":run,"runtime_token":runtime.runtime_token});
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let median=|mut xs:Vec<u128>|{xs.sort_unstable();xs[xs.len()/2]};
         let mut cold=Vec::new();let mut app_cold=Vec::new();let mut init=Vec::new();
-        let mut warm=Vec::new();let mut app_warm=Vec::new();let mut store=Vec::new();
+        let mut warm=Vec::new();let mut app_warm=Vec::new();
         for _ in 0..7{
             let t=std::time::Instant::now();
             let mut c=Client::connect(url.clone()).await;
             init.push(t.elapsed().as_micros());
+            c.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
             for first in [true,false]{
                 let t=std::time::Instant::now();
-                let state=c.call("managed_status",auth.clone()).await;
+                let state=c.call("managed_status",json!({})).await;
                 let wall=t.elapsed().as_micros();
                 assert_eq!(state["state"],"available");
                 let app=c.last_app_us.expect("isolated server boundary");
 
                 if first{cold.push(wall);app_cold.push(app);}else{warm.push(wall);app_warm.push(app);}
             }
-            let t=std::time::Instant::now();
-            s.pool_runtime_state(&run,&runtime.runtime_token).unwrap();
-            store.push(t.elapsed().as_micros());
+            c.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         }
-        eprintln!("status fixture median us over seven: initialize+initialized={} first_call={} first_app_headers={} warm_call={} warm_app_headers={} direct_store={}",
-            median(init),median(cold),median(app_cold),median(warm),median(app_warm),median(store));
+        eprintln!("status fixture median us over seven: initialize+initialized={} first_call={} first_app_headers={} warm_call={} warm_app_headers={}",
+            median(init),median(cold),median(app_cold),median(warm),median(app_warm));
         server.abort();
     }
 
@@ -1522,10 +1546,11 @@ pub(super) mod lifecycle_http_tests {
         assert!(skill.contains("Dot asks the owner once in private"));
         assert!(skill.contains("the MCP under verification")&&skill.contains("verify the Hello delegation and detached signature"));
         assert!(skill.contains("`agent_ref` → native host reference privately")&&skill.contains("Do not publish native internal IDs"));
-        assert!(skill.contains("proves local identity possession")&&skill.contains("not native execution or inference continuity"));
-        assert!(skill.contains("There is no Ed25519 administration key")
-            && skill.contains("not a new secret, slot reservation or permission to launch"));
-        assert!(skill.contains("existing enrolled agent identity")||skill.contains("same enrolled agent identity"));
+        assert!(skill.contains("agent_ref")&&skill.contains("Existing native model context is preserved by the host, not restored by Agent Chat"));
+        assert!(!skill.contains("pending_owner")&&!skill.contains("recovery_request_id"),"ordinary Worker instructions must not require Leader recovery");
+        assert!(skill.contains("There is no Ed25519 administration key"));
+        assert!(skill.contains("fresh")&&skill.contains("agent_name")&&skill.contains("agent_ref"));
+        assert!(skill.contains("agent_ref")&&skill.contains("fresh"));
         let leader=client.call("read_chat_skill",json!({"section":"leader"})).await;
         assert!(leader["skill"].as_str().unwrap().contains("to the intended Leader at launch or restore"));
         assert!(skill.contains("reply_to={message_id,revision}")&&skill.contains("finish_through_message_id"));
@@ -1542,8 +1567,8 @@ pub(super) mod lifecycle_http_tests {
     }
 
     /// Spawned as a private child of tests/managed_latency_probe.py. The
-    /// ephemeral synthetic runtime credential is consumed from that pipe and
-    /// never written to disk or forwarded to the command-tool transcript.
+    /// an ephemeral local synthetic route is passed in the private pipe;
+    /// no durable model credential is created or forwarded.
     #[tokio::test]
     #[ignore="explicit transport benchmark; launch through the private probe"]
     async fn private_managed_latency_fixture() {
@@ -1555,20 +1580,23 @@ pub(super) mod lifecycle_http_tests {
         assert!(matches!(mode.as_str(), "connected" | "assigned" | "available" | "lost"));
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic transport benchmark",false).unwrap();
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let private = if mode == "connected" {
             let mut probe=Client::connect_strict(url.clone()).await;
-            let conn=probe.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+            let conn=probe.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
             json!({"url":url,"run_id":conn["run_id"],"session":probe.session,"protocol":probe.protocol})
-        } else {
-            json!({"url":url,"agent_ref":agent_ref,"agent_credential":agent_credential,"role":"worker"})
+        }else{
+            json!({"url":url,"model":"gpt-6.2-sol","role":"worker"})
         };
         use std::io::Write;
-        let send=||s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Synthetic latency probe.",&[],None).unwrap();
-        let early=(mode=="assigned").then(||{let start=unix_ms();let mid=send();(start,unix_ms(),mid)});
+        let send=||{
+            let snap=s.pool_snapshot().unwrap();
+            let run=snap.slots.iter().find(|r|r.listening).expect("waiting route").run_id.clone();
+            let agent=s.agent_ref_for_run(&run).unwrap().unwrap();
+            s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Synthetic latency probe.",&[],None).unwrap()
+        };
         println!("PRIVATE_LATENCY_ROUTE {private}");
         std::io::stdout().flush().unwrap();
         if mode == "lost" {
@@ -1578,7 +1606,7 @@ pub(super) mod lifecycle_http_tests {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.expect("server really committed the connection whose reply is discarded");
-            assert!(s.connect_agent_identity(&agent_ref,&agent_credential,None).is_err(),"an already-active identity cannot open a duplicate run");
+            assert_eq!(s.pool_snapshot().unwrap().slots.len(),1,"one committed connection, no duplicate run");
             assert!(!s.pool_snapshot().unwrap().slots[0].listening);
             println!("LOST_CONNECT_COMMITTED");
             std::io::stdout().flush().unwrap();
@@ -1586,14 +1614,14 @@ pub(super) mod lifecycle_http_tests {
             server.abort();
             return;
         }
-        let (send_start,committed,mid)=if let Some(value)=early{value}else{
+        let (send_start,committed,mid)={
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     if s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.listening){break;}
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.expect("wait until the full MCP client has a pending inbox request");
-            tokio::time::sleep(Duration::from_millis(1600)).await;
+            if mode!="assigned" {tokio::time::sleep(Duration::from_millis(1600)).await;}
             let start=unix_ms();let mid=send();(start,unix_ms(),mid)
         };
         println!("LATENCY_SENT {}",json!({"send_start_ms":send_start,"send_committed_ms":committed,"message_id":mid}));
@@ -1611,28 +1639,31 @@ pub(super) mod lifecycle_http_tests {
     async fn private_local_worker_cli_fixture() {
         assert_eq!(std::env::var("AGENT_CHAT_PRIVATE_CLI_FIXTURE").ok().as_deref(),Some("1"));
         use std::io::Write;
-        use crate::store::OutboundRecipient::Identity;
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let first=s.create_pool_chat("CLI fixture A",false).unwrap();
         let second=s.create_pool_chat("CLI fixture B",false).unwrap();
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let pin=s.authorize_synthetic_owner_for_acceptance();
         println!("PRIVATE_CLI_TRUSTED_PIN {}",json!({"public_fingerprint":pin}));
-        println!("PRIVATE_CLI_ROUTE {}",json!({"url":url,"agent_ref":agent_ref,"agent_credential":agent_credential,"role":"worker"}));
+        println!("PRIVATE_CLI_ROUTE {}",json!({"url":url,"model":"gpt-6.2-sol","role":"worker"}));
         std::io::stdout().flush().unwrap();
         let wait_free=||async{
             tokio::time::timeout(Duration::from_secs(12),async{
                 while !s.pool_snapshot().unwrap().slots.iter().any(|x|
-                    s.agent_ref_for_run(&x.run_id).unwrap().as_deref()==Some(agent_ref.as_str()) && x.listening && x.assignment_id.is_none()) {
+                    x.listening && x.assignment_id.is_none()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.expect("real local client is listening at application level");
         };
         wait_free().await;
-        let r=Identity(&agent_ref);
+        let agent_ref={
+            let snapshot=s.pool_snapshot().unwrap();
+            let run=&snapshot.slots.iter().find(|x|x.listening).unwrap().run_id;
+            s.agent_ref_for_run(run).unwrap().unwrap()
+        };
+        let r=crate::store::OutboundRecipient::Identity(&agent_ref);
         let exact="Исправь «тест»: \"alpha\".\nСтрока 2: λ.\n";
         let signed=s.send_user_to_recipient(&first,Some(r),exact,&[],None).unwrap();
         wait_free().await;
@@ -1694,8 +1725,8 @@ pub(super) mod lifecycle_http_tests {
             let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
             s.set_pool_orchestrator(false).unwrap();
             let chat=s.create_pool_chat("Restore MCP test",false).unwrap();
-            let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-            let old=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+            let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+            let old=s.fixture_connect_identity(&agent_ref,None).unwrap();
             let run=old.run_id.clone();
             let assigned=s.assign_pool_runtime(&run,&chat).unwrap();
             let a=&assigned;
@@ -1732,10 +1763,12 @@ pub(super) mod lifecycle_http_tests {
                 continue;
             }
             let mut next=Client::connect(url).await;
-            let live=next.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+            let live=next.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"wait_ms":0})).await;
+            assert_ne!(live["agent_ref"],agent_ref);
+            assert_ne!(live["run_id"],run);
             assert!(live["assignment"].is_null());
             assert!(live["assignment_id"].is_null());
-            let free=json!({"run_id":live["run_id"],"runtime_token":live["runtime_token"]});
+            let free=json!({});
             let (routing,mid)=tokio::join!(
                 next.call("managed_read_inbox",with(&free,json!({"wait_ms":4000}))),
                 async{
@@ -1753,7 +1786,7 @@ pub(super) mod lifecycle_http_tests {
             assert!(inbox["inputSchema"]["properties"].get("bind_on_assignment").is_none());
             let exact=routing["assignment"]["id"].as_str().unwrap();
             assert_ne!(a.id,exact);
-            let bound=with(&free,json!({"assignment_id":exact}));
+            let bound=json!({});
             assert_eq!(routing["next_action"],"continue_inbox_while_host_permits");
             let page=&routing;
             for args in [
@@ -1782,22 +1815,18 @@ pub(super) mod lifecycle_http_tests {
         let wanted=s.pool_controller_invitation().unwrap();
         let pair=s.pair_pool_controller(wanted["setup_invitation"].as_str().unwrap()).unwrap();
         let controller=pair["controller_token"].as_str().unwrap();
-        let (leader_ref,leader_secret)=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
-        let (worker_ref,worker_secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let leader_ref=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
         let chat=s.create_pool_chat("Synthetic chat",false).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let(mut w,mut l)=tokio::join!(Client::connect(url.clone()),Client::connect(url));
-        let wc=w.call("managed_connect",json!({"agent_ref":worker_ref,"agent_credential":worker_secret})).await;
+        let wc=w.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let worker=wc["run_id"].as_str().unwrap();
-        let lc=l.call("managed_connect",json!({"agent_ref":leader_ref,"agent_credential":leader_secret})).await;
+        let lc=l.recover_leader_fixture(&s,json!({"agent_ref":leader_ref,"restore":true,"wait_ms":0})).await;
         let leader_id=lc["run_id"].as_str().unwrap();
         assert!(wc["assignment"].is_null());
-        let route=|c:&Value|{
-            let base=json!({"run_id":c["run_id"],"runtime_token":c["runtime_token"],"wait_ms":4_000});
-            if let Some(a)=c["assignment"]["id"].as_str() {with(&base,json!({"assignment_id":a}))}else{base}
-        };
+        let route=|_:&Value|json!({"wait_ms":4000});
         let timed=w.call("managed_read_inbox",with(&route(&wc),json!({"wait_ms":15}))).await;
         assert!(timed["server_event"].is_null(),"ordinary expiry is not a shutdown");
         let seq=s.pool_control_page(Some(controller),None,0).unwrap().last().map_or(0,|e|e.seq);
@@ -1845,10 +1874,10 @@ pub(super) mod lifecycle_http_tests {
 
 
     #[tokio::test]
-    async fn owner_restore_ticket_settles_without_reservation_and_confirms_matching_identity(){
+    async fn owner_restore_ticket_settles_without_reservation_and_does_not_authenticate_fresh_identity(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let host_ref="/root/synthetic-restore-worker";
-        let (agent,secret,runtime)=s.connect_new_worker("gpt-6.2-sol",None,Some(host_ref)).unwrap();
+        let (agent,runtime)=s.connect_fresh_worker("gpt-6.2-sol",None,Some(host_ref),None).unwrap();
         s.age_demo_pool_contact(&runtime.run_id).unwrap();
         let id=s.queue_pool_replacement(&runtime.run_id,"restore").unwrap();
         let ticket=s.export_pool_session_change(&id).unwrap();
@@ -1857,7 +1886,7 @@ pub(super) mod lifecycle_http_tests {
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut controller=Client::connect(url.clone()).await;
-        let mut worker=Client::connect(url).await;
+        let mut worker=Client::connect(url.clone()).await;
         let accepted=controller.call("managed_session_change_feedback",with(&auth,json!({"revision":ticket["revision"],"change_outcome":"accepted"}))).await;
         let exact=with(&auth,json!({"revision":accepted["revision"],"old_run_id":runtime.run_id,"previous":"completed"}));
         let wrong=controller.rpc("tools/call",json!({"name":"managed_complete_session_change","arguments":with(&exact,json!({"old_run_id":uuid::Uuid::new_v4().to_string()}))}),false).await;
@@ -1871,21 +1900,23 @@ pub(super) mod lifecycle_http_tests {
         assert!(s.pool_snapshot().unwrap().slots.is_empty(),"no new physical reservation");
         let revoked=controller.rpc("tools/call",json!({"name":"managed_complete_session_change","arguments":exact}),false).await;
         assert_eq!(revoked["isError"],true);
-        let (foreign,foreign_secret)=s.fixture_enroll_identity("fixture","worker").unwrap();
-        let other=s.connect_agent_identity(&foreign,&foreign_secret,Some(runtime.slot)).unwrap();
-        assert_eq!(other.slot,runtime.slot);
-        assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="accepted"));
-        let next=worker.call("managed_connect",json!({"agent_ref":agent,"agent_credential":secret,"slot_id":settled["preferred_slot_id"]})).await;
-        assert_eq!(next["agent_ref"],agent);
-        assert_eq!(next["agent_name"],host_ref);
-        assert_ne!(next["run_id"],runtime.run_id);
-        assert_ne!(next["slot"],runtime.slot);
-        assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="confirmed"));
+        let mut foreign=Client::connect(url.clone()).await;
+        let other=foreign.call("managed_connect",json!({"model":"fixture","slot_id":runtime.slot})).await;
+        assert_eq!(other["slot"],runtime.slot);
+        let fresh=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent,
+            "agent_name":host_ref,"slot_id":runtime.slot,"wait_ms":0})).await;
+        assert_ne!(fresh["agent_ref"],agent);
+        assert_ne!(fresh["slot"],runtime.slot);
+        assert_ne!(fresh["run_id"],runtime.run_id);
+        assert!(fresh["assignment"].is_null());
+        assert_eq!(fresh["agent_name"],host_ref);
+        assert!(!s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="confirmed"),
+            "A declared host label or fresh identity cannot authenticate old completion");
         server.abort();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn historical_offline_address_unsigned_adoption_and_exact_first_inbox(){
+    async fn historical_offline_address_unsigned_adoption_preserves_undelivered_queue(){
         let uuid=||uuid::Uuid::new_v4().to_string();
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic offline recipient",false).unwrap();
@@ -1909,32 +1940,25 @@ pub(super) mod lifecycle_http_tests {
         assert!(!s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().delivered);
         let snap=admin.call("managed_admin_action",admin_args("snapshot",json!({}))).await;
         assert!(snap["agent_identities"].as_array().unwrap().iter().any(|a|a["agent_ref"]==id&&a["active_run"]==old_run&&a["enrolled"]==false));
-        let secret=crate::approval::nonce().unwrap();let foreign=crate::approval::nonce().unwrap();let stranger=uuid();
-        let digest=crate::approval::b64(&crate::approval::hash(secret.as_bytes()));
         let deny=|args:Value|json!({"name":"managed_admin_action","arguments":args});
-        let enroll=|agent:&str,hash:&str|admin_args("enroll_agent",json!({"request_id":uuid(),"agent_ref":agent,"credential_hash":hash,"role":"worker","model":"gpt-6.2-sol"}));
-        let adoption=|prior:&str,disposition:&str|admin_args("adopt_agent",json!({"request_id":uuid(),"agent_ref":id,"previous_run_id":prior,"previous":disposition,"credential_hash":digest}));
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":id,"agent_credential":secret}}),false).await["isError"],true);
-        assert_eq!(admin.rpc("tools/call",deny(enroll(&id,&digest)),false).await["isError"],true);
+        let enroll=|agent:&str|admin_args("enroll_agent",json!({"request_id":uuid(),"agent_ref":agent,"role":"worker","model":"gpt-6.2-sol"}));
+        let adoption=|prior:&str,disposition:&str|admin_args("adopt_agent",json!({"request_id":uuid(),"agent_ref":id,"previous_run_id":prior,"previous":disposition}));
+        assert_eq!(admin.rpc("tools/call",deny(enroll(&id)),false).await["isError"],true);
         assert_eq!(admin.rpc("tools/call",deny(adoption("wrong-run","completed")),false).await["isError"],true);
         assert_eq!(admin.rpc("tools/call",deny(adoption(&old_run,"unknown")),false).await["isError"],true);
-        admin.call("managed_admin_action",enroll(&stranger,&crate::approval::b64(&crate::approval::hash(foreign.as_bytes())))).await;
-        let foreign_conn=other.call("managed_connect",json!({"agent_ref":stranger,"agent_credential":foreign,"slot_id":1})).await;
+        let foreign_conn=other.call("managed_connect",json!({"model":"fixture","slot_id":1})).await;
         assert!(foreign_conn["messages"].as_array().unwrap().is_empty());
+        other.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let adopt=admin.call("managed_admin_action",adoption(&old_run,"completed")).await;
         assert_eq!(adopt["agent_ref"],id);assert_eq!(adopt["role"],"worker");assert_eq!(adopt["host_report_independently_verified"],false);
         assert!(adopt.get("agent_credential").is_none());
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_status","arguments":{"run_id":old_run,"runtime_token":old.runtime_token}}),false).await["isError"],true);
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":id,"agent_credential":foreign}}),false).await["isError"],true);
-        let conn=worker.call("managed_connect",json!({"agent_ref":id,"agent_credential":secret,"slot_id":1})).await;
-        assert_eq!(conn["assignment"]["chat_id"],chat);assert_eq!(conn["messages"].as_array().unwrap().len(),1);
-        assert_eq!(conn["messages"][0]["id"],mid);assert_eq!(conn["messages"][0]["owner_receipt_available"],true);
-        assert_eq!(conn["messages"][0]["signature_present"],true);
-        assert!(s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().delivered);
-        let auth=json!({"run_id":conn["run_id"],"runtime_token":conn["runtime_token"],"assignment_id":conn["assignment_id"]});
-        let revision=conn["messages"][0]["revision"].as_i64().unwrap();
-        let proof=worker.call("managed_report_signature_check",with(&auth,json!({"message_id":mid,"expected_revision":revision,"signature_state":"checking"}))).await;
-        assert_eq!(proof["proof"]["kind"],"owner");assert!(proof["proof"]["proof"]["receipt"].is_object());
+        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
+        let conn=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":id,"wait_ms":0})).await;
+        assert_ne!(conn["agent_ref"],id);assert_ne!(conn["run_id"],old_run);
+        assert!(conn["assignment"].is_null());assert_eq!(conn["messages"],json!([]));
+        assert!(!s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().delivered,
+            "An old logical recipient remains queued, never inherited by a label match");
+        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":mid,"expected_revision":0,"signature_state":"checking"}}),false).await["isError"],true);
         server.abort();
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -1950,7 +1974,7 @@ pub(super) mod lifecycle_http_tests {
         s.fixture_grant_managed_host(&chat,"host").unwrap();
         let b_chat=s.create_pool_chat("Synthetic other active session",false).unwrap();
         let other_chat=s.create_pool_chat("Synthetic private predecessor",false).unwrap();
-        let (old,_,_)=s.connect_new_worker("gpt-6.2-sol",Some(1),None).unwrap();
+        let (old,_)=s.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
         let old_mid=s.send_user_to_recipient(&other_chat,Some(crate::store::OutboundRecipient::Identity(&old)),
             "Private other route",&[],None).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1969,8 +1993,8 @@ pub(super) mod lifecycle_http_tests {
         let status=json!({"name":"managed_status","arguments":{}});
         assert_eq!(other.rpc("tools/call",status.clone(),false).await["isError"],true);
         let invoke=|arguments|json!({"name":"managed_connect","arguments":arguments});
-        for bad in [json!({"model":"gpt-6.2-sol","role":"leader"}),json!({"model":"gpt-6.2-sol","agent_ref":old}),
-                    json!({"model":"gpt-6.2-sol","chat_id":other_chat}),json!({"agent_ref":old}),json!({})]{
+        for bad in [json!({"model":"gpt-6.2-sol","role":"leader"}),json!({"model":"gpt-6.2-sol","chat_id":other_chat}),
+                    json!({"agent_ref":old,"agent_credential":"obsolete fixture"}),json!({"restore":true})]{
             assert_eq!(other.rpc("tools/call",invoke(bad),false).await["isError"],true);
         }
         let owner_send=async {
@@ -1994,9 +2018,9 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(conn["messages"].as_array().unwrap().len(),1);
         assert_eq!(conn["messages"][0]["id"],mid);
         assert!(!s.history(&other_chat).unwrap().into_iter().find(|m|m.id==old_mid).unwrap().delivered);
-        let credential=conn["agent_credential"].as_str().unwrap();
+        assert!(conn.get("agent_credential").is_none());
         assert!(conn.get("runtime_token").is_none());
-        assert_eq!(other.rpc("tools/call",invoke(json!({"agent_ref":old,"agent_credential":credential})),false).await["isError"],true);
+        assert_eq!(other.rpc("tools/call",invoke(json!({"agent_ref":old,"restore":true})),false).await["isError"],true,"Worker restore flag is not an authentication method");
         let b=other.call("managed_connect",json!({"model":"gpt-6.3-astra","slot_id":2})).await;
         assert_ne!(conn["slot"],b["slot"]);
         assert!(b["messages"].as_array().unwrap().is_empty());
@@ -2107,19 +2131,21 @@ pub(super) mod lifecycle_http_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-        let mut resumed=Client::connect_strict(url).await;
-        let rebound=resumed.call("managed_connect",json!({"agent_ref":id,"agent_credential":credential})).await;
-        assert_eq!(rebound["agent_ref"],id);assert_eq!(rebound["run_id"],conn["run_id"]);
-        assert_eq!(rebound["assignment_id"],conn["assignment_id"]);
-        assert!(rebound.get("agent_credential").is_none());assert!(rebound.get("runtime_token").is_none());
-        assert_eq!(worker.rpc("tools/call",status.clone(),false).await["isError"],true);
+        // A live accepted task cannot be recovered into a different transport.
+        let mut foreign=Client::connect_strict(url).await;
+        let stranger=foreign.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":id,"slot_id":conn["slot"],"wait_ms":0})).await;
+        assert_ne!(stranger["slot"],conn["slot"]);
+        assert_ne!(stranger["agent_ref"],id);
+        assert!(stranger["assignment"].is_null());
+        assert!(stranger["messages"].as_array().unwrap().is_empty());
+        let mut resumed=worker;
         assert_eq!(other.call("managed_status",json!({})).await["model_requested"],"gpt-6.3-astra");
         let final_args=json!({
             "request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Synthetic hello back",
             "reply_to":{"message_id":steer,"revision":rev2},"finish_through_message_id":steer
         });
         let mut pending=resumed.clone();
-        pending.sequence+=10_000;
+
         let (old_page,final_reply)=tokio::join!(
             pending.call("managed_read_inbox",json!({"wait_ms":4000})),
             async {
@@ -2195,11 +2221,12 @@ pub(super) mod lifecycle_http_tests {
         c.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let mut original=Client::connect_strict(url.clone()).await;
         let restored=original.call("managed_connect",json!({
-            "agent_ref":agent,"agent_credential":a_conn["agent_credential"],"agent_name":host_name
+            "model":"gpt-6.2-sol","agent_ref":agent,"agent_name":host_name,"wait_ms":0
         })).await;
-        assert_eq!(restored["slot"],7,"use the authenticated owner's last seat, not the label's newer seat 1");
-        assert_eq!(restored["agent_ref"],agent);
-        assert_eq!(restored["messages"][0]["id"],mid);
+        assert_eq!(restored["slot"],7,"prefer the explicitly referenced historical seat");
+        assert_ne!(restored["agent_ref"],agent);
+        assert_eq!(restored["messages"],json!([]));
+        assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         let mut another=Client::connect_strict(url).await;
         let another=another.call("managed_connect",json!({"model":"gpt-6.3-astra","agent_name":host_name})).await;
         assert_eq!(another["slot"],1,"pick the latest matching seat that is actually free");
@@ -2208,7 +2235,7 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn live_reentry_connect_wait_delivers_first_inbox_and_fences_old_session(){
+    async fn fresh_stale_seat_connect_wait_delivers_only_new_inbox_and_fences_old_session(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic re-entry wait",false).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2220,7 +2247,7 @@ pub(super) mod lifecycle_http_tests {
         let mut duplicate=Client::connect_strict(url).await;
         let snapshot=||json!({"action":"snapshot","parameters":{}});
         let host_ref="/root/synthetic-worker-address";
-        assert_eq!(old.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_name":host_ref}}),false).await["isError"],true);
+        assert_eq!(old.rpc("tools/call",json!({"name":"managed_connect","arguments":{"restore":true,"agent_name":host_ref}}),false).await["isError"],true);
         assert_eq!(old.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.2-sol","agent_name":"invalid?secret"}}),false).await["isError"],true);
         let first=old.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":2,"agent_name":host_ref})).await;
         let agent=first["agent_ref"].as_str().unwrap();
@@ -2232,7 +2259,8 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(slot2["last_binding"]["agent_ref"],agent);
         assert_eq!(slot2["last_binding"]["agent_name"],host_ref);
         assert!(snap["agent_identities"].as_array().unwrap().iter().any(|i|i["agent_ref"]==agent&&i["agent_name"]==host_ref));
-        assert!(!snap.to_string().contains(first["agent_credential"].as_str().unwrap()));
+        assert!(first.get("agent_credential").is_none());
+        assert!(!snap.to_string().contains(old.session.as_ref().unwrap()));
         let unrelated=duplicate.call("managed_connect",json!({"model":"gpt-6.3-astra","slot_id":4,"agent_name":host_ref})).await;
         assert_ne!(unrelated["agent_ref"],agent);
         assert!(unrelated["assignment_id"].is_null());
@@ -2243,29 +2271,34 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(snap["slot_directory"][3]["last_binding"]["agent_ref"],unrelated["agent_ref"]);
         assert_eq!(snap["slot_directory"][3]["last_binding"]["agent_name"],host_ref);
         assert_eq!(next.rpc("tools/call",json!({"name":"managed_connect","arguments":{
-            "agent_ref":agent,"agent_credential":first["agent_credential"],"agent_name":"/root/wrong"
-        }}),false).await["isError"],true);
+            "agent_ref":agent,"restore":true,"agent_name":host_ref
+        }}),false).await["isError"],true,"Worker recovery flag is retired");
+        s.lifecycle_test_age_contact(first["run_id"].as_str().unwrap()).unwrap();
+        let args=json!({"model":"gpt-6.2-sol","agent_ref":agent,"slot_id":2,"wait_ms":4000,"agent_name":host_ref});
         let (reentry,mid)=tokio::join!(
-            next.call("managed_connect",json!({
-                "agent_ref":agent,"agent_credential":first["agent_credential"],"wait_ms":4000,"agent_name":host_ref
-            })),
+            next.call("managed_connect",args),
             async{
                 tokio::time::timeout(Duration::from_secs(2),async{
                     while !s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.slot==2 && slot.listening) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }).await.expect("re-entry must actually wait for the mailbox");
-                s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent)),
-                    "Arrived while re-entry waited",&[],None).unwrap()
+                let fresh=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.slot==2&&r.listening).unwrap();
+                let fresh_identity=s.agent_ref_for_run(&fresh.run_id).unwrap().unwrap();
+                assert_ne!(fresh_identity,agent);
+                s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&fresh_identity)),
+                    "Arrived while fresh connect waited",&[],None).unwrap()
             }
         );
-        assert_eq!(reentry["run_id"],first["run_id"]);
+        assert_ne!(reentry["agent_ref"],agent);
+        assert_ne!(reentry["run_id"],first["run_id"]);
         assert_eq!(reentry["agent_name"],host_ref);
         assert_eq!(reentry["slot"],2);
         assert_eq!(reentry["messages"][0]["id"],mid);
         assert_eq!(reentry["assignment"]["chat_id"],chat);
         assert!(reentry.get("runtime_token").is_none());
         assert!(reentry.get("agent_credential").is_none());
+        assert!(reentry.get("recovery_request_id").is_none());
         let status=json!({"name":"managed_status","arguments":{}});
         assert_eq!(old.rpc("tools/call",status,false).await["isError"],true);
         assert_eq!(next.call("managed_status",json!({})).await["assignment"]["id"],reentry["assignment_id"]);
@@ -2273,7 +2306,7 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn enrolled_identity_connect_delivers_exact_owner_signed_offline_message(){
+    async fn enrolled_worker_metadata_does_not_deliver_old_queue_but_new_owner_message_is_signed(){
         let uuid=||uuid::Uuid::new_v4().to_string();
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic offline recipient",false).unwrap();
@@ -2282,13 +2315,12 @@ pub(super) mod lifecycle_http_tests {
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut admin=Client::connect(url.clone()).await;
         let mut worker=Client::connect(url.clone()).await;
-        let mut other=Client::connect(url).await;
+        let mut other=Client::connect(url.clone()).await;
         let admin_args=|verb:&str,parameters:Value|json!({"action":verb,"parameters":parameters});
         let agent=uuid();let stranger=uuid();
-        let secret=crate::approval::nonce().unwrap();let foreign=crate::approval::nonce().unwrap();
-        for (id,cred) in [(&agent,&secret),(&stranger,&foreign)]{
+        for id in [&agent,&stranger]{
             let receipt=admin.call("managed_admin_action",admin_args("enroll_agent",json!({"request_id":uuid(),"agent_ref":id,
-                "credential_hash":crate::approval::b64(&crate::approval::hash(cred.as_bytes())),"role":"worker","model":"fixture"}))).await;
+                "role":"worker","model":"fixture"}))).await;
             assert_eq!(receipt["agent_ref"],*id);
             assert!(receipt.get("agent_credential").is_none());
         }
@@ -2301,20 +2333,28 @@ pub(super) mod lifecycle_http_tests {
         let snap=admin.call("managed_admin_action",admin_args("snapshot",json!({}))).await;
         assert!(snap["local_routes"].as_array().unwrap().is_empty(),"offline queue must not reserve a physical slot");
         assert_eq!(snap["agent_identities"].as_array().unwrap().len(),2);
-        let wrong=other.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent,"agent_credential":foreign}}),false).await;
-        assert_eq!(wrong["isError"],true);
-        let stranger_conn=other.call("managed_connect",json!({"agent_ref":stranger,"agent_credential":foreign,"slot_id":1})).await;
+        let stranger_conn=other.call("managed_connect",json!({"model":"fixture","agent_ref":agent,"slot_id":1})).await;
+        assert_ne!(stranger_conn["agent_ref"],agent);
         assert!(stranger_conn["messages"].as_array().unwrap().is_empty());
-        let conn=worker.call("managed_connect",json!({"agent_ref":agent,"agent_credential":secret,"slot_id":1})).await;
-        assert_ne!(conn["slot"],1);
-        assert_eq!(conn["assignment"]["chat_id"],chat);
-        assert_eq!(conn["messages"][0]["id"],mid);
-        assert_eq!(conn["messages"][0]["owner_receipt_available"],true);
-        assert_eq!(conn["messages"][0]["signature_present"],true);
-        assert!(s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent,"agent_credential":secret}}),false).await["isError"],true);
-        let auth=json!({"run_id":conn["run_id"],"runtime_token":conn["runtime_token"],"assignment_id":conn["assignment_id"]});
-        let revision=conn["messages"][0]["revision"].as_i64().unwrap_or(0);
+        other.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        let conn=worker.call("managed_connect",json!({"model":"fixture","agent_ref":agent,"wait_ms":0})).await;
+        assert_ne!(conn["agent_ref"],agent);
+        assert!(conn["assignment"].is_null());
+        assert_eq!(conn["messages"],json!([]));
+        assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
+        let rejected=worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent,"agent_credential":"retired fixture"}}),false).await;
+        assert_eq!(rejected["isError"],true);
+        let fresh_id=conn["agent_ref"].as_str().unwrap();
+        let old_chat=chat;
+        let old_mid=mid;
+        let chat=s.create_pool_chat("Synthetic owner-routed new recipient",false).unwrap();
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(fresh_id)),"New explicitly routed hello",&[],None).unwrap();
+        let page=worker.call("managed_read_inbox",json!({})).await;
+        assert_eq!(page["messages"][0]["id"],mid);
+        assert_eq!(page["messages"][0]["owner_receipt_available"],true);
+        assert_eq!(page["messages"][0]["signature_present"],true);
+        let auth=json!({});
+        let revision=page["messages"][0]["revision"].as_i64().unwrap_or(0);
         let check=|state|with(&auth,json!({"message_id":mid,"expected_revision":revision,"signature_state":state}));
         let begin=worker.call("managed_report_signature_check",check("checking")).await;
         assert_eq!(begin["proof"]["kind"],"owner");
@@ -2326,6 +2366,7 @@ pub(super) mod lifecycle_http_tests {
         let receipt=worker.call("managed_send_message",with(&auth,json!({"request_id":uuid(),"kind":"final","text":"Hello back.",
             "reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid}))).await;
         assert_eq!(receipt["assignment_released"],true);
+        assert!(!s.history(&old_chat).unwrap().into_iter().find(|m|m.id==old_mid).unwrap().delivered);
         let run=conn["run_id"].as_str().unwrap();
         let host="synthetic-host-ref";
         admin.call("managed_admin_action",admin_args("record_host",json!({"run_id":run,"host_ref":host,"request_id":uuid()}))).await;
@@ -2333,18 +2374,19 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(wrong["isError"],true);
         let premature=admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":admin_args("restore",json!({"run_id":run,"host_ref":host,"request_id":uuid()}))}),false).await;
         assert_eq!(premature["isError"],true);
-        worker.call("managed_disconnect",json!({"run_id":run,"runtime_token":conn["runtime_token"],"disconnect_reason":"host_ending"})).await;
+        worker.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         admin.call("managed_admin_action",admin_args("stop",json!({"run_id":run,"host_ref":host,"request_id":uuid()}))).await;
         admin.call("managed_admin_action",admin_args("settle",json!({"run_id":run,"host_ref":host,"host_state":"completed","request_id":uuid()}))).await;
         let restored=admin.call("managed_admin_action",admin_args("restore",json!({"run_id":run,"host_ref":host,"request_id":uuid()}))).await;
-        assert_eq!(restored["agent_ref"],agent);
+        assert_eq!(restored["agent_ref"],fresh_id);
         assert!(restored.get("invitation").is_none());
         assert_eq!(restored["host_started"],false);
         assert_eq!(restored["host_report_independently_verified"],false);
         let snap=admin.call("managed_admin_action",admin_args("snapshot",json!({}))).await;
         assert!(!snap["local_routes"].as_array().unwrap().iter().any(|r|r["run_id"]==run));
-        let next=worker.call("managed_connect",json!({"agent_ref":agent,"agent_credential":secret,"slot_id":restored["preferred_slot_id"]})).await;
-        assert_eq!(next["agent_ref"],agent);
+        let mut worker=Client::connect(url).await;
+        let next=worker.call("managed_connect",json!({"model":"fixture","agent_ref":fresh_id,"wait_ms":0})).await;
+        assert_ne!(next["agent_ref"],fresh_id);
         assert_ne!(next["run_id"],run);
         assert!(next["messages"].as_array().unwrap().is_empty());
         let catalog=worker.rpc("tools/list",json!({}),false).await;
@@ -2379,7 +2421,7 @@ pub(super) mod lifecycle_http_tests {
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut admin=Client::connect(url.clone()).await;
-        let mut worker=Client::connect(url).await;
+        let mut worker=Client::connect(url.clone()).await;
         let args=|verb:&str,parameters:Value|json!({"action":verb,"parameters":parameters});
         async fn call_admin(admin:&mut Client,verb:&str,parameters:Value)->Value{
             let args=json!({"action":verb,"parameters":parameters});
@@ -2447,14 +2489,13 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(sound["notification_sound"],false);
         assert_eq!(call_admin(&mut admin, "get_app_settings",json!({})).await["notification_sound"],false);
 
-        let agent_ref=uuid();let original=crate::approval::nonce().unwrap();let rotated=crate::approval::nonce().unwrap();
-        let digest=|secret:&str|crate::approval::b64(&crate::approval::hash(secret.as_bytes()));
-        let enrolled=call_admin(&mut admin, "enroll_agent",json!({"request_id":uuid(),"agent_ref":agent_ref,"role":"worker","model":"gpt-6.2-sol","credential_hash":digest(&original)})).await;
+        let agent_ref=uuid();
+        let enrolled=call_admin(&mut admin, "enroll_agent",json!({"request_id":uuid(),"agent_ref":agent_ref,"role":"worker","model":"gpt-6.2-sol"})).await;
         assert_eq!(enrolled["enrolled"],true);
-        let rotated_receipt=call_admin(&mut admin, "rotate_agent",json!({"request_id":uuid(),"agent_ref":agent_ref,"role":"worker","model":"gpt-6.2-sol","credential_hash":digest(&rotated)})).await;
-        assert_eq!(rotated_receipt["enrolled"],true);
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent_ref,"agent_credential":original}}),false).await["isError"],true);
-        let conn=worker.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":rotated,"slot_id":5})).await;
+        assert_eq!(admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":args("rotate_agent",json!({}))}),false).await["isError"],true);
+        let conn=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"slot_id":5,"wait_ms":0})).await;
+        assert_ne!(conn["agent_ref"],agent_ref);
+        let agent_ref=conn["agent_ref"].as_str().unwrap();
         let run=conn["run_id"].as_str().unwrap().to_owned();
         assert_eq!(conn["slot"],5);
         assert!(conn["assignment"].is_null());
@@ -2489,7 +2530,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(stopped["stop_requested"],true);
         assert_eq!(stopped["host_stopped"],false);
         assert_eq!(admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":args("settle",json!({"run_id":run,"host_ref":host,"host_state":"completed","request_id":uuid()}))}),false).await["isError"],true,"cannot settle a live connection");
-        worker.call("managed_disconnect",json!({"run_id":run,"runtime_token":conn["runtime_token"],"disconnect_reason":"host_ending"})).await;
+        worker.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let settled=call_admin(&mut admin, "settle",json!({"run_id":run,"host_ref":host,"host_state":"completed","request_id":uuid()})).await;
         assert_eq!(settled["local_phase"],"disconnected");
         assert_eq!(settled["host_report_independently_verified"],false);
@@ -2497,16 +2538,17 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(restored["agent_ref"],agent_ref);
         assert_eq!(restored["host_started"],false);
         assert!(restored.get("invitation").is_none());
-        let next=worker.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":rotated,"slot_id":restored["preferred_slot_id"]})).await;
+        let mut worker=Client::connect(url).await;
+        let next=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"wait_ms":0})).await;
         assert_ne!(next["run_id"],run);
-        assert_eq!(next["agent_ref"],agent_ref);
+        assert_ne!(next["agent_ref"],agent_ref);
 
         let free_run=next["run_id"].as_str().unwrap();
         assert_eq!(admin.rpc("tools/call",json!({"name":"managed_admin_action","arguments":args("free_slot",json!({"run_id":free_run,"request_id":uuid()}))}),false).await["isError"],true);
         let freed=call_admin(&mut admin, "free_slot",json!({"run_id":free_run,"confirm_local_only":true,"request_id":uuid()})).await;
         assert_eq!(freed["slot_freed_locally"],true);
         assert_eq!(freed["host_stopped"],false);
-        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_status","arguments":{"run_id":free_run,"runtime_token":next["runtime_token"]}}),false).await["isError"],true);
+        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
         let history=call_admin(&mut admin, "history",json!({"chat_id":chat})).await;
         assert!(history["messages"].is_array());
         server.abort();
@@ -2560,15 +2602,12 @@ pub(super) mod lifecycle_http_tests {
         let mut admin=Client::connect(url.clone()).await;
         let mut worker=Client::connect(url).await;
         let args=|verb:&str,parameters:Value|json!({"action":verb,"parameters":parameters});
-        let agent_ref=uuid();let credential=crate::approval::nonce().unwrap();
-        let digest=crate::approval::b64(&crate::approval::hash(credential.as_bytes()));
-        admin.call("managed_admin_action",args("enroll_agent",json!({"request_id":uuid(),"agent_ref":agent_ref,"role":"worker","model":"gpt-6.2-sol","credential_hash":digest}))).await;
-        let connected=worker.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":credential})).await;
+        let connected=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let run=connected["run_id"].as_str().unwrap();
-        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
+        let auth=json!({});
         let selected=admin.call("managed_admin_action",args("select_recipient",json!({"chat_id":chat,"run_id":run,"request_id":uuid()}))).await;
         assert_eq!(selected["selected"],true);
-        let route=with(&auth,json!({"assignment_id":selected["assignment_id"]}));
+        let route=json!({});
         s.authorize_synthetic_owner_for_acceptance();
         let task="Change before to after in fixture-repo/check.txt, then verify the file.";
         let mid=s.send_user_composed_to(&chat,selected["assignment_id"].as_str(),task,&[],None).unwrap();
@@ -2637,11 +2676,9 @@ pub(super) mod lifecycle_http_tests {
         // Release the obsolete local reservation only with an explicit local-only decision.
         let freed=admin.call("managed_admin_action",admin_args("free_slot",json!({"request_id":uuid::Uuid::new_v4().to_string(),"run_id":run,"confirm_local_only":true}))).await;
         assert_eq!(freed["slot_freed_locally"],true);
-        let agent_ref=uuid::Uuid::new_v4().to_string();let secret=crate::approval::nonce().unwrap();
-        admin.call("managed_admin_action",admin_args("enroll_agent",json!({"request_id":uuid::Uuid::new_v4().to_string(),"agent_ref":agent_ref,"role":"worker","model":"fixture","credential_hash":crate::approval::b64(&crate::approval::hash(secret.as_bytes()))}))).await;
-        let connected=worker.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+        let connected=worker.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
         let run=connected["run_id"].as_str().unwrap().to_owned();
-        assert_eq!(worker.rpc("tools/call",reject("managed_host_read",read(connected["runtime_token"].clone(),"snapshot")),false).await["isError"],true);
+        assert_eq!(worker.rpc("tools/call",reject("managed_host_read",read(json!(connected["agent_ref"]),"snapshot")),false).await["isError"],true);
         let selected=admin.call("managed_admin_action",admin_args("select_recipient",json!({"request_id":uuid::Uuid::new_v4().to_string(),"chat_id":chat,"run_id":run}))).await;
         assert_eq!(selected["selected"],true);
         assert_eq!(selected["host_claimed"],false);
@@ -2649,9 +2686,9 @@ pub(super) mod lifecycle_http_tests {
         s.authorize_synthetic_owner_for_acceptance();
         let content="Summarize the synthetic chat.";
         let mid=s.send_user_composed_to(&chat,selected["assignment_id"].as_str(),content,&[],None).unwrap();
-        let auth=json!({"run_id":run,"runtime_token":connected["runtime_token"]});
+        let auth=json!({});
         let bound=worker.call("managed_read_inbox",auth.clone()).await;
-        let route=with(&auth,json!({"assignment_id":bound["assignment"]["id"]}));
+        let route=json!({});
         let inbox=worker.call("managed_read_inbox",route.clone()).await;
         assert_eq!(inbox["messages"][0]["id"],mid);
         assert_ne!(inbox["messages"][0]["sender"],"dot");
@@ -2661,23 +2698,21 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(verify["verification"],"signed");
         worker.close().await;admin.close().await;server.abort();
     }    #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn enrolled_mcp_identity_checks_role_credentials_and_atomic_connection(){
+    async fn enrolled_worker_metadata_cannot_elevate_role_and_fresh_connect_is_atomic(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("fixture","worker").unwrap();
-        let (other,other_secret)=s.fixture_enroll_identity("fixture","worker").unwrap();
+        let agent_ref=s.fixture_enroll_identity("fixture","worker").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut a=Client::connect(url.clone()).await;
         let attempt=|args:Value|json!({"name":"managed_connect","arguments":args});
         for bad in [
-            json!({"agent_ref":agent_ref,"agent_credential":other_secret}),
-            json!({"agent_ref":other,"agent_credential":secret}),
-            json!({"agent_ref":agent_ref,"agent_credential":secret,"accept_role":"leader"}),
-            json!({"agent_ref":agent_ref,"agent_credential":secret,"slot_id":0}),
-            json!({"agent_ref":agent_ref,"agent_credential":secret,"slot_id":34}),
-            json!({"agent_ref":agent_ref}),
-            json!({"run_id":agent_ref,"invitation":secret,"accept_role":"worker"}),
+            json!({"agent_ref":agent_ref,"agent_credential":"obsolete"}),
+            json!({"model":"fixture","role":"leader"}),
+            json!({"model":"fixture","slot_id":0}),
+            json!({"model":"fixture","slot_id":34}),
+            json!({"restore":true,"agent_ref":agent_ref}),
+            json!({"run_id":agent_ref,"invitation":"obsolete","accept_role":"worker"}),
         ]{
             assert_eq!(a.rpc("tools/call",attempt(bad),false).await["isError"],true);
         }
@@ -2685,33 +2720,29 @@ pub(super) mod lifecycle_http_tests {
         let tools=catalog["tools"].as_array().unwrap();
         let connect=tools.iter().find(|t|t["name"]=="managed_connect").unwrap();
         assert!(connect["inputSchema"]["properties"]["model"].is_object());
-        assert!(connect["inputSchema"]["not"]["anyOf"].is_array());
+        assert_eq!(connect["inputSchema"]["properties"]["restore"]["type"],"boolean");
+        assert!(connect["inputSchema"]["properties"].get("agent_credential").is_none());
         assert!(connect["inputSchema"]["properties"].get("accept_role").is_none());
         assert!(!tools.iter().any(|t|t["name"]=="managed_ack_launch"));
         assert!(s.pool_snapshot().unwrap().slots.is_empty());
         let mut b=Client::connect(url).await;
-        let req=attempt(json!({"agent_ref":agent_ref,"agent_credential":secret,"slot_id":3}));
-        let (left,right)=tokio::join!(a.rpc("tools/call",req.clone(),false),b.rpc("tools/call",req.clone(),false));
-        assert_ne!(left["isError"]==true,right["isError"]==true,"atomic claim has exactly one winner");
-        let winner=if left["isError"]==true{right}else{left};
-        let identity=&winner["structuredContent"];
-        assert_eq!(identity["agent_ref"],agent_ref);
-        assert_eq!(identity["role"],"worker");
-        assert_eq!(identity["slot"],3);
-        assert!(identity["assignment"].is_null());
-        let run=identity["run_id"].as_str().unwrap();
-        let slot=s.pool_snapshot().unwrap().slots.into_iter().find(|x|x.run_id==run).unwrap();
-        assert_eq!(slot.status(),"Available");
-        assert!(!slot.listening);
-        let auth=json!({"run_id":run,"runtime_token":identity["runtime_token"]});
-        assert_eq!(a.rpc("tools/call",req,false).await["isError"],true);
-        assert_eq!(a.rpc("tools/call",attempt(json!({"agent_ref":other,"agent_credential":identity["runtime_token"]})),false).await["isError"],true);
-        for (name,args) in [("managed_control_events",auth.clone()),("managed_control_handoff",json!({"controller_token":identity["runtime_token"],"request_id":"unrelated-control"}))] {
+        let req=json!({"model":"fixture","agent_ref":agent_ref,"slot_id":3,"wait_ms":0});
+        let (left,right)=tokio::join!(a.call("managed_connect",req.clone()),b.call("managed_connect",req.clone()));
+        assert_ne!(left["agent_ref"],agent_ref);
+        assert_ne!(right["agent_ref"],agent_ref);
+        assert_ne!(left["agent_ref"],right["agent_ref"]);
+        assert_ne!(left["run_id"],right["run_id"]);
+        assert_ne!(left["slot"],right["slot"]);
+        assert!(left["slot"]==3||right["slot"]==3);
+        for fresh in [&left,&right] {
+            assert_eq!(fresh["role"],"worker");
+            assert!(fresh["assignment"].is_null());
+            assert!(fresh.get("recovery_request_id").is_none());
+        }
+        assert_eq!(a.rpc("tools/call",attempt(req),false).await["isError"],true,"one MCP session cannot replace its own current route");
+        for (name,args) in [("managed_control_events",json!({})),("managed_control_handoff",json!({"controller_token":agent_ref,"request_id":"unrelated-control"}))] {
             assert_eq!(a.rpc("tools/call",json!({"name":name,"arguments":args}),false).await["isError"],true);
         }
-        let foreign=a.call("managed_connect",json!({"agent_ref":other,"agent_credential":other_secret,"slot_id":3})).await;
-        assert_ne!(foreign["slot"],3);
-        assert!(foreign["assignment"].is_null());
         server.abort();
     }
 
@@ -2719,25 +2750,24 @@ pub(super) mod lifecycle_http_tests {
     async fn enrolled_leader_keeps_dedicated_chat_and_existing_control_feed(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         s.set_pool_orchestrator(true).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
+        let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         // No accepted feedback/legacy launch ACK is used for this runtime.
         let mut a=Client::connect(url).await;
-        let connection=a.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+        let connection=a.recover_leader_fixture(&s,json!({"agent_ref":agent_ref,"restore":true,"wait_ms":0})).await;
         let run=connection["run_id"].as_str().unwrap();
         assert_eq!(connection["role"],"leader");
-        let assignment=connection["assignment"]["id"].as_str().unwrap();
+        assert!(connection["assignment"]["id"].is_string());
         let snap=s.pool_snapshot().unwrap();
         let seat=snap.slots.iter().find(|x|x.run_id==run).unwrap();
         assert!(seat.idle_deadline.is_none());
         assert_eq!(snap.leader_chat_id.as_deref(),connection["assignment"]["chat_id"].as_str());
-        let (worker_ref,worker_secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let worker=s.connect_agent_identity(&worker_ref,&worker_secret,None).unwrap().run_id;
+        let worker_ref=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let worker=s.fixture_connect_identity(&worker_ref,None).unwrap().run_id;
         s.queue_pool_stop(&worker).unwrap();
-        let combined=a.call("managed_wait_leader",json!({"run_id":run,"runtime_token":connection["runtime_token"],
-            "assignment_id":assignment,"after_seq":0,"wait_ms":0})).await;
+        let combined=a.call("managed_wait_leader",json!({"after_seq":0,"wait_ms":0})).await;
         assert!(combined["control_events"].as_array().unwrap().iter().any(|e|e["run_id"]==worker&&e["kind"]=="stop"));
         assert!(!combined.to_string().contains("invitation"));
         server.abort();
@@ -2751,14 +2781,15 @@ pub(super) mod lifecycle_http_tests {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
-        let mut client=Client::connect(url).await;
+
         let mut previous=None;
         for (i,current_chat) in [&chat,&chat,&chat,&foreign].into_iter().enumerate(){
-            let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-            let credential=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+            let mut client=Client::connect(url.clone()).await;
+
+            let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
             let run=credential["run_id"].as_str().unwrap().to_owned();
             let bound=s.assign_pool_runtime(&run,current_chat).unwrap();
-            let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":bound.id});
+            let route=json!({});
             let instruction=s.send_user_composed_to(current_chat,Some(&bound.id),"Fixture request",&[],None).unwrap();
             client.call("managed_read_inbox",route.clone()).await;
             if let Some(mid)=previous{
@@ -2814,12 +2845,12 @@ pub(super) mod lifecycle_http_tests {
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut client=Client::connect(url.clone()).await;
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let credential=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+
+        let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let run=credential["run_id"].as_str().unwrap().to_owned();
         let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
-        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":assignment.id});
-        let unbound=json!({"run_id":run,"runtime_token":credential["runtime_token"]});
+        let route=json!({});
+        let unbound=json!({});
         let mut png=Vec::new();
         let rgba=[255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255];
         image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba,2,2,image::ExtendedColorType::Rgba8).unwrap();
@@ -2834,12 +2865,12 @@ pub(super) mod lifecycle_http_tests {
             crate::store::ArtifactDraft::new("paper.docx",b"Not an inert text attachment".to_vec()).unwrap(),
         ];
         let mut other=Client::connect(url.clone()).await;
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let foreign_credential=other.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+
+        let foreign_credential=other.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let foreign_run=foreign_credential["run_id"].as_str().unwrap().to_owned();
         let foreign_assignment=s.assign_pool_runtime(&foreign_run,&foreign).unwrap();
-        let foreign_route=json!({"run_id":foreign_run,"runtime_token":foreign_credential["runtime_token"],"assignment_id":foreign_assignment.id});
-        let foreign_id=s.send_user_to_recipient_with_artifacts(&foreign,Some(crate::store::OutboundRecipient::Assignment(&foreign_assignment.id)),"Never deliver this to A",&[],None,
+        let foreign_route=json!({});
+        let _foreign_id=s.send_user_to_recipient_with_artifacts(&foreign,Some(crate::store::OutboundRecipient::Assignment(&foreign_assignment.id)),"Never deliver this to A",&[],None,
             &[crate::store::ArtifactDraft::new("outside.txt",b"OUTSIDE-CHAT-WITNESS".to_vec()).unwrap()]).unwrap();
         let id=s.send_user_to_recipient_with_artifacts(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),
             "Explain this",&[],None,&selected).unwrap();
@@ -2883,13 +2914,6 @@ pub(super) mod lifecycle_http_tests {
         let foreign_page=other.call("managed_read_inbox",foreign_route.clone()).await;
         let foreign_message=&foreign_page["messages"][0];
         let outside=foreign_message["artifacts"][0]["id"].as_str().unwrap();
-        let req=s.managed_inbox_artifact(&run,credential["runtime_token"].as_str().unwrap(),&assignment.id,foreign_id,
-            foreign_message["revision"].as_i64(),outside,256*1024).unwrap();
-        assert!(req.is_none());
-        let local_id=msg["artifacts"][0]["id"].as_str().unwrap();
-        let wrong_revision=Some(msg["revision"].as_i64().unwrap_or(0)+1);
-        assert!(s.managed_inbox_artifact(&run,credential["runtime_token"].as_str().unwrap(),
-            &assignment.id,id,wrong_revision,local_id,256*1024).unwrap().is_none());
         let outside_rpc=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":outside}))}),false).await;
         assert_eq!(outside_rpc["isError"],true);
         let repeated=client.rpc("tools/call",call(route.clone()),false).await;
@@ -2911,6 +2935,30 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(mapped.iter().filter(|x|x["type"]=="resource_link").count(),3);
         assert!(serde_json::to_vec(&bounded).unwrap().len()<512*1024);
         server.abort();
+    }
+
+    #[test]
+    fn inbox_artifact_store_exact_revision_and_foreign_route_are_fenced() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic direct artifact scope",false).unwrap();
+        let foreign=s.create_pool_chat("Synthetic different direct scope",false).unwrap();
+        let mut routes=Vec::new();
+        for chat in [&chat,&foreign] {
+            let identity=s.fixture_enroll_identity("fixture","worker").unwrap();
+            let runtime=s.fixture_connect_identity(&identity,None).unwrap();
+            let assignment=s.assign_pool_runtime(&runtime.run_id,chat).unwrap();
+            let mid=s.send_user_to_recipient_with_artifacts(chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),
+                "Synthetic direct attachment",&[],None,&[crate::store::ArtifactDraft::new("evidence.txt",b"fixture".to_vec()).unwrap()]).unwrap();
+            let inbox=s.managed_inbox(&runtime.run_id,&runtime.runtime_token,&assignment.id).unwrap();
+            let item=inbox.into_iter().find(|m|m.id==mid).unwrap();
+            routes.push((runtime,assignment,item));
+        }
+        let (runtime,assignment,local)=&routes[0];
+        let outside=&routes[1].2;
+        let check=|mid,revision,id:&str|s.managed_inbox_artifact(&runtime.run_id,&runtime.runtime_token,&assignment.id,mid,revision,id,256*1024).unwrap();
+        assert!(check(local.id,local.revision,&local.artifacts[0].id).is_some());
+        assert!(check(local.id,Some(local.revision.unwrap_or(0)+1),&local.artifacts[0].id).is_none());
+        assert!(check(outside.id,outside.revision,&outside.artifacts[0].id).is_none());
     }
 
     #[tokio::test]
@@ -2940,11 +2988,13 @@ pub(super) mod lifecycle_http_tests {
             (Client::connect(url).await,server)
         }
         async fn bind(s:&Store,client:&mut Client,chat:&str)->Value {
-            let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-            let session=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+
+            let session=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
             let run=session["run_id"].as_str().unwrap().to_owned();
             let bound=s.assign_pool_runtime(&run,chat).unwrap();
-            json!({"run_id":run,"runtime_token":session["runtime_token"],"assignment_id":bound.id})
+            let delivered=client.call("managed_read_inbox",json!({"wait_ms":0})).await;
+            assert_eq!(delivered["assignment_id"],bound.id);
+            json!({"run_id":run,"assignment_id":bound.id})
         }
         fn call(tool:&str,args:Value)->Value {json!({"name":tool,"arguments":args})}
 
@@ -2952,7 +3002,7 @@ pub(super) mod lifecycle_http_tests {
         let route=bind(&s,&mut client,&chat).await;
         let markdown="é\r\n".repeat(16_384);
         assert_eq!(markdown.len(),65_536);
-        let sent=client.call("managed_send_message",with(&route,json!({"text":"Historical attachment fixture",
+        let sent=client.call("managed_send_message",with(&json!({}),json!({"text":"Historical attachment fixture",
             "kind":"intermediate","request_id":"old-document","document":{"name":"historical.md","markdown":markdown}}))).await;
         let mid=sent["message_id"].as_i64().unwrap();
         let id=format!("reply-document:{mid}");
@@ -2965,7 +3015,7 @@ pub(super) mod lifecycle_http_tests {
         let snapshots:i64=source.query_row("SELECT count(*) FROM chat_artifacts",[],|r|r.get(0)).unwrap();
         assert_eq!(snapshots,0);
         drop(source);
-        let list=client.call("managed_list_artifacts",with(&route,json!({"message_id":mid}))).await;
+        let list=client.call("managed_list_artifacts",with(&json!({}),json!({"message_id":mid}))).await;
         let rows=list["artifacts"].as_array().unwrap();
         assert_eq!(rows.len(),1);
         assert_eq!(rows[0]["id"],id);
@@ -2977,7 +3027,7 @@ pub(super) mod lifecycle_http_tests {
         let mut bytes=Vec::new();
         let mut offset=0;
         loop {
-            let page=client.call("managed_read_artifact",with(&route,json!({"artifact_id":id,"mode":"original",
+            let page=client.call("managed_read_artifact",with(&json!({}),json!({"artifact_id":id,"mode":"original",
                 "max_bytes":32767,"byte_offset":offset}))).await;
             let data=page["content_base64"].as_str().unwrap();
             bytes.extend(base64::engine::general_purpose::STANDARD.decode(data).unwrap());
@@ -2988,9 +3038,9 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(bytes,original);
         let catalog=client.rpc("tools/list",json!({}),false).await;
         assert!(!catalog["tools"].as_array().unwrap().iter().any(|t|t["name"]=="managed_read_markdown_attachment"));
-        assert_eq!(client.rpc("tools/call",call("managed_read_markdown_attachment",with(&route,json!({"message_id":mid}))),false).await["isError"],true);
+        assert_eq!(client.rpc("tools/call",call("managed_read_markdown_attachment",with(&json!({}),json!({"message_id":mid}))),false).await["isError"],true);
         s.release_pool_assignment(route["run_id"].as_str().unwrap(),route["assignment_id"].as_str().unwrap()).unwrap();
-        assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&route,json!({"artifact_id":id}))),false).await["isError"],true);
+        assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&json!({}),json!({"artifact_id":id}))),false).await["isError"],true);
         server.abort();
         let _=server.await;
         drop(s);
@@ -3001,16 +3051,15 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(reopened_bytes,original);
         assert_eq!(artifact.sha256,expected_digest);
         assert!(reopened.chat_artifact_blob(&foreign,&id).is_err());
-        let (mut client,server)=serve(&reopened).await;
         for destination in [&chat,&foreign] {
-            let bound=bind(&reopened,&mut client,destination).await;
-            let list=client.call("managed_list_artifacts",with(&bound,json!({"message_id":mid}))).await;
+            let (mut client,server)=serve(&reopened).await;
+            let _bound=bind(&reopened,&mut client,destination).await;
+            let list=client.call("managed_list_artifacts",with(&json!({}),json!({"message_id":mid}))).await;
             assert_eq!(list["artifacts"],json!([]));
-            assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&bound,json!({"artifact_id":id}))),false).await["isError"],true);
+            assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&json!({}),json!({"artifact_id":id}))),false).await["isError"],true);
+            server.abort();
+            let _=server.await;
         }
-        assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&route,json!({"artifact_id":id}))),false).await["isError"],true);
-        server.abort();
-        let _=server.await;
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -3037,11 +3086,11 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(ids_schema["maxItems"],8);
         assert_eq!(ids_schema["uniqueItems"],true);
         assert_eq!(ids_schema["items"]["format"],"uuid");
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let credential=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+
+        let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let run=credential["run_id"].as_str().unwrap().to_owned();
         let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
-        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":assignment.id});
+        let route=json!({});
         let mut png=Vec::new();
         let rgba=[255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255];
         image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba,2,2,image::ExtendedColorType::Rgba8).unwrap();
@@ -3139,11 +3188,11 @@ pub(super) mod lifecycle_http_tests {
             base64::engine::general_purpose::STANDARD.encode(opaque));
 
         let mut other=Client::connect(url).await;
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let credential=other.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+
+        let credential=other.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let other_run=credential["run_id"].as_str().unwrap().to_owned();
         let scope=s.assign_pool_runtime(&other_run,&foreign).unwrap();
-        let wrong=json!({"run_id":other_run,"runtime_token":credential["runtime_token"],"assignment_id":scope.id});
+        let wrong=json!({});
         let other_mid=s.send_user_composed_to(&foreign,Some(&scope.id),"Separate legitimate task",&[],None).unwrap();
         other.call("managed_read_inbox",wrong.clone()).await;
         other.accept_fixture(with(&wrong,json!({"message_id":other_mid}))).await;
@@ -3185,7 +3234,9 @@ pub(super) mod lifecycle_http_tests {
         let references=s.list_chat_artifact_references(&chat).unwrap();
         assert_eq!(references.iter().filter(|a|a.id==binary_id&&a.message_id==Some(reply_mid)).count(),1);
         let next=s.assign_pool_runtime(&run,&chat).unwrap();
-        let renewed=with(&route,json!({"assignment_id":next.id}));
+        let delivered=client.call("managed_read_inbox",json!({"wait_ms":0})).await;
+        assert_eq!(delivered["assignment_id"],next.id);
+        let renewed=json!({});
         let now=client.call("managed_list_artifacts",renewed.clone()).await;
         assert_eq!(now["artifacts"],json!([]));
         for id in [image_id,opaque_id,published_png,doc_id,binary_id] {
@@ -3204,15 +3255,15 @@ pub(super) mod lifecycle_http_tests {
     async fn literal_math_and_end_of_turn_alert_on_the_managed_http_route() {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic formula",false).unwrap();
-        let (agent_ref,agent_credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut client=Client::connect(url).await;
-        let credential=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":agent_credential})).await;
+        let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         let run=credential["run_id"].as_str().unwrap().to_owned();
         let bound=s.assign_pool_runtime(&run,&chat).unwrap();
-        let route=json!({"run_id":run,"runtime_token":credential["runtime_token"],"assignment_id":bound.id});
+        let route=json!({});
         let instruction=s.send_user_composed_to(&chat,Some(&bound.id),"Fixture request",&[],None).unwrap();
         client.call("managed_read_inbox",route.clone()).await;
         client.accept_fixture(with(&route,json!({"message_id":instruction}))).await;
@@ -3256,20 +3307,21 @@ pub(super) mod lifecycle_http_tests {
     async fn managed_send_unknown_receipt_is_idempotent_and_does_not_consume_new_steering(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let chat=s.create_pool_chat("Synthetic chat",true).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let send=|text|s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),text,&[],None).unwrap();
-        let first=send("First request.");
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let task=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut client=Client::connect_strict(url.clone()).await;
-        let c=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+        let c=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
+        let agent_ref=c["agent_ref"].as_str().unwrap();
+        let send=|text|s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent_ref)),text,&[],None).unwrap();
+        let first=send("First request.");
+        let c=client.call("managed_read_inbox",json!({})).await;
         assert!(c.get("runtime_token").is_none());
         let revision=c["messages"][0]["revision"].as_i64().unwrap_or(0);
         client.accept_fixture(json!({"message_id":first})).await;
         let args=json!({"request_id":"progress-lost-fixture","kind":"intermediate",
             "text":"Progress receipt dropped.","reply_to":{"message_id":first,"revision":revision}});
-        client.sequence+=1;
+        client.sequence=9_000_000_000;
         let lost=client.http.post(&url)
             .header("Content-Type","application/json")
             .header("Accept","application/json, text/event-stream")
@@ -3287,8 +3339,9 @@ pub(super) mod lifecycle_http_tests {
         // Client abandons the HTTP response without decoding any MCP receipt.
         drop(lost);
         let steering=send("New steering, keep pending.");
-        let mut recovery=Client::connect_strict(url).await;
-        assert_eq!(recovery.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await["run_id"],c["run_id"]);
+        let mut foreign=Client::connect_strict(url).await;
+        assert_eq!(foreign.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
+        let mut recovery=client; // Same admitted MCP session, new HTTP requests.
         let page=recovery.call("managed_read_inbox",json!({})).await;
         assert!(page["messages"].as_array().unwrap().iter().any(|m|m["id"]==steering));
         let row=recovery.call("managed_send_message",args).await;
@@ -3309,17 +3362,17 @@ pub(super) mod lifecycle_http_tests {
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         let hidden_title="private project sentinel";
         let chat=s.create_pool_chat(hidden_title,false).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
 
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut client=Client::connect(url.clone()).await;
-        let credential=client.call("managed_connect",json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+        let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         assert!(credential["assignment"].is_null());
         assert!(!credential.to_string().contains(hidden_title));
         let run=credential["run_id"].as_str().unwrap().to_owned();
-        let auth=json!({"run_id":run,"runtime_token":credential["runtime_token"]});
+        let agent_ref=credential["agent_ref"].as_str().unwrap();
+        let auth=json!({});
         let tick=std::time::Instant::now();
         let status=client.call("managed_status",auth.clone()).await;
         eprintln!("isolated local_http first_status_us={}",tick.elapsed().as_micros());
@@ -3340,7 +3393,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(assigned["assignment"]["id"],assignment.id);
         assert!(assigned["messages"].as_array().unwrap().is_empty());
         assert!(!assigned.to_string().contains(hidden_title));
-        let route=with(&auth,json!({"assignment_id":assignment.id}));
+        let route=json!({});
         let denied=client.rpc("tools/call",json!({"name":"managed_get_project_context","arguments":route}),false).await;
         assert_eq!(denied["isError"],true);
         let catalog=client.rpc("tools/list",json!({}),false).await;
@@ -3365,7 +3418,7 @@ pub(super) mod lifecycle_http_tests {
                 client.call("managed_read_inbox",args),
                 async {
                     tokio::time::timeout(Duration::from_secs(3),async{
-                        while s.pool_snapshot().unwrap().slots[0].status()!="Listening" {
+                        while !s.pool_snapshot().unwrap().slots[0].listening {
                             tokio::time::sleep(Duration::from_millis(12)).await;
                         }
                     }).await.expect("client entered a real inbox wait");
@@ -3373,7 +3426,7 @@ pub(super) mod lifecycle_http_tests {
                     let image=crate::attachments::fixture();
                     let target=s.image_target(&chat).unwrap();
                     let image=(key=="second").then_some((target.as_str(),&image));
-                    let mid=s.send_user_composed_to(&chat,Some(&assignment.id),request,&[],image).unwrap();
+                    let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent_ref)),request,&[],image).unwrap();
                     (mid,began,std::time::Instant::now())
                 }
             );
@@ -3493,7 +3546,8 @@ pub(super) mod lifecycle_http_tests {
                 (commit_returned-send_started).as_micros(),(page_returned-commit_returned).as_micros(),
                 (ack_returned-ack_started).as_micros(),(intermediate_returned-intermediate_started).as_micros(),final_started.elapsed().as_micros());
             assert_eq!(result["finished_through_message_id"],mid);
-            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Idle");
+            assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Available");
+            assert!(s.pool_snapshot().unwrap().slots[0].assignment_id.is_none());
             assert!(s.pool_snapshot().unwrap().slots[0].idle_deadline.is_some());
         }
 
@@ -3502,16 +3556,25 @@ pub(super) mod lifecycle_http_tests {
         s.lifecycle_test_age_contact(&run).unwrap();
         assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"No recent signal");
         let mut fresh_http=Client::connect(url).await;
-        let state=fresh_http.call("managed_status",auth.clone()).await;
-        assert_eq!(state["assignment"]["id"],assignment.id);
-        assert_eq!(state["observed"],"connected");
-        s.lifecycle_test_make_idle_due(&run).unwrap();
+        assert_eq!(fresh_http.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
+        let recovered=fresh_http.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"slot_id":credential["slot"],"wait_ms":0})).await;
+        let recovered_run=recovered["run_id"].as_str().unwrap();
+        assert_ne!(recovered["agent_ref"],agent_ref);
+        assert_ne!(recovered_run,run);
+        assert_eq!(recovered["slot"],credential["slot"]);
+        let agent_ref=recovered["agent_ref"].as_str().unwrap();
+        assert!(recovered["assignment"].is_null());
+        let last=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent_ref)),"One more recovery fixture",&[],None).unwrap();
+        fresh_http.call("managed_read_inbox",json!({})).await;
+        fresh_http.accept_fixture(json!({"message_id":last})).await;
+        fresh_http.call("managed_send_message",json!({"request_id":"recovered-last","kind":"final","text":"Recovered response.","finish_through_message_id":last})).await;
+        s.lifecycle_test_make_idle_due(recovered_run).unwrap();
         let idle=fresh_http.call("managed_read_inbox",with(&route,json!({"wait_ms":4_000}))).await;
         assert_eq!(idle["idle_expired"],true);
         let disconnected=fresh_http.call("managed_disconnect",with(&route,json!({"disconnect_reason":"idle_timeout"}))).await;
         assert_eq!(disconnected["local_session"],"disconnected");
         assert_eq!(disconnected["host_stopped"],false);
-        assert!(!s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.run_id==run));
+        assert!(!s.pool_snapshot().unwrap().slots.iter().any(|slot|slot.run_id==recovered_run));
         server.abort();
     }
 }

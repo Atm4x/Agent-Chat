@@ -1181,7 +1181,7 @@ impl Store {
             return Err("The session-change request has already changed. Refresh its status.".into());
         }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_restore_requests WHERE request_id=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
-            return Err("Previous route already settled; reconnect the exact enrolled agent using its private credential".into());
+            return Err(if change.role==pool::LEADER{"Previous Leader route already settled; use the existing special Leader connection"}else{"Previous Worker route already settled; connect directly with ordinary managed_connect"}.into());
         }
         if change.replacement.is_some() {
             if !allow_connection || change.state!="accepted" {
@@ -1290,8 +1290,8 @@ impl Store {
              WHERE id=?1 AND phase IN ('connected','reconcile')",[old_run]).map_err(err)?;
         if retired!=1{return Err("Previous local run changed; no re-entry was prepared".into());}
         tx.execute("INSERT INTO pool_agent_restore_requests(request_id,agent_ref) VALUES(?1,?2)",params![id,identity]).map_err(err)?;
-        tx.execute("UPDATE pool_controls SET revision=revision+1,detail='Exact old local route settled; waiting for enrolled agent connection'
-            WHERE id=?1 AND state='accepted' AND revision=?2",params![id,revision]).map_err(err)?;
+        let detail=if change.role==pool::LEADER{"Exact old local Leader route settled; waiting for its specially authorized connection"}else{"Exact old local route settled; a fresh Worker can connect directly; no prior task authority is transferred"};
+        tx.execute("UPDATE pool_controls SET revision=revision+1,detail=?3 WHERE id=?1 AND state='accepted' AND revision=?2",params![id,revision,detail]).map_err(err)?;
         log(&tx,id,"owner_export_handoff")?;
         tx.execute("DELETE FROM pool_change_tickets WHERE request_id=?1",[id]).map_err(err)?;
         let host_session_ref=Self::host_session_ref_in(&tx,&identity)?;
@@ -1299,7 +1299,7 @@ impl Store {
         self.2.notify_waiters();
         Ok(json!({"request_id":id,"revision":revision+1,"state":"accepted","agent_ref":identity,"previous_run_id":old_run,
             "preferred_slot_id":change.slot,"model":change.model,"role":change.role,"agent_name":host_session_ref,"host_started":false,
-            "host_report_independently_verified":false,"next_action":"connect_enrolled_agent_after_verified_host_reentry",
+            "host_report_independently_verified":false,"next_action":if change.role==pool::LEADER{"request_owner_confirmed_transport_recovery"}else{"connect_new_worker"},
             "handoff_expires_at":expires}))
     }
 
@@ -1389,7 +1389,8 @@ impl Store {
             let resume=approval::nonce()?;
             tx.execute("UPDATE pool_chats SET is_main=0 WHERE id=?1",[chat]).map_err(err)?;
             tx.execute("INSERT INTO agents(id,name,resume) VALUES(?1,'Main',?2)",params![replacement,resume]).map_err(err)?;
-            tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,1)",[replacement]).map_err(err)?;
+            tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,1)",[&replacement]).map_err(err)?;
+            Self::install_new_chat_access_defaults(&tx,&replacement)?;
         }
         Self::revoke_agent(&tx, chat, "Conversation explicitly deleted by owner")?;
         Self::revoke_proxy(&tx, chat)?;
@@ -1549,13 +1550,13 @@ mod tests {
     #[test]
     fn owner_switch_changes_capacity_without_moving_or_stopping_a_run() {
         let s = s();
-        let (lead_ref,lead_secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::LEADER).unwrap();
+        let lead_ref=s.fixture_enroll_identity("gpt-6.2-sol",pool::LEADER).unwrap();
         let queue_worker = || {
-            let (id,secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER)?;
-            s.connect_agent_identity(&id,&secret,None).map(|c|c.run_id)
+            let id=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER)?;
+            s.fixture_connect_identity(&id,None).map(|c|c.run_id)
         };
         s.set_pool_orchestrator(false).unwrap();
-        assert!(s.connect_agent_identity(&lead_ref,&lead_secret,None).is_err());
+        assert!(s.fixture_connect_identity(&lead_ref,None).is_err());
         let workers: Vec<_> = (0..pool::SLOT_COUNT)
             .map(|_| queue_worker().unwrap())
             .collect();
@@ -1575,7 +1576,7 @@ mod tests {
             pool::WORKERS_WITH_ORCHESTRATOR
         );
         assert!(queue_worker().is_err());
-        let leader=s.connect_agent_identity(&lead_ref,&lead_secret,None).unwrap();
+        let leader=s.fixture_connect_identity(&lead_ref,None).unwrap();
         let id=leader.run_id;
         let assert_preserved = |phase: &str| {
             let before = s.pool_snapshot().unwrap();
@@ -1705,13 +1706,13 @@ mod tests {
     fn only_enrolled_leader_receives_controls_and_worker_text_is_not_control() {
         let s = s();
         let token = paired_fixture(&s);
-        let (lead_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::LEADER).unwrap();
-        let (other,wrong)=s.fixture_enroll_identity("gpt-6.3-astra",pool::LEADER).unwrap();
-        assert!(s.connect_agent_identity(&lead_ref,&wrong,None).is_err());
-        let leader=s.connect_agent_identity(&lead_ref,&secret,None).unwrap();
+        let lead_ref=s.fixture_enroll_identity("gpt-6.2-sol",pool::LEADER).unwrap();
+        let other=s.fixture_enroll_identity("gpt-6.3-astra",pool::LEADER).unwrap();
+        assert!(s.fixture_connect_identity("unknown-metadata",None).is_err());
+        let leader=s.fixture_connect_identity(&lead_ref,None).unwrap();
         let id=leader.run_id.clone();
-        assert!(s.connect_agent_identity(&other,&wrong,None).is_err());
-        assert!(s.connect_agent_identity(&lead_ref,&secret,None).is_err());
+        assert!(s.fixture_connect_identity(&other,None).is_err());
+        assert!(s.fixture_connect_identity(&lead_ref,None).is_err());
         let dedicated = leader.assignment.as_ref().unwrap();
         assert_eq!(
             s.pool_snapshot().unwrap().leader_chat_id.as_deref(),
@@ -1875,8 +1876,8 @@ mod tests {
         let s=s();
         s.set_pool_orchestrator(false).unwrap();
         let chat=s.create_pool_chat("Restore fixture",false).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.3-astra",pool::WORKER).unwrap();
-        let old=s.connect_agent_identity(&agent_ref,&secret,Some(21)).unwrap();
+        let agent_ref=s.fixture_enroll_identity("gpt-6.3-astra",pool::WORKER).unwrap();
+        let old=s.fixture_connect_identity(&agent_ref,Some(21)).unwrap();
         let assignment=s.assign_pool_runtime(&old.run_id,&chat).unwrap();
         let mid=s.send_pool_message(&old.run_id,&old.runtime_token,&assignment.id,"Keep fixture history","seed","final").unwrap();
         s.0.lock().unwrap().execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[&old.run_id]).unwrap();
@@ -1932,10 +1933,10 @@ mod tests {
         assert!(s.pool_snapshot().unwrap().slots.is_empty(),"no reserved replacement");
         assert!(complete(3,"completed",&old.run_id,Some(&assignment.id),Some(&chat)).is_err());
         assert!(s.export_pool_session_change(&id).is_err());
-        let fresh=s.connect_agent_identity(&agent_ref,&secret,Some(old_slot)).unwrap();
+        let fresh=s.fixture_connect_identity(&agent_ref,Some(old_slot)).unwrap();
         assert_eq!(fresh.slot,old_slot);
         assert!(fresh.assignment.is_none(),"history is not automatically replayed");
-        assert!(s.connect_agent_identity(&agent_ref,&secret,None).is_err());
+        assert!(s.fixture_connect_identity(&agent_ref,None).is_err());
         assert!(s.pool_session_change_status(&id,invite).is_err());
         assert_eq!(s.history(&chat).unwrap()[0].id,mid);
         assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="confirmed"));
@@ -2032,8 +2033,8 @@ mod tests {
         for cancel in [false,true] {
             let s=s();
             let controller=paired_fixture(&s);
-            let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
-            let old=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+            let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
+            let old=s.fixture_connect_identity(&agent_ref,None).unwrap();
             let (id,decision_code,revision)=allow_reset(&s,&old.run_id);
             let ticket=s.complete_pool_session_change(&id,&decision_code,revision,"completed",&old.run_id,None,None).unwrap();
             let current=ticket["revision"].as_i64().unwrap();
@@ -2049,15 +2050,15 @@ mod tests {
                 assert!(s.pool_control_feedback(Some(&controller),None,&id,current+1,"refused","Late feedback").is_err());
                 assert!(s.pool_control_page(Some(&controller),None,0).unwrap().iter().any(|e|e.id==id&&e.state=="cancelled"));
                 // Local cancellation ends the request, not the durable identity.
-                let connected=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+                let connected=s.fixture_connect_identity(&agent_ref,None).unwrap();
                 assert_ne!(connected.run_id,old.run_id);
                 assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="cancelled"));
             }else{
-                let connected=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+                let connected=s.fixture_connect_identity(&agent_ref,None).unwrap();
                 assert_ne!(connected.run_id,old.run_id);
                 assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="confirmed"));
                 assert!(s.cancel_pool_session_change(&id,current).is_err());
-                assert!(s.connect_agent_identity(&agent_ref,&secret,None).is_err());
+                assert!(s.fixture_connect_identity(&agent_ref,None).is_err());
             }
         }
     }
@@ -2066,8 +2067,8 @@ mod tests {
     fn refresh_or_cancel_racing_complete_never_issues_two_replacements() {
         for cancel in [false,true] {
             let s=s();
-            let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
-            let old=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+            let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
+            let old=s.fixture_connect_identity(&agent_ref,None).unwrap();
             let (id,code,revision)=allow_reset(&s,&old.run_id);
             let fence=std::sync::Barrier::new(2);
             let (other,complete)=std::thread::scope(|scope|{
@@ -2166,8 +2167,8 @@ mod tests {
         let s=s();
         let token=paired_fixture(&s);
         let chat=s.create_pool_chat("Chat to keep",false).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
-        let r=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+        let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol",pool::WORKER).unwrap();
+        let r=s.fixture_connect_identity(&agent_ref,None).unwrap();
         let a=s.assign_pool_runtime(&r.run_id,&chat).unwrap();
         let msg=s.send_pool_message(&r.run_id,&r.runtime_token,&a.id,"Retain this note","one","final").unwrap();
         let reset=s.queue_pool_replacement(&r.run_id,"reset").unwrap();
@@ -2188,7 +2189,7 @@ mod tests {
         assert_eq!(s.history(&chat).unwrap()[0].id,msg);
         assert!(s.pool_snapshot().unwrap().slots.is_empty());
         assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==reset&&e.is_current&&e.state=="accepted"));
-        let fresh=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+        let fresh=s.fixture_connect_identity(&agent_ref,None).unwrap();
         assert_ne!(fresh.run_id,r.run_id);
         assert!(fresh.assignment.is_none());
         let event=s.pool_snapshot().unwrap().control.into_iter().find(|e|e.id==reset&&e.is_current).unwrap();

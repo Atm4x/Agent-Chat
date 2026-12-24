@@ -49,20 +49,17 @@ verifier. Do not tunnel or publish the loopback route. For actual Dot Worker
 verification use the native path above; local Codex stdio discovery is not
 evidence that a Dot subagent sees a second MCP server.
 
-## Start one client per enrolled agent
+## Start one client per MCP transport
 
-A new Worker calls **managed_connect(model)** with a supported model label.
-Agent Chat allocates a free slot, binds the confirmed MCP session, and privately
-returns an app identity credential and the exact addressed first inbox if
-an owner message arrives. It starts without an assignment or prior chat access.
-For re-entry, use **managed_connect(agent_ref, agent_credential)**; neither
-slot, name nor model is proof of identity. Fresh bootstrap may include an
-optional `agent_name`: a shareable session address supplied by the
-launcher, such as a Dot `agent_name`. On re-entry it may be omitted or repeated
-as an exact-match check. It is only metadata; re-entry still requires Agent
-Chat's exact identity credential. Fresh connections without `slot_id` prefer
-the latest available slot associated with the name, without inheriting the
-old identity or inbox. Re-entry prefers the authenticated identity's own slot.
+A new Worker calls **managed_connect()** with optional model (default unknown),
+slot_id, agent_name or agent_ref preference. A fresh connect always creates a
+new identity and never inherits an earlier inbox. The exact addressed first
+inbox may be returned when an owner message arrives.
+
+After actual transport loss, a fresh Worker can connect using the same optional
+metadata preferences. A stale completed idle seat can be reclaimed, but neither an old
+assignment, queue, proof nor operation is transferred. The host can keep the
+same model context; Agent Chat does not restore model inference.
 
 An in-flight inbox can outlive the assignment that admitted it, for example
 when a final reply releases that assignment. The server returns an empty
@@ -76,13 +73,10 @@ without a sidecar still needs an inbox read.
 
 - The trusted host launches this script with **--private-stdin** and a
   redirected anonymous **pipe**, not a file or an interactive terminal. Through
-  the pipe it sends a single newline-terminated UTF-8 JSON object with exactly
-  **url**, **model**, **role** for a new worker, or
-  **url**, **agent_ref**, **agent_credential**, **role** for re-entry. This client
-  accepts the Worker role only. Keep the identity credential in
-  memory; never put them in a command, argument, shared chat, screen capture,
-  environment log, terminal history, or plaintext file. Do not use getpass or
-  write_stdin on a terminal to provision the secret.
+  the pipe it sends a single newline-terminated UTF-8 JSON object with **url**,
+  **role** (worker), and optional **model**, **slot_id**, **agent_name**,
+  **agent_ref**. No identity secret is provisioned. The transport session ID
+  remains private in memory.
 - If a PTY is necessary for the command lane, pass **--handoff-pipe N** with
   an exclusive inherited anonymous pipe for the private bootstrap. On Windows
   N is the inherited **HANDLE**; on POSIX it is the inherited **fd**.
@@ -95,9 +89,13 @@ without a sidecar still needs an inbox read.
   is **unknown**; tell Dot and reconcile the exact agent. Other commands use
   the confirmed MCP session and never include run_id, runtime_token or
   assignment_id. If the transport is lost, the private pipe command
-  `{"op":"reenter"}` uses the saved identity in memory. It never retries a
-  lost effect automatically. Classic stateful Streamable HTTP is required
-  here; a stateless transport without private per-Worker binding fails closed.
+  `{"op":"reenter"}` probes status on the retained transport first. Only a
+  confirmed lost MCP session (HTTP 404), or the server's exact structured status
+  refusal saying the retained transport has no current runtime binding, permits
+  a fresh connect with remembered metadata. The latter reuses the same transport. The response identifies the actual new slot and run.
+  A timeout or unknown receipt does not prove that the old session is gone.
+  Do not replay old operations, messages or proofs. Classic stateful Streamable
+  HTTP is required here; a stateless transport without private per-Worker binding fails closed.
 - **ready** already contains the first exact inbox when available. Start
   processing that delivered page directly. If there is no message, issue a
   bounded **inbox** call. The exact assignment is checked against the response;
@@ -132,7 +130,7 @@ across tasks, Worker reassignments and app restarts in this chat only. It
 does not transfer to a changed working folder or override project writes
 being forbidden. It does not require the project picker or a fresh Hello.
 Shell still needs the latest signed instruction and actual platform approval.
-There is no read-only shell: use typed file tools by default. Revocation
+Shell execution is not a read-only tool. For authorized repository work use the normal shell workflow (rg, bounded UTF-8 Get-Content, Git history); use typed file tools if shell is unavailable or inappropriate. Revocation
 fences future effects and inputs but does not roll back a running process.
 
 ## Coding and steering
@@ -141,25 +139,21 @@ For compound tasks use **exec** with an async JavaScript body and **wait** with 
 
 File commands use the authorized workspace and take workspace-relative paths.
 `apply_patch` requires the current verified `owner_message_id`; it uses the
-same signed and bounded route as `patch`. An agent credential is not a shell grant.
+same signed and bounded route as `patch`. A connected MCP session is not a shell grant.
 Optional `exec_command` needs the explicit **Local commands** chat profile
 and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
 is not an OS sandbox; selecting ConPTY does not change permissions. Start with
 `"output_cursor":{"stdout":0,"stderr":0}`. Observe the returned operation_id using
-`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. With a cursor, each sample's text/bytes
-appear only in `output_delta.stdout.data` and `output_delta.stderr.data`. Without
-a cursor the shell returns a cumulative `output` preview. Default `max_output_tokens=10000`
+`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. Each sample returns only `output_delta.stdout.data` and `output_delta.stderr.data`; the omitted cursor means byte zero. Follow `next_action` until done or truncated; stop on steering. Default `max_output_tokens=10000`
 uses a byte estimate capped at 32 KiB of raw output per sample, not a tokenizer.
 Cursor windows are independent lossless UTF-8/base64 streams. Poll retries
 use the last committed cursor; there is no server-side consumption.
 `has_more_output` can remain true after settlement. For a stream exceeding the
 2 MiB archive prefix plus its rolling 256 KiB suffix, `start_offset` and
 `dropped_bytes` identify skipped bytes. `capture_limited` and `limitation`
-describe gaps or retention failures. Poll time,
-queue delay, actual process age and age of last output are separate fields.
-Use `yield_time_ms:0` for a snapshot, not a spin loop. Omit the cursor only
-to interoperate with older clients using cumulative previews. Do not retry
+describe gaps or retention failures. Poll time, operation elapsed time, queue delay, actual process age and age of last output are separate fields. The optional stderr_preview decodes recognized bounded CLIXML but never replaces raw captured bytes.
+Use `yield_time_ms:0` for a snapshot, not a spin loop. Omit the cursor only to read from byte zero. Do not retry
 nonempty input. Shell operations default to separate pipes; set pipe_input
 for stdin without changing that. Explicit tty:true starts a Windows ConPTY
 only when supported and separately authorized; output becomes a combined VT
@@ -246,3 +240,9 @@ Browsing a diff does not modify files.
   credential scanner: avoid embedding secrets in otherwise ordinary source.
 - Commands executed outside Agent Chat, including native host tooling, are not
   observed. The panel does not revert commands or any past chat message.
+
+To search a settled log without replay, `get_operation(operation_id, output_find="FAILED|error", output_find_mode="regex", output_find_context=5)` returns byte offsets and bounded context. Match completeness is independent of context/capture limits.
+
+The `lsp` pipe command forwards the typed `managed_lsp` batch with required `server` (rust-analyzer or clangd), current verified `owner_message_id`, and `queries`; optional `project` selects a checked local directory; omit it only if the chat has a selected project. An already authorized Full host with no selected project can use an explicit absolute project directory without changing the chat; an existing selected/enrolled workspace still bounds that target. Position queries require `path`, `line`, `column_utf16` (zero-based UTF-16; never `column`); workspace_symbols requires `query` without position, diagnostics `path` without position. References support optional `path_prefix`, `limit` 1–64 and returned `next_cursor` as `cursor` on a new request_id with identical arguments; inspect `page_complete` and `complete` separately and restart on stale_cursor. Inspect unfinished operations with `get_operation`. Requires Full and never applies rename edits or accepts arbitrary executable paths. Backend readiness is established by actual requests, not a preflight promise.
+
+A confirmed MCP session DELETE fences that exact local transport without claiming the external host is stopped. An abrupt transport loss without DELETE cannot be distinguished from transient TCP reconnection until its heartbeat is stale. If the first connect response is lost but the same MCP session survives, query `managed_status` there before taking another action.

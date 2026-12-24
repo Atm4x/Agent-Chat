@@ -83,6 +83,16 @@ impl Store {
 
     #[cfg(feature = "desktop")]
     pub(crate) fn desktop_change_operations(&self, chat: &str) -> Result<Vec<ChangeOperation>> {
+        self.desktop_change_operations_scoped(chat,None)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn desktop_pass_change_operations(&self,chat:&str,pass:i64)->Result<Vec<ChangeOperation>> {
+        self.desktop_change_operations_scoped(chat,Some(pass))
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_change_operations_scoped(&self, chat: &str, pass:Option<i64>) -> Result<Vec<ChangeOperation>> {
         let db = self.0.lock().unwrap();
         let mut q=db.prepare(
             "SELECT operation_id, source, status, incomplete, coverage, files, workdir, command FROM (
@@ -92,7 +102,9 @@ impl Store {
                        substr(CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.operation.tool.cmd') END,1,180) AS command
                 FROM command_change_audit a JOIN messages m ON m.id=a.operation_id
                      JOIN proxy_calls p ON p.message_id=m.id
-                WHERE m.agent=?1
+                WHERE m.agent=?1 AND (?2 IS NULL OR EXISTS(
+                    SELECT 1 FROM agent_pass_members pm JOIN agent_passes ap ON ap.id=pm.pass_id
+                    WHERE pm.message_id=m.id AND ap.id=?2 AND ap.chat=?1 AND ap.ended_ms IS NOT NULL))
                 UNION ALL
                 SELECT p.message_id, 'patch', p.status,
                        EXISTS(SELECT 1 FROM file_checkpoint_steps s WHERE s.operation_id=p.message_id AND state!='applied'),
@@ -102,8 +114,10 @@ impl Store {
                      JOIN pool_message_origin origin ON origin.message_id=m.id AND origin.source='managed_proxy'
                 WHERE m.agent=?1 AND CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.operation.kind') END='apply_patch'
                   AND EXISTS(SELECT 1 FROM file_checkpoint_steps s WHERE s.operation_id=p.message_id AND state!='planned')
-            ) ORDER BY operation_id DESC LIMIT 100").map_err(err)?;
-        q.query_map([chat], |r| {
+                  AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_pass_members pm JOIN agent_passes ap ON ap.id=pm.pass_id
+                    WHERE pm.message_id=m.id AND ap.id=?2 AND ap.chat=?1 AND ap.ended_ms IS NOT NULL))
+            ) WHERE ?2 IS NULL OR files>0 ORDER BY operation_id DESC LIMIT CASE WHEN ?2 IS NULL THEN 100 ELSE -1 END").map_err(err)?;
+        q.query_map(params![chat,pass], |r| {
             Ok(ChangeOperation {
                 id: r.get(0)?,
                 source: r.get(1)?,
@@ -120,6 +134,30 @@ impl Store {
         .map_err(err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(err)
+    }
+
+    /// One metadata-only query for the mounted completed passes. The exact
+    /// operation/pass membership is persisted, not inferred from timestamps.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn desktop_pass_change_summaries(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,usize>> {
+        if ids.is_empty(){return Ok(HashMap::new());}
+        let db=self.0.lock().unwrap();
+        let ids=serde_json::to_string(ids).map_err(|e|e.to_string())?;
+        let mut q=db.prepare("WITH wanted AS (
+            SELECT ap.id FROM json_each(?2) j JOIN agent_passes ap ON ap.id=j.value
+            WHERE ap.chat=?1 AND ap.ended_ms IS NOT NULL
+          ), changes AS (
+            SELECT pm.pass_id,f.operation_id FROM wanted w JOIN agent_pass_members pm ON pm.pass_id=w.id
+              JOIN command_change_file f ON f.operation_id=pm.message_id
+            UNION ALL
+            SELECT pm.pass_id,f.operation_id FROM wanted w JOIN agent_pass_members pm ON pm.pass_id=w.id
+              JOIN file_checkpoint_steps f ON f.operation_id=pm.message_id AND f.state!='planned'
+              JOIN messages m ON m.id=f.operation_id AND m.agent=?1
+              JOIN pool_message_origin origin ON origin.message_id=m.id AND origin.source='managed_proxy'
+              WHERE CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.operation.kind') END='apply_patch'
+          ) SELECT pass_id,count(DISTINCT operation_id) FROM changes GROUP BY pass_id").map_err(err)?;
+        q.query_map(params![chat,ids],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)? as usize))).map_err(err)?
+            .collect::<rusqlite::Result<HashMap<_,_>>>().map_err(err)
     }
 
     #[cfg(feature = "desktop")]
@@ -210,6 +248,12 @@ impl Store {
 
 #[cfg(all(test, feature = "desktop"))]
 impl Store {
+    pub(crate) fn fixture_pass_audit(&self,mid:i64,path:&str)->Result<()> {
+        let db=self.0.lock().unwrap();
+        Self::save_command_changes(&db,mid,&ObservedChanges{coverage:"working_directory",incomplete:false,files:vec![FileChange{
+            path:path.into(),before_present:true,after_present:true,before:Some(b"before fixture\nstable context\n".to_vec()),after:Some(b"after fixture\ninserted fixture\nstable context\n".to_vec())
+        }]})
+    }
     pub(crate) fn fixture_command_diff(&self, chat: &str, token: &str) -> Result<i64> {
         let (mid, _) = self.fixture_local_tool(
             chat,

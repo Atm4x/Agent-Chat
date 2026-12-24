@@ -66,7 +66,23 @@ impl State {
     }
 }
 
-pub(super) fn header(s:&State,p:&AgentPass)->El {
+fn steering_label(count:u32,language:UiLanguage)->String {
+    if language==UiLanguage::Russian {
+        let noun=if (11..=14).contains(&(count%100)) {"\u{0443}\u{0442}\u{043e}\u{0447}\u{043d}\u{0435}\u{043d}\u{0438}\u{0439}"}
+        else {match count%10 {
+            1=>"\u{0443}\u{0442}\u{043e}\u{0447}\u{043d}\u{0435}\u{043d}\u{0438}\u{0435}",
+            2..=4=>"\u{0443}\u{0442}\u{043e}\u{0447}\u{043d}\u{0435}\u{043d}\u{0438}\u{044f}",
+            _=>"\u{0443}\u{0442}\u{043e}\u{0447}\u{043d}\u{0435}\u{043d}\u{0438}\u{0439}"
+        }};
+        format!("{count} {noun}")
+    }else if count==1{"1 clarification".into()}else{format!("{count} clarifications")}
+}
+
+pub(super) fn header_key(id:i64,with_reference:bool)->String {
+    if with_reference{format!("pass-header-{id}-reply")}else{format!("pass-header-{id}")}
+}
+
+pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
     let id=p.id;
     let closed=s.pass_is_closed(p);
     let running=p.ended_ms.is_none();
@@ -89,20 +105,24 @@ pub(super) fn header(s:&State,p:&AgentPass)->El {
     let name=crate::pool::model_label(&p.model);
     let role=tr(crate::pool::role_label(&p.role));
     let identity=format!("{name} \u{00b7} {role}");
-    row().key(format!("pass-header-{id}")).w_full().min_w(0.).h(28.).items_center().gap(10.)
+    row().key(header_key(id,with_reference)).w_full().min_w(0.).h(28.).items_center().gap(10.)
         .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
         .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
         .child(row().key(format!("pass-toggle-{id}")).min_w(0.).h(26.).items_center().gap(4.)
             .chrome_button().focusable(true).press_on_return()
-            .label(tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}))
-            .child(l(label,12.,500.,ink).shrink()).child(clock).child(arrow)
+            .label(if p.steering_count>0 {format!("{}, {}",tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}),steering_label(p.steering_count,s.language))}else{tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}).into()})
+            .child(l(label,12.,500.,ink).shrink()).child(clock)
+            .children((p.steering_count>0).then(||row().h(19.).min_w(0.).px(6.).radius(6.).fill(c(super::SURFACE)).items_center()
+                .key(format!("pass-steering-count-{id}"))
+                .child(l(steering_label(p.steering_count,s.language),10.5,550.,ink).truncate().min_w(0.))))
+            .child(arrow)
             .on_hover_change(move|s:&mut State,on,_|{
                 if on{s.pass_clocks.hovered=Some(id);}
                 else if s.pass_clocks.hovered==Some(id){s.pass_clocks.hovered=None;}
             })
             .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                 s.history_motion.discard_intent();
-                tx.keep_on_screen(format!("pass-header-{id}"));
+                tx.keep_on_screen(header_key(id,with_reference));
                 let newly_closed=if running{
                     if s.collapsed_passes.remove(&id){false}else{s.collapsed_passes.insert(id);true}
                 }else if s.expanded_completed_passes.remove(&id){true}else{
@@ -164,15 +184,19 @@ mod tests{
         let first=owner("Initial fixture task");
         let p1=store.send_pool_message(&run,auth,&a.id,"Fixture progress one","progress-1","intermediate").unwrap();
         let scope=store.code_scope(&run,auth,&a.id).unwrap();
-        let tool=store.begin_code_observation(&run,auth,&a.id,"pass-codex-style",23,&scope).unwrap();
+        let tool=store.begin_code_observation(&run,auth,&a.id,"pass-codex-style","return 23;",&scope).unwrap();
         store.publish_code_observation(tool,"pass-codex-style","Retained fixture output.".into(),83,Some(("completed",None))).unwrap();
         let next=owner("Steer the same fixture task");
         let p2=store.send_pool_message(&run,auth,&a.id,"Fixture progress two","progress-2","intermediate").unwrap();
-        let ids=[first,p1,tool,next,p2];
+        let next2=owner("Second clarification of the same task");
+        let ids=[first,p1,tool,next,p2,next2];
         let pass=store.agent_passes_for_rows(&chat,&ids).unwrap();
         let id=pass[&p1].id;
         assert_eq!(pass[&p2].id,id);
         assert_eq!(pass[&tool].id,id);
+        assert_eq!(pass[&next].id,id);
+        assert_eq!(pass[&next2].steering_count,2);
+        assert!(!pass.contains_key(&first));
         assert!(pass[&p1].ended_ms.is_none());
         assert!(store.agent_passes_for_rows(&other,&ids).unwrap().is_empty());
 
@@ -196,23 +220,27 @@ mod tests{
         assert!(rt.state.collapsed_passes.contains(&id));
         assert!(!exists(&rt,&format!("entry-{p1}"))&&!exists(&rt,&format!("entry-{p2}")));
         assert!(!exists(&rt,&format!("tool-group-{tool}")));
-        assert!(exists(&rt,&format!("entry-{first}"))&&exists(&rt,&format!("entry-{next}")));
+        assert!(exists(&rt,&format!("entry-{first}")));
+        assert!(!exists(&rt,&format!("entry-{next}"))&&!exists(&rt,&format!("entry-{next2}")));
+        assert!(exists(&rt,&format!("pass-steering-count-{id}")));
         assert_eq!(rect(&rt)[3],before[3]);
         click(&mut rt);
         assert!(exists(&rt,&format!("entry-{p2}")),"the pass is open just before terminal transition");
-        let (answer,_)=store.send_pool_composed_bound(&run,auth,&a.id,"Actual final answer","actual-final","final",None,Some(next)).unwrap();
+        let (answer,_)=store.send_pool_composed_bound(&run,auth,&a.id,"Actual final answer","actual-final","final",None,Some(next2)).unwrap();
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
         assert!(exists(&rt,&format!("entry-{answer}"))&&!exists(&rt,&format!("entry-{p2}")));
         let done=store.agent_passes_for_rows(&chat,&[answer]).unwrap()[&answer].clone();
         assert_eq!(done.final_message_id,Some(answer));
         assert!(done.ended_ms.is_some());
+        assert_eq!(done.steering_count,2,"count includes steering outside projected IDs");
+        assert!(!exists(&rt,&format!("entry-{next}"))&&!exists(&rt,&format!("entry-{next2}")));
         assert_eq!(rect(&rt)[3],before[3]);
         let before_reopen=rect(&rt);
         click(&mut rt);
-        assert!((rect(&rt)[1]-before_reopen[1]).abs()<1.,"manual toggle preserves the visible header anchor");
+        assert!((rect(&rt)[1]-before_reopen[1]).abs()<1.,"manual toggle preserves the visible header anchor: before={before_reopen:?}, after={:?}",rect(&rt));
         rt.update(|s,_|{s.refresh();});settle(&mut rt);
         assert!(exists(&rt,&format!("entry-{p2}")),"every refresh must not re-collapse the finished pass");
-        assert!(exists(&rt,&format!("entry-{next}"))&&exists(&rt,&format!("entry-{answer}")));
+        assert!(exists(&rt,&format!("entry-{next}"))&&exists(&rt,&format!("entry-{next2}"))&&exists(&rt,&format!("entry-{answer}")));
         drop(rt);
         drop(store);
 
@@ -222,9 +250,9 @@ mod tests{
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         settle(&mut rt);
         assert!(!exists(&rt,&format!("entry-{p2}")),"history starts closed on reopen");
-        assert!(exists(&rt,&format!("entry-{next}"))&&exists(&rt,&format!("entry-{answer}")));
-        click(&mut rt);
-        assert!(exists(&rt,&format!("entry-{p2}")));
+        assert!(!exists(&rt,&format!("entry-{next}"))&&!exists(&rt,&format!("entry-{next2}"))&&exists(&rt,&format!("entry-{answer}")));
+        rt.update(|s,tx|s.reveal_history_search_result(next,tx));settle(&mut rt);
+        assert!(exists(&rt,&format!("entry-{p2}"))&&exists(&rt,&format!("entry-{next}")));
     }
 
 
@@ -250,7 +278,7 @@ mod tests{
         store.ack_managed_message(&run,auth,&a.id,first).unwrap();
         let progress=store.send_pool_message(&run,auth,&a.id,"Проверяю сложение на положительных и отрицательных числах.","capture-progress","intermediate").unwrap();
         let scope=store.code_scope(&run,auth,&a.id).unwrap();
-        let tool=store.begin_code_observation(&run,auth,&a.id,"calculator-check",16,&scope).unwrap();
+        let tool=store.begin_code_observation(&run,auth,&a.id,"calculator-check","return 16;",&scope).unwrap();
         store.publish_code_observation(tool,"calculator-check","3 checks passed".into(),154,Some(("completed",None))).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));
         let (answer,_)=store.send_pool_composed_bound(&run,auth,&a.id,"Сложение работает правильно. Все три проверки прошли: положительные числа, отрицательные числа и ноль.","capture-final","final",None,Some(first)).unwrap();

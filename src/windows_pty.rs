@@ -283,6 +283,7 @@ fn spawn_child(
     handles: [HANDLE; 3],
     endpoint: Option<Endpoint>,
     expected_appcontainer: Option<PSID>,
+    cargo_offline: bool,
     before_resume: impl FnOnce() -> Result<(), String>,
 ) -> Result<Child, String> {
     if cmd.get_envs().next().is_some() {
@@ -344,6 +345,23 @@ fn spawn_child(
         }
         block.push(0);
         Some(block)
+    }else if cargo_offline {
+        flags|=CREATE_UNICODE_ENVIRONMENT;
+        // Only the fixed Rust-analyzer launch uses this mode. Preserve the Full
+        // host environment, but force network-offline Cargo and Rustup.
+        let mut vars=std::env::vars_os().filter(|(k,_)|!["CARGO_NET_OFFLINE","RUSTUP_NO_UPDATE_CHECK","RUSTUP_TOOLCHAIN"].iter().any(|name|k.to_string_lossy().eq_ignore_ascii_case(name))).collect::<Vec<_>>();
+        vars.push(("CARGO_NET_OFFLINE".into(),"true".into()));
+        vars.push(("RUSTUP_NO_UPDATE_CHECK".into(),"1".into()));
+        // Pin the already-installed analyzer's matching toolchain instead of
+        // allowing a project toolchain override to auto-install on first use.
+        vars.push(("RUSTUP_TOOLCHAIN".into(),if cfg!(target_arch="aarch64"){"stable-aarch64-pc-windows-msvc"}else{"stable-x86_64-pc-windows-msvc"}.into()));
+        vars.sort_by_key(|(k,_)|k.to_string_lossy().to_uppercase());
+        let mut block=Vec::new();
+        for (k,v) in vars{
+            let mut k=wide(&k)?;k.pop();block.extend(k);
+            block.push(b'=' as u16);block.extend(wide(&v)?);
+        }
+        block.push(0);Some(block)
     }else{None};
     let environment=clean_environment.as_ref().map(|block|block.as_ptr().cast());
     let mut info = PROCESS_INFORMATION::default();
@@ -425,6 +443,7 @@ pub(crate) fn spawn(
             [INVALID_HANDLE_VALUE; 3],
             Some(endpoint.clone()),
             None,
+            false,
             before_resume,
         )
     });
@@ -447,7 +466,12 @@ pub(crate) fn spawn_pipes(
     cmd: &Command,
     before_resume: impl FnOnce() -> Result<(), String>,
 ) -> Result<(Child, File, File, File), String> {
-    spawn_pipes_with_appcontainer(cmd,None,before_resume)
+    spawn_pipes_with_appcontainer(cmd,None,false,before_resume)
+}
+
+/// Fixed analyzer launch only, with the same native job and suspended admission.
+pub(crate) fn spawn_rust_analyzer_pipes(cmd:&Command,before_resume:impl FnOnce()->Result<(),String>)->Result<(Child,File,File,File),String>{
+    spawn_pipes_with_appcontainer(cmd,None,true,before_resume)
 }
 
 /// Internal launch adapter. The caller must independently provision and
@@ -457,7 +481,7 @@ pub(crate) fn spawn_pipes(
 /// The SID must point to a live Win32 SID for this entire call.
 pub(crate) unsafe fn spawn_appcontainer_pipes(cmd:&Command,sid:PSID,before_resume:impl FnOnce()->Result<(),String>) -> Result<(Child,File,File,File),String> {
     if sid.0.is_null() || !unsafe{IsValidSid(sid)}.as_bool(){return Err("Invalid AppContainer identity".into());}
-    spawn_pipes_with_appcontainer(cmd,Some(sid),before_resume)
+    spawn_pipes_with_appcontainer(cmd,Some(sid),false,before_resume)
 }
 
 pub(crate) fn spawn_registered_appcontainer_pipes(cmd:&Command,sid_text:&str,before_resume:impl FnOnce()->Result<(),String>) -> Result<(Child,File,File,File),String> {
@@ -473,7 +497,7 @@ pub(crate) fn spawn_registered_appcontainer_pipes(cmd:&Command,sid_text:&str,bef
     result
 }
 
-fn spawn_pipes_with_appcontainer(cmd:&Command,sid:Option<PSID>,before_resume:impl FnOnce()->Result<(),String>) -> Result<(Child,File,File,File),String> {
+fn spawn_pipes_with_appcontainer(cmd:&Command,sid:Option<PSID>,cargo_offline:bool,before_resume:impl FnOnce()->Result<(),String>) -> Result<(Child,File,File,File),String> {
     let (child_in, input) = pipe()?;
     let (stdout, child_out) = pipe()?;
     let (stderr, child_err) = pipe()?;
@@ -494,7 +518,7 @@ fn spawn_pipes_with_appcontainer(cmd:&Command,sid:Option<PSID>,before_resume:imp
         entries.push((PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,(caps as *const SECURITY_CAPABILITIES).cast(),std::mem::size_of_val(caps)));
     }
     let attr=Attributes::from_entries(&entries)?;
-    let child = spawn_child(cmd, &attr, handles, None, sid, before_resume)?;
+    let child = spawn_child(cmd, &attr, handles, None, sid, cargo_offline, before_resume)?;
     Ok((
         child,
         File::from(input),

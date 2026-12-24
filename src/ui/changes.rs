@@ -14,9 +14,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DocumentKey { Journal, Pass(i64), Artifact(String) }
+impl DocumentKey {
+    fn id(&self)->String{match self{Self::Journal=>"changes-journal".into(),Self::Pass(id)=>format!("diff-{id}"),Self::Artifact(id)=>format!("artifact-{id}")}}
+    fn is_preview(&self)->bool{matches!(self,Self::Artifact(_))}
+}
+struct DocumentTab { key:DocumentKey, title:String, parked:DiffDocument }
 #[derive(Default)]
 pub(super) struct Changes {
+    chat:Option<String>,
+    visible:bool,
+    selected:Option<DocumentKey>,
+    tabs:Vec<DocumentTab>,
+    drag:rune_kit::shell::TabDragState,
+    preferred_width:Option<f32>,
+    open_width:Option<f32>,
+    active:DiffDocument,
+    pass_summaries:std::collections::HashMap<i64,usize>,
+}
+#[derive(Default)]
+pub(super) struct DiffDocument {
     chat: Option<String>,
+    pass:Option<i64>,
     operations: Vec<ChangeOperation>,
     chosen: Option<i64>,
     files: Vec<ChangeFile>,
@@ -26,26 +46,26 @@ pub(super) struct Changes {
     error: Option<String>,
     last_refresh: Option<Instant>,
     split: bool,
-    preferred_width: Option<f32>,
     picker: Option<Picker>,
 }
+impl std::ops::Deref for Changes{type Target=DiffDocument;fn deref(&self)->&DiffDocument{&self.active}}
+impl std::ops::DerefMut for Changes{fn deref_mut(&mut self)->&mut DiffDocument{&mut self.active}}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
     Operations,
     Files,
 }
 impl Changes {
-    pub(super) fn open(&self) -> bool {
-        self.chat.is_some()
-    }
-    pub(super) fn close(&mut self) {
-        *self = Self { preferred_width: self.preferred_width, ..Self::default() };
-    }
+    pub(super) fn open(&self)->bool{self.visible&&self.chat.is_some()&&!self.tabs.is_empty()}
+    pub(super) fn close(&mut self){*self=Self{preferred_width:self.preferred_width,..Self::default()};}
+    fn hide(&mut self){self.visible=false;self.active.picker=None;}
+}
+impl DiffDocument {
     fn reload(&mut self, store: &crate::store::Store) -> bool {
         let Some(chat) = self.chat.as_deref() else {
             return false;
         };
-        let latest = match store.desktop_change_operations(chat) {
+        let latest = match self.pass.map_or_else(||store.desktop_change_operations(chat),|pass|store.desktop_pass_change_operations(chat,pass)) {
             Ok(v) => v,
             Err(e) => {
                 let changed = self.error.as_deref() != Some(&e);
@@ -143,23 +163,116 @@ impl Changes {
         }
     }
 }
+fn select_document(s:&mut State,key:DocumentKey){
+    if s.changes.selected.as_ref()==Some(&key)&&s.changes.open(){return;}
+    if let DocumentKey::Artifact(id)=&key{
+        if !super::artifacts::activate_preview(s,id){return;}
+    }else{super::artifacts::deactivate_preview(s);}
+    let Some(index)=s.changes.tabs.iter().position(|tab|tab.key==key)else{return;};
+    if s.changes.selected.as_ref()!=Some(&key){
+        let mut old=std::mem::take(&mut s.changes.active);
+        old.diff=None;old.picker=None; // metadata/selection is retained, inactive big diff layouts are not.
+        if let Some(selected)=s.changes.selected.as_ref(){
+            if let Some(i)=s.changes.tabs.iter().position(|tab|&tab.key==selected){s.changes.tabs[i].parked=old;}
+        }
+        let mut active=std::mem::take(&mut s.changes.tabs[index].parked);
+        if !key.is_preview(){
+            active.chat=s.active.clone();active.pass=if let DocumentKey::Pass(id)=&key{Some(*id)}else{None};
+            active.reload(&s.store);
+            if active.diff.is_none(){if let Some(path)=active.selected_file.clone(){active.select_file(&s.store,&path);}}
+        }
+        s.changes.active=active;s.changes.selected=Some(key);
+    }
+    s.changes.visible=true;
+}
+fn open_document(s:&mut State,key:DocumentKey,title:String){
+    let Some(chat)=s.active.clone()else{return;};
+    if s.changes.chat.as_ref()!=Some(&chat){
+        // Summaries may already have been projected for this chat before the first dock opens.
+        s.changes.close();s.changes.chat=Some(chat.clone());s.refresh_pass_summaries();
+    }
+    if !s.changes.tabs.iter().any(|tab|tab.key==key){
+        s.changes.tabs.push(DocumentTab{key:key.clone(),title,parked:DiffDocument::default()});
+    }
+    select_document(s,key);
+}
+pub(super) fn open_artifact(s:&mut State,id:&str,name:&str){open_document(s,DocumentKey::Artifact(id.into()),name.into());}
+fn open_pass(s:&mut State,pass:i64,title:String){
+    if s.changes.pass_summaries.get(&pass).copied().unwrap_or(0)==0{return;}
+    open_document(s,DocumentKey::Pass(pass),title);
+}
+fn close_document(s:&mut State,id:&str){
+    let Some(index)=s.changes.tabs.iter().position(|t|t.key.id()==id)else{return;};
+    let was_current=s.changes.selected.as_ref()==Some(&s.changes.tabs[index].key);
+    let key=s.changes.tabs.remove(index).key;
+    if let DocumentKey::Artifact(id)=key{super::artifacts::close_preview(s,&id);}
+    if was_current{
+        s.changes.selected=None;s.changes.active=DiffDocument::default();
+        if let Some(next)=s.changes.tabs.get(index.min(s.changes.tabs.len().saturating_sub(1))).map(|t|t.key.clone()){
+            select_document(s,next);
+        }else{s.changes.hide();s.changes.open_width=None;}
+    }
+}
+impl State {
+    pub(super) fn refresh_pass_summaries(&mut self){
+        let Some(chat)=self.active.as_deref()else{self.changes.pass_summaries.clear();return;};
+        let mut ids=self.pass_by_row.values().chain(self.quiet_passes.values()).filter(|p|p.ended_ms.is_some()).map(|p|p.id).collect::<Vec<_>>();
+        ids.sort_unstable();ids.dedup();
+        match self.store.desktop_pass_change_summaries(chat,&ids){Ok(rows)=>self.changes.pass_summaries=rows,Err(e)=>{self.changes.pass_summaries.clear();self.error=e;}}
+    }
+}
+fn diff_attachment(s:&State,pass:i64,anchor:i64)->Option<El>{
+    let count=s.changes.pass_summaries.get(&pass).copied()?;
+    if count==0{return None;}
+    let title=format!("{} #{anchor}",translate(s,"Diff","Дифф"));
+    let detail=if s.language.code()=="ru"{format!("Операций: {count}")}else{format!("Operations: {count}")};
+    let click=title.clone();
+    // Distinct work-result summary, deliberately not an attachment tile.
+    let mark=rune::Shape::new()
+        .stroke(vec![[3.,6.],[9.,6.]],1.6,c("#79ba86"))
+        .stroke(vec![[6.,3.],[6.,9.]],1.6,c("#79ba86"))
+        .stroke(vec![[11.,14.],[17.,14.]],1.6,c("#d97d85"))
+        .view_box(20.,20.);
+    let view=translate(s,"View diff","Просмотреть");
+    // Container-width breakpoint is tracked only when it crosses the compact
+    // threshold (not on every drag pixel), so the card still works alongside
+    // a very narrow transcript. Desktop uses the right-hand action row.
+    let compact=rune::memo::layout_with("chat-center",|r|r[2]<245.).unwrap_or(false);
+    if compact {
+        return Some(col().key(format!("pass-diff-attachment-{pass}")).w_full().min_w(0.).gap(5.).padding(6.)
+            .radius(8.).fill(c(super::PANEL))
+            .child(l(title,11.5,650.,INK).key(format!("pass-diff-title-{pass}")).wrap())
+            .child(l(detail,10.,400.,MUTED).wrap())
+            .child(action_style::text_button(translate(s,"View","Откр."),true).key(format!("pass-diff-view-{pass}"))
+                .w_full().min_w(0.).label(view).help(view).press_on_return()
+                .on_press(move|s:&mut State,tx:&mut rune::Tx|{open_pass(s,pass,click.clone());tx.animated();})));
+    }
+    Some(row().key(format!("pass-diff-attachment-{pass}")).w_full().min_w(0.).items_center().gap(10.).padding(10.)
+        .radius(9.).fill(c(super::PANEL))
+        .child(col().size(34.,34.).radius(7.).shrink().fill(c(BG)).items_center().justify_center()
+            .child(rune::canvas(mark).size(22.,22.)))
+        .child(col().grow(1.).min_w(0.).gap(3.)
+            .child(l(title,13.,650.,INK).key(format!("pass-diff-title-{pass}")).truncate())
+            .child(l(detail,11.5,400.,MUTED).truncate()))
+        .child(action_style::text_button(view,true).key(format!("pass-diff-view-{pass}")).min_w(0.).max_w(112.).shrink()
+            .label(view).help(view).press_on_return()
+            .on_press(move|s:&mut State,tx:&mut rune::Tx|{open_pass(s,pass,click.clone());tx.animated();})))
+}
+pub(super) fn pass_diff_attachment(s:&State,mid:i64)->Option<El>{
+    let pass=s.pass_by_row.get(&mid)?;
+    (pass.final_message_id==Some(mid)&&pass.ended_ms.is_some()).then(||diff_attachment(s,pass.id,mid)).flatten()
+}
+pub(super) fn ended_pass_diff_attachment(s:&State,pass:i64)->Option<El>{
+    let p=s.pass_by_row.values().chain(s.quiet_passes.values()).find(|p|p.id==pass)?;
+    (p.final_message_id.is_none()&&p.ended_ms.is_some()).then(||diff_attachment(s,pass,p.first_owner_message_id)).flatten()
+}
 pub(super) fn poll(s: &mut State) -> bool {
-    if !s.changes.open() {
-        return false;
-    }
-    if s.changes.chat != s.active {
-        s.changes.close();
-        return true;
-    }
-    let now = Instant::now();
-    if s.changes
-        .last_refresh
-        .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-    {
-        return false;
-    }
-    s.changes.last_refresh = Some(now);
-    s.changes.reload(&s.store)
+    if !s.changes.open(){return false;}
+    if s.changes.chat != s.active{s.changes.close();return true;}
+    if s.changes.selected!=Some(DocumentKey::Journal){return false;}
+    let now=Instant::now();
+    if s.changes.last_refresh.is_some_and(|last|now.duration_since(last)<Duration::from_secs(1)){return false;}
+    s.changes.last_refresh=Some(now);s.changes.reload(&s.store)
 }
 fn translate<'a>(s: &State, english: &'a str, russian: &'a str) -> &'a str {
     if s.language.code() == "ru" {
@@ -175,7 +288,7 @@ pub(super) fn header(s: &State, chat: &str) -> El {
         .stroke(
             vec![[3., 3.], [13., 3.], [13., 14.], [3., 14.], [3., 3.]],
             1.3,
-            c(if s.changes.open() { ACCENT } else { MUTED }),
+            c(if s.changes.open()&&s.changes.selected.as_ref().is_some_and(|k|!k.is_preview()) { ACCENT } else { MUTED }),
         )
         .stroke(vec![[5.5, 6.], [9., 6.]], 1.2, c(ACCENT))
         .stroke(vec![[7.25, 4.35], [7.25, 7.65]], 1.2, c(ACCENT))
@@ -186,13 +299,12 @@ pub(super) fn header(s: &State, chat: &str) -> El {
         .key("chat-changes-toggle")
         .child(canvas(icon).size(17., 17.))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if s.changes.open() {
-                s.changes.close();
-                tx.instant();
-            } else if s.active.as_deref() == Some(chat.as_str()) {
-                s.changes.chat = Some(chat.clone());
-                s.changes.reload(&s.store);
-                tx.animated();
+            if s.active.as_deref()!=Some(chat.as_str()){return;}
+            if s.changes.open()&&s.changes.selected==Some(DocumentKey::Journal){
+                s.changes.hide();tx.instant();
+            }else{
+                let title=translate(s,"Changes","Изменения").to_owned();
+                open_document(s,DocumentKey::Journal,title);tx.animated();
             }
         })
 }
@@ -249,14 +361,50 @@ fn toggle_picker(s: &mut State, p: Picker) {
 }
 const DIVIDER: f32 = 7.;
 
-pub(super) fn dock(s: &State, width: f32, sidebar: f32) -> El {
+// Real Rune browser-style tab strip, with exact document IDs, close buttons,
+// overflow scrolling, keyboard selection and native drag reorder.
+fn dock_contents(s:&State,width:f32,overlays:&mut Vec<El>)->El{
+    use rune_kit::shell::{TabStrip,TabItem,TabOrientation,TabOverflow,TabWords};
+    let selected=s.changes.selected.as_ref().map(DocumentKey::id);
+    let tabs=s.changes.tabs.iter().map(|tab|{
+        let icon=if tab.key.is_preview(){Icon::File}else{Icon::FileText};
+        TabItem::<State>::new(tab.key.id(),tab.title.as_str()).avatar(icon.draw(15.,MUTED))
+    });
+    let close_dock=icon_control(Icon::Close,translate(s,"Hide panel","Скрыть панель"),"close-changes-panel")
+        .on_press(|s:&mut State,tx:&mut rune::Tx|{s.changes.hide();tx.instant();});
+    let kit=super::presentation::kit();
+    let strip=TabStrip::new("workspace-documents",TabOrientation::Horizontal).tabs(tabs)
+        .active(selected.as_deref()).viewport_width(Some((width-DIVIDER-12.).max(40.)))
+        .overflow(TabOverflow::ShrinkThenScroll{min_width:92.,max_width:172.,pinned_width:36.,fade_width:12.})
+        .gap(4.).fill(c(BG)).close_tab_stop(true)
+        .words(TabWords{close:translate(s,"Close tab","Закрыть вкладку"),..TabWords::default()})
+        .drag_state(&s.changes.drag,|s:&mut State|&mut s.changes.drag)
+        .trailing_action(close_dock).trailing_width(28.)
+        .on_select(|s:&mut State,id,tx|{
+            if let Some(key)=s.changes.tabs.iter().find(|t|t.key.id()==id).map(|t|t.key.clone()){select_document(s,key);tx.instant();}
+        })
+        .on_close(|s:&mut State,id,tx|{close_document(s,id);tx.animated();})
+        .on_reorder(|s:&mut State,r,tx|{
+            let Some(from)=s.changes.tabs.iter().position(|t|t.key.id()==r.id)else{return;};
+            let t=s.changes.tabs.remove(from);let pos=r.to.min(s.changes.tabs.len());s.changes.tabs.insert(pos,t);tx.animated();
+        }).build(&kit);
+    col().key("chat-changes-panel").grow(1.).min_w(0.).h_full().min_h(0.).fill(c(PANEL))
+        .child(col().key("document-tabs-strip").w_full().min_w(0.).fill(c(BG)).px(6.).py(5.).child(strip))
+        .child(match &s.changes.selected{
+            Some(DocumentKey::Artifact(id))=>super::artifacts::preview_panel(s,id,width-DIVIDER,overlays),
+            _=>panel(s,width),
+        })
+}
+
+pub(super) fn dock(s: &State, width: f32, sidebar: f32, overlays:&mut Vec<El>) -> El {
     let open = s.changes.open() && s.active.is_some();
     let workspace = (width - sidebar).max(0.);
     // Keep room for the conversation and composer, including in narrow windows.
     let max = (workspace * 0.64).min(1000.);
     let min = (workspace * 0.40).min(192.);
-    let desired = s.changes.preferred_width.unwrap_or((width * 0.21).max(168.)).clamp(min, max);
-    let resize_label = translate(s, "Resize changes panel", "Изменить ширину панели");
+    let preview=s.changes.selected.as_ref().is_some_and(DocumentKey::is_preview);
+    let desired=s.changes.preferred_width.or(s.changes.open_width).unwrap_or_else(||if preview{(width*0.43).max(220.)}else{(width*0.21).max(168.)}).clamp(min,max);
+    let resize_label = translate(s, "Resize side panel", "Изменить ширину панели");
     // This slot is mounted even while closed. Rune animates its layout width;
     // both the left border and the conversation edge therefore move together.
     row().key("chat-changes-dock").w(0.).min_w(0.).h_full().shrink_by(0.).clip_x()
@@ -266,20 +414,22 @@ pub(super) fn dock(s: &State, width: f32, sidebar: f32) -> El {
         )
         .children(open.then(|| row().w(desired).h_full().shrink_by(0.)
             .child(col().key("chat-changes-resize").w(DIVIDER).h_full().shrink_by(0.)
-                .fill(c(PANEL)).border_sides([0., 0., 0., 1.], c(EDGE))
+                .fill(c(BG)).border_sides([0., 0., 0., 1.], c("#303030"))
                 .hover(c("#474542")).press(c("#55514b"))
                 .label(resize_label).role("separator").cursor(rune::Cursor::ResizeEw)
                 .on_drag(move |s: &mut State, drag, tx| {
                     match drag.phase {
                         rune::Phase::Down => drag.data = desired,
                         rune::Phase::Move => {
-                            s.changes.preferred_width = Some((drag.data - drag.dx).clamp(min, max));
+                            let w=Some((drag.data - drag.dx).clamp(min,max));
+                            s.changes.preferred_width=w;s.changes.open_width=w;
                             tx.instant();
                         }
                         rune::Phase::Up => {}
                     }
                 }))
-            .child(panel(s, desired))))
+            .child(dock_contents(s, desired,overlays))))
+        .on_layout_tx(move |s:&mut State,rect,tx| {if s.changes.open()&&s.changes.open_width.is_none()&&rect[2]>1.{s.changes.open_width=Some(desired);}else{tx.live_only();}})
 }
 
 fn panel(s: &State, width: f32) -> El {
@@ -291,10 +441,9 @@ fn panel(s: &State, width: f32) -> El {
     let history = translate(s, "Choose operation", "Выбрать операцию");
     let file_label = translate(s, "Choose file", "Выбрать файл");
     let mut panel = col()
-        .key("chat-changes-panel")
+        .key("chat-diff-content")
         .grow(1.)
         .min_w(0.)
-        .h_full()
         .min_h(0.)
         .fill(c(PANEL))
         .gap(5.)
@@ -304,7 +453,6 @@ fn panel(s: &State, width: f32) -> El {
                 .w_full()
                 .items_center()
                 .gap(4.)
-                .child(l(translate(s, "Changes", "Изменения"), 15., 650., INK).grow(1.))
                 .children(operation.map(|op| {
                     let control = if width < 265. {
                         icon_control(Icon::FileText, history, "changes-operations-toggle")
@@ -314,18 +462,7 @@ fn panel(s: &State, width: f32) -> El {
                     };
                     control.press_on_return()
                         .on_press(|s: &mut State| toggle_picker(s, Picker::Operations))
-                }))
-                .child(
-                    icon_control(
-                        Icon::Close,
-                        translate(s, "Close changes", "Закрыть изменения"),
-                        "close-changes-panel",
-                    )
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                        s.changes.close();
-                        tx.instant();
-                    }),
-                ),
+                })),
         );
     if let Some(error) = &changes.error {
         panel = panel.child(l(error, 11., 450., "#f0a8a9").wrap());
@@ -530,9 +667,12 @@ fn panel(s: &State, width: f32) -> El {
         kit.c.bg_base = c(BG);
         kit.c.layer_01 = c(PANEL);
         kit.c.border_weak = c(EDGE);
+        let russian=s.language.code()=="ru";
         panel = panel.child(
             col().w_full().grow(1.).min_h(0.).clip_rounded(6.).child(
                 DiffView::<State>::shared(diff.clone())
+                    .compact_gutter(true)
+                    .labels(move|label|if russian{match label{rune_kit::diff::DiffLabel::ShiftedContext{old,new,text}=>Some(if text.is_empty(){format!("Старая строка: {old} · Новая: {new}")}else{format!("Без изменений, старая строка {old}, новая {new}: {text}")}),_=>None}}else{None})
                     .key("changes-native-diff")
                     .code_font(TextStyle::new(12., 400.).mono().lh(20.))
                     .scroll_bar(true)
@@ -819,6 +959,18 @@ mod tests {
             };
             assert_eq!(gutter_cells(&rt, "no"), 0, "added file has no old numbers");
             assert!(gutter_cells(&rt, "nn") > 0);
+            let compact_geometry=|rt:&rune::Runtime<State>,kind:&str|{
+                let elems=rt.elements();
+                let gutters=elems.iter().filter(|e|!e.exiting&&e.path.contains("changes-native-diff/")&&e.key.as_deref()==Some("gutter")).collect::<Vec<_>>();
+                assert!(!gutters.is_empty(),"no rendered unified gutter");
+                for g in &gutters{
+                    assert!(g.rect[2]<=30.,"compact line-number gutter too wide: {:?}",g.rect);
+                    let children=elems.iter().filter(|e|!e.exiting&&e.path.starts_with(&format!("{}/",g.path))&&matches!(e.key.as_deref(),Some("no"|"nn"))).count();
+                    assert_eq!(children,1,"one visible source number per unified row");
+                }
+                println!("compact {kind} {width}px viewport: {} gutters, max {:.1}px",gutters.len(),gutters.iter().map(|g|g.rect[2]).fold(0.,f32::max));
+            };
+            compact_geometry(&rt,"added");
             capture(&mut rt, "chat-changes-open", "kit-root");
             let drag = |rt: &mut rune::Runtime<State>, dx: f32| {
                 let [x,y,w,h] = bounds(rt, "chat-changes-resize");
@@ -864,6 +1016,8 @@ mod tests {
             );
             assert!(gutter_cells(&rt, "no") > 0, "modified file retains old numbers");
             assert!(gutter_cells(&rt, "nn") > 0, "modified file retains new numbers");
+            compact_geometry(&rt,"mixed");
+            capture(&mut rt,"chat-changes-compact-mixed","kit-root");
             click(&mut rt, "changes-split");
             assert_eq!(rt.state.changes.mode(), DiffMode::Split);
             click(&mut rt, "changes-unified");
@@ -928,6 +1082,86 @@ mod tests {
             for _ in 0..28 {rt.frame(0.016);}
             assert!((bounds(&rt, "chat-changes-dock")[2] - narrower[2]).abs() < 0.5);
             check_layout(&rt);
+
         }
     }
+    #[test]
+    fn native_pass_diff_documents_open_exact_reorder_and_close(){
+        let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Exact diff tabs",false).unwrap();
+        let other=store.create_pool_chat("Other chat",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();
+        store.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();let invitation=handoff["invitation"].as_str().unwrap();
+        store.ack_pool_launch(&run,invitation,true).unwrap();
+        let w=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
+        let a=w.assignment.as_ref().unwrap();let auth=&w.runtime_token;
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        store.set_project_root(&chat,Some(&root)).unwrap();
+        let turn=|n:i64,name:&str|{
+            let mid=store.send_user_composed_to(&chat,Some(&a.id),&format!("Fixture task {n}"),&[],None).unwrap();
+            store.managed_inbox(&run,auth,&a.id).unwrap();store.ack_managed_message(&run,auth,&a.id,mid).unwrap();
+            let scope=store.code_scope(&run,auth,&a.id).unwrap();let cell=format!("diff-fixture-{n}");
+            let op=store.begin_code_observation(&run,auth,&a.id,&cell,"return 1;",&scope).unwrap();
+            store.publish_code_observation(op,&cell,"Fixture receipt".into(),12,Some(("completed",None))).unwrap();
+            store.fixture_pass_audit(op,name).unwrap();
+            let pass=store.agent_passes_for_rows(&chat,&[op]).unwrap()[&op].id;
+            assert!(store.desktop_pass_change_summaries(&chat,&[pass]).unwrap().is_empty());
+            let (final_id,_)=store.send_pool_composed_bound(&run,auth,&a.id,&format!("Fixture final {n}"),&format!("diff-final-{n}"),"final",None,Some(mid)).unwrap();
+            (pass,op,final_id)
+        };
+        let (p1,o1,f1)=turn(1,"src/first.rs");let (p2,o2,f2)=turn(2,"src/second.rs");
+        assert_eq!(store.desktop_pass_change_operations(&chat,p1).unwrap().iter().map(|o|o.id).collect::<Vec<_>>(),vec![o1]);
+        assert_eq!(store.desktop_pass_change_operations(&chat,p2).unwrap().iter().map(|o|o.id).collect::<Vec<_>>(),vec![o2]);
+        assert!(store.desktop_pass_change_operations(&other,p1).unwrap().is_empty());
+        assert!(store.desktop_pass_change_summaries(&other,&[p1,p2]).unwrap().is_empty());
+        let mut state=State::new(store.clone(),"fixture".into());state.language=super::super::UiLanguage::Russian;state.select(chat.clone());
+        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
+        fn settle(rt:&mut rune::Runtime<State>){for _ in 0..50{rt.frame(0.025);}rt.settle_all();rt.frame(0.016);}
+        fn rect(rt:&rune::Runtime<State>,key:&str)->[f32;4]{rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect}
+        fn click(rt:&mut rune::Runtime<State>,key:&str){let [x,y,w,h]=rect(rt,key);rt.pointer_move(x+w/2.,y+h/2.);rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);}
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|{if let Some(dir)=std::env::var_os("AGENT_CHAT_CHANGES_CAPTURE_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,bytes|image::save_buffer(std::path::PathBuf::from(dir).join(name),bytes,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }};
+        settle(&mut rt);let head=rect(&rt,"chat-header");
+        let chip1=format!("pass-diff-attachment-{p1}");let chip2=format!("pass-diff-attachment-{p2}");
+        assert!(rect(&rt,&chip1)[1]>=rect(&rt,&format!("msg-{f1}"))[1]);
+        assert!(rect(&rt,&chip2)[1]>=rect(&rt,&format!("msg-{f2}"))[1]);
+        for (chip,mid,pass) in [(&chip1,f1,p1),(&chip2,f2,p2)]{
+            let card=rect(&rt,chip);let message=rect(&rt,&format!("msg-{mid}"));let button=rect(&rt,&format!("pass-diff-view-{pass}"));
+            assert!(card[2]>=message[2]-48.,"diff action card must fill the message content: {card:?} vs {message:?}");
+            assert!((card[0]+card[2]-button[0]-button[2]-10.).abs()<=1.5,"view button is right-aligned: {card:?} {button:?}");
+        }
+        capture(&mut rt,"diff-card-in-chat.png");
+        click(&mut rt,&format!("pass-diff-view-{p1}"));assert_eq!(rt.state.changes.selected,Some(DocumentKey::Pass(p1)));assert_eq!(rt.state.changes.chosen,Some(o1));assert_eq!(rt.state.changes.selected_file.as_deref(),Some("src/first.rs"));
+        click(&mut rt,&format!("pass-diff-view-{p2}"));assert_eq!(rt.state.changes.selected,Some(DocumentKey::Pass(p2)));assert_eq!(rt.state.changes.chosen,Some(o2));assert_eq!(rt.state.changes.selected_file.as_deref(),Some("src/second.rs"));
+        assert!(rt.elements().iter().any(|e|e.label.as_deref().is_some_and(|v|v.contains("старая строка 2, новая 3")&&v.contains("stable context"))),"shifted context preserves both revision line numbers in accessibility");
+        // Widen using the same real divider so both document headers can be dragged visibly.
+        let [x,y,w,h]=rect(&rt,"chat-changes-resize");let x=x+w/2.;let y=y+h/2.;rt.pointer_move(x,y);rt.pointer_down(x,y);rt.pointer_move(x-220.,y);rt.frame(0.016);rt.pointer_up(x-220.,y);settle(&mut rt);
+        let t1=format!("t-diff-{p1}");let t2=format!("t-diff-{p2}");
+        let r1=rect(&rt,&t1);let r2=rect(&rt,&t2);assert!(r1[0]<r2[0]);
+        capture(&mut rt,"document-tabs-open.png");
+        let x=r2[0]+r2[2]/2.;let y=r2[1]+r2[3]/2.;rt.pointer_move(x,y);rt.pointer_down(x,y);
+        for step in 1..=8{rt.pointer_move(x+(r1[0]+r1[2]/3.-x)*step as f32/8.,y);rt.frame(0.016);}
+        rt.pointer_up(r1[0]+r1[2]/3.,y);settle(&mut rt);
+        assert_eq!(rt.state.changes.tabs.iter().map(|t|t.key.clone()).collect::<Vec<_>>(),vec![DocumentKey::Pass(p2),DocumentKey::Pass(p1)]);
+        assert!(rect(&rt,&t2)[0]<rect(&rt,&t1)[0]);capture(&mut rt,"document-tabs-reordered.png");
+        click(&mut rt,&t1);assert_eq!(rt.state.changes.chosen,Some(o1));assert_eq!(rt.state.changes.selected_file.as_deref(),Some("src/first.rs"));assert_eq!(rect(&rt,"chat-header"),head);
+        let r=rect(&rt,&t1);rt.pointer_move(r[0]+r[2]/2.,r[1]+r[3]/2.);settle(&mut rt);capture(&mut rt,"document-tabs-hover-close.png");
+        let close=rt.elements().into_iter().find(|e|!e.exiting&&e.path.contains(&t1)&&e.key.as_deref()==Some("close")).expect("native tab close").rect;
+        let x=close[0]+close[2]/2.;let y=close[1]+close[3]/2.;rt.pointer_move(x,y);rt.pointer_down(x,y);rt.pointer_up(x,y);settle(&mut rt);
+        assert_eq!(rt.state.changes.tabs.len(),1);assert_eq!(rt.state.changes.selected,Some(DocumentKey::Pass(p2)));assert_eq!(rt.state.changes.chosen,Some(o2));capture(&mut rt,"document-tabs-closed-one.png");
+        let draft=crate::store::ArtifactDraft::new("fixture-note.txt",b"Exact artifact beside diff".to_vec()).unwrap();
+        let owner=store.send_user_composed_with_artifacts(&chat,Some(&a.id),"A full new owner message",&[],None,&[draft]).unwrap();
+        let artifact=store.list_message_artifacts(&chat,owner).unwrap()[0].id.clone();
+        rt.update(|s,tx|{s.artifacts.invalidate();s.refresh_artifact_browser();s.refresh();s.reveal_history_search_result(owner,tx);});settle(&mut rt);
+        click(&mut rt,&format!("message-artifact-{artifact}"));
+        assert_eq!(rt.state.changes.tabs.len(),2);assert_eq!(rt.state.changes.selected,Some(DocumentKey::Artifact(artifact.clone())));
+        assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some("Exact artifact beside diff")));capture(&mut rt,"document-tabs-mixed.png");
+        click(&mut rt,&t2);assert_eq!(rt.state.changes.chosen,Some(o2));assert_eq!(rt.state.changes.selected_file.as_deref(),Some("src/second.rs"));
+        rt.set_viewport((400.,800.),1.);settle(&mut rt);assert_eq!(rt.state.changes.selected,Some(DocumentKey::Pass(p2)));
+        let title=rect(&rt,&format!("pass-diff-title-{p2}"));assert!(title[2]>35.,"narrow card retains readable title: {title:?}");
+        capture(&mut rt,"document-tabs-narrow.png");
+    }
+
 }

@@ -11,6 +11,8 @@ pub(crate) struct AgentPass {
     pub first_row_id:Option<i64>,
     pub last_row_id:Option<i64>,
     pub final_message_id:Option<i64>,
+    pub steering_count:u32,
+    pub last_steering_id:Option<i64>,
     pub started_ms:i64,
     pub ended_ms:Option<i64>,
     pub outcome:&'static str,
@@ -148,21 +150,47 @@ impl Store {
     fn agent_passes_for_rows_impl(&self,chat:&str,ids:&[i64],empty:bool)->Result<HashMap<i64,AgentPass>>{
         if ids.is_empty(){return Ok(HashMap::new());}
         let db=self.0.lock().unwrap();
-        let join=if empty{
-            "JOIN agent_passes p ON p.first_owner_message_id=j.value AND p.ended_ms IS NOT NULL AND p.first_row_id IS NULL"
+        // A steering row is an exact accepted desktop message on the same
+        // assignment/run inside the pass's settled owner prefix. Neither
+        // adjacency nor the mere fact of delivery is a membership signal.
+        // Count over durable history, not the current viewport projection.
+        let steering="m.agent=p.chat AND m.role='user'
+            AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
+            AND o.assignment_id=p.assignment AND o.run_id=p.run AND o.source='desktop'
+            AND a.acknowledged=1 AND e.kind='message'";
+        let source=if empty{
+            "SELECT j.value AS mid,p.id AS pid FROM json_each(?2) j
+                JOIN agent_passes p ON p.first_owner_message_id=j.value
+                WHERE p.chat=?1 AND p.ended_ms IS NOT NULL AND p.first_row_id IS NULL".to_owned()
         }else{
-            "JOIN agent_pass_members m ON m.message_id=j.value JOIN agent_passes p ON p.id=m.pass_id"
+            format!("SELECT j.value AS mid,p.id AS pid FROM json_each(?2) j
+                JOIN agent_pass_members b ON b.message_id=j.value JOIN agent_passes p ON p.id=b.pass_id
+                WHERE p.chat=?1
+                UNION ALL SELECT j.value,p.id FROM json_each(?2) j
+                JOIN messages m ON m.id=j.value JOIN pool_message_origin o ON o.message_id=m.id
+                JOIN agent_receipts a ON a.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
+                JOIN agent_passes p ON p.assignment=o.assignment_id WHERE p.chat=?1 AND {steering}")
         };
-        let mut query=db.prepare(&format!("SELECT j.value,p.id,p.first_owner_message_id,p.through_owner_message_id,
-            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role
-            FROM json_each(?2) j {join} JOIN pool_runs r ON r.id=p.run WHERE p.chat=?1")).map_err(err)?;
+        let empty_condition=if empty{"AND coalesce(st.cnt,0)=0"}else{""};
+        let mut query=db.prepare(&format!("WITH matches AS MATERIALIZED ({source}),
+            wanted AS (SELECT DISTINCT pid FROM matches),
+            stats AS MATERIALIZED (SELECT p.id AS pid,count(*) AS cnt,max(m.id) AS last
+                FROM wanted w JOIN agent_passes p ON p.id=w.pid
+                JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
+                JOIN pool_message_origin o ON o.message_id=m.id
+                JOIN agent_receipts a ON a.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
+                WHERE {steering} GROUP BY p.id)
+            SELECT x.mid,p.id,p.first_owner_message_id,p.through_owner_message_id,
+            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role,coalesce(st.cnt,0),st.last
+            FROM matches x JOIN agent_passes p ON p.id=x.pid JOIN pool_runs r ON r.id=p.run
+            LEFT JOIN stats st ON st.pid=p.id WHERE p.chat=?1 {empty_condition}")).map_err(err)?;
         let encoded=serde_json::to_string(ids).map_err(|e|e.to_string())?;
         let rows=query.query_map(params![chat,encoded],|r|{
             let outcome=match r.get::<_,String>(9)?.as_str(){
                 "active"=>"active","completed"=>"completed",_=>"disconnected",
             };
             Ok((r.get(0)?,AgentPass{id:r.get(1)?,first_owner_message_id:r.get(2)?,through_owner_message_id:r.get(3)?,
-                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?}))
+                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?,steering_count:r.get(12)?,last_steering_id:r.get(13)?}))
         }).map_err(err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(err)
     }
@@ -207,7 +235,9 @@ mod tests{
         let second=s.send_pool_message(&w.run_id,&w.runtime_token,&a.id,"Second progress","progress2","intermediate").unwrap();
         let (final_id,_)=s.send_pool_composed_bound(&w.run_id,&w.runtime_token,&a.id,"Real final","final","final",None,Some(next)).unwrap();
         let after=s.agent_passes_for_rows(&chat,&[p,next,foreign,second,final_id,separate_progress]).unwrap();
-        assert_eq!(after.len(),3);
+        assert_eq!(after.len(),4);
+        assert_eq!(after[&next].steering_count,1);
+        assert_eq!(after[&next].last_steering_id,Some(next));
         assert!(after.values().all(|v|v.id==before[&p].id && v.ended_ms.is_some() && v.outcome=="completed"));
         assert_eq!(after[&p].first_row_id,Some(p));
         assert_eq!(after[&p].through_owner_message_id,next);

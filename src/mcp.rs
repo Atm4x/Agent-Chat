@@ -27,7 +27,7 @@ use tower_service::Service;
 // These notes travel in the exported handoff before the first HTTP request,
     // and in MCP welcome for clients already connected.
 pub(crate) const WINDOWS_HTTP_TRANSPORT_NOTE: &str = "Windows HTTP transport: if you use PowerShell for Agent Chat MCP, start each PowerShell process or standalone script with `$ProgressPreference = 'SilentlyContinue'` before its first Invoke-WebRequest. This suppresses only console progress, not HTTP status, response data or errors. No profile changes. Prefer direct MCP when available; otherwise use an awaited non-PTY client (for example Python). For a required persistent PTY, collect output in about 5-second slices while keeping just one MCP inbox poll in flight. Provision credentials privately in memory; never put them in command arguments, output, logs, or plaintext files.";
-pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "A new Worker calls managed_connect(model, slot_id?, wait_ms?) without signed enrollment. Agent Chat binds this authenticated MCP session to its slot; never send run_id, runtime_token or assignment_id as route arguments. A dropped session needs explicit re-entry with the app-issued agent_ref and private agent_credential; a slot alone grants nothing. Connect can return the exact addressed first inbox without history. Read managed_read_inbox on the same connection for subsequent messages. Neither connection nor delivery grants coding permissions. For signed input report checking first, independently verify the scoped proof with the pinned verifier and exact returned route metadata, then report the actual verdict. A final does not acknowledge newer steering. Missing receipts are not permission to repeat effects.";
+pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "A new Worker calls managed_connect(model, slot_id?, wait_ms?) without signed enrollment. Agent Chat binds this authenticated MCP session to its slot; never send run_id, runtime_token or assignment_id as route arguments. A dropped Worker session can connect directly to a free or expired settled Worker slot with optional retained agent_ref/agent_name; fresh binding never inherits old tasks. No owner confirmation or model credential. Labels are not authority. Connect can return the exact addressed first inbox without history. Read managed_read_inbox on the same connection for subsequent messages. Neither connection nor delivery grants coding permissions. For signed input report checking first, independently verify the scoped proof with the pinned verifier and exact returned route metadata, then report the actual verdict. A final does not acknowledge newer steering. Missing receipts are not permission to repeat effects.";
 
 pub(crate) const MANAGED_WORKSPACE_NOTE: &str = "After receiving and verifying the current inbox task, use Agent Chat managed tools for repository work and commands. Before the first workspace action, check managed_get_project_context and the available tool schemas for the actual scope and command profile; project selection is optional. If a required shell capability is denied, report the actual result and point the owner to No project / folder icon > Access > Access level. Do not add an agreement step when the environment permits the operation. Native host execution is not a managed operation and does not satisfy a managed task. Report actual executor blockers without prescribing a folder picker. Ask controlling Dot if the platform actually requires approval.";
 
@@ -91,6 +91,12 @@ fn tools() -> Vec<Tool> {
     tools
 }
 
+// Read-only projection of the exact catalog published by list_tools, for the
+// local settings page. No MCP transport, model or external server is started.
+pub(crate) fn published_tool_descriptions()->std::collections::BTreeMap<String,String>{
+    tools().into_iter().filter_map(|tool|Some((tool.name.to_string(),tool.description?.to_string()))).collect()
+}
+
 fn read_skill(v:&Value)->Result<Value,String> {
     let fields=v.as_object().ok_or("Expected arguments object")?;
     if fields.keys().any(|key|key!="section"){return Err("Unexpected skill argument".into());}
@@ -129,9 +135,12 @@ impl ServerHandler for ChatService {
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let name=req.name.as_ref();let mut args=Value::Object(req.arguments.unwrap_or_default());
+        let observed=managed::registered_name(name).or((name=="read_chat_skill").then_some("read_chat_skill"));
+        let recorded=observed.filter(|name|self.store.record_mcp_tool_started(name).is_ok());
+        let response:std::result::Result<CallToolResponse,ErrorData>=async {
         let trace=status_trace::Trace::from_context(&ctx);
         if let Some(t)=&trace{
-            t.recognize(managed::registered_name(name).or((name=="read_chat_skill").then_some("read_chat_skill")).unwrap_or("unknown_tool"),matches!(name,"managed_status"|"managed_exec_command")
+            t.recognize(managed::registered_name(name).or((name=="read_chat_skill").then_some("read_chat_skill")).unwrap_or("unknown_tool"),matches!(name,"managed_status"|"managed_exec_command"|"managed_get_operation")
                 .then(||args.get("trace_id").and_then(Value::as_str).and_then(status_trace::parse_id)).flatten());
             t.dispatch_start();
         }
@@ -147,19 +156,17 @@ impl ServerHandler for ChatService {
             #[cfg(not(test))]
             let fixture=false;
             let prepared=(||->crate::store::Result<()>{
-                if fixture {return Ok(());}
+                if fixture && name!="managed_connect" {return Ok(());}
                 if name=="managed_connect" {
-                    let mut a=self.routes.begin(&self.store,key.ok_or("A confirmed MCP transport session is required")?)?;
-                    if args.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"agent_ref"|"agent_credential"|"wait_ms"|"slot_id"|"agent_name")))
-                        && let (Some(agent),Some(credential))=(args["agent_ref"].as_str(),args["agent_credential"].as_str()){
-                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){
-                            return Err("Invalid slot_id".into());
-                        }
-                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){
-                            return Err("Invalid wait_ms".into());
-                        }
-                        let host_ref=args.get("agent_name").map(|v|v.as_str().ok_or("Invalid agent_name")).transpose()?;
-                        resumed=a.reentry(&self.store,agent,credential,host_ref)?;
+                    let session=key.ok_or("A confirmed MCP transport session is required")?;
+                    let a=self.routes.begin(&self.store,session)?;
+                    managed::validate_fields(name,&args)?;
+                    let restore=args.get("restore").map(|v|v.as_bool().ok_or("Invalid restore")).transpose()?.unwrap_or(false);
+                    if restore {
+                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
+                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
+                        let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
+                        resumed=Some(self.store.request_agent_recovery(session,optional("agent_ref")?,args["slot_id"].as_i64(),optional("agent_name")?,optional("model")?)?);
                     }
                     attempt=Some(a);
                 }
@@ -181,8 +188,7 @@ impl ServerHandler for ChatService {
                 Ok(())
             })();
             if let Err(error)=prepared{return Ok(tool_refused(error).into());}
-            let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin")
-                ||name=="managed_get_operation"&&args.get("output_cursor").is_some();
+            let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin"|"managed_get_operation");
             let inbox_auth=(name=="managed_read_inbox").then(||inbox_attachments::Auth::from_args(&args)).flatten();
             let steering_route=binding.as_ref().filter(|_|!matches!(name,
                 "managed_read_inbox"|"managed_report_signature_check"|"managed_disconnect"
@@ -190,24 +196,33 @@ impl ServerHandler for ChatService {
                 inbox_attachments::Auth::from_args(&args)?,
                 args.get("assignment_id")?.as_str()?.to_owned()
             )));
-            let dispatched=if let Some(value)=resumed{
-                managed::connect_inbox(&self.store,value,args.get("wait_ms"),&ctx).await
+            let wait_ms=args.get("wait_ms").cloned();
+            let mut dispatched=if let Some(value)=resumed{
+                Ok(value)
             }else{
                 let future=managed::dispatch(&self.store,name,args,&ctx);
                 if let Some(t)=trace.as_ref().filter(|_|name=="managed_exec_command"){
                     EXEC_REQUEST_TRACE.scope(t.clone(),future).await
                 }else{future.await}
             };
+            // Commit the server-owned binding before the first potentially long inbox wait.
+            // Cancellation/lost HTTP result must not leave a phantom unbound Worker.
+            if name=="managed_connect" && let Ok(v)=&dispatched && v["state"]=="connected" {
+                let a=attempt.take().expect("validated transport connect attempt");
+                if let Err(e)=a.commit(&self.store,v){return Ok(tool_refused(e).into());}
+                let first_binding=self.routes.get(key.expect("validated session"));
+                dispatched=managed::connect_inbox(&self.store,v.clone(),wait_ms.as_ref(),&ctx).await;
+                if let (Ok(b),Ok(v))=(first_binding,&dispatched){self.routes.update(key.unwrap(),&b,"managed_read_inbox",v);}
+            }
             if let Some(t)=&trace{t.dispatch_end(dispatched.is_ok());}
             if let Some(t)=&trace {
                 if let Some(id)=dispatched.as_ref().ok().and_then(|v|v.get("operation_id")).and_then(Value::as_i64){t.link_operation(id);}
             }
             let mut result=match dispatched {
+                Ok(v) if name=="managed_connect" && matches!(v["state"].as_str(),Some("pending_owner"|"declined"))=>CallToolResult::structured(v),
                 Ok(mut v) if matches!(name,"managed_read_inbox"|"managed_connect")=>{
                     let auth=if name=="managed_connect"{inbox_attachments::Auth::from_args(&v)}else{inbox_auth};
-                    if let Some(a)=attempt.take() && let Err(error)=a.commit(&mut v){
-                        return Ok(tool_refused(error).into());
-                    }
+                    if name=="managed_connect"{v.as_object_mut().unwrap().remove("runtime_token");}
                     if let (Some(key),Some(binding))=(key,binding.as_ref()){
                         self.routes.update(key,binding,name,&v);
                     }
@@ -275,6 +290,15 @@ impl ServerHandler for ChatService {
             t.adapted();
         }
         Ok(reply.into())
+        }.await;
+        if let Some(name)=recorded{
+            match &response{
+                Ok(CallToolResponse::Complete(result))=>{let _=self.store.record_mcp_tool_finished(name,result.is_error==Some(true));},
+                Err(_)=>{let _=self.store.record_mcp_tool_finished(name,true);},
+                _=>{}, // Future protocol continuations are not completed responses.
+            }
+        }
+        response
     }
 }
 #[cfg(test)]
@@ -310,11 +334,54 @@ fn refusal_does_not_confuse_a_pending_notice_with_the_refusal_cause(){
     assert_eq!(payload["error"]["message"],"Invalid path");
     assert_eq!(payload["steering"]["revision"],2);
 }
+#[cfg(all(test,feature="desktop"))]
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn local_mcp_usage_counts_real_http_calls_without_payloads(){
+    let path=std::env::current_dir().unwrap().join("target").join(format!("mcp-usage-{}.sqlite3",uuid::Uuid::new_v4()));
+    let store=Store::open_with_desktop(&path,true).unwrap();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+    let server=tokio::spawn(serve(store.clone(),listener));
+    let mut a=TestMcpClient::connect(url.clone()).await;
+    let mut b=TestMcpClient::connect(url).await;
+    assert!(store.local_mcp_tool_usage().unwrap().is_empty());
+    let (a_result,b_result)=tokio::join!(a.call("read_chat_skill",json!({"section":"managed_pool"})),b.call("read_chat_skill",json!({"section":"core"})));
+    assert!(a_result["skill"].is_string()&&b_result["skill"].is_string());
+    assert_eq!(a.rpc("tools/call",json!({"name":"read_chat_skill","arguments":{"section":"synthetic-private-arg"}}),false).await["isError"],true);
+    assert_eq!(a.rpc("tools/call",json!({"name":"synthetic-unknown-tool","arguments":{}}),false).await["isError"],true);
+    assert_eq!(b.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
+    let actual=store.local_mcp_tool_usage().unwrap();
+    assert_eq!(actual.len(),2);
+    let skill=&actual["read_chat_skill"];
+    assert_eq!((skill.calls,skill.nested_calls,skill.completed,skill.errors),(3,0,2,1));
+    assert!(skill.last_used_at>0);
+    let status=&actual["managed_status"];
+    assert_eq!((status.calls,status.nested_calls,status.completed,status.errors),(1,0,0,1));
+    // Explicit MCP session deletion lets detached HTTP/session tasks release
+    // their Store clones before the listener is stopped.
+    a.close().await;b.close().await;
+    server.abort();let _=server.await;drop(store);
+    let reopened=Store::open_with_desktop(&path,true).unwrap();
+    assert_eq!(reopened.local_mcp_tool_usage().unwrap(),actual);
+    drop(reopened);
+    // Windows may retain connection handles until detached HTTP tasks finish.
+    // Retry only sharing violations, for this exact synthetic fixture, bounded.
+    let cleanup_deadline=tokio::time::Instant::now()+Duration::from_secs(5);
+    loop {
+        match std::fs::remove_file(&path){
+            Ok(())=>break,
+            Err(e) if cfg!(windows)&&e.raw_os_error()==Some(32)&&tokio::time::Instant::now()<cleanup_deadline=>
+                tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e)=>panic!("Synthetic MCP statistics fixture cleanup failed: {e}"),
+        }
+    }
+}
 pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     serve_with_status_trace(store,listener,status_trace::Switch::environment()).await
 }
 async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,trace_switch:Option<status_trace::Switch>)->std::io::Result<()> {
     let routes=session_route::Routes::default();
+    let transport_routes=routes.clone();let transport_store=store.clone();
     let service = StreamableHttpService::new(
         move || {
             Ok(ChatService {
@@ -330,6 +397,7 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
         let connection=trace_switch.as_ref().map(|_|status_trace::Connection::accepted());
         let service = service.clone();
         let trace_switch=trace_switch.clone();
+        let transport_routes=transport_routes.clone();let transport_store=transport_store.clone();
         tokio::spawn(async move {
             let _ = http1::Builder::new()
                 .serve_connection(
@@ -338,6 +406,7 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
                         let observation=connection.as_ref().map(status_trace::Connection::request);
                         let mut service = service.clone();
                         let trace_switch=trace_switch.clone();
+                        let transport_routes=transport_routes.clone();let transport_store=transport_store.clone();
                         async move {
                             if req.uri().path() != "/mcp" || req.headers().contains_key("origin") {
                                 let status = if req.uri().path() != "/mcp" { 404 } else { 403 };
@@ -352,6 +421,7 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
                                         .unwrap(),
                                 );
                             }
+                            let deleted_session=(req.method()==http::Method::DELETE).then(||session_route::header_key(req.headers())).flatten();
                             #[cfg(test)]
                             let began=std::time::Instant::now();
                             let result=if let Some((switch,observation))=trace_switch.zip(observation).filter(|_|req.method()==http::Method::POST) {
@@ -365,6 +435,7 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
                                 let resp=resp.map(|body|status_trace::ObserveBody::new(body,pending.0.take(),true).boxed());
                                 Ok(resp)
                             }else{service.call(req).await};
+                            if let Some(key)=deleted_session && result.as_ref().is_ok_and(|r|r.status().is_success()) {transport_routes.retire(&transport_store,key);}
                             #[cfg(test)]
                             let result=result.map(|mut response|{
                                 response.headers_mut().insert("x-agent-chat-fixture-app-us",
@@ -404,8 +475,12 @@ fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() 
     }
     assert!(worker.contains("without signed enrollment"));
     assert!(worker.contains("never send run_id, runtime_token or assignment_id"));
-    assert!(worker.contains("agent_ref")&&worker.contains("agent_credential"));
+    assert!(worker.contains("agent_ref")&&!worker.contains("agent_credential"));
     assert!(skill.contains("do not supply assignment_id"));
     assert!(skill.contains("derive the exact current route from the authenticated MCP session"));
     assert!(skill.contains("First connect can return the exact assignment"));
 }
+
+#[cfg(test)]
+#[path="mcp_agent_recovery_tests.rs"]
+mod agent_recovery_tests;

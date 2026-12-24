@@ -378,11 +378,16 @@ state note = "";
   math shows source. No HTML/JS/JAX execution. Add `file="src/main.rs"` to a
   normal code fence's info string to group consecutive named snippets into
   a collapsible stack with exact-source Copy. This does not write a file.
-- A user click can follow an HTTP(S) link or reveal a valid local path.
-  An eligible relative path resolves against the current conversation's
-  available local project; it is not guessed from a command's working
-  directory. UNC/device paths are not supported. No automatic navigation
-  or remote image fetch.
+- A user click can follow an HTTP(S) link or reveal an existing absolute
+  local path in the file manager, independent of project selection. For
+  paths with spaces, use a Markdown destination such as
+  `[Report](file:///C:/Work/report%20one.md)`. Relative links resolve only
+  against a known current conversation workspace (selected project or
+  actual managed workspace); they are never guessed from a tool's cwd.
+  Use `[Report](artifact:<id>)` for a stored artifact (or its returned
+  `agent-chat-artifact://<id>` URI): it opens a preview of the immutable
+  snapshot in the current chat, not a local path. UNC/device paths,
+  automatic navigation and remote image fetch are unsupported.
 - If the report is long, use an actual Markdown attachment on the supported
   route. Keep the outcome visible in plain text and avoid giant visual
   payloads. Do not fabricate a file, an image ID, a measurement or source data.

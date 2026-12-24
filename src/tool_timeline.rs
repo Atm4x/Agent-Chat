@@ -3,7 +3,7 @@
 use crate::{local_tool::{Call, Operation}, store::Message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolKind { Search, Git, File, Build, Terminal, Code }
+pub enum ToolKind { Search, Git, File, Build, Terminal, Code, Lsp }
 
 /// History supplies this projection only when raw output was deliberately omitted.
 #[derive(Debug,serde::Deserialize)]
@@ -48,6 +48,7 @@ impl ToolEntry {
                 Tool::ExecCommand{..}=>"exec_command".into(),
                 Tool::ReadFile{..}=>"read_file".into(),
                 Tool::ReadFiles{..}=>"read_file".into(),
+                Tool::Lsp{server,..}=>format!("LSP \u{00b7} {}",server.name()),
                 Tool::Search{..}=>"search_files".into(),
                 Tool::ListDir{..}=>"list_dir".into(),
                 Tool::ApplyPatch{..}=>"apply_patch".into(),
@@ -68,6 +69,7 @@ impl ToolEntry {
     pub fn kind(&self) -> ToolKind {
         match self.call.as_ref().map(|c| &c.operation) {
             Some(Operation::CodeMode{..})=>ToolKind::Code,
+            Some(Operation::Coding{tool:crate::coding::Tool::Lsp{..}})=>ToolKind::Lsp,
             Some(Operation::GitStatus | Operation::GitFetchOrigin) => ToolKind::Git,
             Some(Operation::DeleteFile { .. } | Operation::ApplyPatch { .. } | Operation::RestoreCheckpoint { .. } | Operation::ReadFile { .. } | Operation::ReadFiles { .. }) => ToolKind::File,
             Some(Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd:command,..}})|Some(Operation::Terminal { command, .. }) => {

@@ -17,6 +17,11 @@ transaction. Existing base schema initialization precedes the runner.
 | 6 | Allow app-issued Worker identities without a legacy Dot grant; preserve historical grant bindings, exact run links, and Restore requests. |
 | 7 | Record optional self-reported host session references and latest slot-to-identity links. For old connections, recover only the known local slot binding; do not infer a host reference. |
 | 8 | Remove signed Dot administration. Normalize `dot_delegated` inbox kinds and message origins to neutral `dot`, drop legacy grant, approval, request, nonce and signed-sender schema, and rebuild identity/run/restore/host-reference/slot-last-identity tables without `grant_id` while preserving their rows. |
+| 9 | Owner-selected per-chat shell timeout, with separate terminal timeout observation. |
+| 10 | Retire the durable identity credential column. Preserve local identity metadata, run/slot/host references, Restore records and message provenance. Only the separate designated Leader recovery approval is held in the current app instance, bound to the exact validated MCP session; reopening does not restore an outstanding approval. |
+| 11 | Retain exact Code Mode input in a separate owner-only tool receipt table. Old operations lack source and remain readable without fabricated code. |
+| 12 | Preserve explicit per-chat timeout rows, extend choices to longer finite intervals or no local timer, and store owner-selected default command profile/timeout for newly created conversations. Existing chat profiles and explicit timeouts are unchanged; implicit timeout defaults to 30 minutes. |
+| 13 | Start local aggregate MCP call statistics (including Code Mode nested invocations). No call payloads, client IDs or private results; prior call history is not reconstructed. |
 
 The final projection exposes only current occupied slots, including an
 offline Worker in reconciliation. Earlier backfill steps also created
@@ -29,12 +34,9 @@ and administration proofs are removed by version 8, while historical
 `dot_delegated` rows remain readable as neutral `dot` records with no signature
 or delegated authority. These migrations do not grant credentials, accept a host
 report, reserve a slot, rewrite message text, or transfer signatures to a new
-route. This lets a user queue a message immediately. Connecting to that queue
-requires unsigned `managed_admin_action` `adopt_agent` after independent
-confirmation of the exact old host disposition, then the intended agent must
-authenticate normally. An eligible pre-upgrade open queue retains its original
-run, assignment, and
-message provenance and cannot be delivered until exact adoption. Uncertain
+route. Historical identity records and exact previous-host settlement evidence remain stored. New Worker connects create fresh identities and do not inherit old queues or signed authority. The separate
+designated Leader route retains owner approval. Historical messages retain their original
+provenance. Uncertain
 queues stay in history instead of being assigned to a different runtime. A
 pre-existing signature tied to a previous application process remains subject
 to verification availability and never becomes new execution authority.

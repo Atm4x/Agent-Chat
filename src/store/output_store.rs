@@ -95,6 +95,19 @@ impl Store {
         Ok(Some(OwnerToolOutputPage{text:text.to_owned(),binary:page["encoding"]=="base64",
             start:get("start_offset"),next:get("next_offset"),observed:get("observed_bytes"),more:page["has_more"]==true}))
     }
+    /// Owner-only original JavaScript for the exact expanded local tool receipt.
+    /// Not part of agent history, output payloads, the MCP catalog, or summaries.
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn owner_code_mode_source(&self,chat:&str,mid:i64)->Result<Option<String>>{
+        self.require_pool_owner()?;
+        let db=self.0.lock().unwrap();
+        let raw:String=db.query_row("SELECT text FROM messages WHERE agent=?1 AND id=?2 AND role='tool'",params![chat,mid],|r|r.get(0)).optional().map_err(err)?.ok_or("Unknown tool input in this chat")?;
+        let call:Call=from_json(&raw)?;
+        let crate::local_tool::Operation::CodeMode{code_bytes,..}=call.operation else{return Ok(None)};
+        let source:Option<String>=db.query_row("SELECT source FROM proxy_code_sources WHERE message_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
+        if source.as_ref().is_some_and(|s|s.len()!=code_bytes){return Err("Retained Code Mode input does not match the recorded size".into());}
+        Ok(source)
+    }
     /// One UI copy action; prefer the durable original bytes. Mixed streams
     /// and binary data use a lossless, labelled envelope instead of merging
     /// bytes or presenting a truncated display string as an exact capture.

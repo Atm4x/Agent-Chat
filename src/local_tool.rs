@@ -69,6 +69,7 @@ impl Operation {
     pub(crate) fn captures_process_output(&self)->bool{matches!(self,Self::Coding{tool:crate::coding::Tool::ExecCommand{..}}|Self::Terminal{..}|Self::GitStatus|Self::GitFetchOrigin)}
     pub fn supports_running_cancel(&self)->bool{
         if matches!(self,Self::CodeMode{..}){return true;}
+        if matches!(self,Self::Coding{tool:crate::coding::Tool::Lsp{..}}){return cfg!(windows);}
         if !self.captures_process_output(){return false;}
         #[cfg(unix)] { true }
         #[cfg(windows)] {
@@ -104,7 +105,7 @@ fn git(root:&Path,op:&Operation,progress:&mut impl FnMut(Progress),runtime:&Proc
 // A command has one execution record, a bounded live preview and immutable raw
 // output at settlement. Live byte pages borrow the same bounded buffers.
 pub const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
-const LIVE_TAIL_BYTES:usize=256*1024;
+pub(crate) const LIVE_TAIL_BYTES:usize=256*1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSummary {
     pub observed_bytes: u64,
@@ -184,6 +185,8 @@ pub(crate) struct ProcessRuntime {
     pub(crate) cancel: AtomicBool,
     pub(crate) stdin: Mutex<Option<Box<dyn std::io::Write+Send>>>,
     interactive: AtomicBool,
+    timed_out: AtomicBool,
+    #[cfg(test)] fixture_timeout_ms_per_second:u64,
     #[cfg(windows)]
     require_native_job: AtomicBool,
     #[cfg(windows)]
@@ -197,6 +200,12 @@ pub(crate) struct ProcessRuntime {
 impl ProcessRuntime {
     pub(crate) fn new(cancelled:bool)->Self {
         Self{started:Some(Instant::now()),cancel:AtomicBool::new(cancelled),..Self::default()}
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_timeout_scale(&mut self,ms_per_second:u64){self.fixture_timeout_ms_per_second=ms_per_second;}
+    fn command_lifetime(&self,seconds:u64)->Duration{
+        #[cfg(test)] if self.fixture_timeout_ms_per_second>0{return Duration::from_millis(seconds.saturating_mul(self.fixture_timeout_ms_per_second));}
+        Duration::from_secs(seconds)
     }
     pub(crate) fn set_trace(&mut self,mid:i64,trace:crate::mcp::status_trace::Trace){self.trace=Some((mid,trace));}
     pub(crate) fn trace_event(&self,phase:&'static str){
@@ -220,6 +229,7 @@ impl ProcessRuntime {
         ProcessObservation {
             spawned,
             reaping,
+            timed_out:self.timed_out.load(Ordering::Acquire),
             stdout: self.stdout.lock().unwrap().last_byte,
             stderr: self.stderr.lock().unwrap().last_byte,
         }
@@ -286,6 +296,7 @@ pub(crate) struct ProcessOutputPage {
 }
 #[derive(Default)]
 pub(crate) struct ProcessObservation {
+    pub(crate) timed_out: bool,
     pub(crate) spawned: Option<ProcessMark>,
     pub(crate) reaping: Option<ProcessMark>,
     pub(crate) stdout: Option<ProcessMark>,
@@ -481,7 +492,9 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
         capture_into(child.stderr.take().ok_or("Missing stderr pipe")?,MAX_STREAM_BYTES,err.clone(),Some(runtime.changed.clone()));
         (Running::Pipes(child,control),started)
     };
-    let deadline=started+Duration::from_secs(timeout_seconds);
+    // No local deadline only when the exact managed admission authorized zero.
+    // Compare elapsed Duration rather than constructing a potentially overflowing Instant.
+    let lifetime=(timeout_seconds!=0).then(||runtime.command_lifetime(timeout_seconds));
     let mut last_publish=started;let mut previous=(String::new(),String::new());
     let (code,detail,mut cancelled,mut unknown)=loop{
         if cancel.load(Ordering::Acquire){
@@ -504,8 +517,8 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
         }
         match child.status(){
         Ok(Some(code))=>{runtime.trace_event("process_exit_observed");break(code,None,false,false)},
-        Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(25)),
-        Ok(None)=>{runtime.trace_event("process_timeout");let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
+        Ok(None) if lifetime.is_none_or(|limit|started.elapsed()<limit)=>std::thread::sleep(Duration::from_millis(25)),
+        Ok(None)=>{runtime.timed_out.store(true,Ordering::Release);runtime.trace_event("process_timeout");let _=child.terminate();break(None,Some("Command timed out; effects may be unknown".to_owned()),false,true);},
         Err(e)=>{break(None,Some(format!("Process status unavailable; effects may be unknown: {e}")),false,true);}
     }};
     runtime.reaping();
@@ -524,6 +537,18 @@ fn run_command_capture(cmd:Command,timeout_seconds:u64,limit:usize,progress:&mut
     while Instant::now()<drain_deadline && !(out.lock().unwrap().done&&err.lock().unwrap().done) {std::thread::sleep(Duration::from_millis(10));}
     let (stdout,stdout_raw)={let mut g=out.lock().unwrap();(g.text(true,limit),g.snapshot())};
     let (mut stderr,stderr_raw)={let mut g=err.lock().unwrap();(g.text(true,limit),g.snapshot())};
+    // Keep captured bytes and byte cursor intact. Only the completed, bounded
+    // text preview is normalized, never raw page data.
+    if stderr_raw.bytes.starts_with(b"#< CLIXML\r\n")||stderr_raw.bytes.starts_with(b"#< CLIXML\n"){
+        if stderr_raw.limitation.is_none() {
+            if let Some(preview)=crate::terminal::clixml_text(&stderr_raw.bytes){
+                let mut end=limit.min(preview.len());
+                while !preview.is_char_boundary(end){end-=1;}
+                stderr=preview[..end].to_owned();
+                if end<preview.len(){stderr.push_str("\n[output truncated; use recorded output if available]");}
+            }else{stderr.push_str("\n[CLIXML preview unavailable; raw bytes retained]");}
+        }
+    }
     if cancelled && (stdout_raw.limitation==Some("pipe_still_open")||stderr_raw.limitation==Some("pipe_still_open")){cancelled=false;unknown=true;stderr.push_str("\n[Cancellation incomplete: output pipe remains open]");}
     if let Some(detail)=detail{if !stderr.is_empty(){stderr.push('\n');}stderr.push_str(&format!("[{detail}]"));}
     Ok(RunOutput{code,stdout,stderr,unknown,cancelled,captured:Some(CapturedOutput{stdout:stdout_raw,stderr:stderr_raw})})
@@ -533,7 +558,7 @@ pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:
         Operation::CodeMode{..}=>return Err("Code Mode is not a proxy job".into()),
         Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd,workdir,shell,login,interactive,terminal_size,timeout_seconds}}=>{
             if !scoped_managed_fs{return Err("Managed worker required".into())}
-            crate::terminal::validate(cmd,*timeout_seconds)?;
+            crate::terminal::validate_managed(cmd,*timeout_seconds)?;
             let cwd=crate::managed_path::target_dir(&root,workdir.as_deref().unwrap_or(".")).map_err(|e|format!("INVALID_WORKDIR: use an existing directory relative to the workspace root (even in Full): {e}"))?;
             #[cfg(windows)]
             let restricted_command=if runtime.appcontainer_sid.lock().unwrap().is_some(){
@@ -554,6 +579,12 @@ pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:
             *runtime.pty_size.lock().unwrap()=terminal_size.map(|size|PtySize::new(size.cols,size.rows)).transpose()?;
             run_command_with_runtime(command,*timeout_seconds,65536,&mut progress,runtime,true,&mut admit)
         }
+        Operation::Coding{tool:crate::coding::Tool::Lsp{..}}=>{
+            if !scoped_managed_fs{return Err("Managed worker required".into())}
+            admit()?;
+            let stdout=managed(&root,&call.operation)?;
+            Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})
+        }
         Operation::Coding{tool:crate::coding::Tool::Mcp{..}}=>{
             if !scoped_managed_fs{return Err("Managed worker required".into())}
             admit()?;
@@ -567,7 +598,7 @@ pub(crate) fn execute(mut call:Call,mut progress:impl FnMut(Progress),mut admit:
             Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})
         }
         Operation::DeleteFile{..}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}=>{let stdout=managed(&root,&call.operation)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFile{path}=>{let path=if scoped_managed_fs{crate::managed_path::target_file(&root,path)?}else{file_target(&root,path)?};admit()?;let f=if scoped_managed_fs{crate::managed_path::checked_open(&path)?}else{std::fs::File::open(path).map_err(|e|e.to_string())?};let m=f.metadata().map_err(|e|e.to_string())?;if !m.is_file()||m.len()>65536{return Err("Read requires a regular UTF-8 file of at most 64 KiB".into());}let mut b=Vec::new();f.take(65537).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>65536{return Err("Read exceeds 64 KiB".into());}let stdout=String::from_utf8(b).map_err(|_|"Read requires UTF-8")?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::ReadFiles{files}=>{let stdout=crate::file_read::execute(&root,files,&mut admit)?;Ok(RunOutput{code:Some(0),stdout,stderr:String::new(),unknown:false,cancelled:false,captured:None})},Operation::Terminal{backend,command,timeout_seconds}=>{call.operation.validate()?;let cmd=crate::terminal::command(*backend,&root,command)?;run_command_with_runtime(cmd,*timeout_seconds,65536,&mut progress,runtime,*backend!=crate::terminal::Backend::Wsl,&mut admit)},op=>{git(&root,op,&mut progress,runtime,&mut admit)}}})();
-    call.elapsed_ms=Some(started.elapsed().as_millis() as u64);let mut captured=None;match result{Ok(out)=>{call.status=if out.unknown{"unknown"}else if out.cancelled{"cancelled"}else if out.code==Some(0){"succeeded"}else{"failed"}.into();call.exit_code=out.code;call.stdout=out.stdout;call.stderr=out.stderr;captured=out.captured;},Err(e)=>{call.status=if e=="CANCELLED_BEFORE_START"{"cancelled"}else if e.contains("effects may be unknown"){"unknown"}else if e.starts_with("STEERING_REQUIRED"){"expired"}else{"failed"}.into();call.stderr=if e=="CANCELLED_BEFORE_START"{"Cancelled before process start".into()}else{e};}}(call,captured)
+    call.elapsed_ms=Some(started.elapsed().as_millis() as u64);let mut captured=None;match result{Ok(out)=>{call.status=if out.unknown{"unknown"}else if out.cancelled{"cancelled"}else if out.code==Some(0){"succeeded"}else{"failed"}.into();call.exit_code=out.code;call.stdout=out.stdout;call.stderr=out.stderr;captured=out.captured;},Err(e)=>{call.status=if matches!(e.as_str(),"CANCELLED_BEFORE_START"|"CANCELLED_ANALYZER"){"cancelled"}else if e.contains("effects may be unknown"){"unknown"}else if e.starts_with("STEERING_REQUIRED"){"expired"}else{"failed"}.into();call.stderr=if e=="CANCELLED_BEFORE_START"{"Cancelled before process start".into()}else if e=="CANCELLED_ANALYZER"{"Analyzer process tree terminated; prior effects are not rolled back.".into()}else{e};}}(call,captured)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn rejects_paths(){for p in ["../x","a/../x","/x","C:/x",".git/config","a//b","a/.","a\\b","a:stream"]{assert!(relative(p).is_err(),"{p}");}assert!(relative("src/main.rs").is_ok());}#[test]fn bounds_output(){let c=capture(std::io::Cursor::new(vec![b'a';12000]),8192);for _ in 0..100 {if c.lock().unwrap().done{break;}std::thread::sleep(Duration::from_millis(5));}let s=c.lock().unwrap().text(true,8192);assert!(s.contains("[output truncated;"));assert!(s.len()<8300);}#[test]fn file_scope(){let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());std::fs::create_dir(&root).unwrap();let root=crate::project_context::canonical_directory(&root).unwrap();std::fs::write(root.join("x"),b"x").unwrap();assert_eq!(file_target(&root,"x").unwrap(),root.join("x"));assert!(file_target(&root,"missing").is_err());#[cfg(unix)]{std::os::unix::fs::symlink(root.join("x"),root.join("link")).unwrap();assert!(file_target(&root,"link").is_err());}std::fs::remove_dir_all(root).unwrap();}}
 

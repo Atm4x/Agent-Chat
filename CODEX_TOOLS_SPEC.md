@@ -24,7 +24,7 @@
 | Инструмент | Что делает | Существенные отличия |
 |---|---|---|
 | `managed_exec_command` | Запускает локальную команду, поддерживает рабочую папку, оболочку, тайм-аут и ранний возврат | Команда исполняется с правами пользователя ОС. При продолжении возвращается `session_id` |
-| `managed_write_stdin` | С пустой строкой опрашивает операцию, с непустой передаёт ввод в открытый канал | С `output_cursor` отдаёт новые байтовые страницы, без него оставляет совместимый накопительный preview. `tty=true` включает Windows ConPTY с общим VT-выводом; `pipe_input=true` включает stdin без PTY. Непустой ввод нельзя автоматически повторять |
+| `managed_write_stdin` | Передаёт непустой ввод в открытый канал; наблюдение только через managed_get_operation | Возвращает байтовые страницы; отсутствующий курсор означает нулевую позицию. Для наблюдения использовать managed_get_operation. `tty=true` включает Windows ConPTY с общим VT-выводом; `pipe_input=true` включает stdin без PTY. Непустой ввод нельзя автоматически повторять |
 | `managed_apply_patch` | Изменяет файлы по документу Codex, включая добавление, перенос и удаление | Парсер и сопоставление строк взяты из Codex. Запись и попытка отката реализованы в AgentChat. Откат не гарантирует транзакционность файловой системы |
 | `managed_view_image` | Возвращает изображение с диска в ответе MCP | Поддерживаемые форматы и размеры определяет модуль изображений AgentChat |
 | `managed_read_file` | Читает текст с заданной строки | Смещение с 1, результат ограничен по объёму. Собственное дополнение AgentChat |
@@ -60,7 +60,7 @@ Configure включает `managed_get_plan` и `managed_update_plan`. План
 
 | Пара | Что исполняется | Что ожидается |
 |---|---|---|
-| `exec_command` / `write_stdin` | Команда оболочки ОС | Процесс, вывод и ввод через `session_id` |
+| `exec_command` / `write_stdin` | Команда оболочки ОС | Процесс и вывод через `operation_id`; `session_id` только для открытого ввода |
 | `exec` / `wait` | JavaScript с вызовами инструментов | Выполнение программы через `cell_id`, новый вывод и завершение |
 | `managed_read_inbox` | Ожидание указаний через MCP | Новое сообщение либо истечение интервала |
 | `wait_agent` Codex | Координация агентов внутри Codex | Состояние агента, известного Codex. Не применяется к субагентам Dot |
@@ -98,7 +98,7 @@ return rows;
 
 - `text(value)`, `notify(value)` и `console.log(...)` добавляют записи вывода. `return` возвращает итоговую запись. Для ранней отдачи управления вызывается `await yield_control()`. Это не барьер ожидания следующего `managed_wait`.
 - `await sleep(ms)` приостанавливает сценарий. `store(key,value)` и `load(key)` работают с JSON в памяти текущего назначения. Не хранить секреты. При смене назначения другой Worker не получает эти данные.
-- Ожидать все Promise. Начинать shell с `output_cursor:{stdout:0,stderr:0}`, дочитывать `tools.write_stdin({session_id, chars:"", output_cursor:next_output_cursor})`. Повторять пустой запрос с последним обработанным курсором, не повторять stdin при неопределённом исходе. Проверять `has_more_output` и `output_delta.*.dropped_bytes` даже после завершения. Для JavaScript использовать собственные `cell_id`, `cursor` и `managed_wait`.
+- Ожидать все Promise. Начинать shell с `output_cursor:{stdout:0,stderr:0}`, дочитывать `tools.get_operation({operation_id, output_cursor:next_output_cursor})` или `tools.wait_operation(initial, {on_page})`. Повторять пустой запрос с последним обработанным курсором, не повторять stdin при неопределённом исходе. Проверять `has_more_output` и `output_delta.*.dropped_bytes` даже после завершения. Для JavaScript использовать собственные `cell_id`, `cursor` и `managed_wait`.
 - При новой инструкции или смене контекста AgentChat завершает сценарий со статусом `interrupted`. После чтения и подтверждения сообщения Worker строит новый сценарий. `terminate=true` завершает JavaScript. Уже отправленные внешние операции, патчи и запущенные процессы могут иметь последствия. Сверить `operation_ids` с журналом.
 - Ограничения на один запуск — 256 КиБ исходного кода, пять минут, до 32 одновременных и 256 суммарных вызовов, 1 МиБ вывода и 4096 записей. Одновременно разрешены четыре сценария на назначение. Результат хранится в памяти десять минут после окончания с очисткой при следующем запуске. Память `store` ограничена 256 КиБ на назначение, неактивные записи очищаются при последующих запусках после часа простоя.
 - Node.js исполняет сценарий в самостоятельном процессе. Вызовы настоящих дочерних операций связываются с Code Mode по `operation_id` родителя и порядковому номеру вызова. Сценарий не выдаёт больше разрешений, чем прямой вызов. Журнал обновляет существующую карточку по мере вывода, завершения и ошибки; нативные вызовы Dot/Codex за пределами Agent Chat в журнал не попадают.
@@ -117,7 +117,7 @@ AgentChat остаётся MCP-сервером для Worker. Для внешн
 | `managed_read_mcp_resource` | Чтение по `server` и `uri` | `mcpServer/resource/read` |
 | `managed_call_mcp_tool` | Вызов по `server`, `tool` и объекту `arguments` | `mcpServer/tool/call` |
 
-Для списков `offset` начинается с 1. `limit` до 100. Ответы содержат `mcp.items`, `mcp.total` и `mcp.next_offset`. Для вызова возвращается объект `mcp` с полями исходного ответа, включая `content` и при наличии `structuredContent`. Проверять `status` и `mcp.isError`. При преждевременном выходе из ожидания использовать `session_id` для опроса через `managed_write_stdin` с пустым вводом. Если несколько регистраций совпали, укажите `environment_id`. Выбор имён и схем производится по фактическому каталогу.
+Для списков `offset` начинается с 1. `limit` до 100. Ответы содержат `mcp.items`, `mcp.total` и `mcp.next_offset`. Для вызова возвращается объект `mcp` с полями исходного ответа, включая `content` и при наличии `structuredContent`. Проверять `status` и `mcp.isError`. При преждевременном выходе из ожидания наблюдать существующую операцию через `managed_get_operation(operation_id)`. Если несколько регистраций совпали, укажите `environment_id`. Выбор имён и схем производится по фактическому каталогу.
 
 Пример поиска схем без выполнения внешнего действия:
 
@@ -174,7 +174,7 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 
 ## 8. Реестр AgentChat
 
-Следующие таблицы извлечены из исходников AgentChat. Знак вопроса у параметра означает необязательное поле. В таблицах указаны ключи, без типов и ограничений значений. Точные схемы предоставляет `tools/list`. Наличие метода в серверном каталоге не предоставляет полномочий его вызова.
+Следующие таблицы извлечены из исходников AgentChat. Знак вопроса у параметра означает необязательное поле. В таблицах указаны ключи, без типов и ограничений значений. Точные схемы предоставляет `tools/list`. Маршрутные поля `run_id`, `runtime_token`, `assignment_id` в этих внутренних таблицах подставляются сервером для обычного подключённого MCP-сеанса; модель не должна передавать их вручную. Наличие метода в серверном каталоге не предоставляет полномочий его вызова.
 
 
 ### Прежний профиль Worker · 19 имён
@@ -182,11 +182,12 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | Имя | Поля запроса |
 |---|---|
 | `read_chat_skill` | `section?` |
-| `managed_connect` | `agent_ref`, `agent_credential`, `slot_id?`, `wait_ms?` |
+| `managed_connect` | `model?`, `agent_ref?`, `slot_id?`, `agent_name?`, `wait_ms?` (Worker; separate designated Leader route documented in leader skill) |
 | `managed_status` | `run_id`, `runtime_token` |
 | `managed_read_inbox` | `run_id`, `runtime_token`, `assignment_id?`, `wait_ms?` |
 | `managed_report_signature_check` | `run_id`, `runtime_token`, `assignment_id`, `message_id`, `expected_revision`, `signature_state` |
 | `managed_search_files` | `run_id`, `runtime_token`, `assignment_id`, `query`, `path?`, `scope?`, `limit?`, `request_id?` |
+| `managed_lsp` | `server` (rust-analyzer / clangd), `project?`, `owner_message_id`, `queries`, `timeout_ms?`, `yield_time_ms?`, `request_id?` |
 | `managed_preview_ui` | `run_id`, `runtime_token`, `assignment_id`, `jsx`, `width?`, `height?` |
 | `managed_read_history` | `run_id`, `runtime_token`, `assignment_id`, `before_id?`, `limit?`, `scope?`, `message_id?`, `include_visuals?`, `include_document?` |
 | `managed_get_project_context` | `run_id`, `runtime_token`, `assignment_id` |
@@ -194,7 +195,7 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 | `managed_send_message` | `run_id`, `runtime_token`, `assignment_id`, `text`, `request_id`, `kind?`, `document?`, `reply_to?`, `finish_through_message_id?` |
 | `managed_disconnect` | `run_id`, `runtime_token`, `disconnect_reason`, `assignment_id?` |
 | `managed_request_owner_authorization` | `run_id`, `runtime_token`, `assignment_id`, `request_id`, `message_id` |
-| `managed_get_operation` | `run_id`, `runtime_token`, `assignment_id`, `operation_id`, `output_cursor?`, `output_window_bytes?`, `yield_time_ms?`, `max_output_tokens?` |
+| `managed_get_operation` | `run_id`, `runtime_token`, `assignment_id`, (`operation_id` or `request_id`), `output_cursor?`, `output_window_bytes?`, `yield_time_ms?`, `max_output_tokens?`, `wait_until?`, `trace_id?`, `output_find?`, `output_find_mode?`, `output_find_context?` |
 
 ### Дополнение Configure · 6 имён
 
@@ -281,3 +282,125 @@ return found.mcp.items.map(({server, tool, inputSchema}) => ({server, tool, inpu
 ## Дополнения Agent Chat
 
 Отмена запрашивается по собственному operation_id через карточку или managed_cancel_operation. Она не совпадает со steering и не откатывает побочные эффекты. Windows ConPTY включается явно, поддерживает managed_resize_terminal; обычные процессы сохраняют раздельные stdout и stderr. Для Rust/Cargo --message-format=json даёт диагностические записи и навигацию в Rune без замены сырого вывода. managed_get_plan и managed_update_plan хранят валидированный план на уровне конкретного чата с контролем ревизии.
+
+### Typed search: scoped alternative to shell rg
+
+`managed_search_files` keeps its default path/literal/case-insensitive search.
+For source text set `scope="text"`; choose `pattern_mode="literal"|"regex"`,
+`case_sensitive`, `include` and `exclude` glob arrays, and up to five lines of
+`before` / `after` context. `mode="matches"|"files"|"count"|"statistics"`
+selects matching lines or per-file line counts; page statistics are always
+reported. Line numbers and `byte_column` are one-based; the snippet surrounds
+the first match. A match count counts matching lines, not each occurrence.
+
+Read `search.next_cursor`, if present, with the same query, options and area
+until it is null. The cursor is signed by this server process and bound to the
+assignment, root, options, and directory manifest. A stale/foreign cursor fails
+rather than restarting silently. Its lifetime is fifteen minutes; it is not an
+access grant. Each page re-enumerates the authorized tree and reopens only
+verified regular files through checked handles. File metadata changes invalidate
+continuations; changes that restore identical file metadata are not guaranteed
+detectable. Read authorization is checked on each call and during traversal.
+
+Scan/page limits are independent: 80,000 visited entries, depth 64, 16 MiB per
+file, 1 MiB per line, 250,000 lines per file, 32 MiB raw scan per page, 28 KiB
+serialized match records, about eight seconds for traversal/scan checkpoints.
+A hard manifest-budget failure cannot resume because the complete traversal
+identity was not built; narrow the query area. `complete=false` and
+`stop_reasons` distinguish page continuation, unscanned limits and read errors;
+binary/non-UTF-8, protected paths, links and ignored entries have separate
+counters. Counts are page-local, not an asserted total before completion.
+
+The offline dependency set includes regex but not ripgrep's ignore/globset/
+grep crates, so this is not a full ripgrep clone. Local `.gitignore` supports
+common wildcard, directory, anchored and negation patterns; escaped patterns
+and oversized rule sets report incomplete. Global git excludes, inherited rules
+above a selected subdirectory and all gitignore corner cases are not supported.
+`include_ignored` does not bypass the protected-path boundary. For normal
+repository exploration use shell rg when appropriate; this remains a scoped,
+shell-free alternative.
+
+The local owner may select a 10, 30, 60, 120 or 240 minute command limit, or Unlimited, in a chat Access menu. Application Access settings apply these defaults only to new conversations. Omitting `timeout_ms` uses that chat's actual setting (30 minutes for an unconfigured chat). `shell_execution.timeout_unlimited:true` and a null `max_timeout_ms` mean no local command timer; cancellation, host policy, session and steering checks remain. Explicit finite durations must fit any finite chat ceiling. Code Mode cells retain their independent 5-minute lifetime: an already dispatched command may continue after cell expiry. Keep its stable request_id or operation_id and observe with standalone `managed_get_operation`. `managed_get_operation(request_id=...)` resolves existing accepted work without replay. Settled commands support `output_find` (UTF-8, max 256 bytes), `output_find_mode="literal"|"regex"` (literal default), and `output_find_context` (bounded lines, up to 5; at most 8 KiB raw across contexts). Matches return original stream byte offsets and explicit capture/match completeness. Example: `managed_get_operation({operation_id:42, output_find:"FAILED|error", output_find_mode:"regex", output_find_context:5})`. This search does not change the page cursor.
+
+### T8 — native Rust semantic navigation (optional)
+
+For a Rust workspace whose root contains Cargo.toml, batch 1–8 independent semantic
+queries in one `managed_lsp` request, with the current exact verified
+owner instruction's `owner_message_id`. Use the session-bound MCP route, e.g.:
+
+```json
+{"server":"rust-analyzer","owner_message_id":42,"queries":[
+  {"kind":"definition","path":"src/lib.rs","line":12,"column_utf16":7},
+  {"kind":"references","path":"src/lib.rs","line":12,"column_utf16":7},
+  {"kind":"workspace_symbols","query":"Widget"}
+],"yield_time_ms":1000,"timeout_ms":60000}
+```
+
+Position queries require all three fields: `path`, `line`, `column_utf16` (never `column`). Coordinates are zero-based, UTF-16 code units (not UTF-8 byte columns);
+input positions splitting surrogate pairs are rejected. Also supported:
+`implementation`, `hover`, `diagnostics` (path, no position), `incoming_calls`,
+and `outgoing_calls`. Results carry workspace-relative path/range, omitted count
+and per-query status. Diagnostic availability is explicit; a missing publication
+does not mean the file has no errors. Diagnostics are analyzer-native only, with `compiler_check=false`; an empty native result is partial, not a clean compiler verdict. No rename or arbitrary LSP method is
+accepted, and analyzer-requested edits are rejected.
+
+**References pagination.** A references query supports optional `path_prefix`
+(exact project-relative file or directory segment prefix, case-sensitive,
+forward slashes, no glob) and `limit` (1–64; default 64). Example:
+`{"kind":"references","path":"src/lib.rs","line":12,"column_utf16":7,"path_prefix":"src","limit":40}`.
+Results are unique and ordered by path and numeric source range. Continue with
+the same arguments and the returned opaque `next_cursor` as `cursor` using a
+new request_id; never increment an offset manually. Each page reruns the
+authorized semantic request and checks the query document, filter, graph
+fingerprint when available, complete normalized visible result, and exact
+lease authority. If changed, the continuation returns `status:"stale_cursor"`
+with no items; restart without a cursor. Cursor state is not persisted across
+application restart and does not grant access. This is not an immutable
+workspace snapshot.
+
+`matched_visible` counts unique checked/filter-matching locations available in
+the bounded scan; `returned` and `remaining_visible` describe the page;
+`page_complete` means no further visible pages, not necessarily exhaustive
+analysis. `available_complete` indicates no omitted/outside/oversized/unscanned
+locations in the available analyzer result, while `complete` also requires the
+last page and a backend that can claim the analyzed scope. Clangd retains
+`complete:false` when background indexing is disabled. Counters distinguish
+filtered, duplicate, invalid/outside, oversized and unscanned locations.
+The native frame is capped at 4 MiB, references scan at 8192 analyzer locations,
+each page at 64 entries and 8 KiB serialized items. If the analyzer exceeds
+the scan bound, narrow the request or report incompleteness; the scan cap
+cannot be overcome by additional cursors. The same contract applies in
+`tools.lsp` nested Code Mode.
+
+
+This is a Full-only host effect, not a read-only shortcut. It inherits the
+existing verified owner-task gate, workspace/assignment/epoch checks, scheduler,
+steering fencing and native process containment/cancellation. Restricted is
+rejected rather than launching a host process. The language server is an installed supported executable, never an arbitrary caller-supplied command; no automatic installation. For rust-analyzer, Cargo is configured
+offline; build scripts, proc macros, and background checks disabled by default.
+Full is not an OS filesystem sandbox: Cargo configuration and external tooling
+may still have effects according to the host's granted profile. Navigation
+returns only checked workspace-relative locations, never raw LSP traffic or
+outside file URIs. The query scope excludes target, vendor, vendor-rune,
+rune_candidates, .git, evidence and node_modules; dependency or generated source
+navigation is consequently limited.
+
+Each batch opens current UTF-8 documents (256 KiB/document), waits for a new
+Rust analyzer's quiescent index (clangd issues document AST queries), and rechecks input file bytes before delivery. Under
+the same exact authorized run/assignment/session/owner task/profile/epoch, an idle analyzer may be reused across separate MCP operations: document
+edits use full-text didChange with incremented versions, while bounded Cargo
+manifest/lock/config/toolchain fingerprints trigger a cold restart. Automatic
+Cargo reload for rust-analyzer is allowed only during an active, authorized cold bootstrap while
+the analyzer builds its actual crate graph. Before any idle lease, the native
+client requires an observed configuration reply and verifies disabled
+autoreload through an internal analyzer status check; otherwise it stops the job
+and returns a one-shot result, not a purported warm session. Compiler checks,
+build scripts and proc macros remain disabled. Unknown host effects evict the idle resource; bounded typed source patches do
+not. There are at most four idle sessions globally, max 60s idle and max 5min age; a
+250ms lease watchdog kills/revokes it when authority or app lifecycle changes.
+A warm response reports cold_start=false, analyzer_instance and document_versions. Clangd uses its own installed C/C++ adapter with background indexing, local configuration and clang-tidy disabled; results such as open-document references can be incomplete. No arbitrary executable, custom LSP methods or edit application are accepted. Public operation results expose the structured payload as `lsp`.
+Concurrent changes to unobserved files may require a new batch; server watching
+does not establish an immutable whole-project snapshot. Use the existing
+operation_id to wait on cold indexing; do not re-execute on a short deadline.
+
+Navigation timing fields: `index_ready_ms` is the elapsed batch interval before semantic queries (including as applicable initial graph indexing, or warm preflight); `elapsed_ms` ends with semantic/configuration handling; `graph_fingerprint_before_ms` and `graph_fingerprint_after_ms` measure the bounded manifest scans separately, and `operation_elapsed_ms` includes the final graph/admission fence before parking or teardown. None is a host/model RTT. `autoreload_disabled_confirmed` is required for warm retention; `cache_retained` and `cache_reason` explain the lifecycle result.

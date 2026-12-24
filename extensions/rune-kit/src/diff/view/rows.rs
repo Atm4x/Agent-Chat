@@ -26,11 +26,21 @@ impl View {
             .self_stretch()
             .items_stretch()
             .fill(l.gutter_fill(c.kind, selected))
-            .child(self.bar(c.kind))
+            .child(self.bar(c.kind));
+        if self.compact_gutter {
+            let (side,number)=c.source();
+            let mut cell=self.number(st,i,f,Some(number),side,c.kind,selected,digits).key(if side==Side::Old{"no"}else{"nn"});
+            if c.kind==LineKind::Context && let (Some(old),Some(new))=(c.old,c.new) && old!=new{
+                cell=cell.help(self.label(DiffLabel::ShiftedContext{old,new,text:""}));
+            }
+            gutter=gutter.child(cell);
+        }else{
+            gutter=gutter
             .children((sole_side != Some(Side::New)).then(||
                 self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no")))
             .children((sole_side != Some(Side::Old)).then(||
                 self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn")));
+        }
         if let Some(at) = self.unified_comment_target(f, c) {
             gutter = gutter.child(self.plus(f, at).absolute(self.gutter_w(st, f) - 10.0, l.plus_y()));
         }
@@ -115,7 +125,7 @@ impl View {
     fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, digits: u32) -> El {
         let l = &self.look;
         let unified = st.mode() == DiffMode::Unified;
-        let mut c = row().w(l.number_w(digits)).min_h(l.line_h()).self_stretch().px(8.0).justify_end().items_start().a11y_hidden();
+        let mut c = row().w(self.number_w(digits)).min_h(l.line_h()).self_stretch().px(if self.compact_gutter{2.0}else{8.0}).justify_end().items_start().a11y_hidden();
         if !unified {
             c = c.fill(l.gutter_fill(kind, selected));
         }
@@ -180,7 +190,7 @@ impl View {
             t = t.selectable(true).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
-        let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);
+        let mut box_el = col().grow(1.0).min_w(0.0).pl(self.code_pad().0).pr(self.code_pad().1);
         if split_unwrapped {
             box_el = box_el.items_start().clip_soft(0.0);
         }
@@ -200,14 +210,22 @@ impl View {
     }
 
     pub(super) fn gutter_w(&self, st: &DiffState, f: usize) -> f32 {
-        let n = self.look.number_w(st.digits(f));
+        let n = self.number_w(st.digits(f));
         // An entirely added/deleted file has no pre/post line numbers to align
         // on its absent side. Modified files keep both columns, even on an
         // individual added or removed row, so numbers do not jump.
-        BAR + if st.mode() == DiffMode::Unified && st.files()[f].sole_side().is_none() {
+        BAR + if !self.compact_gutter && st.mode() == DiffMode::Unified && st.files()[f].sole_side().is_none() {
             2.0 * n
         } else {
             n
         }
+    }
+
+    fn number_w(&self,digits:u32)->f32{
+        self.look.number_w(digits)-if self.compact_gutter{12.0}else{0.0}
+    }
+
+    pub(super) fn code_pad(&self)->(f32,f32){
+        if self.compact_gutter {(4.0,12.0)}else{CODE_PAD}
     }
 }

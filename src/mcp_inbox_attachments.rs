@@ -306,6 +306,9 @@ pub(super) async fn attach_steering(
     let data=extended.structured_content.as_mut().expect("steering is structured");
     data["steering"]["next_action"]=json!("Process the delivered steering_inbox; check signature and report the exact verdict before further changes. Do not retry stale work.");
     data["steering_inbox"]=page;
+    if data.get("operation_id").is_some() && data.get("next_action").is_some(){
+        data["next_action"]=json!("steering");
+    }
     // Include a textual control envelope for MCP clients that expose content
     // only. Binary blocks follow in the exact manifest order.
     extended.content.push(ContentBlock::text(json!({"steering_inbox":data["steering_inbox"]}).to_string()));

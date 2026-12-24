@@ -16,7 +16,66 @@ const STEPS:&[Step]=&[
     Step{version:6,name:"locally-issued-worker-identities",run:local_worker_identities},
     Step{version:7,name:"passive-host-session-reference",run:host_session_reference},
     Step{version:8,name:"remove-signed-dot-administration",run:remove_signed_dot_administration},
+    Step{version:9,name:"owner-chat-shell-timeout",run:owner_chat_shell_timeout},
+    Step{version:10,name:"transport-bound-agent-recovery",run:transport_bound_agent_recovery},
+    Step{version:11,name:"retain-code-mode-input",run:retain_code_mode_input},
+    Step{version:12,name:"new-chat-access-defaults",run:new_chat_access_defaults},
+    Step{version:13,name:"local-mcp-tool-usage",run:local_mcp_tool_usage},
 ];
+
+fn local_mcp_tool_usage(db:&Connection)->Result<()> {
+    // Aggregate from actual invocations only. Older operation history cannot
+    // reconstruct all MCP calls or distinguish retries from nested invocations.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_tool_usage(
+        name TEXT PRIMARY KEY NOT NULL CHECK(length(name) BETWEEN 1 AND 128),
+        calls INTEGER NOT NULL CHECK(calls>=0),
+        nested_calls INTEGER NOT NULL CHECK(nested_calls BETWEEN 0 AND calls),
+        completed INTEGER NOT NULL CHECK(completed>=0),
+        errors INTEGER NOT NULL CHECK(errors>=0 AND completed+errors<=calls),
+        last_used_at INTEGER NOT NULL CHECK(last_used_at>=0));").map_err(err)
+}
+
+fn new_chat_access_defaults(db:&Connection)->Result<()> {
+    // Preserve all explicit per-chat timeout rows. Zero is a deliberately
+    // selected no-local-deadline value, not an implicit access grant.
+    db.execute_batch("ALTER TABLE pool_chat_shell_timeout RENAME TO migration_v12_timeout;
+        CREATE TABLE pool_chat_shell_timeout(
+            chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+            max_seconds INTEGER NOT NULL CHECK(max_seconds IN (0,600,1800,3600,7200,14400)));
+        INSERT INTO pool_chat_shell_timeout SELECT chat,max_seconds FROM migration_v12_timeout;
+        DROP TABLE migration_v12_timeout;
+        CREATE TABLE IF NOT EXISTS pool_chat_access_defaults(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            profile TEXT NOT NULL CHECK(profile IN ('restricted','full')),
+            max_seconds INTEGER NOT NULL CHECK(max_seconds IN (0,600,1800,3600,7200,14400)));
+        INSERT OR IGNORE INTO pool_chat_access_defaults VALUES(1,'restricted',1800);").map_err(err)
+}
+
+fn retain_code_mode_input(db:&Connection)->Result<()> {
+    // Exact caller source is local owner-only presentation data. Old calls
+    // did not retain it; never invent code from their output or byte count.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_code_sources(
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK(length(CAST(source AS BLOB))<=262144)
+    );").map_err(err)
+}
+
+fn transport_bound_agent_recovery(db:&Connection)->Result<()> {
+    // The durable identity is now routing metadata only. Never copy old hashes
+    // to the replacement or turn them into a new bearer credential.
+    let has_hash:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_agent_identities') WHERE name='credential_hash')",[],|r|r.get(0)).map_err(err)?;
+    if has_hash {db.execute_batch("ALTER TABLE pool_agent_identities DROP COLUMN credential_hash;").map_err(err)?;}
+    Ok(())
+}
+
+fn owner_chat_shell_timeout(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE pool_chat_shell_timeout(
+        chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+        max_seconds INTEGER NOT NULL CHECK(max_seconds IN (600,1800,3600))
+    ); CREATE TABLE IF NOT EXISTS proxy_process_timeouts(
+        message_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE
+    );").map_err(err)
+}
 
 fn host_session_reference(db:&Connection)->Result<()> {
     db.execute_batch("CREATE TABLE pool_host_session_refs(
@@ -301,7 +360,7 @@ impl Store {
         let mut db=self.0.lock().unwrap();
         synthetic_fixture(&db)?;
         let tx=db.transaction().map_err(err)?;
-        tx.execute_batch("DROP TABLE pool_slot_last_identity; DROP TABLE pool_host_session_refs; DROP TABLE pool_historical_escrows; DROP TABLE pool_agent_pending_addresses; DROP TABLE schema_migrations;").map_err(err)?;
+        tx.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'retired-fixture'; DROP TABLE local_mcp_tool_usage; DROP TABLE pool_chat_access_defaults; DROP TABLE pool_chat_shell_timeout; DROP TABLE pool_slot_last_identity; DROP TABLE pool_host_session_refs; DROP TABLE pool_historical_escrows; DROP TABLE pool_agent_pending_addresses; DROP TABLE schema_migrations;").map_err(err)?;
         tx.commit().map_err(err)
     }
     pub(crate) fn fixture_apply_offline_migration(&self)->Result<()> {
@@ -316,6 +375,100 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v11_old_code_mode_receipt_has_no_invented_source(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("code-source-v11-{}.sqlite3",Uuid::new_v4()));
+        let mid={let s=Store::open_with_desktop(&path,true).unwrap();
+            s.connect("a","Synthetic old receipt",None).unwrap();
+            let call=crate::local_tool::Call{operation:crate::local_tool::Operation::CodeMode{cell_id:"old".into(),code_bytes:42},root:"fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"old output".into(),stderr:String::new(),exit_code:None,elapsed_ms:Some(1),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
+            let mid=s.fixture_history_tool_run("a",&json(&call).unwrap(),1)[0];
+            let db=s.0.lock().unwrap();db.execute_batch("DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=11;").unwrap();mid};
+        for _ in 0..2{let s=Store::open_with_desktop(&path,true).unwrap();
+            assert_eq!(s.owner_code_mode_source("a",mid).unwrap(),None);
+            assert_eq!(s.history("a").unwrap()[0].id,mid);
+            assert_eq!(s.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=11",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn v10_retires_durable_identity_secret_without_losing_metadata_or_queue(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("recovery-v10-{}.sqlite3",Uuid::new_v4()));
+        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Migration v10 queue fixture",true).unwrap();
+        let id=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Migration queue",&[],None).unwrap();
+        {let db=s.0.lock().unwrap();db.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'synthetic-old-retired-hash'; DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=10").unwrap();}
+        drop(s);
+        for _ in 0..2{
+            let s=Store::open_with_desktop(&path,true).unwrap();
+            assert_eq!(s.list_agent_identities().unwrap().iter().find(|i|i.agent_ref==id).unwrap().model,"gpt-6.2-sol");
+            assert_eq!(s.history(&chat).unwrap()[0].id,mid);assert!(!s.history(&chat).unwrap()[0].delivered);
+            let db=s.0.lock().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('pool_agent_identities') WHERE name='credential_hash'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM schema_migrations WHERE version=10",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
+        }
+        let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn v9_chat_timeout_defaults_and_persists_on_reopen(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("chat-timeout-v9-{}.sqlite3",Uuid::new_v4()));
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        let chat=store.create_pool_chat("Timeout migration fixture",false).unwrap();
+        {
+            let db=store.0.lock().unwrap();
+            db.execute_batch("DROP TABLE pool_chat_shell_timeout; DELETE FROM schema_migrations WHERE version>=9").unwrap();
+        }
+        drop(store);
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        assert_eq!(store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,1800);
+        store.set_local_shell_timeout(&chat,3600).unwrap();
+        drop(store);
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        assert_eq!(store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,3600);
+        assert_eq!(store.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=9",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        drop(store);
+        let server=Store::open_with_desktop(&path,false).unwrap();
+        assert!(server.set_local_shell_timeout(&chat,600).is_err());
+        drop(server);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v12_preserves_explicit_old_timeouts_and_persists_defaults(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("chat-default-v12-{}.sqlite3",Uuid::new_v4()));
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        let old=store.create_pool_chat("Old explicit ten",false).unwrap();
+        let implicit=store.create_pool_chat("Old implicit timeout",false).unwrap();
+        store.set_local_shell_timeout(&old,600).unwrap();
+        {let db=store.0.lock().unwrap();
+            // Exactly reproduce the v11 timeout table and only its explicit row.
+            db.execute_batch("DROP TABLE pool_chat_access_defaults; ALTER TABLE pool_chat_shell_timeout RENAME TO fixture_v12_timeout;
+                CREATE TABLE pool_chat_shell_timeout(chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                    max_seconds INTEGER NOT NULL CHECK(max_seconds IN (600,1800,3600)));
+                DROP TABLE local_mcp_tool_usage; DELETE FROM schema_migrations WHERE version>=12;").unwrap();
+            db.execute("INSERT INTO pool_chat_shell_timeout SELECT chat,max_seconds FROM fixture_v12_timeout WHERE chat=?1",[&old]).unwrap();
+            db.execute_batch("DROP TABLE fixture_v12_timeout;").unwrap();
+        }
+        drop(store);
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        assert_eq!(store.default_chat_access().unwrap(),("restricted".into(),1800));
+        assert_eq!(store.local_managed_host_access(&old).unwrap().max_shell_timeout_seconds,600);
+        assert_eq!(store.local_managed_host_access(&implicit).unwrap().max_shell_timeout_seconds,1800);
+        store.set_default_chat_timeout(0).unwrap();
+        let new=store.create_pool_chat("New unlimited",false).unwrap();
+        drop(store);
+        let store=Store::open_with_desktop(&path,true).unwrap();
+        assert_eq!(store.default_chat_access().unwrap().1,0);
+        assert_eq!(store.local_managed_host_access(&new).unwrap().max_shell_timeout_seconds,0);
+        assert_eq!(store.local_managed_host_access(&implicit).unwrap().max_shell_timeout_seconds,1800);
+        assert_eq!(store.local_managed_host_access(&old).unwrap().max_shell_timeout_seconds,600);
+        assert_eq!(store.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=12",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        drop(store);std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn v5_prunes_detached_addresses_and_selections_but_retains_exact_orphan_mail_on_reopen(){
         let path=std::env::current_dir().unwrap().join("target").join(format!("slot-picker-v5-{}.sqlite3",Uuid::new_v4()));
@@ -365,7 +518,7 @@ mod tests {
             "SELECT run_id,assignment_id,source FROM pool_message_origin WHERE message_id=?1",[mid],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap();
         let original=provenance(&store);
-        let (unrelated,unrelated_key)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let unrelated=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         {
             let mut db=store.0.lock().unwrap();
             db.execute_batch("CREATE TRIGGER synthetic_v5_abort BEFORE DELETE ON pool_agent_pending_addresses
@@ -391,18 +544,18 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),8);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),13);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
-        assert!(store.connect_agent_identity(&unrelated,&unrelated_key,None).unwrap().assignment.is_none());
-        let key=approval::nonce().unwrap();
+        let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
+        assert!(unrelated_connected.assignment.is_none());
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            Store::adopt_pending_agent_in(&tx,&orphan_ref,&orphan,"completed",&hashed(&key)).unwrap();
+            Store::adopt_pending_agent_metadata_in(&tx,&orphan_ref,&orphan,"completed").unwrap();
             tx.commit().unwrap();
         }
-        let exact=store.connect_agent_identity(&orphan_ref,&key,None).unwrap();
+        let exact=store.fixture_connect_identity(&orphan_ref,None).unwrap();
         assert_eq!(exact.run_id,original.0);
         let assignment=exact.assignment.unwrap();
         assert_eq!(assignment.id,original.1);
@@ -415,7 +568,7 @@ mod tests {
         let run=store.queue_pool_launch(&Uuid::new_v4().to_string(),None,Some(1),"gpt-6.2-sol","worker",20).unwrap();
         let ticket=store.pool_handoff(&run).unwrap();
         store.connect_pool_runtime_with_consent(&run,ticket["invitation"].as_str().unwrap(),"worker").unwrap();
-        let (id,_)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let id=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         store.fixture_rewind_offline_migration().unwrap();
         {
             let mut db=store.0.lock().unwrap();
@@ -488,21 +641,23 @@ mod tests {
         let row=store.history(&chat).unwrap().into_iter().find(|r|r.id==mid).unwrap();
         assert_eq!(row.text,"Synthetic old pending text");
         assert!(!row.delivered);
-        let (other,other_key)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        assert!(store.connect_agent_identity(&other,&other_key,None).unwrap().assignment.is_none());
-        let key=approval::nonce().unwrap();
+        let other=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        assert!(store.fixture_connect_identity(&other,None).unwrap().assignment.is_none());
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            Store::adopt_pending_agent_in(&tx,&id,&run,"completed",&hashed(&key)).unwrap();
+            Store::adopt_pending_agent_metadata_in(&tx,&id,&run,"completed").unwrap();
             tx.commit().unwrap();
         }
         // Adoption itself does not deliver. An intervening restart preserves
         // the canonical escrow until the matching identity connects.
         drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
-        assert!(store.connect_agent_identity(&id,&other_key,None).is_err());
-        let actual=store.connect_agent_identity(&id,&key,None).unwrap();
+        assert!(store.fixture_connect_identity("unknown-metadata",None).is_err());
+        // Direct Store fixture checks that the historical queue still exists
+        // under its exact original assignment; ordinary Worker MCP connect
+        // never admits this historical identity or forwards that queue.
+        let actual=store.fixture_connect_identity(&id,None).unwrap();
         assert_eq!(actual.run_id,origin.0);
         let assignment=actual.assignment.unwrap();
         assert_eq!(assignment.id,origin.1);
@@ -533,29 +688,28 @@ mod tests {
         let store=Store::open_with_desktop(&path,true).unwrap();
         store.authorize_synthetic_owner_for_acceptance();
         let chat=store.create_pool_chat("Legacy Dot history",true).unwrap();
-        let (agent_ref,credential)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let agent_ref=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let first=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message one",&[],None).unwrap();
         let second=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message two",&[],None).unwrap();
         let grant="legacy-access-grant";
         let restore_request=Uuid::new_v4().to_string();
         let host_session_ref="legacy-host-session-ref";
-        let (run,assignment,slot,credential_hash):(String,String,i64,String)={
+        let credential_hash=hashed("synthetic-retired-v8-hash-material");
+        let (run,assignment,slot):(String,String,i64)={
             let db=store.0.lock().unwrap();
-            db.query_row("SELECT ar.run_id,a.id,r.slot,i.credential_hash FROM pool_agent_runs ar
-                JOIN pool_assignments a ON a.run_id=ar.run_id
-                JOIN pool_runs r ON r.id=ar.run_id JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref
-                WHERE ar.agent_ref=?1 LIMIT 1",[&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+            db.query_row("SELECT ar.run_id,a.id,r.slot FROM pool_agent_runs ar
+                JOIN pool_assignments a ON a.run_id=ar.run_id JOIN pool_runs r ON r.id=ar.run_id
+                WHERE ar.agent_ref=?1 LIMIT 1",[&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
         };
-        let identity_row:Vec<(String,String,String,String)>={
+        let identity_row:Vec<(String,String,String)>={
             let db=store.0.lock().unwrap();
-            let mut stmt=db.prepare("SELECT agent_ref,credential_hash,role,model FROM pool_agent_identities WHERE agent_ref=?1").unwrap();
-            stmt.query_map([&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            let mut stmt=db.prepare("SELECT agent_ref,role,model FROM pool_agent_identities WHERE agent_ref=?1").unwrap();
+            stmt.query_map([&agent_ref],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
-        assert_eq!(credential_hash,identity_row[0].1);
-        assert_ne!(credential,"");
         {
             let mut db=store.0.lock().unwrap();
-            db.execute("DELETE FROM schema_migrations WHERE version=8",[]).unwrap();
+            db.execute("DELETE FROM schema_migrations WHERE version>=8",[]).unwrap();
+            db.execute_batch("DROP TABLE pool_chat_shell_timeout").unwrap();
             db.execute_batch(&format!(r#"
                 DROP TABLE pool_slot_last_identity;
                 DROP TABLE pool_host_session_refs;
@@ -725,8 +879,9 @@ mod tests {
             let leftovers:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE (type='table' OR type='view' OR type='trigger') AND (name LIKE 'pool_dot_%' OR name='pool_native_dot_runs' OR name='pool_native_dot_chats' OR name='pool_native_dot_requests' OR name='pool_admin_dot_senders' OR name='pool_any_dot_messages' OR name='pool_any_dot_task_scope' OR name='pool_host_dot_live' OR name='pool_active_dot_task_grants')",[],|r|r.get(0)).unwrap();
             assert_eq!(leftovers,0,"legacy signed Dot schema objects must be removed");
             assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('pool_agent_identities') WHERE name='grant_id'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-            let rows:Vec<(String,String,String,String)>={let mut stmt=db.prepare("SELECT agent_ref,credential_hash,role,model FROM pool_agent_identities").unwrap();stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
+            let rows:Vec<(String,String,String)>={let mut stmt=db.prepare("SELECT agent_ref,role,model FROM pool_agent_identities").unwrap();stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(rows,identity_row);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('pool_agent_identities') WHERE name='credential_hash'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
             assert_eq!(db.query_row("SELECT count(*) FROM pool_agent_runs WHERE run_id=?1 AND agent_ref=?2",params![run,&agent_ref],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT count(*) FROM pool_agent_restore_requests WHERE request_id=?1 AND agent_ref=?2",params![restore_request,&agent_ref],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT host_session_ref FROM pool_host_session_refs WHERE agent_ref=?1",[&agent_ref],|r|r.get::<_,String>(0)).unwrap(),host_session_ref);
@@ -734,7 +889,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),8);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),13);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

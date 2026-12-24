@@ -185,10 +185,10 @@ mod tests {
         (store, scratch, root, chat, client, auth, server)
     }
     fn extras(base: &serde_json::Value, v: serde_json::Value) -> serde_json::Value {
-        let mut out = base.clone();
-        out.as_object_mut()
-            .unwrap()
-            .extend(v.as_object().unwrap().clone());
+        let mut out=base.clone();
+        let fields=out.as_object_mut().unwrap();
+        for key in ["run_id","runtime_token","assignment_id"] { fields.remove(key); }
+        fields.extend(v.as_object().unwrap().clone());
         out
     }
     fn clear_workspace(scratch: &Path, root: &Path) {
@@ -202,7 +202,7 @@ mod tests {
         use serde_json::json;
         let (s, scratch, root, chat, mut client, auth, server) = workspace_ui_fixture(false).await;
         let context = client
-            .call("managed_get_project_context", auth.clone())
+            .call("managed_get_project_context",serde_json::json!({}))
             .await;
         assert_eq!(context["project_selected"], false);
         assert_eq!(context["workspace_source"], "default_workspace");
@@ -271,7 +271,7 @@ mod tests {
             .await;
         assert_eq!(wait["steering"]["pending_message_id"], newer);
         gate.release();
-        client.call("managed_read_inbox", auth.clone()).await;
+        client.call("managed_read_inbox",serde_json::json!({})).await;
         client
             .accept_fixture(
 
@@ -366,24 +366,23 @@ mod tests {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}/mcp",listener.local_addr().unwrap());
         let server=tokio::spawn(crate::mcp::serve(s.clone(),listener));
-        (crate::mcp::TestMcpClient::connect(url).await,server)
+        (crate::mcp::TestMcpClient::connect_strict(url).await,server)
     }
-    async fn fixture_http_worker(s:&Store,client:&mut crate::mcp::TestMcpClient)->serde_json::Value {
+    async fn fixture_http_worker(_s:&Store,client:&mut crate::mcp::TestMcpClient)->serde_json::Value {
         use serde_json::json;
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let reply=client.call("managed_connect",
-            json!({"agent_ref":agent_ref,"agent_credential":secret})).await;
+            json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
         assert!(reply["assignment"].is_null());
-        json!({"run_id":reply["run_id"],"runtime_token":reply["runtime_token"]})
+        json!({"run_id":reply["run_id"]})
     }
     async fn fixture_http_task(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,worker:&serde_json::Value,text:&str)
         ->(serde_json::Value,i64) {
         use serde_json::json;
         let run=worker["run_id"].as_str().unwrap();
         let mid=s.send_user_to_recipient(chat,Some(crate::store::OutboundRecipient::AvailableWorker(run)),text,&[],None).unwrap();
-        let state=client.call("managed_status",worker.clone()).await;
-        let auth=extras(worker,json!({"assignment_id":state["assignment"]["id"]}));
-        let got=client.call("managed_read_inbox",auth.clone()).await;
+        let state=client.call("managed_status",serde_json::json!({})).await;
+        let auth=json!({"run_id":worker["run_id"],"assignment_id":state["assignment"]["id"]});
+        let got=client.call("managed_read_inbox",serde_json::json!({})).await;
         assert_eq!(got["messages"][0]["id"],mid);
         assert_eq!(client.accept_fixture(extras(&auth,json!({"message_id":mid}))).await["acknowledged"],true);
         (auth,mid)
@@ -391,7 +390,7 @@ mod tests {
     async fn fixture_http_followup(s:&Store,client:&mut crate::mcp::TestMcpClient,chat:&str,auth:&serde_json::Value,text:&str)->i64 {
         use serde_json::json;
         let mid=s.send_user_composed_to(chat,auth["assignment_id"].as_str(),text,&[],None).unwrap();
-        client.call("managed_read_inbox",auth.clone()).await;
+        client.call("managed_read_inbox",serde_json::json!({})).await;
         assert_eq!(client.accept_fixture(extras(auth,json!({"message_id":mid}))).await["acknowledged"],true);
         mid
     }
@@ -411,6 +410,22 @@ mod tests {
         rt
     }
 
+
+    #[test]
+    fn native_owner_shell_timeout_choice_is_chat_scoped(){
+        let s=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Synthetic timeout",false).unwrap();
+        let other=s.create_pool_chat("Other chat",false).unwrap();
+        let mut rt=fixture_access_runtime(&s,&chat);
+        assert_eq!(s.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,1800);
+        for seconds in [600,3600,7200,0,1800] {
+            click(&mut rt,"managed-timeout-picker");
+            click(&mut rt,&format!("managed-timeout-{seconds}"));
+            assert_eq!(s.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,seconds);
+            assert_eq!(s.local_managed_host_access(&other).unwrap().max_shell_timeout_seconds,1800);
+        }
+    }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -435,7 +450,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(),"before");
         s.authorize_synthetic_owner_for_acceptance();
         let signed=fixture_http_followup(&s,&mut client,&chat,&auth,"Signed isolated absolute-path fixture command.").await;
-        let context=client.call("managed_get_project_context",auth.clone()).await;
+        let context=client.call("managed_get_project_context",serde_json::json!({})).await;
         assert_eq!(context["project_selected"],false);
         assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
         let result=client.call("managed_exec_command",rpc(signed)["arguments"].clone()).await;
@@ -486,7 +501,7 @@ mod tests {
         let (mut client,server)=fixture_http_client(&s).await;
         let worker=fixture_http_worker(&s,&mut client).await;
         let (auth,mid)=fixture_http_task(&s,&mut client,&chat,&worker,"Run the bounded MCP fixture.").await;
-        let ctx=client.call("managed_get_project_context",auth.clone()).await;
+        let ctx=client.call("managed_get_project_context",serde_json::json!({})).await;
         assert_eq!(ctx["project_selected"],false);
         assert_eq!(ctx["workspace_source"],"default_workspace");
         assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
@@ -505,7 +520,7 @@ mod tests {
         let ok=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
         assert_eq!(ok["exit_code"],0,"{ok}");
         assert_eq!(fs::read_to_string(&allowed).unwrap().trim(),"bounded");
-        assert_eq!(client.call("managed_get_project_context",auth.clone()).await["managed_shell_profile"],"enabled");
+        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell_profile"],"enabled");
         let path=denied.to_str().unwrap().trim_start_matches(r"\\?\");
         let cmd=format!("[IO.File]::WriteAllText('{}','outside')",path.replace(char::from(39),"''"));
         let refused=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
@@ -574,7 +589,7 @@ mod tests {
         assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some("managed-host-confirm")&&!e.exiting));
         capture(&mut rt,"rune-managed-chat-profile-enabled.png",1120,930);
 
-        let ctx=client.call("managed_get_project_context",auth.clone()).await;
+        let ctx=client.call("managed_get_project_context",serde_json::json!({})).await;
         assert_eq!(ctx["managed_shell"],true);
         assert_eq!(ctx["project_selected"],false);
         assert_eq!(ctx["workspace_source"],"default_workspace");
@@ -616,9 +631,9 @@ mod tests {
         // The same owned runtime in a different chat does not carry the
         // profile, even though its working folder and signer are identical.
         let other=s.create_pool_chat("Other synthetic chat",false).unwrap();
-        let first=serde_json::json!({"run_id":auth["run_id"],"runtime_token":auth["runtime_token"]});
+        let first=serde_json::json!({"run_id":auth["run_id"]});
         let (other_auth,other_mid)=fixture_http_task(&s,&mut client,&other,&first,"Inspect another chat.").await;
-        assert_eq!(client.call("managed_get_project_context",other_auth.clone()).await["managed_shell"],false);
+        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],false);
         for tty in [false,true] {
             let denied=client.rpc("tools/call",invoke(extras(&other_auth,json!({"cmd":command,"owner_message_id":other_mid,"tty":tty}))),false).await;
             assert!(denied["isError"]==true&&(denied.to_string().contains("isolation")||denied.to_string().contains("use pipes")),"{denied}");
@@ -628,6 +643,10 @@ mod tests {
 
         // A different Worker receives a second signed task in the first
         // chat. No second button click or synthetic Hello renewal.
+        client.call("managed_disconnect",serde_json::json!({"disconnect_reason":"host_ending"})).await;
+        client.close().await;
+        server.abort(); let _=server.await;
+        let (mut client,server)=fixture_http_client(&s).await;
         let new_worker=fixture_http_worker(&s,&mut client).await;
         let (second,second_mid)=fixture_http_task(&s,&mut client,&chat,&new_worker,"Run a separate signed command.").await;
         assert_ne!(auth["run_id"],second["run_id"]);assert_ne!(auth["assignment_id"],second["assignment_id"]);
@@ -639,7 +658,7 @@ mod tests {
         let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows)}))).await;
         assert_eq!(out["exit_code"],7,"{out}");
         assert_eq!(out["output_mode"],if cfg!(windows){"terminal_combined"}else{"separate_pipes"});
-        assert!(crate::local_tool::vt_preview(out["output"].as_str().unwrap_or("")).contains("host-output"));
+        assert!(crate::local_tool::vt_preview(out["output_delta"]["stdout"]["data"].as_str().unwrap_or("")).contains("host-output"));
 
         // Revocation also fences new effects in an existing terminal. Poll
         // is observation only, and the owner can still stop the exact Job.
@@ -650,8 +669,8 @@ mod tests {
             let sid=live["session_id"].as_i64().unwrap_or_else(||panic!("{live}"));
             let limit=tokio::time::Instant::now()+Duration::from_secs(8);
             loop {
-                let v=client.call("managed_write_stdin",extras(&second,json!({"session_id":sid,"chars":"","yield_time_ms":100}))).await;
-                if v["output"].as_str().unwrap_or("").contains("HOLD"){break;}
+                let v=client.call("managed_get_operation",extras(&second,json!({"operation_id":sid,"yield_time_ms":100}))).await;
+                if v["output_delta"]["stdout"]["data"].as_str().unwrap_or("").contains("HOLD"){break;}
                 assert!(v["finished"]!=true&&tokio::time::Instant::now()<limit,"{v}");
             }
             sid
@@ -670,9 +689,9 @@ mod tests {
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending",
             "Rune revoke did not settle: rect={hit:?}, error={:?}, active_exact={}, overlay_open={}",
             rt.state.error,rt.state.active.as_deref()==Some(chat.as_str()),rt.state.controls.is_some());
-        assert_eq!(client.call("managed_get_project_context",second.clone()).await["managed_shell"],false);
+        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],false);
         #[cfg(windows)] {
-            let removed=client.call("managed_write_stdin",extras(&second,json!({"session_id":queued,"chars":"","yield_time_ms":0}))).await;
+            let removed=client.call("managed_get_operation",extras(&second,json!({"operation_id":queued,"yield_time_ms":0}))).await;
             assert_eq!(removed["status"],"expired","{removed}");
             assert!(removed["error"]["message"].as_str().unwrap_or("").contains("profile changed"));
             for (name,v) in [
@@ -683,7 +702,7 @@ mod tests {
                 assert!(blocked["isError"]==true,"{blocked}");
             }
             s.cancel_local_tool_owner(running).unwrap();
-            let done=client.call("managed_write_stdin",extras(&second,json!({"session_id":running,"chars":"","yield_time_ms":4000}))).await;
+            let done=client.call("managed_get_operation",extras(&second,json!({"operation_id":running,"yield_time_ms":4000}))).await;
             assert_eq!(done["status"],"cancelled","{done}");
             fs::remove_file(root.join("hold.py")).unwrap();
         }
@@ -717,11 +736,11 @@ mod tests {
         assert_eq!(s.local_managed_host_access(&other).unwrap().state,"isolation_pending");
         assert_eq!(s.local_message_signing_remaining(&chat),0);
         let (mut client,server)=fixture_http_client(&s).await;
-        let rejected=client.rpc("tools/call",json!({"name":"managed_status","arguments":new_worker}),false).await;
+        let rejected=client.rpc("tools/call",json!({"name":"managed_status","arguments":serde_json::json!({})}),false).await;
         assert_eq!(rejected["isError"],true);
         let worker=fixture_http_worker(&s,&mut client).await;
         let (cold,unsigned)=fixture_http_task(&s,&mut client,&chat,&worker,"This new cold message is unsigned.").await;
-        assert_eq!(client.call("managed_get_project_context",cold.clone()).await["managed_shell"],true);
+        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],true);
         let no_lease=client.rpc("tools/call",invoke(extras(&cold,json!({"cmd":command,"owner_message_id":unsigned}))),false).await;
         assert_eq!(no_lease["isError"],true,"persistent profile must not persist identity proof");
         s.authorize_synthetic_owner_for_acceptance();
@@ -770,8 +789,8 @@ mod tests {
         let s = Store::open_with_desktop(Path::new(":memory:"), true).unwrap();
         let chat = s.create_pool_chat("Developer tools fixture", true).unwrap();
         s.set_project_root(&chat, Some(&root)).unwrap();
-        let (agent_ref,secret)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let worker=s.connect_agent_identity(&agent_ref,&secret,None).unwrap();
+        let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let worker=s.fixture_connect_identity(&agent_ref,None).unwrap();
         let run=worker.run_id.clone();
         let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
         let aid = assignment.id.as_str();
@@ -812,7 +831,7 @@ mod tests {
         .unwrap();
         let scope = s.code_scope(&run, token, aid).unwrap();
         let cell = s
-            .begin_code_observation(&run, token, aid, "test-cell", 80, &scope)
+            .begin_code_observation(&run, token, aid, "test-cell", "return tools.status({});", &scope)
             .unwrap();
         // Native viewport test uses real stored shell output. The exact Cargo
         // JSON parser is additionally exercised against real Cargo via HTTP.

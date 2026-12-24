@@ -10,6 +10,7 @@ import re
 import sys
 import time
 import urllib.parse
+import urllib.error
 import uuid
 
 import http_acceptance as mcp
@@ -17,7 +18,7 @@ from pathlib import Path as ClientPath
 import sys as client_sys
 
 client_sys.path.insert(0, str(ClientPath(__file__).resolve().parents[1] / "tools"))
-from agent_chat_worker import assignment_id, connect_runtime, poll_worker_inbox
+from agent_chat_worker import assignment_id, connect_runtime, poll_worker_inbox, handoff_connect_args, ConnectOutcomeUnknown, status_confirms_no_binding
 
 
 TOOLS = {
@@ -92,7 +93,7 @@ def main():
                     break
                 line.extend(byte)
             handoff=json.loads(line)
-            if set(handoff)!={"url","agent_ref","agent_credential","role"} or handoff["role"]!="worker" or handoff["url"]!=public["url"]:
+            if handoff["role"]!="worker" or handoff["url"]!=public["url"] or not handoff_connect_args(handoff):
                 raise ValueError("Private IPC did not identify this fixture")
             pipe.write(b"+")
             line[:] = b"\x00"*len(line)
@@ -115,11 +116,18 @@ def main():
                 emit({"error": "Invalid/prohibited local controller command"})
         return
 
-    credential, auth, aid = connect_runtime(
-        client.call, handoff["agent_ref"], handoff["agent_credential"], accept_role=handoff["role"])
+    args=handoff_connect_args({k:v for k,v in handoff.items() if k!="route"})
+    initial, auth, aid = connect_runtime(client.call,**args)
+    if initial.get("state")=="declined":
+        emit({"recovery_declined":handoff["route"],**scrub(initial)})
+        return
+    leader=handoff["role"]=="leader"
+    leader_pending=(client.session,initial["recovery_request_id"]) if leader and auth is None else None
+    connect_unknown=False
+    hints=dict(args,agent_ref=initial["agent_ref"],slot_id=initial.get("slot",args.get("slot_id")))
     managed_verifier = None
-    delivered={m["id"]:m for m in credential.get("messages",[])}
-    emit({"ready": handoff["route"], **scrub(credential)})
+    delivered={m["id"]:m for m in initial.get("messages",[])}
+    emit({("ready" if auth is not None else "recovery_pending"):handoff["route"],**scrub(initial)})
     for line in sys.stdin:
         try:
             cmd = json.loads(line)
@@ -127,11 +135,46 @@ def main():
             if op == "quit":
                 return
             if op == "reenter" and not cmd:
-                client=mcp.Client()
-                fresh,auth,aid=connect_runtime(client.call,handoff["agent_ref"],handoff["agent_credential"],accept_role=handoff["role"])
+                if connect_unknown:
+                    emit({"error":"Unknown connect outcome; reconcile with owner before retrying"})
+                    continue
+                if leader_pending is not None:
+                    session,request=leader_pending
+                    if client.session!=session:
+                        emit({"error":"Leader approval transport changed"});continue
+                    fresh,auth,aid=connect_runtime(client.call,**args)
+                    if fresh.get("recovery_request_id")!=request:
+                        raise ValueError("Leader approval changed")
+                    if fresh.get("state")=="declined":
+                        emit(scrub(fresh));return
+                    if auth is not None: leader_pending=None
+                elif leader:
+                    emit({"error":"Designated Leader requires separate owner-approved recovery"});continue
+                else:
+                    try:
+                        status=client.call("managed_status")
+                    except urllib.error.HTTPError as ex:
+                        if ex.code!=404:
+                            raise
+                        client=mcp.Client()
+                    else:
+                        if not client.session or not status_confirms_no_binding(status):
+                            emit(invoke(status));continue
+                    auth=aid=None
+                    managed_verifier=None
+                    delivered={}
+                    try:
+                        fresh,auth,aid=connect_runtime(client.call,**hints)
+                    except ConnectOutcomeUnknown:
+                        connect_unknown=True
+                        raise
+                    hints.update(agent_ref=fresh["agent_ref"],slot_id=fresh["slot"])
                 managed_verifier=None
                 delivered={m["id"]:m for m in fresh.get("messages",[])}
                 emit(scrub(fresh))
+                continue
+            if auth is None:
+                emit({"error":"Leader recovery pending; retry same transport after approval"})
                 continue
             if op == "assert_wrong_assignment":
                 candidate = cmd.get("assignment_id", str(uuid.uuid4()))
@@ -143,7 +186,7 @@ def main():
             if op == "verify_owner":
                 from verify_owner_messages import VerifiedManagedOwner
                 if not {"message_id","text"}.issubset(cmd) or set(cmd)-{"message_id","text","trusted_fingerprint"} or not aid:
-                    raise ValueError("An exact enrolled fixture message is required")
+                    raise ValueError("An exact delivered fixture message is required")
                 if managed_verifier is None:
                     ready = json.loads(file.with_name("ready.json").read_text(encoding="utf-8"))
                     if ready.get("models_started"):

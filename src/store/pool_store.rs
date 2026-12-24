@@ -247,6 +247,13 @@ impl Store {
             );
         ")).map_err(err)?;
         schema_migrations::apply(&tx)?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS pool_agent_recovery(
+            id TEXT PRIMARY KEY, transport BLOB NOT NULL UNIQUE,
+            agent_ref TEXT NOT NULL, run_id TEXT, assignment_id TEXT,
+            slot INTEGER NOT NULL, model TEXT NOT NULL, agent_name TEXT,
+            expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approved','declined')),
+            prior_run_id TEXT, route_fence TEXT NOT NULL
+        );").map_err(err)?;
         tx.execute_batch("
             INSERT INTO pool_events(run_id,event,source,detail,at)
                 SELECT id,'runtime.reconcile','restart','Local app restarted; host session not verified',unixepoch()
@@ -258,7 +265,16 @@ impl Store {
                       OR EXISTS(SELECT 1 FROM pool_agent_pending_addresses p WHERE p.queue_run_id=r.id)))
                 AND NOT EXISTS(SELECT 1 FROM pool_historical_escrows e
                     WHERE e.assignment_id=pool_assignments.id AND e.run_id=pool_assignments.run_id
-                        AND e.consumed_at IS NULL);
+                        AND e.consumed_at IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM pool_runs r JOIN pool_agent_runs ar ON ar.run_id=r.id
+                    WHERE r.id=pool_assignments.run_id AND r.role='worker' AND r.phase IN ('connected','reconcile','disconnected')
+                    AND EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+                        LEFT JOIN agent_receipts rec ON rec.message_id=m.id
+                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id
+                        AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND coalesce(rec.acknowledged,0)=0)
+                    AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id
+                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id AND coalesce(rec.acknowledged,0)=0
+                        AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND o.source IN ('desktop','dot'))));
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
             CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pool_enrolled_workspaces(
@@ -379,6 +395,7 @@ impl Store {
             )
             .map_err(err)?;
         }
+        Self::install_new_chat_access_defaults(&tx,&id)?;
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(id)
@@ -1370,6 +1387,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
         Ok(Snapshot {
+            recovery_requests: Self::agent_recovery_requests_in(&db)?,
             slots,
             recent,
             control: control::recent(&db)?,
@@ -1480,11 +1498,16 @@ impl Store {
             return Err("Workspace discovery requires a live Worker that received this chat's instruction".into());
         }
         let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? else{
-            return Ok(serde_json::json!({"status":"no_approved_workspace","matches":[]}));
+            return Ok(serde_json::json!({"status":"no_approved_workspace","matches":[],"complete":false,
+                "searched_roots":[],"search_scope":null,"stop_reasons":["no_approved_workspace"],
+                "message":"No approved managed workspace is available; nothing was searched."}));
         };
         check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
         let mut found=crate::project_context::discover_repositories(Path::new(&workspace.root),name)?;
         found["workspace_source"]=workspace.source.into();
+        found["search_scope"]["workspace_display"]=if workspace.source=="default_workspace"{
+            serde_json::json!("~/.chatagent/workspace")
+        }else{found["search_scope"]["workspace_name"].clone()};
         Ok(found)
     }
 
@@ -1507,18 +1530,38 @@ impl Store {
             "enforces_native_effects":false,
             "tool_events_observed":false,
         });
+        let mode=Self::managed_host_profile_kind(&db,&a.chat_id)?;
+        let timeout=Self::managed_shell_timeout_seconds(&db,&a.chat_id)?;
+        let timeout_ms=(timeout!=0).then(||timeout*1000);
         if let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? {
             check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
             let name=Path::new(&workspace.root).file_name().and_then(|p|p.to_str());
             let project=workspace.source=="selected_project";
             let write_forbidden=Self::managed_workspace_write_policy(&db,&workspace)?.0;
+            let display=if workspace.source=="default_workspace"{Some("~/.chatagent/workspace")}else{name};
+            let shell=Self::has_managed_host_access(&db,&a.chat_id,&a.id,&workspace)?;
+            let profile=Self::managed_host_profile_status(&db,&a.chat_id,Some(&workspace))?;
+            let isolation=match (mode,profile,shell){
+                ("restricted","enabled",true)=>"configured_appcontainer",
+                ("restricted","isolation_pending",_)=>"appcontainer_not_yet_provisioned",
+                ("full","enabled",true)=>"host_permissions_not_sandboxed_by_agent_chat",
+                _=>"unavailable_or_unconfirmed",
+            };
             return Ok(serde_json::json!({"native_workspace":native_workspace(if write_forbidden{"deny_writes"}else{"no_app_write_block"}),"project_selected":project,"project_name":if project{name}else{None},
                 "workspace_available":true,"workspace_name":name,"workspace_source":workspace.source,"paths":"workspace_relative",
+                "approved_roots":[{"path":".","display":display,"source":workspace.source,"path_kind":"approved_workspace_relative"}],
+                "shell_execution":{"initial_cwd":".","cwd_display":display,"workdir_parameter":"workspace_relative",
+                    "profile":profile,"mode":mode,"profile_ready":shell,"max_timeout_ms":timeout_ms,"timeout_unlimited":timeout==0,
+                    "bootstrap_pending":profile=="isolation_pending","process_isolation":isolation,
+                    "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"},
+                    "full_mode_scope":"host executor permissions; not a claim of machine-wide access"},
+                "code_mode_runtime":crate::code_mode::runtime_availability(),
+                "lsp":crate::coding::lsp::capabilities(),
                 "write_forbidden":write_forbidden,
-                "initial_managed_cwd":".","workspace_display":if workspace.source=="default_workspace"{Some("~/.chatagent/workspace")}else{name},
-                "requires_signed_task_for_writes":true,"managed_shell":Self::has_managed_host_access(&db,&a.chat_id,&a.id,&workspace)?,
-                "managed_shell_profile":Self::managed_host_profile_status(&db,&a.chat_id,Some(&workspace))?,
-                "managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,
+                "initial_managed_cwd":".","workspace_display":display,
+                "requires_signed_task_for_writes":true,"managed_shell":shell,
+                "managed_shell_profile":profile,
+                "managed_shell_mode":mode,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
                 "managed_shell_instruction_authors":["owner"],
@@ -1526,8 +1569,13 @@ impl Store {
                 "coding_access":"scoped","bounded_patch_requires_signature":true}));
         }
         Ok(serde_json::json!({"native_workspace":native_workspace("no_managed_workspace"),"project_selected":false,"workspace_available":false,"workspace_source":"none",
+            "approved_roots":[],"shell_execution":{"initial_cwd":null,"cwd_display":null,"workdir_parameter":"workspace_relative",
+                "profile":"workspace_unavailable","mode":mode,"profile_ready":false,"max_timeout_ms":timeout_ms,"timeout_unlimited":timeout==0,"bootstrap_pending":false,"process_isolation":"unavailable_or_unconfirmed",
+                "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"}},
+            "code_mode_runtime":crate::code_mode::runtime_availability(),
+            "lsp":crate::coding::lsp::capabilities(),
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
-            "managed_shell_profile":"workspace_unavailable","managed_shell_mode":Self::managed_host_profile_kind(&db,&a.chat_id)?,"managed_shell_schedule":null,
+            "managed_shell_profile":"workspace_unavailable","managed_shell_mode":mode,"managed_shell_schedule":null,
             "managed_shell_grant_scope":"current_chat",
             "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false}))
     }
@@ -2113,8 +2161,110 @@ impl Store {
     pub(super) fn coding_cwd(db:&Connection,chat:&str)->Result<ManagedWorkspace>{
         Self::managed_workspace_db(db,chat,None)?.ok_or(NO_MANAGED_WORKSPACE.into())
     }
+    /// Resolve a semantic project separately from the authorized managed
+    /// working directory. The latter remains the signed/Code Mode route.
+    /// Full default-workspace host execution may address a local project,
+    /// but a selected or owner-enrolled scope never broadens by this tool.
+    pub(super) fn resolve_lsp_project(workspace:&ManagedWorkspace,project:Option<&str>)->Result<std::path::PathBuf>{
+        let base=Path::new(&workspace.root);
+        let requested=match project {
+            None if workspace.source=="selected_project"=>base.to_path_buf(),
+            None=>return Err("LSP project required: supply an explicit project directory or select a chat project".into()),
+            Some(value)=>{
+                if value.is_empty()||value.len()>1024||value.chars().any(|c|c.is_control()) {
+                    return Err("Invalid LSP project directory".into());
+                }
+                let path=Path::new(value);
+                if path.is_absolute(){
+                    if path.components().any(|c|matches!(c,std::path::Component::ParentDir)){
+                        return Err("LSP project must not contain parent traversal".into());
+                    }
+                    path.to_path_buf()
+                }else if value=="."{
+                    base.to_path_buf()
+                }else{
+                    crate::managed_path::relative_source(value)?;
+                    base.join(path)
+                }
+            }
+        };
+        #[cfg(windows)]
+        if !matches!(requested.components().next(),Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(),std::path::Prefix::Disk(_))){
+            return Err("LSP project must use an ordinary absolute local drive path".into());
+        }
+        // Do not let canonicalization hide links in the requested traversal.
+        // This is the same local directory restriction as enrolled workspaces.
+        for part in requested.ancestors(){
+            let meta=std::fs::symlink_metadata(part).map_err(|_|"LSP project directory unavailable")?;
+            if !meta.is_dir()||crate::managed_path::is_link(&meta){
+                return Err("LSP project may not include a link or redirected directory".into());
+            }
+        }
+        let target=crate::project_context::canonical_directory(&requested)
+            .map_err(|_|"LSP project is not a canonical local directory")?;
+        Self::validate_enrolled_workspace(&target)
+            .map_err(|_|"LSP project is outside supported local working directories")?;
+        let within=crate::managed_path::path_contains(base,&target);
+        if workspace.source!="default_workspace"&&!within{
+            return Err("ACCESS_DENIED: LSP project must remain within the selected or owner-enrolled workspace".into());
+        }
+        if within&&target!=base{
+            let relative=if let Ok(rel)=target.strip_prefix(base){
+                rel.to_string_lossy().replace('\\',"/")
+            }else{
+                return Err("ACCESS_DENIED: LSP project must be a canonical workspace descendant".into());
+            };
+            crate::managed_path::relative_source(&relative)?;
+        }
+        Ok(target)
+    }
+
+    /// The analyzer can cause build-side effects. Check *all* overlapping
+    /// project policies, even if its own chat selected a different working
+    /// directory. A block/unblock advances the epoch of already admitted work.
+    pub(super) fn lsp_target_epoch(db:&Connection,target:&Path)->Result<i64>{
+        let project=ManagedWorkspace{root:target.to_str().ok_or("LSP project is not UTF-8")?.to_owned(),source:"lsp_project"};
+        let (blocked,epoch)=Self::managed_workspace_write_policy(db,&project)?;
+        if blocked{return Err("ACCESS_DENIED: LSP project overlaps an owner write-blocked project".into());}
+        Ok(epoch)
+    }
+
+    pub(crate) fn managed_shell_timeout_for_route(&self,run:&str,token:&str,assignment:&str)->Result<u64>{
+        let db=self.0.lock().unwrap();
+        let runtime=check_runtime(&db,run,token)?;
+        let assignment=check_assignment(&db,&runtime,assignment)?;
+        Self::managed_shell_timeout_seconds(&db,&assignment.chat_id)
+    }
+
     fn check_coding_tool_admission(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace,tool:&crate::coding::Tool,pending_allowed:bool)->Result<()> {
         use crate::coding::Tool;
+        if let Tool::ExecCommand{cmd,timeout_seconds,..}=tool {
+            crate::terminal::validate_managed(cmd,*timeout_seconds)?;
+            let limit=Self::managed_shell_timeout_seconds(db,chat)?;
+            if limit!=0&&(*timeout_seconds==0||*timeout_seconds>limit){return Err(format!("Requested command timeout exceeds this chat's owner-set limit ({limit} seconds). Owner UI: Access > Command timeout."));}
+        }
+        if let Tool::Lsp{server,project,queries,timeout_seconds}=tool {
+            if project.is_none()&&workspace.source!="selected_project"{
+                return Err("LSP project required: supply an explicit project directory or select a chat project".into());
+            }
+            crate::coding::lsp::validate(*server,queries)?;
+            let limit=Self::managed_shell_timeout_seconds(db,chat)?;
+            if *timeout_seconds==0||*timeout_seconds>120||(limit!=0&&*timeout_seconds>limit){return Err("LSP timeout exceeds allowed limit".into());}
+            if !cfg!(all(windows,feature="desktop"))||Self::managed_host_profile_kind(db,chat)?!="full"{
+                // Language servers can launch build tools; Restricted is not
+                // implicitly promoted and typed file navigation remains distinct.
+                return Err("ACCESS_DENIED: LSP requires the owner-selected Windows Full profile".into());
+            }
+            if !Self::has_managed_host_access(db,chat,assignment,workspace)?{
+                return Err("ACCESS_DENIED: LSP host profile or assignment unavailable".into());
+            }
+            let target=Self::resolve_lsp_project(workspace,project.as_deref())?;
+            if !pending_allowed && project.as_deref()!=target.to_str(){
+                return Err("ACCESS_DENIED: admitted LSP project changed".into());
+            }
+            Self::lsp_target_epoch(db,&target)?;
+        }
         match tool {
             Tool::ExecCommand{..} if pending_allowed && Self::managed_host_profile_status(db,chat,Some(workspace))?=="isolation_pending"=>Ok(()),
             Tool::ExecCommand{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
@@ -2134,7 +2284,7 @@ impl Store {
         *self.3.bridge.home.lock().unwrap()=Some(home);
     }
     pub(crate) fn begin_code_observation(
-        &self, run:&str, token:&str, assignment:&str, cell_id:&str, code_bytes:usize,
+        &self, run:&str, token:&str, assignment:&str, cell_id:&str, code:&str,
         scope:&(i64,i64,String),
     )->Result<i64>{
         use crate::local_tool::{Call,Operation};
@@ -2146,11 +2296,13 @@ impl Store {
         if &self.code_scope_db(&db,&a)?!=scope {
             return Err("STEERING_REQUIRED: Code Mode scope changed before start".into());
         }
-        let call=Call{operation:Operation::CodeMode{cell_id:cell_id.to_owned(),code_bytes},
+        if code.len()>262144{return Err("Code Mode source exceeds retained input limit".into());}
+        let call=Call{operation:Operation::CodeMode{cell_id:cell_id.to_owned(),code_bytes:code.len()},
             root:scope.2.clone(),status:"running".into(),expires_at:(now()+300) as u64,
             stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:Some(0),
             output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
         let mid=Self::append(&db,&a.chat_id,"tool",&json(&call)?,&format!("code-cell:{cell_id}"))?;
+        db.execute("INSERT INTO proxy_code_sources(message_id,source) VALUES(?1,?2)",params![mid,code]).map_err(err)?;
         let route:String=db.query_row("SELECT session FROM agents WHERE id=?1",[&a.chat_id],|row|row.get(0)).map_err(err)?;
         db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,'running',?3)",
             params![mid,approval::session_id(&route),call.expires_at as i64]).map_err(err)?;
@@ -2533,6 +2685,10 @@ impl Store {
             return Err("Managed proxy route changed".into());
         }
         let workspace=if let crate::local_tool::Operation::Coding{tool}=op {
+            if let crate::coding::Tool::Lsp{project:None,..}=tool
+                && Self::project_binding(db,chat)?.is_none() {
+                return Err("LSP project required: supply an explicit project directory or select a chat project".into());
+            }
             let workspace=coding_workspace(db,&a.id,chat,!op.read_only())?;
             Self::check_coding_tool_admission(db,chat,&a.id,&workspace,tool,true)?;
             workspace
@@ -2727,6 +2883,21 @@ impl Store {
         }else{check_pool_read(db, &a.id, &a.chat_id, &call.root)?;}
         Ok(call)
     }
+
+    pub(crate) fn managed_operation_by_request(&self,run:&str,token:&str,assignment:&str,request:&str)->Result<i64>{
+        if request.is_empty()||request.len()>128{return Err("Invalid operation request_id".into());}
+        let db=self.0.lock().unwrap();
+        let runtime=check_runtime(&db,run,token)?;
+        let a=check_assignment(&db,&runtime,assignment)?;
+        let digest=hashed(&format!("{assignment}\0{request}"));
+        let keys=[format!("coding:{digest}"),format!("pool-read:{digest}"),format!("pool-patch:{digest}")];
+        let mut stmt=db.prepare("SELECT m.id FROM messages m JOIN proxy_calls p ON p.message_id=m.id
+            JOIN pool_message_origin o ON o.message_id=m.id WHERE m.agent=?1 AND o.run_id=?2
+            AND o.assignment_id=?3 AND o.source='managed_proxy' AND m.request_id IN (?4,?5,?6) LIMIT 2").map_err(err)?;
+        let ids=stmt.query_map(params![a.chat_id,run,assignment,keys[0],keys[1],keys[2]],|r|r.get::<_,i64>(0))
+            .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        match ids.as_slice(){[id]=>Ok(*id),[]=>Err("Unknown operation request within this assignment".into()),_=>Err("Ambiguous operation request; supply operation_id".into())}
+    }
 }
 
 impl Store {
@@ -2853,33 +3024,31 @@ mod tests {
         let mut routes = Vec::new();
         for slot in 1..=WORKERS {
             let chat = s.create_pool_chat(&format!("Synthetic chat #{slot}"), false).unwrap();
-            let (agent_ref,credential)=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
             let task = format!("Only for synthetic slot #{slot}");
             let addr = url.clone();
-            routes.push((chat, agent_ref.clone(), task.clone()));
+            routes.push((chat, slot, task.clone()));
             let read_barrier = read_barrier.clone();
             jobs.spawn(async move {
                 let mut client = crate::mcp::TestMcpClient::connect(addr).await;
                 let bound = client.call("managed_connect", json!({
-                    "agent_ref":agent_ref,"agent_credential":credential,"slot_id":slot
+                    "model":"gpt-6.2-sol","slot_id":slot
                 })).await;
                 let run=bound["run_id"].as_str().unwrap();
                 assert_eq!(bound["slot"], slot);
                 assert!(bound["assignment"].is_null());
                 let waiting = client.call("managed_read_inbox", json!({
-                    "run_id":run,"runtime_token":bound["runtime_token"],"wait_ms":7000
+                    "wait_ms":7000
                 })).await;
                 let aid = waiting["assignment"]["id"].as_str().expect("assigned route");
                 let only = waiting["messages"].as_array().expect("first exact inbox messages");
                 assert_eq!(only.len(), 1);
                 assert_eq!(only[0]["text"].as_str(), Some(task.as_str()));
                 let ack = client.accept_fixture( json!({
-                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,"message_id":only[0]["id"]
+                    "message_id":only[0]["id"]
                 })).await;
                 assert_eq!(ack["acknowledged"], true);
                 read_barrier.wait().await;
                 let reply = client.rpc("tools/call", json!({"name":"managed_read_file","arguments":{
-                    "run_id":run,"runtime_token":bound["runtime_token"],"assignment_id":aid,
                     "path":"pool-fixture.txt"
                 }}), false).await;
                 assert_ne!(reply["isError"], true, "slot {slot} fixture read refused: {}", reply["content"][0]["text"]);
@@ -2898,7 +3067,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("all 21 real loopback MCP requests must overlap");
-        for (chat, agent_ref, task) in routes {
+        for (chat, slot, task) in routes {
+            let seat=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.slot==slot).unwrap();
+            let agent_ref=s.agent_ref_for_run(&seat.run_id).unwrap().unwrap();
             s.send_user_to_recipient(&chat, Some(crate::store::OutboundRecipient::Identity(&agent_ref)),
                 &task, &[], None).unwrap();
         }
@@ -3270,8 +3441,8 @@ mod tests {
             .unwrap()["current_owner_message"],true);
 
         s.set_pool_orchestrator(true).unwrap();
-        let (agent_ref,credential)=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
-        let l=s.connect_agent_identity(&agent_ref,&credential,None).unwrap();
+        let agent_ref=s.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
+        let l=s.fixture_connect_identity(&agent_ref,None).unwrap();
         let id=l.run_id.clone();
         let la=l.assignment.as_ref().unwrap();
         let mid=s.send_user_composed_to(&la.chat_id,Some(&la.id),"Suggest a budget; launch nothing",&[],None).unwrap();
@@ -3469,6 +3640,10 @@ mod tests {
         assert_eq!(s.managed_owner_message_authentication(run,token,aid,hello).unwrap()["verification"],"no_active_authorization");
         let no_scope=s.pool_project_context_after_delivery(run,token,aid).unwrap();
         assert_eq!(no_scope["workspace_available"],false);
+        assert_eq!(no_scope["approved_roots"],serde_json::json!([]));
+        let discovery=s.pool_find_managed_repository(run,token,aid,"Example").unwrap();
+        assert_eq!(discovery["complete"],false);
+        assert_eq!(discovery["searched_roots"],serde_json::json!([]));
         assert!(s.request_pool_read(run,token,aid,"no-root",read("fixture.txt")).unwrap_err().contains("No authorized working folder"));
         authorize_fixture(&s);
         let signed_chat=send_and_ack(&s,&w,a,"A normal signed message without a project or local folder.");
@@ -3482,6 +3657,11 @@ mod tests {
         assert_eq!(context["project_selected"],false);
         assert_eq!(context["workspace_available"],true);
         assert_eq!(context["workspace_source"],"default_workspace");
+        assert_eq!(context["approved_roots"][0]["path"],".");
+        assert_eq!(context["approved_roots"][0]["display"],"~/.chatagent/workspace");
+        assert_eq!(context["shell_execution"]["workdir_parameter"],"workspace_relative");
+        assert_eq!(context["shell_execution"]["process_launch_observed"],false);
+        assert_eq!(context["shell_execution"]["process_isolation"],"appcontainer_not_yet_provisioned");
         assert!(!context.to_string().contains(&home.0.to_string_lossy()[..]));
         assert!(write("signed-before-root",signed_chat).is_err());
         for path in ["../outside.txt",".git/config",".env","C:/outside.txt"] {
@@ -4225,4 +4405,134 @@ mod activity_scope_tests {
 mod schema_migrations;
 #[path = "agent_identity.rs"]
 mod agent_identity;
+#[path="agent_recovery.rs"]
+mod agent_recovery;
 pub(crate) use agent_identity::AgentIdentity;
+
+#[cfg(test)]
+mod lsp_project_scope_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_target_resolution_and_overlapping_write_policy_preserve_base_scope() {
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let root=target.join(format!("lsp-scope-{}",Uuid::new_v4()));
+        let a=root.join("A");
+        let nested=a.join("nested");
+        let b=root.join("B");
+        let private=a.join("private");
+        for dir in [&nested,&b,&private]{std::fs::create_dir_all(dir).unwrap();}
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){
+            for dir in ["A/private","A/nested","A","B"]{let _=std::fs::remove_dir(self.0.join(dir));}
+            let _=std::fs::remove_dir(&self.0);
+        }}
+        let _cleanup=Cleanup(root);
+        let a=crate::project_context::canonical_directory(&a).unwrap();
+        let b=crate::project_context::canonical_directory(&b).unwrap();
+        let nested=crate::project_context::canonical_directory(&nested).unwrap();
+        let workspace=|source|ManagedWorkspace{root:a.to_str().unwrap().into(),source};
+        let selected=workspace("selected_project");
+        assert_eq!(Store::resolve_lsp_project(&selected,None).unwrap(),a);
+        assert_eq!(Store::resolve_lsp_project(&selected,Some("nested")).unwrap(),nested);
+        assert_eq!(Store::resolve_lsp_project(&selected,Some(nested.to_str().unwrap())).unwrap(),nested);
+        assert!(Store::resolve_lsp_project(&selected,Some("private")).is_err());
+        assert!(Store::resolve_lsp_project(&selected,Some("../B")).is_err());
+        assert!(Store::resolve_lsp_project(&selected,Some(b.to_str().unwrap())).is_err());
+        let enrolled=workspace("owner_workspace");
+        assert!(Store::resolve_lsp_project(&enrolled,None).is_err());
+        assert!(Store::resolve_lsp_project(&enrolled,Some(b.to_str().unwrap())).is_err());
+        assert_eq!(Store::resolve_lsp_project(&enrolled,Some("nested")).unwrap(),nested);
+        let detached=workspace("default_workspace");
+        assert!(Store::resolve_lsp_project(&detached,None).is_err());
+        assert!(Store::resolve_lsp_project(&detached,Some("missing")).is_err());
+        assert!(Store::resolve_lsp_project(&detached,Some("")).is_err());
+        assert_eq!(Store::resolve_lsp_project(&detached,Some(b.to_str().unwrap())).unwrap(),b);
+        assert_eq!(detached.root,a.to_str().unwrap());
+
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let owner_chat=s.create_pool_chat("Synthetic blocked overlapping project",false).unwrap();
+        s.set_project_root(&owner_chat,Some(&b)).unwrap();
+        let before=Store::lsp_target_epoch(&s.0.lock().unwrap(),&b).unwrap();
+        s.set_pool_project_write_forbidden(&owner_chat,b.to_str().unwrap(),true).unwrap();
+        assert!(Store::lsp_target_epoch(&s.0.lock().unwrap(),&b).is_err());
+        assert!(Store::lsp_target_epoch(&s.0.lock().unwrap(),b.parent().unwrap()).is_err());
+        assert!(Store::lsp_target_epoch(&s.0.lock().unwrap(),&a).is_ok());
+        s.set_pool_project_write_forbidden(&owner_chat,b.to_str().unwrap(),false).unwrap();
+        assert!(Store::lsp_target_epoch(&s.0.lock().unwrap(),&b).unwrap()>before,
+            "unblocking must not revive the old admission epoch");
+    }
+    #[cfg(all(windows,feature="desktop"))]
+    #[test]
+    fn overlapping_lsp_target_revocation_cancels_running_and_queued_receipts_only() {
+        use crate::coding::{Tool,lsp::{Server,Query}};
+        use crate::local_tool::Operation;
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let root=target.join(format!("lsp-revocation-{}",Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){
+            for dir in ["home/.chatagent/workspace","home/.chatagent","home","project","unrelated"]{
+                let _=std::fs::remove_dir(self.0.join(dir));
+            }
+            let _=std::fs::remove_dir(&self.0);
+        }}
+        let _cleanup=Cleanup(root.clone());
+        let home=root.join("home");
+        let project=root.join("project");
+        let unrelated=root.join("unrelated");
+        for dir in [&home,&project,&unrelated]{std::fs::create_dir(dir).unwrap();}
+        let home=crate::project_context::canonical_directory(&home).unwrap();
+        let workspace=crate::managed_path::prepare_default_workspace(&home).unwrap();
+        let project=crate::project_context::canonical_directory(&project).unwrap();
+        let unrelated=crate::project_context::canonical_directory(&unrelated).unwrap();
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Synthetic detached LSP",false).unwrap();
+        let owner_chat=s.create_pool_chat("Synthetic policy owner",false).unwrap();
+        s.set_project_root(&owner_chat,Some(&project)).unwrap();
+        s.install_default_pool_workspace(&workspace).unwrap();
+        s.enable_owner_full_default_commands(&chat,workspace.to_str().unwrap(),None).unwrap();
+        let (_,runtime)=s.connect_fresh_worker("fixture",None,None,None).unwrap();
+        let assignment=s.assign_pool_runtime(&runtime.run_id,&chat).unwrap();
+        s.authorize_synthetic_owner_for_acceptance();
+        let mid=s.send_user_composed_to(&chat,Some(&assignment.id),"Synthetic exact LSP effects",&[],None).unwrap();
+        s.managed_inbox(&runtime.run_id,&runtime.runtime_token,&assignment.id).unwrap();
+        s.ack_managed_message(&runtime.run_id,&runtime.runtime_token,&assignment.id,mid).unwrap();
+        let request=|key:&str,path:&Path|s.request_pool_project_operation(&runtime.run_id,&runtime.runtime_token,
+            &assignment.id,key,Operation::Coding{tool:Tool::Lsp{server:Server::RustAnalyzer,
+                project:Some(path.to_str().unwrap().to_owned()),queries:vec![Query{kind:"workspace_symbols".into(),
+                    path:None,line:None,column_utf16:None,query:Some("fixture".into()),path_prefix:None,limit:None,cursor:None}],timeout_seconds:30}},Some(mid));
+        let result=|id|s.pool_read_result(&runtime.run_id,&runtime.runtime_token,&assignment.id,id);
+        let gate=s.fixture_gate_next_proxy();
+        let (first,call)=request("one",&project).unwrap();
+        assert_eq!(call.root,workspace.to_str().unwrap());
+        assert!(matches!(call.operation,Operation::Coding{tool:Tool::Lsp{project:Some(ref p),..}} if p==project.to_str().unwrap()));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while !gate.entered(){
+            assert!(std::time::Instant::now()<deadline,"reserved worker did not reach gate");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (second,queued)=request("two",&project).unwrap();
+        assert_eq!(queued.status,"queued");
+        let (other,queued)=request("other",&unrelated).unwrap();
+        assert_eq!(queued.status,"queued");
+        s.set_pool_project_write_forbidden(&owner_chat,project.to_str().unwrap(),true).unwrap();
+        assert!(result(first).unwrap().cancel_requested,"exact target overlap must cancel reserved worker immediately");
+        assert_eq!(result(second).unwrap().status,"cancelled","exact target overlap must cancel queued work");
+        assert_eq!(result(other).unwrap().status,"queued","unrelated target must not be cancelled");
+        assert!(request("refused",&project).is_err(),"revoked target must not admit fresh analysis");
+        // Stop the untouched synthetic queued request before releasing the
+        // gate so the test never needs a language server or real project.
+        s.cancel_managed_operation(&runtime.run_id,&runtime.runtime_token,&assignment.id,other).unwrap();
+        gate.release();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        loop {
+            let view=result(first).unwrap();
+            if !view.in_flight(){assert_ne!(view.status,"succeeded");break;}
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(s.fixture_lsp_idle_count(),0,"revoked gated request never launched a server");
+    }
+
+}

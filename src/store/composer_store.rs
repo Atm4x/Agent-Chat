@@ -50,9 +50,24 @@ impl Store {
     pub(super) fn init_composer(db: &Connection) -> Result<()> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_recipient_selection(chat_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,agent_ref TEXT NOT NULL); CREATE TABLE IF NOT EXISTS message_composer(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, attachments TEXT NOT NULL DEFAULT '[]', question_answer TEXT); CREATE TABLE IF NOT EXISTS chat_questions(question_id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, session_id TEXT NOT NULL, request_id TEXT NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL, response_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(agent,session_id,request_id)); CREATE INDEX IF NOT EXISTS chat_questions_pending ON chat_questions(agent,status,created_at); UPDATE chat_questions SET status='expired' WHERE status='pending';").map_err(err)
     }
+    // Existing selections store their anchor identity. Resolve the slot from that
+    // exact historical address, then project its current Worker occupant. No old
+    // messages, grants or assignments move when the projection changes.
+    const RECIPIENT_SELECTION_SQL:&str="SELECT s.chat_id,coalesce(
+        (SELECT new_ar.agent_ref FROM pool_slot_last_identity l
+         JOIN pool_runs current ON current.id=l.run_id AND current.role='worker'
+         JOIN pool_agent_runs new_ar ON new_ar.run_id=current.id
+         WHERE l.slot=coalesce(
+           (SELECT old.slot FROM pool_agent_runs old_ar JOIN pool_runs old ON old.id=old_ar.run_id
+            WHERE old_ar.agent_ref=s.agent_ref AND old.connected_at IS NOT NULL ORDER BY old.rowid DESC LIMIT 1),
+           (SELECT old.slot FROM pool_agent_pending_addresses p JOIN pool_runs old ON old.id=p.previous_run_id WHERE p.agent_ref=s.agent_ref))),
+        s.agent_ref) FROM chat_recipient_selection s";
+    fn selected_recipient_in(db:&Connection,chat:&str)->Result<Option<String>> {
+        db.query_row(&format!("{} WHERE s.chat_id=?1",Self::RECIPIENT_SELECTION_SQL),[chat],|r|r.get(1)).optional().map_err(err)
+    }
     pub(crate) fn chat_recipient_selections(&self)->Result<std::collections::HashMap<String,String>> {
         let db=self.0.lock().unwrap();
-        let mut stmt=db.prepare("SELECT chat_id,agent_ref FROM chat_recipient_selection").map_err(err)?;
+        let mut stmt=db.prepare(Self::RECIPIENT_SELECTION_SQL).map_err(err)?;
         let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(err)
     }
@@ -254,6 +269,11 @@ impl Store {
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let assigned=match recipient {
             Some(OutboundRecipient::Identity(agent_ref))=>Some(Self::prepare_offline_identity_run_in(&db,agent_ref,id)?),
+            Some(OutboundRecipient::SelectedIdentity(agent_ref))=>{
+                let selected:Option<String>=Self::selected_recipient_in(&db,id)?;
+                if selected.as_deref()!=Some(agent_ref){return Err("Selected slot changed while sending; draft was kept. Retry after the recipient refreshes.".into());}
+                Some(Self::prepare_offline_identity_run_in(&db,agent_ref,id)?)
+            },
             Some(OutboundRecipient::AvailableWorker(run))=>Some(Self::claim_worker_for_owner_send(&db,run,id)?),
             Some(OutboundRecipient::Assignment(id))=>Some(id.to_owned()),
             Some(OutboundRecipient::ContinueWorker{run,assignment})=>Some(Self::continue_worker_for_owner_send(&db,run,id,assignment)?),
@@ -261,7 +281,7 @@ impl Store {
         };
         let assignment=assigned.as_deref();
         // Identity routing validated (including the deliberate offline state) in the same IMMEDIATE transaction.
-        if !matches!(recipient,Some(OutboundRecipient::Identity(_))){Self::check_pool_outbound(&db,id,assignment)?;}
+        if !matches!(recipient,Some(OutboundRecipient::Identity(_)|OutboundRecipient::SelectedIdentity(_))){Self::check_pool_outbound(&db,id,assignment)?;}
         if lease && let Some(a)=assignment {Self::mark_owner_task_lease(&db,a)?;}
         let (resume,session):(String,Option<String>)=db.query_row("SELECT resume,session FROM agents WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         if image.is_some_and(|(target,_)|target!=resume){return Err("Chat was replaced before sending image".into());}
@@ -292,6 +312,7 @@ impl Store {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OutboundRecipient<'a> {
     Identity(&'a str),
+    SelectedIdentity(&'a str),
     Assignment(&'a str),
     AvailableWorker(&'a str),
     ContinueWorker{run:&'a str,assignment:&'a str},
@@ -300,7 +321,7 @@ impl<'a> OutboundRecipient<'a> {
     pub(crate) fn worker_run(self)->Option<&'a str>{
         match self {
             Self::AvailableWorker(run)|Self::ContinueWorker{run,..}=>Some(run),
-            Self::Assignment(_)|Self::Identity(_)=>None,
+            Self::Assignment(_)|Self::Identity(_)|Self::SelectedIdentity(_)=>None,
         }
     }
 }

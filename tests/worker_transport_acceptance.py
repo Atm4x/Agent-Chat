@@ -77,7 +77,7 @@ try:
         client.stdin.flush()
     def response():
         line=output.get(timeout=15)
-        assert line and route["agent_credential"].encode() not in line and b"runtime_token" not in line
+        assert line and b"runtime_token" not in line and b"agent_credential" not in line
         return json.loads(line)
     def invoke(op,**fields):
         send(dict(op=op,**fields))

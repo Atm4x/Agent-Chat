@@ -276,7 +276,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
             .child(l(tr("App settings"), 12., 500., MUTED))
             .on_press(|s: &mut State| {
                 agent_pool::close_panel(s);
-                s.open_pool_form(agent_pool::Form::Preferences);
+                s.open_settings(super::settings_page::Section::General);
             }),
     )
 }
@@ -965,7 +965,7 @@ fn settings(s: &State) -> El {
         .child(
             action(tr("Windows Hello in app settings"))
                 .key("chat-open-global-device-settings")
-                .on_press(|s: &mut State| s.open_pool_form(agent_pool::Form::Preferences)),
+                .on_press(|s: &mut State| s.open_settings(super::settings_page::Section::Signatures)),
         )
         .children(
             s.active

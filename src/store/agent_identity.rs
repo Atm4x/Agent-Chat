@@ -15,23 +15,14 @@ pub(crate) struct AgentIdentity {
 }
 
 impl Store {
-    pub(in crate::store) fn enroll_agent_identity_in(db:&Connection,id:&str,digest:&str,role:&str,model:&str,rotate:bool)->Result<Value>{
-        if Uuid::parse_str(id).is_err() || !good_text(model,128)
-            || !matches!(role,pool::WORKER|pool::LEADER) || approval::decode(digest)?.len()!=32 {
-            return Err("Invalid agent enrollment metadata".into());
+    pub(in crate::store) fn create_agent_identity_in(db:&Connection,id:&str,role:&str,model:&str)->Result<Value>{
+        if Uuid::parse_str(id).is_err() || !good_text(model,128) || !matches!(role,pool::WORKER|pool::LEADER) {
+            return Err("Invalid agent metadata".into());
         }
         if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_pending_addresses WHERE agent_ref=?1)",[id],|r|r.get::<_,bool>(0)).map_err(err)? {
             return Err("This historical address requires exact adoption, not ordinary enrollment".into());
         }
-        let count=db.execute(if rotate {
-            "UPDATE pool_agent_identities SET credential_hash=?2
-             WHERE agent_ref=?1 AND role=?3 AND model=?4 AND NOT EXISTS(
-                 SELECT 1 FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
-                 WHERE ar.agent_ref=?1 AND r.phase IN ('connected','pending','accepted','reconcile'))"
-        } else {
-            "INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model) VALUES(?1,?2,?3,?4)"
-        },params![id,digest,role,model]).map_err(err)?;
-        if count!=1{return Err("Existing live identity cannot be replaced".into());}
+        db.execute("INSERT INTO pool_agent_identities(agent_ref,role,model) VALUES(?1,?2,?3)",params![id,role,model]).map_err(err)?;
         Ok(serde_json::json!({"agent_ref":id,"role":role,"model":model,"enrolled":true}))
     }
 
@@ -44,9 +35,9 @@ impl Store {
         let db=self.0.lock().unwrap();
         db.query_row("SELECT agent_ref FROM pool_agent_pending_addresses WHERE previous_run_id=?1",[run],|r|r.get(0)).optional().map_err(err)
     }
-    pub(in crate::store) fn adopt_pending_agent_in(db:&Connection,id:&str,previous_run:&str,previous:&str,digest:&str)->Result<Value>{
-        if !matches!(previous,"completed"|"stopped"|"absent")||approval::decode(digest)?.len()!=32{
-            return Err("Exact verified terminal previous host disposition and credential digest required".into());
+    pub(in crate::store) fn adopt_pending_agent_metadata_in(db:&Connection,id:&str,previous_run:&str,previous:&str)->Result<Value>{
+        if !matches!(previous,"completed"|"stopped"|"absent"){
+            return Err("Exact verified terminal previous host disposition required".into());
         }
         let (role,model,queue)=db.query_row("SELECT r.role,r.model,p.queue_run_id FROM pool_agent_pending_addresses p
             JOIN pool_runs r ON r.id=p.previous_run_id
@@ -60,8 +51,8 @@ impl Store {
             AND NOT EXISTS(SELECT 1 FROM pool_agent_runs a WHERE a.run_id=r.id)",
             params![id,previous_run,pool::HEARTBEAT_SECONDS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))
             .optional().map_err(err)?.ok_or("Pending identity or exact settled previous route changed")?;
-        db.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model) VALUES(?1,?2,?3,?4)",
-            params![id,digest,role,model]).map_err(err)?;
+        db.execute("INSERT INTO pool_agent_identities(agent_ref,role,model) VALUES(?1,?2,?3)",
+            params![id,role,model]).map_err(err)?;
         db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[previous_run]).map_err(err)?;
         db.execute("INSERT INTO pool_agent_runs(run_id,agent_ref) VALUES(?1,?2)",params![previous_run,id]).map_err(err)?;
         if let Some(run)=queue {
@@ -88,7 +79,7 @@ impl Store {
             (SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=i.agent_ref AND r.connected_at IS NOT NULL ORDER BY r.connected_at DESC,r.rowid DESC LIMIT 1),
             (SELECT a.chat_id FROM pool_agent_runs ar JOIN pool_assignments a ON a.run_id=ar.run_id WHERE ar.agent_ref=i.agent_ref ORDER BY a.started_at DESC,a.rowid DESC LIMIT 1),
             (SELECT r.id FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=i.agent_ref AND r.phase IN ('connected','reconcile') LIMIT 1),
-            i.credential_hash IS NOT NULL,NULL,h.host_session_ref
+            1,NULL,h.host_session_ref
             FROM pool_agent_identities i
             LEFT JOIN pool_host_session_refs h ON h.agent_ref=i.agent_ref
             UNION ALL SELECT p.agent_ref,r.model,r.role,r.slot,
@@ -98,13 +89,13 @@ impl Store {
         Ok(rows)
     }
 
-    fn identity_meta(db:&Connection,id:&str)->Result<(String,String,String)>{
-        db.query_row("SELECT i.credential_hash,i.role,i.model FROM pool_agent_identities i
-            WHERE i.agent_ref=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+    pub(super) fn identity_meta(db:&Connection,id:&str)->Result<(String,String)>{
+        db.query_row("SELECT i.role,i.model FROM pool_agent_identities i
+            WHERE i.agent_ref=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))
             .optional().map_err(err)?.ok_or("Unknown agent enrollment".into())
     }
 
-    fn identity_live_or_dormant(db:&Connection,id:&str)->Result<Option<(String,String)>> {
+    pub(super) fn identity_live_or_dormant(db:&Connection,id:&str)->Result<Option<(String,String)>> {
         db.query_row("SELECT r.id,r.phase FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
             WHERE ar.agent_ref=?1 AND (r.phase IN ('pending','accepted','connected','reconcile') OR
             (r.phase='disconnected' AND EXISTS(SELECT 1 FROM pool_assignments a WHERE a.run_id=r.id AND a.ended_at IS NULL)))
@@ -130,7 +121,7 @@ impl Store {
                 }
                 return Self::claim_worker_for_owner_send(db,&run,chat);
             }
-            if phase=="disconnected" {
+            if matches!(phase.as_str(),"disconnected"|"reconcile"|"connected") && !live {
                 if let Some(a)=pool_assignment(db,&run)? {
                     if a.chat_id==chat {
                         let eligible=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0
@@ -168,52 +159,76 @@ impl Store {
         Ok(assignment)
     }
 
-    pub(crate) fn connect_agent_identity(&self,id:&str,credential:&str,slot_hint:Option<i64>)->Result<RuntimeCredentials>{
-        self.connect_agent_identity_with_host_ref(id,credential,slot_hint,None)
-    }
-
-    pub(crate) fn connect_agent_identity_with_host_ref(&self,id:&str,credential:&str,slot_hint:Option<i64>,host_ref:Option<&str>)->Result<RuntimeCredentials>{
-        self.connect_identity(id,credential,slot_hint,None,host_ref)
-    }
-
-    pub(crate) fn connect_new_worker(&self,model:&str,slot_hint:Option<i64>,host_session_ref:Option<&str>)->Result<(String,String,RuntimeCredentials)>{
-        if !pool::MODELS.iter().any(|(id,_)|*id==model){return Err("Choose a supported Worker model label".into());}
-        let id=Uuid::new_v4().to_string();
-        let credential=approval::nonce()?;
-        if host_session_ref.is_some_and(|s|s.is_empty()||s.len()>192
-            || !s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'|b':'|b'/'))) {
-            return Err("Invalid agent_name; use a bounded public host label, never a secret".into());
-        }
-        let runtime=self.connect_identity(&id,&credential,slot_hint,Some((model,host_session_ref)),None)?;
-        Ok((id,credential,runtime))
-    }
-
-    pub(crate) fn rekey_mcp_runtime(&self,id:&str,credential:&str,run:&str,old_token:&str,expected_host_ref:Option<&str>)->Result<Option<RuntimeCredentials>>{
-        self.require_app_running()?;
-        if approval::decode(credential)?.len()!=32{return Err("Invalid agent credential".into());}
+    #[cfg(test)]
+    pub(crate) fn fixture_connect_identity(&self,id:&str,slot_hint:Option<i64>)->Result<RuntimeCredentials>{
+        // Direct Store-only setup, never an externally reachable auth route.
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let (digest,role,_)=Self::identity_meta(&tx,id)?;
-        if digest!=hashed(credential){return Err("Invalid agent credential".into());}
-        Self::assert_host_session_ref(&tx,id,expected_host_ref)?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_runs WHERE run_id=?1 AND agent_ref=?2)",
-                         params![run,id],|row|row.get::<_,bool>(0)).map_err(err)?{
-            return Err("Runtime identity binding changed".into());
+        let previous=tx.query_row("SELECT run_id FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1",[id],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        let runtime=Self::connect_identity_in(&tx,id,slot_hint,None,previous.as_deref())?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(runtime)
+    }
+
+    // A seat is not authority. An ordinary new Worker may reuse a seat whose
+    // previous local Worker route is demonstrably inactive and settled. Never
+    // infer that the external provider stopped, reuse old runtime credentials,
+    // or move an outstanding assignment or operation to the new identity.
+    fn reclaim_settled_worker_seat(db:&Connection,seat:i64)->Result<bool>{
+        let old=db.query_row("SELECT id,phase,last_seen,lease_expires_at FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(err)?;
+        let Some((run,phase,seen,lease))=old else{return Ok(false)};
+        if phase=="connected"&&seen.is_some_and(|s|s>=now()-pool::HEARTBEAT_SECONDS)&&lease.is_some_and(|t|t>now()){return Ok(false);}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=?1 AND t.phase IN ('pending','accepted')) OR EXISTS(SELECT 1 FROM pool_controls x WHERE (x.run_id=?1 OR x.replacement=?1) AND x.kind IN ('restore','reset') AND (x.state IN ('pending','accepted') OR x.replacement IS NOT NULL AND x.state<>'confirmed'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.run_id=?1 AND pc.status IN ('pending','queued','running'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+        if let Some(a)=pool_assignment(db,&run)?{
+            if control::operations_pending(db,&a.id)? || db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending') OR EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)))",params![a.chat_id,a.after_id,run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+            Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;
         }
-        let old_hash=hashed(old_token);
-        let Some((slot,expires))=tx.query_row(
-            "SELECT slot,lease_expires_at FROM pool_runs WHERE id=?1 AND phase='connected' AND runtime_hash=?2 AND lease_expires_at>?3",
-            params![run,old_hash,now()],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)))
-            .optional().map_err(err)? else{return Ok(None)};
-        let token=approval::nonce()?;
-        let assignment=pool_assignment(&tx,run)?;
-        if tx.execute("UPDATE pool_runs SET runtime_hash=?2,last_seen=?3 WHERE id=?1 AND runtime_hash=?4",
-                      params![run,hashed(&token),now(),old_hash]).map_err(err)?!=1{
-            return Err("Runtime credential changed; no re-entry occurred".into());
+        if db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1 AND phase IN ('connected','reconcile')",[&run]).map_err(err)?!=1{return Err("Inactive slot changed during connection".into());}
+        event(db,&run,"runtime.seat_reused","managed_mcp",None,"Expired settled local Worker route retired; external host not stopped or verified")?;
+        Ok(true)
+    }
+
+    pub(crate) fn connect_fresh_worker(&self,model:&str,slot_hint:Option<i64>,host_session_ref:Option<&str>,reference_hint:Option<&str>)->Result<(String,RuntimeCredentials)>{
+        Self::validate_host_label(host_session_ref)?;
+        if reference_hint.is_some_and(|id|Uuid::parse_str(id).is_err()){return Err("agent_ref is an optional local identity UUID, not a credential".into());}
+        let id=Uuid::new_v4().to_string();
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        Self::create_agent_identity_in(&tx,&id,pool::WORKER,model)?;
+        if let Some(host_ref)=host_session_ref{
+            tx.execute("INSERT INTO pool_host_session_refs(agent_ref,host_session_ref) VALUES(?1,?2)",params![id,host_ref]).map_err(err)?;
+        }
+        let ref_slot=if slot_hint.is_none(){if let Some(hint)=reference_hint{
+            tx.query_row("SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1",[hint],|r|r.get::<_,i64>(0)).optional().map_err(err)?
+        }else{None}}else{None};
+        let named_slot=if slot_hint.is_none()&&ref_slot.is_none(){if let Some(name)=host_session_ref{
+            tx.query_row("SELECT r.slot FROM pool_host_session_refs h JOIN pool_agent_runs ar ON ar.agent_ref=h.agent_ref JOIN pool_runs r ON r.id=ar.run_id WHERE h.host_session_ref=?1 AND r.connected_at IS NOT NULL ORDER BY (SELECT max(e.id) FROM pool_events e WHERE e.run_id=r.id AND e.event='runtime.connected') DESC,r.connected_at DESC,r.rowid DESC LIMIT 1",[name],|r|r.get::<_,i64>(0)).optional().map_err(err)?
+        }else{None}}else{None};
+        let preferred=slot_hint.or(ref_slot).or(named_slot);
+        let reclaimed=if let Some(seat)=preferred{Self::reclaim_settled_worker_seat(&tx,seat)?}else{false};
+        let slot_preference=if slot_hint.is_none()&&ref_slot.is_none()&&!reclaimed{None}else{preferred};
+        let runtime=Self::connect_identity_in(&tx,&id,slot_preference,host_session_ref,None)?;
+        // Existing explicit Reset/Stop lifecycle may already have settled an old
+        // host. A matching local seat connection can close that local observation,
+        // never authenticate the new host as the previous identity.
+        if let Some(hint)=reference_hint{
+            let changes={let mut q=tx.prepare("SELECT c.id FROM pool_agent_restore_requests e JOIN pool_controls c ON c.id=e.request_id JOIN pool_runs r ON r.id=c.run_id WHERE e.agent_ref=?1 AND r.slot=?2 AND r.role='worker' AND r.phase='disconnected' AND r.runtime_hash IS NULL AND c.state='accepted' AND c.owner_cancelled=0").map_err(err)?;
+                q.query_map(params![hint,runtime.slot],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+            for change in changes{control::transition(&tx,&change,"confirmed","managed_mcp","Fresh local Worker connected at the preferred seat; previous identity/host context not attested and no old assignment transferred")?;}
         }
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
-        Ok(Some(RuntimeCredentials{run_id:run.into(),role,slot,runtime_token:token,lease_expires_at:expires,assignment}))
+        if reclaimed{self.bump_agent_pass_generation();}
+        Ok((id,runtime))
+    }
+
+    pub(super) fn validate_host_label(label:Option<&str>)->Result<()> {
+        if label.is_some_and(|s|s.is_empty()||s.len()>192||!s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'|b':'|b'/'))) {
+            return Err("Invalid agent_name; use a bounded public host label, never a secret".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn mcp_runtime_present(&self,run:&str,token:&str)->bool{
@@ -224,21 +239,8 @@ impl Store {
             params![run,hashed(token),now()],|row|row.get(0)).unwrap_or(true)
     }
 
-    fn connect_identity(&self,id:&str,credential:&str,slot_hint:Option<i64>,new_model:Option<(&str,Option<&str>)>,expected_host_ref:Option<&str>)->Result<RuntimeCredentials>{
-        if approval::decode(credential)?.len()!=32{return Err("Invalid agent credential".into());}
-        let mut db=self.0.lock().unwrap();
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        if let Some((model,host_ref))=new_model{
-            tx.execute("INSERT INTO pool_agent_identities(agent_ref,credential_hash,role,model)
-                        VALUES(?1,?2,'worker',?3)",params![id,hashed(credential),model]).map_err(err)?;
-            if let Some(host_ref)=host_ref{
-                tx.execute("INSERT INTO pool_host_session_refs(agent_ref,host_session_ref) VALUES(?1,?2)",
-                    params![id,host_ref]).map_err(err)?;
-            }
-        }
-        let (digest,role,model)=Self::identity_meta(&tx,id)?;
-        if digest!=hashed(credential){return Err("Invalid agent credential".into());}
-        Self::assert_host_session_ref(&tx,id,expected_host_ref)?;
+    pub(super) fn connect_identity_in(tx:&Connection,id:&str,slot_hint:Option<i64>,fresh_host_ref:Option<&str>,settled_previous:Option<&str>)->Result<RuntimeCredentials>{
+        let (role,model)=Self::identity_meta(tx,id)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
             WHERE ar.agent_ref=?1 AND r.phase IN ('pending','accepted','connected','reconcile'))",[id],|r|r.get::<_,bool>(0)).map_err(err)?{
             return Err("Agent already has a live or unreconciled runtime".into());
@@ -261,7 +263,7 @@ impl Store {
         let open=if role==pool::LEADER {free_slots(&tx)?}else{free_worker_slots(&tx)?};
         if slot_hint.is_some_and(|s|!(1..=pool::SLOT_COUNT).contains(&s)){return Err("Invalid slot preference".into());}
         let is_open=|s:i64|(1..=pool::SLOT_COUNT).contains(&s)&&open[(s-1) as usize];
-        let previous=if slot_hint.is_some(){None}else if let Some((_,Some(host_ref)))=new_model{
+        let previous=if slot_hint.is_some(){None}else if let Some(host_ref)=fresh_host_ref{
             // Metadata nominates a seat only. All identity, credentials and
             // assignment creation below are independent of this lookup.
             let mut stmt=tx.prepare(
@@ -306,11 +308,12 @@ impl Store {
         if tx.execute("UPDATE pool_historical_escrows SET consumed_at=unixepoch() WHERE run_id=?1 AND consumed_at IS NULL",[&run]).map_err(err)?==1 {
             tx.execute("DELETE FROM pool_worker_idle WHERE run_id=?1",[&run]).map_err(err)?;
         }
+        tx.execute("DELETE FROM pool_worker_idle WHERE run_id=?1",[&run]).map_err(err)?;
         control::connected(&tx,&run,&role)?;
         let pending={
             let mut q=tx.prepare("SELECT c.id FROM pool_agent_restore_requests e JOIN pool_controls c ON c.id=e.request_id
-               WHERE e.agent_ref=?1 AND c.state='accepted' AND c.owner_cancelled=0").map_err(err)?;
-            let rows=q.query_map([id],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+               WHERE e.agent_ref=?1 AND c.run_id=?2 AND c.state='accepted' AND c.owner_cancelled=0").map_err(err)?;
+            let rows=q.query_map(params![id,settled_previous],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
             rows
         };
         for request in pending {
@@ -326,8 +329,6 @@ impl Store {
             Some(Self::assign_pool_db(&tx,&run,&chat,pool::LEADER)?)
         }else{pool_assignment(&tx,&run)?};
         event(&tx,&run,"runtime.connected","managed_mcp",assignment.as_ref().map(|a|a.chat_id.as_str()),"App-local identity connected; host identity is not attested")?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
         Ok(RuntimeCredentials{run_id:run,role,slot,runtime_token:token,lease_expires_at:expires,assignment})
     }
 
@@ -340,25 +341,18 @@ impl Store {
             [id],|r|r.get(0)).optional().map_err(err)
     }
 
-    fn assert_host_session_ref(db:&Connection,id:&str,expected:Option<&str>)->Result<()> {
-        if let Some(expected)=expected
-            && Self::host_session_ref_in(db,id)?.as_deref()!=Some(expected) {
-            return Err("The supplied agent_name does not match this authenticated identity".into());
-        }
-        Ok(())
-    }
+
 }
 
 #[cfg(test)]
 impl Store {
-    pub(crate) fn fixture_enroll_identity(&self,model:&str,role:&str)->Result<(String,String)> {
+    pub(crate) fn fixture_enroll_identity(&self,model:&str,role:&str)->Result<String> {
         let id=Uuid::new_v4().to_string();
-        let credential=approval::nonce()?;
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction().map_err(err)?;
-        Self::enroll_agent_identity_in(&tx,&id,&hashed(&credential),role,model,false)?;
+        Self::create_agent_identity_in(&tx,&id,role,model)?;
         tx.commit().map_err(err)?;
-        Ok((id,credential))
+        Ok(id)
     }
 }
 
@@ -386,14 +380,13 @@ mod historical_address_tests {
         assert_eq!(store.pending_historical_agent_ref(&prior).unwrap(),Some(id.clone()));
         assert!(!store.history(&chat).unwrap()[0].delivered);
         assert!(store.pool_runtime_state(&prior,&old.runtime_token).is_err());
-        let credential=approval::nonce().unwrap();
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            Store::adopt_pending_agent_in(&tx,&id,&prior,"completed",&hashed(&credential)).unwrap();
+            Store::adopt_pending_agent_metadata_in(&tx,&id,&prior,"completed").unwrap();
             tx.commit().unwrap();
         }
-        let actual=store.connect_agent_identity(&id,&credential,None).unwrap();
+        let actual=store.fixture_connect_identity(&id,None).unwrap();
         let assignment=actual.assignment.unwrap();
         let rows=store.managed_inbox(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();
         assert_eq!(rows.len(),1);assert_eq!(rows[0].id,mid);
@@ -420,21 +413,20 @@ mod historical_address_tests {
         store.select_chat_recipient(&chat,&id).unwrap();
         let mid=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Synthetic offline hello",&[],None).unwrap();
         assert!(!store.history(&chat).unwrap()[0].delivered);
-        let (other,other_credential)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        assert!(store.connect_agent_identity(&other,&other_credential,None).unwrap().assignment.is_none());
-        let credential=approval::nonce().unwrap();
-        assert!(store.connect_agent_identity(&id,&credential,None).is_err());
+        let other=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        assert!(store.fixture_connect_identity(&other,None).unwrap().assignment.is_none());
+        assert!(store.fixture_connect_identity(&id,None).is_err());
         {
             let mut db=store.0.lock().unwrap();
             let tx=db.transaction().unwrap();
-            assert!(Store::enroll_agent_identity_in(&tx,&id,&hashed(&credential),"worker","gpt-6.2-sol",false).is_err());
-            assert!(Store::adopt_pending_agent_in(&tx,&id,"wrong-run","completed",&hashed(&credential)).is_err());
-            assert!(Store::adopt_pending_agent_in(&tx,&id,&prior,"unknown",&hashed(&credential)).is_err());
-            Store::adopt_pending_agent_in(&tx,&id,&prior,"completed",&hashed(&credential)).unwrap();
+            assert!(Store::create_agent_identity_in(&tx,&id,"worker","gpt-6.2-sol").is_err());
+            assert!(Store::adopt_pending_agent_metadata_in(&tx,&id,"wrong-run","completed").is_err());
+            assert!(Store::adopt_pending_agent_metadata_in(&tx,&id,&prior,"unknown").is_err());
+            Store::adopt_pending_agent_metadata_in(&tx,&id,&prior,"completed").unwrap();
             tx.commit().unwrap();
         }
         assert!(store.pool_runtime_state(&prior,&old.runtime_token).is_err());
-        let actual=store.connect_agent_identity(&id,&credential,None).unwrap();
+        let actual=store.fixture_connect_identity(&id,None).unwrap();
         let assignment=actual.assignment.unwrap();
         let rows=store.managed_inbox(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();
         assert_eq!(rows.len(),1);

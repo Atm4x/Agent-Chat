@@ -1,14 +1,14 @@
 """Single-flight, transport-independent Agent Chat Worker inbox bootstrap.
 
 Pass an already initialized, authorized MCP client's call(tool, **arguments).
-Keep agent/runtime credentials in the trusted host or a private process
-pipe/memory. This module does not open files, log credentials, make unsafe
+Keep private transport session state in the trusted host or process memory.
+New transport connections create fresh identities. This module does not open files, log credentials, make unsafe
 connection retries, change host permissions, or start/stop a host.
 """
 
 
 class RouteContractError(ValueError):
-    """Stop and reconcile the route; do not spin or request another enrollment."""
+    """Stop and reconcile the route; do not spin or silently create a fresh identity."""
 
 
 class ConnectOutcomeUnknown(RouteContractError):
@@ -24,6 +24,22 @@ def result_content(result, name):
     return payload
 
 
+def status_confirms_no_binding(result):
+    """Recognize only the server's structured status refusal for a retired route."""
+    if not isinstance(result,dict) or result.get("isError") is not True:
+        return False
+    payload=result.get("structuredContent")
+    if not isinstance(payload,dict) or set(payload)!={"error"}:
+        return False
+    error=payload["error"]
+    return (isinstance(error,dict) and set(error)=={"code","message"}
+            and error["code"]=="request_refused"
+            and error["message"] in (
+                "Invalid, expired or closed managed runtime session",
+                "This MCP session is not connected; call managed_connect",
+            ))
+
+
 def assignment_id(packet):
     if "assignment" not in packet:
         raise RouteContractError("Missing assignment object or explicit null")
@@ -36,33 +52,50 @@ def assignment_id(packet):
     return aid
 
 
-def connect_runtime(call, agent_ref=None, agent_credential=None, *, accept_role, slot_id=None, wait_ms=0, model=None, agent_name=None):
-    if accept_role not in {"worker", "leader"}:
-        raise RouteContractError("Use the role from the private identity provisioning")
-    fresh = agent_ref is None and agent_credential is None and bool(model) and accept_role == "worker"
-    if not fresh and (not agent_ref or not agent_credential or model is not None):
-        raise RouteContractError("Use model for a new Worker or the exact private re-entry credential")
-    args = {"model":model, "wait_ms":wait_ms} if fresh else {
-        "agent_ref":agent_ref, "agent_credential":agent_credential, "wait_ms":wait_ms}
+def connect_runtime(call, *, accept_role="worker", slot_id=None, wait_ms=0, model=None,
+                    agent_name=None, agent_ref=None, restore=False):
+    if accept_role not in {"worker","leader"} or type(restore) is not bool or restore != (accept_role=="leader"):
+        raise RouteContractError("Only designated Leader uses the separate owner-approved route")
+    if restore and agent_ref is None and slot_id is None:
+        raise RouteContractError("Leader recovery requires exact target")
+    args = {"wait_ms": wait_ms}
+    if restore:
+        args["restore"]=True
     if slot_id is not None:
-        args["slot_id"]=slot_id
-    if agent_name is not None:
-        if not isinstance(agent_name,str) or not agent_name:
-            raise RouteContractError("Invalid agent_name")
-        args["agent_name"]=agent_name
+        if type(slot_id) is not int or not 1 <= slot_id <= 33:
+            raise RouteContractError("Invalid slot_id")
+        args["slot_id"] = slot_id
+    for name, value in (("model",model),("agent_name",agent_name),("agent_ref",agent_ref)):
+        if value is not None:
+            if not isinstance(value,str) or not value:
+                raise RouteContractError(f"Invalid {name}")
+            args[name]=value
     try:
-        # Even a transport failure can arrive after the server commits connect.
+        # A transport failure can arrive after the server commits connect.
         result = call("managed_connect", **args)
     except Exception:
-        raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with Dot") from None
+        raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with owner") from None
     packet = result_content(result, "managed_connect")
+    if "agent_credential" in packet:
+        raise RouteContractError("Obsolete identity-secret connect response; update the Agent Chat server")
+    state=packet.get("state")
+    request=packet.get("recovery_request_id")
+    if restore and state in {"pending_owner","declined"}:
+        if (not isinstance(request,str) or not request or packet.get("run_id")
+                or packet.get("assignment") or packet.get("assignment_id") or packet.get("messages")
+                or (agent_ref is not None and packet.get("agent_ref") not in (None,agent_ref))):
+            raise RouteContractError("Malformed Leader recovery decision")
+        return dict(packet),None,None
+    if restore and (state!="connected" or not isinstance(request,str) or not request):
+        raise RouteContractError("Leader recovery did not confirm exact approval")
+    if not restore and (state not in (None,"connected") or request is not None):
+        raise RouteContractError("Obsolete Worker connect response; update the Agent Chat server")
     run_id=packet.get("run_id")
     returned_ref=packet.get("agent_ref")
-    issued=packet.get("agent_credential")
-    exact_identity=(isinstance(returned_ref,str) and bool(returned_ref) and isinstance(issued,str) and bool(issued)
-                    if fresh else returned_ref == agent_ref and issued is None)
-    if not exact_identity or not isinstance(run_id,str) or not run_id:
-        raise RouteContractError("Connection did not return its exact app identity binding")
+    if (not isinstance(returned_ref,str) or not returned_ref or not isinstance(run_id,str) or not run_id
+            or (restore and agent_ref is not None and returned_ref != agent_ref)
+            or (not restore and agent_ref is not None and returned_ref == agent_ref)):
+        raise RouteContractError("Connection did not return the correct identity")
     if agent_name is not None and packet.get("agent_name") != agent_name:
         raise RouteContractError("Connection did not record the supplied agent_name")
     if (packet.get("role") != accept_role
@@ -71,11 +104,22 @@ def connect_runtime(call, agent_ref=None, agent_credential=None, *, accept_role,
     aid = assignment_id(packet)
     if packet.get("assignment_id") != aid or (aid is None and packet.get("messages")):
         raise RouteContractError("First inbox route is inconsistent")
-    if accept_role == "leader" and aid is None:
+    if restore and aid is None:
         raise RouteContractError("A Leader must have its dedicated assignment")
     packet = dict(packet)
     packet["artifact_blocks"]=_inbox_artifact_blocks(result,packet)
     return packet, {"run_id": run_id}, aid
+
+
+def handoff_connect_args(handoff):
+    if (not isinstance(handoff,dict) or not {"url","role"} <= handoff.keys()
+            or handoff.keys()-{"url","role","model","slot_id","agent_ref","agent_name","restore"}
+            or not isinstance(handoff["url"],str) or not handoff["url"]
+            or handoff["role"] not in {"worker","leader"}
+            or (handoff["role"]=="worker" and "restore" in handoff)):
+        raise RouteContractError("Invalid local bootstrap")
+    args={k:handoff[k] for k in ("model","slot_id","agent_ref","agent_name","restore") if k in handoff}
+    return dict(args,accept_role=handoff["role"])
 
 
 def _inbox_artifact_blocks(result, page):
@@ -241,7 +285,8 @@ CODING_SPECS = {
     "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes"}),
     "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes"}),
     "apply_patch": ("managed_apply_patch", {"patch", "owner_message_id"}, {"request_id", "yield_time_ms"}),
-    "search_files": ("managed_search_files", {"query"}, {"path", "scope", "limit", "request_id"}),
+    "lsp": ("managed_lsp", {"server","owner_message_id","queries"}, {"project","timeout_ms","yield_time_ms","request_id"}),
+    "search_files": ("managed_search_files", {"query"}, {"path", "scope", "limit", "request_id", "pattern_mode", "mode", "case_sensitive", "include", "exclude", "before", "after", "include_ignored", "cursor"}),
     "read_file": ("managed_read_file", set(), {"path","files","request_id", "offset", "limit"}),
     "list_dir": ("managed_list_dir", set(), {"request_id", "path", "offset", "limit"}),
     "view_image": ("managed_view_image", set(), {"path","message_id","request_id"}),
@@ -254,11 +299,11 @@ SPECS = {
     "report": ("managed_report_activity", {"detail"}, set()),
     "send": ("managed_send_message", set(), {"text", "jsx", "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),
     "context": ("managed_get_project_context", set(), set()),
-    "get_operation": ("managed_get_operation", {"operation_id"}, {"output_cursor","output_window_bytes","yield_time_ms","max_output_tokens"}),
+    "get_operation": ("managed_get_operation", set(), {"operation_id","request_id","output_cursor","output_window_bytes","yield_time_ms","max_output_tokens","wait_until","trace_id","output_find","output_find_mode","output_find_context"}),
     "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
-NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional}
+NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional and op!="get_operation"}
 SECRET_FIELDS = {"runtime_token", "agent_credential", "invitation", "change_invitation", "controller_token",
                  "setup_invitation", "session_token", "resume_token", "mcp_session_id"}
 
@@ -337,7 +382,9 @@ class LocalMcp:
         self.sequence = 0
         self.protocol = PROTOCOL
         self.ready = False
-        self.identity = None
+        # Public target metadata only; not a credential or authority grant.
+        self.connect_hints = {}
+        self.connect_unknown = False
         self.trace_remaining = 128 if trace_status else 0
 
     def rpc(self, method, params, notification=False):
@@ -353,7 +400,7 @@ class LocalMcp:
         wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(self.endpoint, data=wire, headers=headers, method="POST")
         trace_id = None
-        if self.trace_remaining and method == "tools/call" and params.get("name") == "managed_status":
+        if self.trace_remaining and method == "tools/call":
             self.trace_remaining -= 1
             trace_id = str(uuid.uuid4())
             req.add_header("X-Agent-Chat-Status-Trace",trace_id)
@@ -445,9 +492,8 @@ class LocalMcp:
 
     def call(self, name, **arguments):
         if not self.ready:
-            if name != "managed_connect":
-                raise LocalTransportError("connection_lost_explicit_reentry_required")
-            self.initialize()
+            # Do not silently change transports or replay a connection.
+            raise LocalTransportError("connection_lost_explicit_reentry_required")
         # A caller's local route metadata is for proof binding only. The
         # server derives all authority from its validated session binding.
         return self.rpc("tools/call", {"name":name,"arguments":arguments})
@@ -585,15 +631,46 @@ def serve_commands(link, auth, aid, verifier=None):
             if op=="quit" and not command:
                 emit({"event":"local_client_exited","host_stopped":False})
                 return
-            if op=="reenter" and not command and link.identity is not None:
-                # Deliberate re-entry after a lost transport; never replay its
-                # old command automatically. Its exact outcome may be unknown.
-                link.initialize()
-                page,auth,aid=connect_runtime(link.call,*link.identity,accept_role="worker")
-                if verifier is not None:
-                    verifier.route={k:page.get(k) for k in ("device_id","app_instance_id")}
-                    verifier.route["recipient_role"]=page.get("role")
-                    verifier.delivered(page,aid)
+            if op=="reenter" and not command:
+                # Probe the same retained session even after a timeout; a lost
+                # receipt is not evidence that the route was retired.
+                new_transport=False
+                try:
+                    status=link.rpc("tools/call",{"name":"managed_status","arguments":{}})
+                    reconnect=bool(link.session) and status_confirms_no_binding(status)
+                    if not reconnect:
+                        page=result_content(status,"managed_status")
+                    link.ready=True
+                except LocalTransportError as exc:
+                    if exc.status != 404 or not link.session:
+                        raise
+                    reconnect=new_transport=True
+                if reconnect:
+                    if link.connect_unknown:
+                        raise RouteContractError("Unknown connect outcome; reconcile before another connection")
+                    # Fresh identity, not old work recovery. A valid but unbound MCP
+                    # transport stays initialized; only a confirmed 404 changes it.
+                    auth=aid=None
+                    if verifier is not None:
+                        verifier.frontiers.clear()
+                        verifier.checking.clear()
+                        verifier.messages.clear()
+                        verifier.route={}
+                        verifier.delivered_assignment=None
+                    if new_transport:
+                        link.initialize()
+                    try:
+                        page,auth,aid=connect_runtime(link.call,**link.connect_hints)
+                    except (ConnectOutcomeUnknown,RouteContractError):
+                        link.connect_unknown=True
+                        raise
+                    link.connect_hints.update(agent_ref=page["agent_ref"],slot_id=page["slot"])
+                    if verifier is not None:
+                        verifier.route={k:page.get(k) for k in ("device_id","app_instance_id")}
+                        verifier.route["recipient_role"]=page.get("role")
+                        verifier.delivered(page,aid)
+            elif auth is None:
+                raise RouteContractError("No current Worker connection")
             elif op=="inbox" and set(command)<={"wait_ms"}:
                 aid, page = poll_worker_inbox(link.call,auth,aid,**command)
                 if verifier is not None:
@@ -621,6 +698,8 @@ def serve_commands(link, auth, aid, verifier=None):
                     raise ValueError("Unexpected command parameters")
                 if op=="send" and (("text" in command)==("jsx" in command)):
                     raise ValueError("Supply exactly one reply body")
+                if op=="get_operation" and (("operation_id" in command)==("request_id" in command)):
+                    raise ValueError("Supply operation_id or request_id")
                 if op in NEW_REQUEST and not (op=="view_image" and "message_id" in command):
                     command.setdefault("request_id",str(uuid.uuid4()))
                 if aid is None and op!="disconnect":
@@ -701,16 +780,13 @@ def cli():
         return 2
     try:
         handoff = take_bootstrap(opts)
-        if (handoff is None or set(handoff)-{"agent_name"} not in ({"url","agent_ref","agent_credential","role"},{"url","model","role"}) or handoff.get("role")!="worker"
-                or any(not isinstance(v,str) or not v for v in handoff.values())):
-            raise ValueError("Invalid private bootstrap")
+        args=handoff_connect_args(handoff)
+        if args["accept_role"]!="worker":
+            raise ValueError("This worker CLI only accepts Worker handoffs")
         link = LocalMcp(handoff["url"],trace_status=opts.trace_status)
-        link.initialize()  # A preflight failure has not sent the private credential.
-        old_credential=handoff.pop("agent_credential",None)
-        credentials, auth, aid = connect_runtime(link.call,handoff.get("agent_ref"),old_credential,
-                                                accept_role=handoff["role"],model=handoff.get("model"),
-                                                agent_name=handoff.get("agent_name"))
-        link.identity=(credentials["agent_ref"],credentials.get("agent_credential") or old_credential)
+        link.initialize()
+        credentials, auth, aid = connect_runtime(link.call,**args)
+        link.connect_hints=dict(args,agent_ref=credentials["agent_ref"],slot_id=credentials["slot"])
         ready = {"event":"ready",**public_fields(credentials)}
         if verifier is not None:
             verifier.route = {k:credentials.get(k) for k in ("device_id","app_instance_id")}
@@ -719,7 +795,7 @@ def cli():
                 verifier.delivered(credentials,aid)
         del credentials, handoff
     except ConnectOutcomeUnknown:
-        emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact agent with Dot."}})
+        emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact agent with the owner."}})
         return 3
     except LocalTransportError as ex:
         emit({"error":{"code":"mcp_preflight_failed","http_status":ex.status,

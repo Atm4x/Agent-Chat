@@ -444,6 +444,25 @@ impl Store {
         Ok((read_page(&db,agent,b,&ToolDetails::new(detail_ids.to_vec(),Vec::new()),None)?,b))
     }
 
+    /// Small desktop-only reply excerpts, including originals outside the
+    /// mounted history page. No full hidden message, attachment or parse work.
+    #[cfg(feature="desktop")]
+    pub(crate) fn desktop_reply_previews(&self,chat:&str,targets:&[(i64,i64,i64)])->Result<HashMap<(i64,i64),String>>{
+        if targets.is_empty(){return Ok(HashMap::new());}
+        let db=self.0.lock().unwrap();
+        let mut stmt=db.prepare("SELECT DISTINCT m.id,r.target_revision,substr(m.text,1,256)
+            FROM json_each(?2) q JOIN pool_reply_references r
+              ON r.message_id=json_extract(q.value,'$[0]')
+                AND r.target_message_id=json_extract(q.value,'$[1]')
+                AND r.target_revision=json_extract(q.value,'$[2]')
+            JOIN messages reply ON reply.id=r.message_id AND reply.agent=?1 AND reply.role='agent'
+            JOIN messages m ON m.id=r.target_message_id AND m.agent=?1 AND m.role='user'
+            LEFT JOIN inbox_entries e ON e.message_id=m.id
+            WHERE coalesce(e.revision,0)=r.target_revision").map_err(err)?;
+        let rows=stmt.query_map(params![chat,json(&targets)?],|r|Ok(((r.get(0)?,r.get(1)?),r.get(2)?))).map_err(err)?;
+        rows.collect::<rusqlite::Result<HashMap<_,_>>>().map_err(err)
+    }
+
     /// Local-only literal search over messages and recorded tool input/output.
     /// SQLite lower() is ASCII-insensitive; non-ASCII text is matched literally.
     #[cfg(test)]

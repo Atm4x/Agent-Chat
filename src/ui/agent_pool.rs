@@ -8,6 +8,7 @@ pub(super) struct PoolUi {
     pub snapshot: pool::Snapshot,
     pub panel: bool,
     pub access_picker: bool,
+    pub timeout_picker: bool,
     pub chat_list: bool,
     pub show_archived: bool,
     pub sidebar_search: bool,
@@ -21,8 +22,10 @@ pub(super) struct PoolUi {
     private_handoff: Option<PrivateHandoff>,
     held_change_handoff:Option<(String,rune::SecretCopy)>,
     pub modal: Option<Form>,
+    pub settings_page: Option<super::settings_page::Section>,
     launch_draft: Option<LaunchDraft>,
     inline_action: Option<Form>,
+    recovery_confirmation: Option<String>,
     pub detail: Option<String>,
     pub draft_recipient: HashMap<String,DraftRecipient>,
     pub preferred_worker: HashMap<String,String>,
@@ -78,8 +81,6 @@ pub(super) enum Form {
         kind: &'static str,
         scope: Option<SessionScope>,
     },
-    Preferences,
-    CodexMcp,
     Forget {
         run: String,
     },
@@ -116,6 +117,7 @@ impl Default for PoolUi {
             snapshot: Default::default(),
             panel: false,
             access_picker: false,
+            timeout_picker: false,
             chat_list: false,
             show_archived: false,
             sidebar_search: false,
@@ -129,8 +131,10 @@ impl Default for PoolUi {
             private_handoff: None,
             held_change_handoff:None,
             modal: None,
+            settings_page: None,
             launch_draft: None,
             inline_action: None,
+            recovery_confirmation: None,
             detail: None,
             draft_recipient: HashMap::new(),
             preferred_worker: HashMap::new(),
@@ -212,7 +216,7 @@ impl State {
             return self.pool_ui.enrolled_identities.iter().find(|identity| &identity.agent_ref==agent_ref)
                 .and_then(|identity|identity.active_run.as_ref())
                 .and_then(|run|self.pool_ui.snapshot.slots.iter().find(|slot|&slot.run_id==run))
-                .map(|_|Identity(agent_ref));
+                .map(|_|SelectedIdentity(agent_ref));
         }
         match self.pool_ui.draft_recipient.get(chat) {
             Some(DraftRecipient::Unresolved)=>None,
@@ -351,7 +355,7 @@ impl State {
         let endpoint=&self.endpoint;
         let intent=serde_json::json!({"request_id":request_id,"model":model,"role":"worker",
             "preferred_slot":slot,"endpoint":endpoint});
-        let text=format!("I ask Dot to launch a new Worker through the authorized host. No Agent Chat slot has been reserved and no admin enrollment is required. The Worker calls managed_connect with model and optional slot_id and wait_ms. If Dot knows the Worker's shareable host address (such as its agent_name), pass it to the Worker as agent_name for that connect; it is only a label, never a credential. Agent Chat creates its identity without a chat assignment; I will select the occupied slot in the composer. Treat the returned agent_credential as private; never print it or pass it in terminal arguments. Subsequent tools inherit this MCP session's exact slot; omit run_id, runtime_token and assignment_id. Use this same identity credential for exact re-entry only; a different Worker must connect as new. This request is not proof of a launch or authorization to change host permissions.
+        let text=format!("I ask Dot to launch a new Worker through the authorized host. No Agent Chat slot has been reserved and no admin enrollment is required. The Worker calls managed_connect with model and optional slot_id and wait_ms. If Dot knows the Worker's shareable host address (such as its agent_name), pass it to the Worker as agent_name for that connect; it is only a label, never a credential. Agent Chat creates its identity without a chat assignment; I will select the occupied slot in the composer. Subsequent tools inherit this MCP session's exact slot; omit run_id, runtime_token and assignment_id. A reconnect creates a new local binding; it does not inherit pending tasks or prior execution authority. This request is not proof of a launch or authorization to change host permissions.
 
 {intent}");
         self.pool_ui.launch_draft=None;
@@ -489,8 +493,13 @@ impl State {
     fn copy_change_handoff(&mut self,id:&str,revision:i64,tx:&mut rune::Tx) {
         match self.store.refresh_owner_session_change(id,revision) {
             Ok(pool::OwnerSessionChangeHandoff::Decision(payload))=>{
+                let next=if payload["role"]==pool::LEADER {
+                    "For the registered Leader only, call managed_connect with the returned agent_ref and restore:true. Show the pending recovery_request_id to the local owner for exact confirmation, then retry unchanged on the same transport."
+                }else{
+                    "The intended Worker calls ordinary managed_connect with the returned agent_ref, slot_id and its known model/agent_name where available. This creates a fresh local binding; agent_ref and agent_name are routing metadata, not credentials. It does not inherit unresolved old work or old execution authority. Report a declined slot or route rather than claiming successful restoration."
+                };
                 let text=format!(
-                    "I request the exact Agent Chat session change below at {}. Keep the decision token private. This request is not permission to stop or launch an unrelated host. Dot: inspect the change via managed_session_change_status and publish the exact decision/revision via managed_session_change_feedback. Verify the prior host's real completion, stop or absence using its privately saved exact host reference; neither local phase nor model name proves that. If unknown, report old_host_unknown and do not launch. For this exact request, call managed_complete_session_change only after settlement, with the accepted request revision, exact old route, and previous=completed/stopped/absent. It returns the existing enrolled agent_ref and slot preference, never a connection credential. Only the same authorized agent with its own privately provisioned credential can call managed_connect; do not make a new runtime masquerade as the old one. If the route is not enrolled, a separately authorized new enrollment is not Restore. Keep the owner pin and reviewed verifier independent. Do not copy credentials into public chat.
+                    "I request the exact Agent Chat session change below at {}. Keep the decision token private. This request is not permission to stop or launch an unrelated host. Dot: inspect the change via managed_session_change_status and publish the exact decision/revision via managed_session_change_feedback. Verify the prior host's real completion, stop or absence using its privately saved exact host reference; neither local phase nor model name proves that. If unknown, report old_host_unknown and do not launch. For this exact request, call managed_complete_session_change only after settlement, with the accepted request revision, exact old route, and previous=completed/stopped/absent. It returns the existing enrolled agent_ref and slot preference, never a connection credential. For Reset, the host must start a fresh context after exact settlement, not Restore the prior host context. {next} Keep the owner pin and reviewed verifier independent. Do not copy private handoff tokens into public chat.
 
 {}",
                     self.endpoint,payload
@@ -567,29 +576,36 @@ impl State {
         }
     }
     fn session_change(&mut self, run: &str, kind: &str, tx:&mut rune::Tx) {
-        match self.store.agent_ref_for_run(run) {
-            Ok(Some(agent_ref))=>{
-                if self.store.pending_historical_agent_ref(run).ok().flatten().as_deref()==Some(agent_ref.as_str())
-                    && self.pool_ui.snapshot.slots.iter().any(|a|a.run_id==run&&selectable_offline_worker(a,a.chat_id.as_deref())) {
-                    if kind!="restore" {
-                        self.error=tr("Restore the offline address before requesting a fresh session.").into();return;
-                    }
-                    let payload=serde_json::json!({"agent_ref":agent_ref,"previous_run_id":run,
-                        "request_id":uuid::Uuid::new_v4().to_string()});
-                    let prompt=format!("Restore only the exact old Agent Chat Worker below. Confirm completion, stop or absence of that exact prior host using its independently saved private host reference before adopting it. Local inactivity is not proof of host termination. If this cannot be confirmed, do not adopt or launch, and leave the queued messages untouched. Once confirmed, prepare a private credential for that same intended runtime. Invoke local Agent Chat administration with managed_admin_action action=adopt_agent, supplying a parameters object with the exact fields below, the independently confirmed previous=completed/stopped/absent, and credential_hash. No signature or grant is required. Never put the credential itself in the admin request. The authorized runtime alone then uses managed_connect with the same agent_ref and its privately provisioned credential. Do not start a different agent using this identity; unsupported native re-entry must be reported separately.
-
-{payload}");
-                    self.pool_ui.inline_action=None;
-                    self.pool_ui.modal=None;
-                    self.queue_private_handoff(prompt,Some(run.to_owned()),None,tx);
-                    return;
+        let identity=match self.store.agent_ref_for_run(run){Ok(value)=>value,Err(e)=>{self.error=e;return;}};
+        if kind=="restore"&&self.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&r.role==pool::WORKER){
+            // Worker reconnect is fresh binding even for an old unregistered address.
+            // Read the exact current slot at click time; never release it from here.
+            let snapshot=match self.store.pool_snapshot(){Ok(v)=>v,Err(e)=>{self.error=e;return;}};
+            let Some(slot)=snapshot.slots.iter().find(|r|r.run_id==run&&ordinary_recovery_slot(r))else{
+                self.error=tr("The inactive session changed. No restore request was copied.").into();return;
+            };
+            let mut args=serde_json::json!({"slot_id":slot.slot,"model":slot.model});
+            let mut host_known=false;
+            if let Some(id)=identity.as_deref(){
+                args["agent_ref"]=serde_json::json!(id);
+                let identities=match self.store.list_agent_identities(){Ok(v)=>v,Err(e)=>{self.error=e;return;}};
+                if let Some(name)=identities.iter().find(|i|i.agent_ref==id&&i.last_slot==Some(slot.slot)).and_then(|i|i.host_session_ref.as_deref()){
+                    args["agent_name"]=serde_json::json!(name);host_known=true;
                 }
-            },
-            Ok(None)=>{
-                self.error=tr("This historical run has no verified agent identity. Restore cannot target it.").into();
-                return;
             }
-            Err(err)=>{self.error=err;return;}
+            let target=if host_known{"Reconnect the same intended host agent using its saved agent_name."}else{"No saved agent_name is known. Use the same host only if you can independently identify it; otherwise this is a fresh Worker, not recovered host context."};
+            let prompt=format!("{target} Agent Chat endpoint: {}. Call ordinary managed_connect with the arguments below. This creates only a new local binding; any existing host context remains with that host. Unresolved old work and prior execution authority are not inherited. Do not claim to stop or attest the prior host or to change its permissions. Check the returned slot. If it differs, report the actual slot; do not claim the requested slot was recovered.\n\n{args}",self.endpoint);
+            self.pool_ui.inline_action=None;
+            self.pool_ui.modal=None;
+            tx.copy(prompt);
+            self.error.clear();
+            self.pool_ui.notice=tr("Connection details copied.").into();
+            return;
+        }
+        if identity.is_none(){self.error=tr("This historical run has no verified agent identity. Restore cannot target it.").into();return;}
+        match self.store.pending_historical_agent_ref(run){
+            Ok(Some(_))=>{self.error=tr("The historical address requires exact adoption after the previous host is settled before resetting.").into();return;}
+            Ok(None)=>{},Err(e)=>{self.error=e;return;}
         }
         match self.store.queue_pool_replacement(run, kind) {
             Ok(_) => {
@@ -698,9 +714,7 @@ fn flag(text: &str, color: &str) -> El {
         .child(l(text, 11., 550., color).truncate().min_w(0.))
 }
 fn status_color(r: &Slot) -> &'static str {
-    if matches!(r.replacement_state.as_deref(),Some("error"|"refused")){
-        OFFLINE
-    }else if r.replacement_in_progress
+    if r.replacement_in_progress
         || r.stop_phase.is_some()
         || matches!(r.phase.as_str(), "pending" | "accepted")
     {
@@ -730,7 +744,7 @@ fn slot_status(r: &Slot, word: bool) -> El {
         }
     }).filter(|v|!v.is_empty());
     let caption=detail.map_or_else(||status.to_owned(),|d|format!("{status} · {d}"));
-    let hint = if r.replacement_state.as_deref().is_some_and(|s|s!="confirmed") {
+    let hint = if r.replacement_in_progress || (r.replacement_reserved && r.replacement_state.as_deref()==Some("cancelled")) {
         status.to_owned()
     } else if r.stale || r.phase=="reconcile" {
         tr("No recent host contact. Wait for reconnect or request Restore; queued messages are not delivered.").into()
@@ -746,11 +760,18 @@ fn slot_status(r: &Slot, word: bool) -> El {
         .max_w(240.)
         .label(&caption)
         .help(hint)
-        .child(col().size(7., 7.).shrink().radius(3.5).fill(c(status_color(r))))
+        .child(col().key("slot-status-dot").size(7., 7.).shrink().radius(3.5).fill(c(status_color(r))).motion(rune::Spring::new(0.18,0.)))
         .children(word.then(|| l(caption, 11., 495., MUTED).truncate().min_w(0.)))
 }
 fn inactive(r: &Slot) -> bool {
     r.stale || r.phase == "reconcile"
+}
+fn ordinary_recovery_slot(r:&Slot)->bool {
+    r.role==pool::WORKER && matches!(r.phase.as_str(),"connected"|"reconcile") && inactive(r) && r.connected_at.is_some()
+        && r.stop_phase.is_none() && !r.replacement_in_progress
+}
+fn direct_restore_available(s:&State,run:&str)->bool {
+    s.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&ordinary_recovery_slot(r))
 }
 fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
     if r.replacement_in_progress || r.stop_phase.is_some() {
@@ -1349,6 +1370,58 @@ fn occupied_slot(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
         .children(show_details.then(||details_card(s,r).key("agent-context-details")))
 }
 
+fn leader_recovery_requests(s:&State)->Option<El>{
+    // The server exposes pending recovery only for the registered Leader.
+    let requests=&s.pool_ui.snapshot.recovery_requests;
+    if requests.is_empty(){return None;}
+    let mut list=col().key("pool-recovery-requests").w_full().gap(5.)
+        .child(l(tr("Leader recovery requests"),11.,600.,DIM).px(5.));
+    for request in requests{
+        let id=request.id.clone();
+        let label=|value:&str| value.chars().filter(|ch|!ch.is_control() && !matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(160).collect::<String>();
+        let short=id.chars().take(12).collect::<String>();
+        let waiting=s.pool_ui.recovery_confirmation.as_deref()==Some(id.as_str());
+        let model=label(pool::model_label(&request.model));
+        let agent=request.agent_name.as_deref().map(label).filter(|x|!x.is_empty()).unwrap_or_else(||tr("Name not supplied").to_owned());
+        let chat=request.chat_title.as_deref().map(label).unwrap_or_else(||tr("No previous chat").to_owned());
+        let identity=label(&request.agent_ref);
+        let mut item=col().key(format!("pool-recovery-{id}")).w_full().gap(4.).padding(8.).radius(7.).fill(c(BG))
+            .child(row().w_full().items_center().gap(6.)
+                .child(Icon::Restore.draw(16.,INK))
+                .child(l(format!("{} {:02} · {model}",tr("Slot"),request.slot),12.,650.,INK).grow(1.).min_w(0.).wrap()))
+            .child(l(format!("{}: {agent}",tr("Claimed agent name")),11.5,500.,INK).wrap())
+            .child(l(format!("{}: {chat}",tr("Previous chat")),11.5,450.,MUTED).wrap())
+            .child(l(format!("{}: {short}",tr("Request ID")),11.,500.,INK).help(id.clone()).wrap())
+            .child(l(format!("{}: {identity}",tr("Agent identity")),10.5,400.,MUTED).wrap());
+        let expired=request.expires_at<=s.pool_ui.clock as i64;
+        let open_id=id.clone();let decline_id=id.clone();let approve_id=id.clone();
+        item=if waiting&&!expired{
+            item.child(note(tr("Confirm this request only if the newly launched client shows the same request ID. Its claimed name is not proof of identity. The previous host is not stopped automatically.")))
+                .child(row().w_full().gap(5.).items_center().child(spacer().grow(1.))
+                    .child(btn(tr("Cancel"),false).key(format!("pool-recovery-cancel-{id}")).on_press(|s:&mut State|s.pool_ui.recovery_confirmation=None))
+                    .child(btn(tr("Confirm recovery"),true).key(format!("pool-recovery-confirm-{id}")).on_press(move|s:&mut State|{
+                        if s.pool_ui.recovery_confirmation.as_deref()!=Some(approve_id.as_str()){return;}
+                        match s.store.approve_agent_recovery(&approve_id){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
+                        s.pool_ui.recovery_confirmation=None;
+                        s.refresh();
+                    })))
+        }else{
+            item.child(note(tr(if expired{"Recovery request expired"}else{"Verify the request ID with the client you launched before restoring."})))
+                .child(row().w_full().gap(5.).items_center().child(spacer().grow(1.))
+                    .child(btn(tr("Decline recovery"),false).key(format!("pool-recovery-decline-{id}")).disabled(expired).on_press(move|s:&mut State|{
+                        match s.store.decline_agent_recovery(&decline_id){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
+                        if s.pool_ui.recovery_confirmation.as_deref()==Some(decline_id.as_str()){s.pool_ui.recovery_confirmation=None;}
+                        s.refresh();
+                    }))
+                    .child(btn(tr("Restore agent"),true).key(format!("pool-recovery-open-{id}")).disabled(expired).on_press(move|s:&mut State|{
+                        s.pool_ui.recovery_confirmation=Some(open_id.clone());
+                    })))
+        };
+        list=list.child(item);
+    }
+    Some(list)
+}
+
 fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
     let snapshot = &s.pool_ui.snapshot;
     let enabled = orchestration_enabled(snapshot);
@@ -1399,6 +1472,7 @@ fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
         .pb(6.)
         .gap(6.)
         .child(orchestration_switch(s))
+        .children(leader_recovery_requests(s))
         .children(leader_seat)
         .children(enabled.then(|| l(tr("Workers"), 11., 600., DIM).px(5.)))
         .child(staff)
@@ -1464,6 +1538,7 @@ pub(super) fn close_panel(s: &mut State) {
     s.pool_ui.detail = None;
     s.pool_ui.launch_draft = None;
     s.pool_ui.inline_action = None;
+    s.pool_ui.recovery_confirmation = None;
 }
 
 fn slot_icon(r: &Slot) -> El {
@@ -1537,9 +1612,14 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
                     }))
                 .child(menu_item(Icon::Restore,tr("Restore this session")).key(format!("slot-restore-{slot}"))
                     .disabled(!changeable||!inactive(r))
-                    .on_press(move|s:&mut State|s.open_pool_form(Form::SessionChange{
-                        run:restore.clone(),kind:"restore",scope:None,
-                    })))
+                    .on_press(move|s:&mut State,tx:&mut rune::Tx|{
+                        if direct_restore_available(s,&restore){
+                            s.pool_ui.slot_menu=None;
+                            s.session_change(&restore,"restore",tx);
+                        }else{
+                            s.open_pool_form(Form::SessionChange{run:restore.clone(),kind:"restore",scope:None});
+                        }
+                    }))
                 .child(conversation_controls::quiet_button(reset_title).key(format!("slot-reset-{slot}"))
                     .w_full().gap(8.).hover(c("#39292a"))
                     .child(Icon::Reset.draw(16.,OFFLINE))
@@ -1702,97 +1782,44 @@ fn details_card(s: &State, r: &Slot) -> El {
         .children(entries.map(|e| note(format!("{} · {}\n{}", e.event, e.source, e.detail))))
 }
 
-fn global_device_settings(s: &State) -> El {
-    let device = &s.pool_ui.snapshot.device;
-    let busy = s.hello_job.busy();
-    let mut section=col().key("global-device-settings").w_full().gap(7.)
-        .child(heading(tr("Windows Hello")))
-        ;
-    if device.fixture {
-        section = section.child(note(tr(
-            "Isolated fixture identity; Windows Hello was not used.",
-        )));
-    }
-    if let Some(until) = device.lease_expires_at {
-        let local = device.lease_expires_local.clone().unwrap_or_else(|| {
-            format!(
-                "{} {}",
-                min_sec((until - crate::approval::now() as i64).max(0)),
-                tr("remaining")
-            )
+pub(super) fn global_device_settings(s: &State) -> El {
+    use super::settings_page::setting_row;
+    let device=&s.pool_ui.snapshot.device;
+    let busy=s.hello_job.busy();
+    let until=device.lease_expires_at;
+    let status=until.map(|until|{
+        let local=device.lease_expires_local.clone().unwrap_or_else(||format!("{} {}",min_sec((until-crate::approval::now() as i64).max(0)),tr("remaining")));
+        format!("{}: {local}",tr("Authorized until"))
+    }).unwrap_or_else(||tr("Device not authorized").to_owned());
+    let revoke=||btn(tr("Revoke"),false).key("global-device-revoke-lease").help(tr("Revoke device authorization"))
+        .press_on_return().on_press(|s:&mut State|match s.store.revoke_pool_device_access(){
+            Ok(())=>{s.error.clear();s.refresh();},Err(e)=>s.error=e,
         });
-        section = section
-            .child(l(
-                format!("{}: {local}", tr("Authorized until")),
-                12.,
-                550.,
-                GOOD,
-            ))
-            .child(
-                btn(tr("Revoke device authorization"), false)
-                    .key("global-device-revoke-lease")
-                    .press_on_return()
-                    .on_press(|s: &mut State| match s.store.revoke_pool_device_access() {
-                        Ok(()) => {
-                            s.error.clear();
-                            s.refresh();
-                        }
-                        Err(e) => s.error = e,
-                    }),
-            );
-    } else {
-        section = section.child(note(tr("Device not authorized")));
+    let mut section=col().key("global-device-settings").w_full().gap(14.);
+    if device.fixture{
+        return section.child(setting_row("Windows Hello",status,if until.is_some(){revoke()}else{col()}));
     }
-    if device.fixture {
-        return section;
-    }
-    if let Some(pin) = &s.pin {
-        let until = device.lease_expires_at;
-        let public_fingerprint=pin.fingerprint();
-        section = section
-            .child(note(format!("{}: {}",tr("Public owner fingerprint"),pin.fingerprint())).selectable(true).wrap())
-            .children(until.is_some().then(||btn(tr("Copy public fingerprint"),false)
-                 .key("global-device-copy-fingerprint").press_on_return()
-                 .on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(public_fingerprint.clone()))))
-            .child(
-                btn(tr(if until.is_some(){"Reauthorize device"}else{"Authorize device"}), true)
-                    .key("global-device-authorize")
-                    .disabled(busy || !s.store.owner_available())
-                    .press_on_return()
-                    .on_press(|s: &mut State| s.authorize_device())
-            )
-            .child(
-                btn(tr("Remove Windows Hello binding"), false)
-                    .key("global-device-remove-binding")
-                    .disabled(busy || !s.store.owner_available())
-                    .press_on_return()
-                    .help(pin.fingerprint())
-                    .on_press(|s: &mut State| s.revoke_owner()),
-            );
-    } else if let Some(pin) = &s.pending_pin {
-        section = section
-            .child(note(tr("Confirm this credential for the local broker.")))
-            .child(note(pin.fingerprint()).selectable(true))
-            .child(
-                row()
-                    .gap(6.)
-                    .child(btn(tr("Cancel"), false).on_press(|s: &mut State| s.pending_pin = None))
-                    .child(
-                        btn(tr("Confirm Windows Hello pairing"), true)
-                            .key("global-device-confirm-pairing")
-                            .disabled(busy)
-                            .press_on_return()
-                            .on_press(|s: &mut State| s.commit_owner()),
-                    ),
-            );
-    } else {
-        section = section.child(
-            btn(tr("Set up Windows Hello"), true)
-                .key("global-device-enroll")
-                .disabled(busy || !s.store.owner_available())
-                .press_on_return()
-                .on_press(|s: &mut State| s.enroll_owner()),
-        );
+    if let Some(pin)=&s.pin{
+        let fingerprint=pin.fingerprint();let copy=fingerprint.clone();
+        section=section.child(setting_row("Windows Hello",status,
+            btn(tr(if until.is_some(){"Reauthorize device"}else{"Authorize device"}),true).key("global-device-authorize")
+                .disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.authorize_device())))
+            .children(until.is_some().then(||setting_row("Device authorization",tr("End this signing session."),revoke())))
+            .child(row().w_full().min_w(0.).items_center().gap(12.)
+                .child(col().grow(1.).min_w(0.).gap(3.).child(l(tr("Public owner fingerprint"),14.,650.,INK).wrap())
+                    .child(l(&fingerprint,12.,420.,MUTED).wrap_anywhere().selectable(true).min_w(0.)))
+                .children(until.is_some().then(||btn(tr("Copy"),false).key("global-device-copy-fingerprint").help(tr("Copy public fingerprint"))
+                    .press_on_return().on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(copy.clone())))))
+            .child(setting_row("Windows Hello binding",tr("Remove this device's pairing."),btn(tr("Remove"),false)
+                .key("global-device-remove-binding").disabled(busy||!s.store.owner_available()).press_on_return()
+                .help(tr("Remove Windows Hello binding")).on_press(|s:&mut State|s.revoke_owner())));
+    }else if let Some(pin)=&s.pending_pin{
+        section=section.child(setting_row("Confirm Windows Hello pairing",pin.fingerprint(),row().gap(5.).items_center()
+            .child(btn(tr("Cancel"),false).on_press(|s:&mut State|s.pending_pin=None))
+            .child(btn(tr("Confirm"),true).key("global-device-confirm-pairing").disabled(busy).press_on_return().on_press(|s:&mut State|s.commit_owner()))));
+    }else{
+        section=section.child(setting_row("Windows Hello",status,btn(tr("Set up"),true).key("global-device-enroll")
+            .help(tr("Set up Windows Hello")).disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.enroll_owner())));
     }
     section
 }
@@ -1857,7 +1884,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         .chrome_hover(HoverSkin::Pressable).chrome_choice(ChoiceRole::ComboBox).label(tr("Access level"))
         .focusable(true).press_on_return().key("managed-access-picker")
         .child(icon.draw(15.,INK)).child(l(tr(label),12.,650.,INK)).child(Icon::Down.draw(13.,MUTED))
-        .on_press(|s:&mut State|s.pool_ui.access_picker=!s.pool_ui.access_picker);
+        .on_press(|s:&mut State|{s.pool_ui.access_picker=!s.pool_ui.access_picker;s.pool_ui.timeout_picker=false;});
     let picker=Popover::new("managed-profile-picker").trigger(picker).open(s.pool_ui.access_picker)
         .role("listbox").has_popup(Some(rune::HasPopup::Listbox))
         .placement(Placement::TopEnd).gap(6.).label(tr("Access level"))
@@ -1910,7 +1937,8 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
     }else if managed.root.is_none(){
         profile=profile.child(note(tr("The app workspace is unavailable. Check the local Agent Chat setup.")));
     }
-    body.child(profile)
+    body.child(profile).child(super::settings_page::setting_row("Command timeout",tr("Maximum duration for new commands in this chat."),
+        super::settings_page::timeout_picker(s,managed.max_shell_timeout_seconds,Some(&chat.id),k,overlays)))
 }
 
 pub(super) fn overlays(
@@ -2114,37 +2142,6 @@ pub(super) fn overlays(
                 ),
             )
         }
-        Form::Preferences => (
-            tr("App settings"),
-            String::new(),
-            col()
-                .w_full()
-                .gap(10.)
-                .child(heading(tr("App language")))
-                .child(
-                    row().w_full().gap(6.).children(
-                        [
-                            (UiLanguage::English, "English"),
-                            (UiLanguage::Russian, "Русский"),
-                        ]
-                        .into_iter()
-                        .map(|(language, label)| {
-                            chip(label, s.language == language)
-                                .key(format!("ui-language-{}", language.code()))
-                                .on_press(move |s: &mut State| s.set_ui_language(language))
-                        }),
-                    ),
-                )
-                .child(global_device_settings(s))
-                .child(super::codex_mcp_settings::entry()),
-            None,
-        ),
-        Form::CodexMcp => (
-            "Codex MCP",
-            String::new(),
-            super::codex_mcp_settings::body(s),
-            None,
-        ),
         Form::Stop { run, scope } => {
             let run = run.clone();
             let scope = scope.clone();
@@ -2194,19 +2191,7 @@ pub(super) fn overlays(
                 .items_center()
                 .gap(8.)
                 .child(
-                    btn(
-                        tr(if matches!(form, Form::CodexMcp) {
-                            "Back to app settings"
-                        } else if matches!(form, Form::Preferences) {
-                            "Done"
-                        } else {
-                            "Cancel"
-                        }),
-                        false,
-                    )
-                    .on_press(if matches!(form,Form::CodexMcp) {
-                        |s: &mut State| s.open_pool_form(Form::Preferences)
-                    } else { |s: &mut State| s.pool_ui.modal = None }),
+                    btn(tr("Cancel"),false).on_press(|s: &mut State| s.pool_ui.modal = None),
                 )
                 .children(submit),
         )
@@ -2274,6 +2259,99 @@ mod tests {
             let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
             painter.capture_subtree(&mut rt,"agent-context-body").unwrap().with_rgba(|w,h,rgba|
                 image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_registered_leader_recovery_retains_explicit_confirmation(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Recovery fixture",true).unwrap();
+        store.set_pool_orchestrator(true).unwrap();
+        let agent=store.fixture_enroll_identity("gpt-6.2-sol","leader").unwrap();
+        let connection=store.fixture_connect_identity(&agent,None).unwrap();
+        store.lifecycle_test_age_contact(&connection.run_id).unwrap();
+        let request=store.request_agent_recovery([7;32],Some(&agent),Some(connection.slot),Some("/root/leader-recovery-fixture"),None).unwrap();
+        assert_eq!(request["state"],"pending_owner");
+        let id=request["recovery_request_id"].as_str().unwrap().to_owned();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated Leader recovery".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|{s.select(chat.clone());s.language=UiLanguage::Russian;});
+        settle(&mut rt);
+        click(&mut rt,"pool-open");
+        click(&mut rt,&format!("pool-recovery-open-{id}"));
+        assert_eq!(rt.state.pool_ui.recovery_confirmation.as_deref(),Some(id.as_str()));
+        assert!(store.pool_snapshot().unwrap().recovery_requests.iter().any(|r|r.id==id));
+        click(&mut rt,&format!("pool-recovery-cancel-{id}"));
+        assert!(rt.state.pool_ui.recovery_confirmation.is_none());
+        assert!(store.pool_snapshot().unwrap().recovery_requests.iter().any(|r|r.id==id));
+        click(&mut rt,&format!("pool-recovery-open-{id}"));
+        click(&mut rt,&format!("pool-recovery-confirm-{id}"));
+        assert!(rt.state.error.is_empty(),"{}",rt.state.error);
+        assert!(!store.pool_snapshot().unwrap().recovery_requests.iter().any(|r|r.id==id));
+    }
+
+    #[test]
+    fn native_settings_workspace_navigation_preserves_draft(){
+        for width in [1080.,408.] {
+            let (store,chat,_,_)=fixture();
+            store.set_desktop_language("ru").unwrap();
+            let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated settings".into()),super::super::view,(width,740.),rune::Env::new(true,1.));
+            rt.update(|s,_|s.select(chat.clone()));
+            settle(&mut rt);
+            let draft="Synthetic unsent draft";
+            native_type_draft(&mut rt,&chat,draft);
+            let visible=|rt:&rune::Runtime<State>,key:&str|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key));
+            if width<870.{click(&mut rt,"pool-mobile-chats");}
+            click(&mut rt,"app-settings");
+            assert!(visible(&rt,"settings-shell")&&!visible(&rt,"chat-shell")&&!visible(&rt,"pool-form"));
+            assert!(visible(&rt,"ui-language-ru")&&visible(&rt,"settings-sound"));
+            let screenshot=|rt:&mut rune::Runtime<State>,name:&str|{
+                if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                    let path=std::path::PathBuf::from(dir).join(format!("settings-{width}-{name}.png"));
+                    let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                    painter.capture_subtree(rt,"settings-shell").unwrap().with_rgba(|w,h,rgba|
+                        image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+                }
+            };
+            screenshot(&mut rt,"general");
+            let original_sound=store.desktop_sound();
+            click(&mut rt,"settings-sound");
+            assert_ne!(store.desktop_sound(),original_sound);
+            click(&mut rt,"settings-sound");
+            click(&mut rt,"app-settings-access");
+            assert!(visible(&rt,"settings-access-picker")&&!visible(&rt,"managed-access-picker"));
+            screenshot(&mut rt,"access");
+            click(&mut rt,"settings-access-picker");
+            assert!(visible(&rt,"settings-profile-restricted"));
+            click(&mut rt,"settings-profile-restricted");
+            click(&mut rt,"settings-timeout-picker");
+            assert!(visible(&rt,"settings-timeout-0"));
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                let path=std::path::PathBuf::from(dir).join(format!("settings-{width}-timeout-menu.png"));
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,rgba|
+                    image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+            click(&mut rt,"settings-timeout-0");
+            assert_eq!(store.default_chat_access().unwrap().1,0);
+            assert_eq!(store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,1800);
+            let new=store.create_pool_chat("Fresh default fixture",false).unwrap();
+            assert_eq!(store.local_managed_host_access(&new).unwrap().max_shell_timeout_seconds,0);
+            click(&mut rt,"settings-timeout-picker");
+            click(&mut rt,"settings-timeout-1800");
+            click(&mut rt,"app-settings-signatures");
+            assert!(visible(&rt,"global-device-enroll")&&!visible(&rt,"settings-access-picker"));
+            screenshot(&mut rt,"signatures");
+            click(&mut rt,"app-settings-codex-mcp");
+            assert!(visible(&rt,"codex-mcp-settings-page")&&!visible(&rt,"global-device-enroll"));
+            screenshot(&mut rt,"codex");
+            click(&mut rt,"app-settings-general");
+            click(&mut rt,"ui-language-en");
+            assert_eq!(store.desktop_language().unwrap().as_deref(),Some("en"));
+            click(&mut rt,"settings-back");
+            assert!(visible(&rt,"chat-shell")&&!visible(&rt,"settings-shell"));
+            assert_eq!(rt.state.active.as_deref(),Some(chat.as_str()));
+            assert_eq!(rt.state.draft.text,draft);
+            assert!(store.history(&chat).unwrap().is_empty());
         }
     }
 
@@ -2550,14 +2628,14 @@ mod tests {
         let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         store.authorize_synthetic_owner_for_acceptance();
         let chat=store.create_pool_chat("Synthetic chat",true).unwrap();
-        let (other,other_secret)=store.fixture_enroll_identity("gpt-6.2-sol",crate::pool::WORKER).unwrap();
+        let other=store.fixture_enroll_identity("gpt-6.2-sol",crate::pool::WORKER).unwrap();
         let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
         rt.update(|s,_|s.select(chat.clone()));
         settle(&mut rt);
         click(&mut rt,"pool-pick");
         assert!(rt.elements().iter().all(|e| !e.key.as_ref().is_some_and(|k| k.starts_with("picker-agent-"))));
         assert!(store.pool_snapshot().unwrap().slots.is_empty());
-        let (intended,_credential,right)=store.connect_new_worker("gpt-6.2-sol",Some(1),None).unwrap();
+        let (intended,right)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
         rt.update(|s,_|{s.refresh();});
         settle(&mut rt);
         click(&mut rt,"picker-slot-1");
@@ -2567,7 +2645,7 @@ mod tests {
         assert_eq!(items.len(),1);
         assert!(!items[0].delivered);
         assert_eq!(store.pool_snapshot().unwrap().slots.len(),1);
-        let wrong=store.connect_agent_identity(&other,&other_secret,None).unwrap();
+        let wrong=store.fixture_connect_identity(&other,None).unwrap();
         assert!(wrong.assignment.is_none());
         rt.update(|s,_|{s.refresh();});
         assert_eq!(rt.state.pool_ui.selected_identity.get(&chat),Some(&intended));
@@ -2577,6 +2655,44 @@ mod tests {
         assert_eq!(rt.state.pool_ui.selected_identity.get(&chat),Some(&intended));
         let saved=store.chat_recipient_selections().unwrap();
         assert_eq!(saved.get(&chat),Some(&intended));
+    }
+
+    #[test]
+    fn native_selected_slot_retains_recipient_and_status_when_worker_reconnects(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Synthetic reconnect",true).unwrap();
+        let other_chat=store.create_pool_chat("Other chat",false).unwrap();
+        let (old,route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
+        let (other,_)=store.connect_fresh_worker("gpt-6.2-sol",Some(2),None,None).unwrap();
+        store.select_chat_recipient(&other_chat,&other).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|s.select(chat.clone()));settle(&mut rt);
+        click(&mut rt,"pool-pick");click(&mut rt,"picker-slot-4");
+        native_type_draft(&mut rt,&chat,"Synthetic unsent draft");
+        store.lifecycle_test_age_contact(&route.run_id).unwrap();
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("slot-status-dot")).expect("one mounted status indicator");
+        let before=dot(&rt);assert_eq!(before.fill,c(OFFLINE));
+        let (fresh,next)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
+        assert_eq!(next.slot,4);assert_ne!(fresh,old);
+        assert_eq!(store.chat_recipient_selections().unwrap()[&chat],fresh);
+        assert_eq!(store.chat_recipient_selections().unwrap()[&other_chat],other);
+        assert!(store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::SelectedIdentity(&old)),"stale target",&[],None).is_err());
+        assert!(store.history(&chat).unwrap().is_empty());
+        rt.update(|s,_|{s.refresh();});rt.frame(0.016);
+        let intermediate=dot(&rt);assert_eq!(intermediate.rect,before.rect);assert_ne!(intermediate.fill,c(GOOD),"paint must not jump to the final color");assert_ne!(intermediate.fill,before.fill,"paint should already be transitioning");
+        settle(&mut rt);let after=dot(&rt);assert_eq!(after.fill,c(GOOD));assert_eq!(after.rect,before.rect);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
+        assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
+        if let Some(path)=std::env::var_os("AGENT_CHAT_RECONNECT_PICKER_PNG"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
+            painter.capture_subtree(&mut rt,"pool-pick").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        rt.update(|s,_|s.send());settle(&mut rt);
+        assert_eq!(store.history(&chat).unwrap().len(),1);
+        assert_eq!(store.pool_snapshot().unwrap().slots.iter().find(|r|r.run_id==next.run_id).unwrap().chat_id.as_deref(),Some(chat.as_str()));
     }
 
     #[test]
@@ -3336,7 +3452,7 @@ mod tests {
         if let Some((gpu,renderer,target))=&mut pixels {
             capture_fixture_frame(&mut rt,gpu,renderer,target,"01-global-hello-before-auth.png");
         }
-        rt.update(|st,_|{st.pool_ui.modal=None;st.open_controls(ControlTab::Access);});
+        rt.update(|st,_|{st.close_settings();st.open_controls(ControlTab::Access);});
         settle(&mut rt);
         assert!(present(&rt,"pool-forbid-project-writes"));
         click(&mut rt,"pool-forbid-project-writes");
@@ -3444,7 +3560,8 @@ mod tests {
         click(&mut rt,"pool-mobile-chats");
         click(&mut rt,"app-settings");
         assert!(element(&rt,"ui-language-ru").is_some());
-        assert!(element(&rt,"global-device-enroll").is_some());
+        assert!(element(&rt,"settings-shell").is_some());
+        assert!(element(&rt,"global-device-enroll").is_none());
         assert!(element(&rt,"codex-mcp-connect").is_none());
         assert!(ACTIONS.lock().unwrap().is_empty());
         use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
@@ -3519,8 +3636,8 @@ mod tests {
         rt.pointer_down(x+w/2.,y+h/2.);
         rt.pointer_up(x+w/2.,y+h/2.);
         settle(&mut rt);
-        assert!(matches!(rt.state.pool_ui.modal,Some(Form::Preferences)));
-        rt.update(|s,_|s.pool_ui.modal=None);
+        assert_eq!(rt.state.pool_ui.settings_page,Some(super::super::settings_page::Section::Signatures));
+        click(&mut rt,"settings-back");
         settle(&mut rt);
 
         store.authorize_synthetic_owner_for_acceptance();
@@ -3610,9 +3727,11 @@ mod tests {
         };
         settle(&mut rt);
         click(&mut rt, "app-settings");
+        assert!(visible(&rt, "ui-language-en"));
+        click(&mut rt,"app-settings-signatures");
         assert!(visible(&rt, "global-device-enroll"));
         assert!(!visible(&rt, "global-device-revoke-lease"));
-        assert!(visible(&rt, "ui-language-en"));
+        assert!(!visible(&rt, "ui-language-en"));
         rt.update(|s, _| {
             s.pool_ui.snapshot.device.fixture = true;
             s.pool_ui.snapshot.device.lease_expires_at = Some(crate::approval::now() as i64 + 60);
@@ -3623,7 +3742,7 @@ mod tests {
         assert!(!visible(&rt, "global-device-authorize"));
         assert!(!visible(&rt, "pool-allow-project-reads"));
         rt.update(|s, _| {
-            s.pool_ui.modal = None;
+            s.close_settings();
             s.open_controls(ControlTab::Access);
         });
         settle(&mut rt);
@@ -3706,7 +3825,10 @@ mod tests {
     #[test]
     fn native_three_slot_actions_and_offline_restore_copy_a_private_typed_handoff() {
         for width in [1080.,437.] {
-            let (store,chat,connection)=enrolled_worker_fixture();
+            let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+            store.create_pool_chat("Synthetic main",true).unwrap();
+            let chat=store.create_pool_chat("Synthetic restore",false).unwrap();
+            let (id,connection)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),Some("/root/exact-fixture"),None).unwrap();
             store.set_pool_orchestrator(false).unwrap();
             let assignment=store.assign_pool_runtime(&connection.run_id,&chat).unwrap();
             store.age_demo_pool_contact(&connection.run_id).unwrap();
@@ -3747,22 +3869,25 @@ mod tests {
                 if !visible(&rt,"slot-restore-1"){click(&mut rt,"slot-more-1");}
             }
             click(&mut rt,"slot-restore-1");
-            if let Some((gpu,renderer,target))=&mut pixels {
-                capture_fixture_frame(&mut rt,gpu,renderer,target,"session-restore-confirm-ru.png");
-            }
-            click(&mut rt,"pool-confirm-reset");
-            assert!(visible(&rt,"slot-session-change-form-1"));
-            assert!(visible(&rt,"slot-copy-session-change-1"));
-            assert!(clipboard.text().is_none());
-            if let Some((gpu,renderer,target))=&mut pixels {
-                capture_fixture_frame(&mut rt,gpu,renderer,target,"restore-offline-copy.png");
-            }
-            click(&mut rt,"slot-copy-session-change-1");
-            let text=clipboard.text().expect("private prompt should be copied only by the explicit button");
-            assert_session_change_prompt(&text,"restore",&connection.run_id,&assignment.id,&chat);
+            assert!(!visible(&rt,"pool-confirm-reset"));
+            assert!(rt.state.pool_ui.modal.is_none());
+            assert!(!visible(&rt,"pool-recovery-requests"));
+            assert!(!visible(&rt,"slot-session-change-form-1"));
+            assert!(!visible(&rt,"slot-copy-session-change-1"));
+            let text=clipboard.text().expect("one menu click copies exact reconnect prompt");
+            let args:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(args["agent_ref"],id);
+            assert_eq!(args["agent_name"],"/root/exact-fixture");
+            assert_eq!(args["slot_id"],1);
+            assert_eq!(args["model"],"gpt-6.2-sol");
+            assert!(args.get("restore").is_none());
+            assert!(!text.contains("recovery_request_id")&&!text.contains("pending_owner"));
+            assert!(text.contains("Unresolved old work")&&text.contains("new local binding"));
+            assert!(!text.contains("managed_complete_session_change"));
             let state=store.pool_snapshot().unwrap();
             assert!(!state.controller_paired);
-            assert_eq!(state.slots[0].replacement_state.as_deref(),Some("pending"));
+            assert!(state.slots[0].replacement_state.is_none());
+            assert_eq!(state.slots[0].assignment_id.as_deref(),Some(assignment.id.as_str()));
             assert_eq!(state.slots[0].phase,"connected");
         }
     }
@@ -3772,8 +3897,11 @@ mod tests {
         assert!(text.contains("managed_session_change_status")&&text.contains("managed_complete_session_change"));
         assert!(text.contains("old_host_unknown")&&text.contains("privately saved exact host reference"));
         assert!(text.contains("neither local phase nor model name proves that"));
-        assert!(text.contains("never a connection credential"));
-        assert!(text.contains("not Restore"));
+        assert!(text.contains("ordinary managed_connect"));
+        assert!(!text.contains("restore:true"));
+        assert!(text.contains("does not inherit unresolved old work"));
+        assert!(!text.contains("privately provisioned credential"));
+        assert!(text.contains("not Restore the prior host context"));
         assert!(!text.contains("controller_token")&&!text.contains("runtime_token"));
         let handoff:serde_json::Value=serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(handoff["kind"],kind);
@@ -3805,6 +3933,37 @@ mod tests {
         assert_eq!(state.slots[0].replacement_state.as_deref(),Some("pending"));
     }
 
+
+    #[test]
+    fn native_failed_restore_history_does_not_override_current_slot_health(){
+        let (store,_,connection)=enrolled_worker_fixture();
+        store.lifecycle_test_age_contact(&connection.run_id).unwrap();
+        let id=store.queue_pool_replacement(&connection.run_id,"restore").unwrap();
+        let handoff=store.export_pool_session_change(&id).unwrap();
+        store.pool_session_change_feedback(&id,handoff["change_invitation"].as_str().unwrap(),1,"error",Some("old_host_unknown")).unwrap();
+        let stale=store.pool_snapshot().unwrap();
+        assert_eq!(stale.slots[0].replacement_state.as_deref(),Some("error"));
+        assert_eq!(stale.slots[0].status(),"No recent signal");
+        assert_eq!(status_color(&stale.slots[0]),OFFLINE);
+        assert!(stale.control.iter().any(|e|e.id==id&&e.state=="error"));
+        // A genuine current runtime contact changes live health but must not
+        // erase the earlier terminal lifecycle record from the audit trail.
+        store.pool_runtime_state(&connection.run_id,&connection.runtime_token).unwrap();
+        let live=store.pool_snapshot().unwrap();
+        assert_eq!(live.slots[0].replacement_state.as_deref(),Some("error"));
+        assert_eq!(live.slots[0].status(),"Available");
+        assert_eq!(status_color(&live.slots[0]),GOOD);
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated stale restore fixture".into()),super::super::view,(1080.,760.),rune::Env::new(true,1.));
+        settle(&mut rt);click(&mut rt,"pool-open");click(&mut rt,"slot-more-1");click(&mut rt,"slot-detail-1");
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("agent-context-details")));
+        assert_eq!(rt.state.pool_ui.snapshot.slots[0].status(),"Available");
+        if let Some(path)=std::env::var_os("AGENT_CHAT_STALE_RESTORE_PNG"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"agent-context-details").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(path,rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        assert!(store.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.state=="error"));
+    }
 
     #[test]
     fn native_expired_session_change_can_be_refreshed_and_cancelled_in_localized_details(){
@@ -3850,7 +4009,7 @@ mod tests {
     }
 
     #[test]
-    fn native_reopened_inactive_slot_can_queue_and_copy_exact_adoption(){
+    fn native_reopened_inactive_slot_preserves_queue_and_copies_fresh_connect(){
         let path=std::env::current_dir().unwrap().join("target").join(format!("offline-legacy-ui-{}.sqlite3",uuid::Uuid::new_v4()));
         let chat;
         let old;
@@ -3892,13 +4051,18 @@ mod tests {
         click(&mut rt,"pool-open");
         click(&mut rt,"slot-more-1");
         click(&mut rt,"slot-restore-1");
-        click(&mut rt,"pool-confirm-reset");
-        let copied=clipboard.text().expect("Restore explicitly copies adoption metadata");
+        assert!(rt.state.pool_ui.modal.is_none());
+        let copied=clipboard.text().expect("Restore copies fresh connection metadata without adoption");
         let payload:serde_json::Value=serde_json::from_str(copied.lines().last().unwrap()).unwrap();
         assert_eq!(payload["agent_ref"],agent);
-        assert_eq!(payload["previous_run_id"],old);
+        assert_eq!(payload["slot_id"],1);
+        assert!(payload.get("agent_name").is_none());
         assert!(payload.get("invitation").is_none());
-        assert!(copied.contains("action=adopt_agent"));
+        assert!(!copied.contains("action=adopt_agent"));
+        assert!(copied.contains("ordinary managed_connect"));
+        assert!(!copied.contains("restore:true"));
+        assert!(copied.contains("No saved agent_name is known"));
+        assert_eq!(store.pending_historical_agent_ref(&old).unwrap().as_deref(),Some(agent.as_str()));
         assert!(!store.history(&chat).unwrap()[0].delivered);
     }
 
@@ -3913,9 +4077,13 @@ mod tests {
         click(&mut rt,"pool-open");
         click(&mut rt,"slot-more-1");
         click(&mut rt,"slot-restore-1");
-        click(&mut rt,"pool-confirm-reset");
-        assert!(rt.state.error.contains("no verified agent identity"));
-        assert!(clipboard.text().is_none());
+        assert!(rt.state.pool_ui.modal.is_none());
+        let copied=clipboard.text().expect("historical slot permits fresh connection metadata");
+        let payload:serde_json::Value=serde_json::from_str(copied.lines().last().unwrap()).unwrap();
+        assert_eq!(payload["slot_id"],1);
+        assert!(payload.get("agent_ref").is_none()&&payload.get("agent_name").is_none());
+        assert!(copied.contains("fresh Worker, not recovered host context"));
+        assert!(rt.state.error.is_empty());
         let next=store.pool_snapshot().unwrap();
         assert_eq!(next.slots[0].run_id,old.run_id);
         assert!(next.slots[0].replacement_state.is_none());
@@ -3925,8 +4093,8 @@ mod tests {
         let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         store.create_pool_chat("Synthetic main",true).unwrap();
         let chat=store.create_pool_chat("Synthetic work",false).unwrap();
-        let (agent,credential)=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let connection=store.connect_agent_identity(&agent,&credential,Some(1)).unwrap();
+        let agent=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
+        let connection=store.fixture_connect_identity(&agent,Some(1)).unwrap();
         (store,chat,connection)
     }
 
@@ -4109,6 +4277,7 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "app-settings");
         click(&mut rt, "ui-language-ru");
+        click(&mut rt,"settings-back");
         assert!(
             rt.elements()
                 .iter()
@@ -4120,6 +4289,7 @@ mod tests {
             State::new(s.clone(), "test".into()).language,
             UiLanguage::Russian
         );
+        click(&mut rt,"app-settings");
         click(&mut rt, "ui-language-en");
         assert_eq!(s.desktop_language().unwrap().as_deref(), Some("en"));
     }

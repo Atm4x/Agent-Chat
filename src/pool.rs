@@ -31,8 +31,20 @@ pub fn role_label(id: &str) -> &str {
     if id == LEADER { "Leader" } else { "Worker" }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecoveryRequest {
+    pub id:String,
+    pub slot:i64,
+    pub agent_ref:String,
+    pub agent_name:Option<String>,
+    pub model:String,
+    pub chat_title:Option<String>,
+    pub expires_at:i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub recovery_requests: Vec<RecoveryRequest>,
     pub slots: Vec<Slot>,
     pub recent: Vec<Event>,
     pub device: DeviceView,
@@ -100,9 +112,8 @@ impl Slot {
             Some("accepted") if self.replacement_reserved=>return "Waiting for replacement connection",
             Some("accepted")=>return "Session change accepted",
             Some("cancelled") if self.replacement_reserved=>return "Change cancelled; verify host",
-            Some("cancelled") if self.phase!="connected"||self.stale=>return "Session change cancelled",
-            Some("error")=>return "Session change failed",
-            Some("refused")=>return "Session change refused",
+            // Terminal attempts are audit history, not the current runtime's
+            // health. Keep the unresolved reserved replacement warning above.
             _=>{},
         }
         if self.stop_phase.as_deref() == Some("pending") {
@@ -151,6 +162,7 @@ pub struct Event {
     pub detail: String,
 }
 
+#[cfg_attr(test, derive(Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Assignment {
     pub id: String,
@@ -158,6 +170,7 @@ pub struct Assignment {
     pub after_id: i64,
 }
 
+#[cfg_attr(test, derive(Deserialize))]
 #[derive(Debug, Serialize)]
 pub struct Credentials {
     pub run_id: String,

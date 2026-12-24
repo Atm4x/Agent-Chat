@@ -118,7 +118,7 @@ fn markdown_links<H: Host>(src: &str) -> Markdown {
     Markdown::new(crate::navigation::link_prose(src))
         .on_link_tx(|s: &mut H, url, tx| s.navigate(url,tx))
         .code_link(c(ACCENT), crate::navigation::inline_target)
-        .link_help(|url| match crate::navigation::target(url) { Some(crate::navigation::Target::Reveal(p))=>Some(format!("Reveal in file manager: {p}")),Some(crate::navigation::Target::Web(u))=>Some(u),Some(crate::navigation::Target::Relative(p))=>Some(format!("Reveal in current project: {p}")),None=>Some("Unsupported destination".into()) })
+        .link_help(|url| match crate::navigation::target(url) { Some(crate::navigation::Target::Reveal(p))=>Some(format!("Reveal in file manager: {p}")),Some(crate::navigation::Target::Web(u))=>Some(u),Some(crate::navigation::Target::Relative(p))=>Some(format!("Reveal relative to current conversation: {p}")),Some(crate::navigation::Target::Artifact(_))=>Some("Preview stored chat artifact".into()),None=>Some("Unsupported destination".into()) })
 }
 #[inline(never)]
 fn markdown_controls(markdown: Markdown) -> Markdown {

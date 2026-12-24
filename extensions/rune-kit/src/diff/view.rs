@@ -240,6 +240,7 @@ pub struct DiffView<S> {
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
     inline: bool,
+    compact_gutter: bool,
     handlers: DiffHandlers<S>,
 }
 
@@ -262,6 +263,7 @@ impl<S: 'static> DiffView<S> {
             labels: None,
             scroll_bar: DiffScrollBar::None,
             inline: false,
+            compact_gutter: false,
             handlers: DiffHandlers {
                 access,
                 annotation: None,
@@ -278,6 +280,11 @@ impl<S: 'static> DiffView<S> {
     /// Draw a small embedded, wrapped diff at natural height without a nested scroll area.
     /// Large files should keep the normal virtualized viewport.
     pub fn inline(mut self, inline: bool) -> Self { self.inline = inline; self }
+
+    /// Compact unified diff with a single actual line number, smaller
+    /// padding, and both line numbers exposed for shifted context rows.
+    /// Views supporting line comments retain the complete default gutter.
+    pub fn compact_gutter(mut self, compact: bool) -> Self { self.compact_gutter = compact; self }
 
     /// The view's element key (`"diff"` by default); give each diff in a window its own.
     pub fn key(mut self, key: impl Into<String>) -> Self { self.key = key.into(); self }
@@ -442,6 +449,7 @@ impl<S: 'static> DiffView<S> {
             labels: self.labels,
             labels_version,
             scroll_bar,
+            compact_gutter: self.compact_gutter && self.handlers.on_comment.is_none(),
             bind: Box::new(self.handlers),
         });
         access.read(s, |st| view.build_root(st, self.key, s, self.inline))
@@ -479,7 +487,48 @@ struct View {
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
+    compact_gutter: bool,
     bind: Box<dyn DiffBind>,
+}
+
+#[cfg(test)]
+mod compact_gutter_tests{
+    use super::*;
+    use crate::{Kit,diff::FileDiff};
+
+    #[test]
+    fn compact_gutter_changes_actual_rune_geometry_without_losing_line_numbers(){
+        fn measure(width:f32,compact:bool,split:bool,added:bool)->(f32,Vec<String>){
+            let file=if added {
+                FileDiff::between(None,Some("new.txt".into()),"","witness\nsecond\n")
+            }else{
+                FileDiff::from_texts("mixed.txt","old\ncontext\nwitness\n","new\ninserted\ncontext\nwitness\n")
+            };
+            let mut state=DiffState::new(vec![file]);
+            state.set_wrap(true);
+            if split{state.set_mode(DiffMode::Split);}
+            let mut runtime=rune::Runtime::new(state,move|s:&DiffState,_|{
+                col().w_full().h_full().child(DiffView::new(|s:&DiffState|s,|s:&mut DiffState|s)
+                    .compact_gutter(compact).build(s,&Kit::neutral(true)))
+            },(width,500.),rune::Env::new(true,1.));
+            runtime.frame(0.016);runtime.settle_all();runtime.frame(0.016);
+            let elements=runtime.elements();
+            let x=elements.iter().find(|e|e.text.as_deref()==Some("witness")).expect("mounted witness text").rect[0];
+            let numbers=elements.iter().filter_map(|e|e.text.as_deref().filter(|v|v.chars().all(|c|c.is_ascii_digit())&&!v.is_empty()).map(str::to_owned)).collect();
+            (x,numbers)
+        }
+        for width in [340.,760.]{
+            for added in [true,false]{
+                let (normal,_)=measure(width,false,false,added);
+                let (compact,displayed)=measure(width,true,false,added);
+                assert!(normal-compact>=16.,"actual Rune leading space {normal}->{compact}");
+                assert!(displayed.iter().any(|s|s=="1"));
+                assert!(displayed.iter().any(|s|s==if added{"2"}else{"4"}));
+            }
+            let (_,split)=measure(width,true,true,false);
+            assert!(split.iter().any(|s|s=="3")&&split.iter().any(|s|s=="4"));
+        }
+    }
 }
 
 impl View {
@@ -488,6 +537,11 @@ impl View {
     }
 
     fn cell_label(&self, c: &Cell<'_>) -> String {
+        if self.compact_gutter && c.kind==LineKind::Context
+            && let (Some(old),Some(new))=(c.old,c.new)
+            && old!=new {
+            return self.label(DiffLabel::ShiftedContext{old,new,text:c.text});
+        }
         let (_, number) = c.source();
         self.label(DiffLabel::Line { kind: c.kind, number, text: c.text })
     }
@@ -573,7 +627,7 @@ impl View {
                     if line_w <= 0.0 {
                         return 0.0;
                     }
-                    let code_w = line_w + CODE_PAD.0 + CODE_PAD.1;
+                    let code_w = line_w + self.code_pad().0 + self.code_pad().1;
                     let col_w = if st.single_column(f).is_some() { w } else { half_w };
                     let avail = (col_w - self.gutter_w(st, f)).max(0.0);
                     (code_w - avail).max(0.0)
@@ -587,7 +641,8 @@ impl View {
                 if line_w <= 0.0 {
                     return 0.0;
                 }
-                BAR + 2.0 * l.number_w(st.digits(f)) + line_w + CODE_PAD.0 + CODE_PAD.1
+                let gutter=if self.compact_gutter {self.gutter_w(st,f)}else{BAR+2.0*l.number_w(st.digits(f))};
+                gutter + line_w + self.code_pad().0 + self.code_pad().1
             })
             .fold(0.0f32, f32::max)
     }
@@ -605,8 +660,8 @@ impl View {
         match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),
             Row::Hunk { f, h } => self.embedded_hunk(st, f as usize, h as usize),
-            Row::Note(f) => memo(key, (self.look.version, st.keys_rev, st.rev, st.view_width().to_bits(), self.labels_version), || self.note(st, f as usize)),
-            Row::Gap { f, gap } => memo(key, (self.look.version, st.keys_rev, st.rev, st.view_width().to_bits(), self.fold_row, self.labels_version), || match self.fold_row {
+            Row::Note(f) => memo(key, (self.look.version, st.keys_rev, st.rev, st.view_width().to_bits(), self.labels_version,self.compact_gutter), || self.note(st, f as usize)),
+            Row::Gap { f, gap } => memo(key, (self.look.version, st.keys_rev, st.rev, st.view_width().to_bits(), self.fold_row, self.labels_version,self.compact_gutter), || match self.fold_row {
                 FoldRow::Summary => self.gap(st, f as usize, gap as usize),
                 FoldRow::LineInfo => self.line_info(st, f as usize, gap as usize),
             }),
@@ -623,6 +678,7 @@ impl View {
                     st.selection().map(|s| s.start.side),
                     self.comment_sides(st, r),
                     self.labels_version,
+                    self.compact_gutter,
                 );
                 memo(key, version, || self.line(s, st, i))
             }

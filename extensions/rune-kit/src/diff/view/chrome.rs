@@ -5,7 +5,7 @@ use std::any::Any;
 
 use rune::{Color, Cursor, El, Icon, col, icon, row, text};
 
-use super::{CODE_PAD, DiffLabel, View};
+use super::{DiffLabel, View};
 use crate::diff::model::FileStatus;
 use crate::diff::state::{DiffState, EXPAND_STEP, Expand, GAP_H, HEADER_H, NOTE_H};
 
@@ -117,7 +117,7 @@ impl View {
             DiffLabel::NoChanges
         };
         let msg = self.label(kind);
-        let mut inner = row().key("inner").h(NOTE_H).items_center().pl(self.gutter_w(st, f) + CODE_PAD.0).child(text(msg.clone()).font(l.small).color(l.muted));
+        let mut inner = row().key("inner").h(NOTE_H).items_center().pl(self.gutter_w(st, f) + self.code_pad().0).child(text(msg.clone()).font(l.small).color(l.muted));
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);
         }

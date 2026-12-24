@@ -32,6 +32,23 @@ impl Store {
         }
         Ok(project_context::context(bound.as_deref()))
     }
+    /// Desktop click navigation only. For a managed chat, use the actual
+    /// selected/enrolled/default workspace, never guess from application CWD.
+    #[cfg(feature="desktop")]
+    pub(crate) fn local_navigation_root(&self,id:&str)->Result<std::path::PathBuf> {
+        let db=self.0.lock().unwrap();
+        let root=if Self::is_pool_chat(&db,id)? {
+            Self::managed_workspace_db(&db,id,None)?.map(|w|w.root)
+        } else {
+            let context=project_context::context(Self::project_binding(&db,id)?.as_deref());
+            if !context.available{return Err(context.detail.unwrap_or_else(||"No local path base is available".into()));}
+            context.root
+        }.ok_or("No local path base is available; use an absolute path")?;
+        let path=Path::new(&root);
+        let canonical=project_context::canonical_directory(path)?;
+        if canonical!=path{return Err("Local path base changed; select it again".into());}
+        Ok(canonical)
+    }
     #[cfg(feature="desktop")]
     pub(crate) fn local_project_shortcuts(&self,id:&str)->Result<Vec<String>> {
         self.require_pool_owner()?;

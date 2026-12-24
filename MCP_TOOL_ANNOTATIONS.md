@@ -36,7 +36,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_update_plan` | false | false | false | false | Revises the agent plan for the exact active acknowledged task using a checked revision. Older plan retry receipts are bounded; chat history, files and privileges are unchanged. |
 | `managed_cancel_operation` | false | true | false | false | Requests interruption or termination; previously performed effects are not rolled back. |
 | `managed_resize_terminal` | false | true | false | true | Changes live PTY state; the attached process may react to the resize. |
-| `managed_write_stdin` | false | true | false | true | Nonempty input can drive arbitrary behavior in the live process; empty polling is narrower. |
+| `managed_write_stdin` | false | true | false | true | Writes input that can drive arbitrary behavior in the exact live process. |
 | `managed_apply_patch` | false | true | false | false | Can replace, move or remove workspace files. |
 | `managed_read_file` | false | false | false | false | Reads a bounded workspace file through a recorded managed operation and heartbeat. |
 | `managed_list_dir` | false | false | false | false | Lists a bounded workspace directory through a recorded managed operation and heartbeat. |
@@ -63,6 +63,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
 | `managed_read_history` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
 | `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |
+| `managed_lsp` | false | true | false | true | Runs an installed language server in the authorized Full host profile; Rust analysis may invoke Cargo. |
 | `managed_search_files` | false | false | false | false | Searches a bounded authorized workspace and records the managed operation. |
 | `managed_list_artifacts` | false | false | false | false | Lists scoped immutable chat artifacts after live runtime validation. |
 | `managed_read_artifact` | false | false | false | false | Reads a scoped immutable chat artifact after live runtime validation. |
@@ -72,3 +73,5 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_read_leader_advice` | true | false | true | false | Reads an advice page after paired token lookup without runtime heartbeat. |
 | `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls. |
 | `managed_get_operation` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
+
+Operation polling and cursor replay are read observations of an existing authorized operation; they never execute a retry. The existing truthful annotations remain unchanged.

@@ -6,7 +6,7 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 43] = [
+pub(crate) const TOOLS: [&str; 44] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -52,6 +52,7 @@ pub(crate) const TOOLS: [&str; 43] = [
     "managed_find_repository",
     "managed_preview_ui",
     "managed_search_files",
+    "managed_lsp",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }
@@ -65,8 +66,32 @@ impl Report {
     pub(crate) const fn new(status: Status, detail: Detail) -> Self { Self { status, detail } }
 }
 
-pub(crate) fn run(action: Action, endpoint_is_ours: bool) -> Report {
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub(crate) struct ConfiguredTools{
+    pub names:Vec<String>,
+    pub invalid_or_omitted:usize,
+}
+#[derive(Clone,Debug)]
+pub(crate) struct Inspection{
+    pub report:Report,
+    pub tools:Option<ConfiguredTools>,
+}
+impl From<Report> for Inspection{
+    fn from(report:Report)->Self{Self{report,tools:None}}
+}
+pub(crate) fn run(action: Action, endpoint_is_ours: bool) -> Inspection {
     config_file::run(action,endpoint_is_ours)
+}
+#[cfg(test)]
+pub(crate) fn inspect_fixture_toml(toml:&str)->Inspection{
+    config_file::inspect_fixture_toml(toml)
+}
+pub(crate) fn configured_tool_description(name:&str)->Option<&'static str>{
+    static CATALOG:std::sync::LazyLock<std::collections::BTreeMap<String,String>>=
+        std::sync::LazyLock::new(crate::mcp::published_tool_descriptions);
+    // Recognize only actual names in the currently published catalog.
+    // The local config list determines which rows are rendered.
+    CATALOG.get(name).map(String::as_str)
 }
 
 

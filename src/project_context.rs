@@ -135,7 +135,7 @@ mod tests {
 /// metadata only; matching a repository never authorizes or changes cwd.
 pub(crate) fn discover_repositories(root: &Path, name: &str) -> Result<serde_json::Value, String> {
     use serde_json::json;
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet,VecDeque};
     use std::fs;
     fn linked(m: &fs::Metadata) -> bool {
         #[cfg(windows)]
@@ -162,42 +162,74 @@ pub(crate) fn discover_repositories(root: &Path, name: &str) -> Result<serde_jso
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut pending = VecDeque::from([(root.to_path_buf(), 0)]);
     let mut matches = Vec::new();
-    let mut complete = true;
+    let mut stop_reasons = BTreeSet::new();
     let mut entries = 0;
+    let mut visited = 0;
+    let mut excluded = 0;
+    let io_reason=|e:&std::io::Error| match e.kind(){
+        std::io::ErrorKind::PermissionDenied=>"permission_denied",
+        std::io::ErrorKind::NotFound=>"path_changed_or_missing",
+        _=>"directory_or_metadata_io_error",
+    };
     while let Some((dir, depth)) = pending.pop_front() {
-        if std::time::Instant::now() >= deadline { complete = false; break; }
+        if std::time::Instant::now() >= deadline { stop_reasons.insert("deadline"); break; }
         if dir.ancestors().take_while(|p| *p != root).chain(std::iter::once(root))
             .any(|p| fs::symlink_metadata(p).map_or(true, |m| linked(&m) || !m.is_dir())) ||
             canonical_directory(&dir).ok().as_deref() != Some(dir.as_path()) {
-            complete = false;
+            stop_reasons.insert("directory_unavailable_or_changed");
             continue;
         }
-        if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) &&
-           fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| !linked(&m) && (m.is_dir() || m.is_file())) {
-            matches.push(dir.strip_prefix(root).unwrap_or(Path::new(".")).to_str()
-                .filter(|s| !s.is_empty()).unwrap_or(".").replace('\\', "/"));
-            if matches.len() == 16 { complete = false; break; }
+        let read=match fs::read_dir(&dir) {
+            Ok(read)=>read,
+            Err(e)=>{stop_reasons.insert(io_reason(&e));continue}
+        };
+        visited+=1;
+        if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            match fs::symlink_metadata(dir.join(".git")) {
+                Ok(m) if !linked(&m) && (m.is_dir() || m.is_file())=>{
+                    matches.push(dir.strip_prefix(root).unwrap_or(Path::new(".")).to_str()
+                        .filter(|s| !s.is_empty()).unwrap_or(".").replace('\\', "/"));
+                    if matches.len() == 16 { stop_reasons.insert("match_limit"); break; }
+                },
+                Ok(m) if linked(&m)=>{excluded+=1;}
+                Ok(_)=>{},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>{stop_reasons.insert(io_reason(&e));},
+            }
         }
-        let Ok(read) = fs::read_dir(&dir) else { complete = false; continue };
         for entry in read {
             entries += 1;
             if entries > 4096 || std::time::Instant::now() >= deadline {
-                complete = false;
+                stop_reasons.insert(if entries>4096{"entry_limit"}else{"deadline"});
                 break;
             }
-            let Ok(entry) = entry else { complete = false; continue };
+            let entry=match entry{Ok(entry)=>entry,Err(e)=>{stop_reasons.insert(io_reason(&e));continue}};
             let file_name = entry.file_name();
-            let Some(label) = file_name.to_str() else { continue };
-            if label.starts_with('.') || matches!(label, "target" | "node_modules" | "vendor" | "__pycache__") { continue; }
-            let Ok(m) = fs::symlink_metadata(entry.path()) else { complete = false; continue };
-            if !m.is_dir() || linked(&m) || hidden(&m) { continue; }
-            if depth >= 6 { complete = false; continue; }
+            let Some(label) = file_name.to_str() else { stop_reasons.insert("non_utf8_path"); continue };
+            if label.starts_with('.') || matches!(label, "target" | "node_modules" | "vendor" | "__pycache__")
+                || crate::managed_path::relative_source(label).is_err(){ excluded+=1; continue; }
+            let m=match fs::symlink_metadata(entry.path()){Ok(m)=>m,Err(e)=>{stop_reasons.insert(io_reason(&e));continue}};
+            if linked(&m) || hidden(&m){excluded+=1;continue;}
+            if !m.is_dir(){continue;}
+            if depth >= 6 { stop_reasons.insert("depth_limit"); continue; }
             pending.push_back((entry.path(), depth + 1));
         }
         if entries > 4096 { break; }
     }
     matches.sort_unstable();
-    Ok(json!({"matches": matches, "complete": complete, "path_kind": "approved_workspace_relative"}))
+    let complete=stop_reasons.is_empty();
+    let outcome=if !complete{"incomplete"}else if matches.is_empty(){"no_matches_in_approved_workspace"}else{"matches_found"};
+    let message=match outcome {
+        "incomplete"=>"Repository search is incomplete in the approved workspace; absence of a match is not established.",
+        "no_matches_in_approved_workspace"=>"No matches in the approved workspace.",
+        _=>"Matching repositories in the approved workspace.",
+    };
+    Ok(json!({"matches": matches, "complete": complete, "path_kind": "approved_workspace_relative",
+        "search_scope":{"root":".","path":".","path_kind":"approved_workspace_relative",
+            "workspace_name":root.file_name().and_then(|s|s.to_str()),
+            "exclusions":"protected paths, hidden entries, links/redirections, and generated/vendor directories"},
+        "searched_roots":["."],"directories_visited":visited,"entries_scanned":entries,
+        "excluded_entries":excluded,"stop_reasons":stop_reasons,"outcome":outcome,"message":message}))
 }
 
 #[cfg(test)]
@@ -208,6 +240,7 @@ fn repository_discovery_matches_only_inside_approved_root() {
     std::fs::create_dir_all(root.join("projects/Example/.git")).unwrap();
     std::fs::create_dir_all(root.join("second/Example")).unwrap();
     std::fs::create_dir_all(root.join(".private/Example/.git")).unwrap();
+    std::fs::create_dir_all(root.join("private/Example/.git")).unwrap();
     std::fs::create_dir_all(dir.join("elsewhere/Example/.git")).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.join("elsewhere"),root.join("linked")).unwrap();
@@ -216,9 +249,23 @@ fn repository_discovery_matches_only_inside_approved_root() {
     let found = discover_repositories(&root,"example").unwrap();
     assert_eq!(found["matches"], serde_json::json!(["projects/Example","second/Example"]));
     assert_eq!(found["complete"],true);
+    assert_eq!(found["search_scope"]["root"],".");
+    assert_eq!(found["searched_roots"],serde_json::json!(["."]));
+    assert_eq!(found["stop_reasons"],serde_json::json!([]));
+    assert!(found["excluded_entries"].as_u64().unwrap() >= 2);
+    assert!(!found.to_string().contains(&root.to_string_lossy()[..]));
     assert!(discover_repositories(&root,"../Example").is_err());
     assert!(discover_repositories(&root,"C:/Example").is_err());
-    assert_eq!(discover_repositories(&root,"Missing").unwrap()["matches"],serde_json::json!([]));
+    let missing=discover_repositories(&root,"Missing").unwrap();
+    assert_eq!(missing["matches"],serde_json::json!([]));
+    assert_eq!(missing["complete"],true);
+    assert_eq!(missing["outcome"],"no_matches_in_approved_workspace");
+    std::fs::create_dir_all(root.join("d1/d2/d3/d4/d5/d6/d7/Deep/.git")).unwrap();
+    let deep=discover_repositories(&root,"Deep").unwrap();
+    assert_eq!(deep["complete"],false);
+    assert_eq!(deep["outcome"],"incomplete");
+    assert!(deep["stop_reasons"].as_array().unwrap().iter().any(|r|r=="depth_limit"));
+    assert!(discover_repositories(&root.join("missing"),"Example").is_err());
     std::fs::remove_dir_all(dir.join("workspace")).unwrap();
     std::fs::remove_dir_all(dir.join("elsewhere")).unwrap();
     std::fs::remove_dir(dir).unwrap();

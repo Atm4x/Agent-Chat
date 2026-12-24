@@ -14,6 +14,7 @@ pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, A
 
 struct OwnerRuntime {
     bridge: crate::codex_mcp::bridge::Pool,
+    lsp: crate::coding::lsp::Pool,
     plan_generation:std::sync::atomic::AtomicU64,
     codex_initialized_at:std::sync::atomic::AtomicU64,
     agent_pass_generation:std::sync::atomic::AtomicU64,
@@ -27,6 +28,7 @@ struct OwnerRuntime {
     desktop_preferences_generation:std::sync::atomic::AtomicU64,
     #[cfg(all(debug_assertions,feature="desktop"))]
     harness: std::sync::OnceLock<(std::path::PathBuf,String,bool)>,
+    #[cfg(test)] fixture_process_timeout_ms_per_second:std::sync::atomic::AtomicU64,
     closing_at: std::sync::OnceLock<Instant>,
 }
 const SHUTDOWN_DRAIN: Duration=Duration::from_millis(650);
@@ -205,7 +207,7 @@ impl Store {
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),lsp:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]
@@ -214,9 +216,12 @@ impl Store {
             desktop_sound:std::sync::atomic::AtomicBool::new(std::env::var_os("AGENT_CHAT_MUTE").is_none()),
             #[cfg(feature="desktop")]
             desktop_preferences_generation:std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)] fixture_process_timeout_ms_per_second:std::sync::atomic::AtomicU64::new(0),
             closing_at:std::sync::OnceLock::new(),
         }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
     }
+    #[cfg(test)]
+    pub(crate) fn fixture_process_timeout_scale(&self,ms_per_second:u64){self.3.fixture_process_timeout_ms_per_second.store(ms_per_second,std::sync::atomic::Ordering::Release);}
     pub(crate) fn note_codex_mcp_initialized(&self){
         self.3.codex_initialized_at.store(approval::now(),std::sync::atomic::Ordering::Release);
     }
@@ -361,8 +366,12 @@ impl Store {
     pub fn check_session(&self,id:&str,t:&str)->Result<()> {Self::auth(&self.0.lock().unwrap(),id,t)}
     /// Local lifecycle signal; never appended to the owner's conversation.
     pub(crate) fn begin_app_shutdown(&self) {
-        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); self.3.bridge.shutdown(); }
+        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); self.3.bridge.shutdown(); self.3.lsp.shutdown(); }
     }
+    #[cfg(all(test,windows))]
+    pub(crate) fn fixture_lsp_idle_count(&self)->usize{self.3.lsp.idle_count()}
+    #[cfg(all(test,windows))]
+    pub(crate) fn fixture_lsp_confirmed_stops(&self)->usize{self.3.lsp.confirmed_stops()}
     pub(crate) fn require_app_running(&self)->Result<()> {
         if self.3.closing_at.get().is_some(){Err("Agent Chat is closing; no operation was started".into())}else{Ok(())}
     }
@@ -756,6 +765,8 @@ mod managed_host_access;
 pub(crate) use execution_access::PermissionRequest;
 mod output_store;
 mod process_observation;
+mod mcp_tool_usage;
+pub(crate) use mcp_tool_usage::McpToolUsage;
 pub(crate) use process_observation::ManagedProcessView;
 mod checkpoint_store;
 mod change_audit;

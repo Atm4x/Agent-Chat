@@ -18,9 +18,11 @@ use tokio::{
 
 pub(crate) const NESTED: &[&str] = &[
     "managed_exec_command",
+    "managed_get_operation",
     "managed_write_stdin",
     "managed_read_file",
     "managed_search_files",
+    "managed_lsp",
     "managed_list_dir",
     "managed_view_image",
     "managed_apply_patch",
@@ -68,8 +70,15 @@ pub(crate) fn record_operation(mid: i64) {
 pub(crate) struct Cells {
     entries: Mutex<HashMap<String, Arc<Cell>>>,
     memory: Mutex<HashMap<String, (Instant, HashMap<String, Value>)>>,
+    #[cfg(test)] fixture_expiry_ms:std::sync::atomic::AtomicU64,
 }
 impl Cells {
+    #[cfg(test)]
+    pub(crate) fn fixture_expiry(&self,ms:u64){self.fixture_expiry_ms.store(ms,Ordering::Release);}
+    fn lifetime(&self)->Duration{
+        #[cfg(test)] {let ms=self.fixture_expiry_ms.load(Ordering::Acquire);if ms>0{return Duration::from_millis(ms);}}
+        Duration::from_secs(300)
+    }
     #[cfg(feature="desktop")]
     pub(crate) fn started(&self, id: &str, message: i64) -> Option<Instant> {
         self.entries.lock().unwrap().get(id)
@@ -230,7 +239,7 @@ impl Worker {
             }
             obj.insert(k.to_owned(), json!(v));
         }
-        if name != "managed_write_stdin" {
+        if !matches!(name,"managed_write_stdin"|"managed_get_operation") {
             obj.entry("request_id")
                 .or_insert_with(|| json!(format!("cell-{id}-{seq}")));
         }
@@ -354,7 +363,7 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
                 return Err("Code Mode capacity reached".into());
             }
             let id = uuid::Uuid::new_v4().to_string();
-            let message_id=s.begin_code_observation(run,token,a,&id,code.len(),&scope)?;
+            let message_id=s.begin_code_observation(run,token,a,&id,code,&scope)?;
             let cell = Arc::new(Cell {
                 assignment: a.into(),
                 message_id,
@@ -420,7 +429,7 @@ async fn supervise(worker: Worker, cell: Arc<Cell>, ctx: Context, code: String, 
     let notifier=worker.store.notifier();
     let run=drive(&worker,&cell,&ctx,code,&id);
     tokio::pin!(run);
-    let expiry=tokio::time::sleep(Duration::from_secs(300));
+    let expiry=tokio::time::sleep(worker.store.code_cells().lifetime());
     tokio::pin!(expiry);
     let mut progress=tokio::time::interval(Duration::from_millis(100));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -473,11 +482,41 @@ fn node() -> Result<std::path::PathBuf> {
             candidates.push(dir.join(if cfg!(windows) { "node.exe" } else { "node" }));
         }
     }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| "Code Mode requires Node.js 22.15+ on this machine".into())
+    select_node(candidates)
+        .ok_or_else(|| "Code Mode unavailable: Node.js 22.15+ not found in configured local installation paths. Standalone managed tools remain available.".into())
 }
+fn select_node(candidates:Vec<std::path::PathBuf>)->Option<std::path::PathBuf>{
+    candidates.into_iter().find(|p|p.is_file())
+}
+
+/// Read-only discovery for project context; does not execute a PATH entry.
+/// A candidate's version/permission support is verified at actual launch.
+pub(crate) fn runtime_availability()->Value {
+    let found=node().is_ok();
+    json!({"available":if found{Value::Null}else{json!(false)},
+        "state":if found{"candidate_found_version_unverified"}else{"node_not_found"},
+        "minimum_node":"22.15.0","bundled":false,
+        "limits":{"cell_timeout_ms":300000,"nested_concurrent":32,"nested_total":256,
+            "assignment_memory_bytes":262144,"code_bytes":262144},
+        "supported_nested_tools":NESTED,
+        "standalone_tools_depend_on_profile":true})
+}
+
+fn supported_node_version(version:&str)->bool{
+    let mut parts=version.split('.');
+    let Some(major)=parts.next().and_then(|v|v.parse::<u32>().ok())else{return false;};
+    let Some(minor)=parts.next().and_then(|v|v.parse::<u32>().ok())else{return false;};
+    let Some(_patch)=parts.next().and_then(|v|v.parse::<u32>().ok())else{return false;};
+    parts.next().is_none()&&(major>22||major==22&&minor>=15)
+}
+#[cfg(test)]
+#[test]
+fn code_mode_runtime_missing_and_version_contract(){
+    assert!(select_node(Vec::new()).is_none());
+    for version in ["22.15.0","22.16.0","24.0.0"]{assert!(supported_node_version(version));}
+    for version in ["22.14.9","20.19.0","22.15","22.15.0-beta","foo"]{assert!(!supported_node_version(version));}
+}
+
 async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &str) -> Result<()> {
     let exe = node()?;
     let mut cmd = tokio::process::Command::new(&exe);
@@ -509,6 +548,19 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
         .map_err(|e| format!("Node startup: {e}"))?;
     let mut sink = child.stdin.take().ok_or("Node stdin")?;
     let mut source = BufReader::new(child.stdout.take().ok_or("Node stdout")?);
+    // Validate the actual process before giving it the cell or its memory.
+    // Node versions unable to start with the existing security flags fail
+    // closed; do not retry without permission enforcement.
+    let mut hello=Vec::new();
+    let size=tokio::time::timeout(Duration::from_secs(5),(&mut source).take(1024).read_until(b'\n',&mut hello))
+        .await.map_err(|_|"Code Mode runtime startup timed out; requires Node.js 22.15+ with permission support")?
+        .map_err(|e|e.to_string())?;
+    if size==0||size>=1024{return Err("Code Mode runtime failed its startup handshake; requires Node.js 22.15+ with permission support. Standalone managed tools remain available.".into());}
+    let handshake:Value=serde_json::from_slice(&hello).map_err(|_|"Invalid Code Mode runtime startup handshake")?;
+    if handshake["type"]!="runtime_ready"||handshake["permission"]!=true||
+        !handshake["node"].as_str().is_some_and(supported_node_version){
+        return Err("Code Mode unavailable: Node.js 22.15+ with permission enforcement is required. Standalone managed tools remain available.".into());
+    }
     let memory = {
         let mut all = w.store.code_cells().memory.lock().unwrap();
         all.retain(|_, (when, _)| when.elapsed() < Duration::from_secs(3600));

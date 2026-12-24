@@ -1,6 +1,6 @@
 """Isolated Windows/MCP transport benchmark; never use on a production endpoint.
 
-Provide a native cargo *test* executable. A synthetic credential is exchanged
+Provide a native cargo *test* executable. A synthetic local route is exchanged
 only via a private child pipe. Stdout carries timing data (no credentials).
 """
 import argparse
@@ -75,7 +75,7 @@ def run():
                 assert packet.get("structuredContent", {}).get("run_id"), "server did not commit"
                 raise ConnectionResetError("synthetic transport loss after authentication")
             try:
-                connect_runtime(lose_connect_reply, route["agent_ref"], route["agent_credential"], accept_role=route["role"])
+                connect_runtime(lose_connect_reply,accept_role=route["role"],model=route.get("model"),agent_name=route.get("agent_name"),slot_id=route.get("slot_id"))
             except ConnectOutcomeUnknown:
                 assert calls == ["managed_connect"], "agent authentication was replayed"
             else:
@@ -90,16 +90,15 @@ def run():
             aid = None
             aid,page=poll_worker_inbox(call,auth,aid,wait_ms=opts.mcp_wait_ms)
         else:
-            page, auth, aid = connect_runtime(call, route["agent_ref"], route["agent_credential"], accept_role=route["role"])
+            connect_args=dict(accept_role=route["role"],model=route.get("model"),agent_name=route.get("agent_name"),slot_id=route.get("slot_id"),agent_ref=route.get("agent_ref"),wait_ms=opts.mcp_wait_ms)
+            page, auth, aid = connect_runtime(call,**connect_args)
             if not page.get("messages"):
                 aid,page=poll_worker_inbox(call,auth,aid,wait_ms=opts.mcp_wait_ms)
         received = now_ms()
-        expected = {
-            "connected": ["managed_read_inbox"],
-            "assigned": ["managed_connect"],
-            "available": ["managed_connect", "managed_read_inbox"],
-        }
-        assert calls == expected[opts.bootstrap_route]
+        if opts.bootstrap_route == "connected":
+            assert calls==["managed_read_inbox"]
+        else:
+            assert calls in (["managed_connect"],["managed_connect","managed_read_inbox"])
         assert aid and page["assignment_id"] == aid
         inbox = page["messages"]
         sent = read_prefixed(child, "LATENCY_SENT ")
