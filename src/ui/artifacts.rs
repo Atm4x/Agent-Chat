@@ -1144,7 +1144,7 @@ mod tests{
         let rows=store.list_chat_artifacts("open-fixture").unwrap();
         let original=&rows.iter().find(|r|r.name!="Clipboard image.png").unwrap().id;
         let image=&rows.iter().find(|r|r.name=="Clipboard image.png").unwrap().id;
-        assert_eq!(store.chat_artifact_local_path("open-fixture",original).unwrap(),source.canonicalize().unwrap());
+        assert_eq!(store.chat_artifact_local_path("open-fixture",original).unwrap(),crate::project_context::canonical_existing(&source).unwrap());
         let local=store.chat_artifact_local_path("open-fixture",image).unwrap();
         assert_eq!(std::fs::read(&local).unwrap(),crate::attachments::fixture().bytes);
         assert_eq!(store.chat_artifact_local_path("open-fixture",image).unwrap(),local);

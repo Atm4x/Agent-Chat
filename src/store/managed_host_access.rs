@@ -513,6 +513,6 @@ mod tests {
         for name in ["migration.sqlite3","migration.sqlite3-wal","migration.sqlite3-shm"]{
             let path=sandbox.join(name);if path.is_file(){fs::remove_file(path).unwrap();}
         }
-        fs::remove_dir(one).unwrap();fs::remove_dir(two).unwrap();fs::remove_dir(sandbox).unwrap();
+        fs::remove_dir(one).unwrap();fs::remove_dir(two).unwrap();fs::remove_dir(sandbox.join("migration.sqlite3.artifacts")).unwrap();fs::remove_dir(sandbox).unwrap();
     }
 }

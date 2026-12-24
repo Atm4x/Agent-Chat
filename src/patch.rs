@@ -176,6 +176,22 @@ fn verify(root:&Path,s:&Step)->Result<()> {if snapshot(root,&s.path)?!=s.before{
 pub(crate) fn verify_plan(root:&Path,steps:&[Step])->Result<()> {for s in steps{verify(root,s)?;}Ok(())}
 struct Temp {path:PathBuf,owned:bool}
 impl Drop for Temp{fn drop(&mut self){if self.owned{let _=fs::remove_file(&self.path);}}}
+/// Publish the staged file without replacing an independently created destination.
+/// Windows supports a same-volume no-replace move even on filesystems without hardlinks.
+#[cfg(windows)]
+fn install_new_file(from:&Path,to:&Path)->std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW,MOVEFILE_WRITE_THROUGH};
+    let source=from.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let dest=to.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    unsafe{MoveFileExW(PCWSTR(source.as_ptr()),PCWSTR(dest.as_ptr()),MOVEFILE_WRITE_THROUGH)}.map_err(std::io::Error::other)
+}
+#[cfg(not(windows))]
+fn install_new_file(from:&Path,to:&Path)->std::io::Result<()> {
+    fs::hard_link(from,to)?;
+    fs::remove_file(from)
+}
 /// Persist intent immediately before each effect; acknowledge only after the actual syscall and postimage check.
 pub(crate) fn run_plan(root:&Path,steps:&[Step],check:impl FnMut()->Result<()>,mut before:impl FnMut(usize)->Result<()>,after:impl FnMut(usize)->Result<()>)->Result<String>{
     run_plan_fenced(root,steps,check,|i,effect|{before(i)?;effect()},after)
@@ -200,7 +216,7 @@ pub(crate) fn run_plan_fenced(
                     f.write_all(&image.bytes).map_err(|e|e.to_string())?;set_mode(&f,image.mode).map_err(|e|e.to_string())?;f.sync_all().map_err(|e|e.to_string())?;drop(f);
                     verify(root,s)?;attempted=true;
                     if s.before.is_some(){fs::rename(&temp.path,&path).map_err(|e|e.to_string())?;temp.owned=false;}
-                    else{fs::hard_link(&temp.path,&path).map_err(|e|e.to_string())?;}
+                    else{install_new_file(&temp.path,&path).map_err(|e|e.to_string())?;temp.owned=false;}
                 }else{
                     attempted=true;fs::remove_file(&path).map_err(|e|e.to_string())?;
                 }
@@ -217,10 +233,11 @@ pub fn apply(root:&Path,raw:&str,mut admit:impl FnMut()->Result<()>)->Result<Str
 
 #[cfg(test)]mod tests{
     use super::*;
-    fn root()->PathBuf{let p=std::env::temp_dir().join(format!("acpatch-{}",uuid::Uuid::new_v4()));fs::create_dir(&p).unwrap();p}
+    fn root()->PathBuf{let p=std::env::temp_dir().join(format!("acpatch-{}",uuid::Uuid::new_v4()));fs::create_dir(&p).unwrap();crate::project_context::canonical_directory(&p).unwrap()}
     #[test]fn add_update_move_delete_and_strict_context(){let p=root();fs::write(p.join("x"),b"a\r\nb\r\n").unwrap();fs::write(p.join("z"),b"delete\n").unwrap();
         let patch="*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n a\n-b\n+c\n*** End of File\n*** Add File: new\n+hello\n*** Delete File: z\n*** End Patch";
         apply(&p,patch,||Ok(())).unwrap();assert_eq!(fs::read(p.join("y")).unwrap(),b"a\r\nc\r\n");assert_eq!(fs::read(p.join("new")).unwrap(),b"hello\n");assert!(!p.join("x").exists()&&!p.join("z").exists());fs::remove_dir_all(p).unwrap();}
+    #[test]fn staged_new_file_never_overwrites_a_competing_destination(){let p=root();let from=p.join("stage");let to=p.join("dest");fs::write(&from,b"staged").unwrap();fs::write(&to,b"competing").unwrap();assert!(install_new_file(&from,&to).is_err());assert_eq!(fs::read(&to).unwrap(),b"competing");assert_eq!(fs::read(&from).unwrap(),b"staged");fs::remove_file(&to).unwrap();install_new_file(&from,&to).unwrap();assert!(!from.exists());assert_eq!(fs::read(&to).unwrap(),b"staged");fs::remove_file(&to).unwrap();fs::remove_dir(p).unwrap();}
     #[test]fn validation_stages_every_file_before_effects(){let p=root();fs::write(p.join("x"),b"same\nsame\n").unwrap();let patch="*** Begin Patch\n*** Add File: new\n+hello\n*** Update File: x\n@@\n-same\n+other\n*** End Patch";let mut calls=0;assert!(apply(&p,patch,||{calls+=1;Ok(())}).is_err());assert_eq!(calls,0);assert!(!p.join("new").exists());assert!(validate("*** Begin Patch\n*** Add File: ../outside\n+x\n*** End Patch").is_err());fs::remove_dir_all(p).unwrap();}
     #[test]fn stage_commit_checks_steering(){let p=root();fs::write(p.join("x"),b"a\n").unwrap();let patch="*** Begin Patch\n*** Update File: x\n@@\n-a\n+b\n*** End Patch";let mut checks=0;assert!(apply(&p,patch,||{checks+=1;if checks==2{Err("STEERING_REQUIRED".into())}else{Ok(())}}).is_err());assert_eq!(fs::read(p.join("x")).unwrap(),b"a\n");assert_eq!(fs::read_dir(&p).unwrap().count(),1);fs::remove_dir_all(p).unwrap();}
 }

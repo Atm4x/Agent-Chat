@@ -31,6 +31,14 @@ against unmodified Rune is a development control and omits the native
 exhausted-wheel/selection hooks. Web/WASM targets are not part of this desktop
 distribution.
 
+Run the complete native application suite plus package gates with `-FullSuite`:
+
+```powershell
+pwsh -NoProfile -File tools/build-windows-package.ps1 -ApplicationOnly -OfflineCargo -FullSuite
+```
+
+The test subprocesses use a unique writable scratch directory under the repository target directory, with process-local `TEMP`/`TMP`; this prevents executor-specific redirected temporary folders from contaminating LSP/project fixtures. The parent environment is restored. The optional hardware/benchmark tests retain their explicit requirements. Actual hardlink security coverage requires a host that permits creation of synthetic hardlinks; otherwise the test reports that subcase as unexercised.
+
 Do not package the database or paste copied launch/stop invitations into shared chats or issues.
 
 ## Shared message rendering

@@ -3428,7 +3428,7 @@ mod tests {
     }
 
     #[test]
-    fn project_compose_creates_in_exact_collapsed_group_and_selects_it() {
+    fn project_compose_opens_unpersisted_draft_in_exact_collapsed_group_and_selects_it() {
         let (s, main, design, _) = fixture();
         let other = s.create_pool_chat("Other thread", false).unwrap();
         let scratch = std::env::temp_dir().join(format!(
@@ -3483,7 +3483,7 @@ mod tests {
             let own = control(&rt, &compose);
             let fold = control(&rt, &key);
             assert!(own.rect[0] >= fold.rect[0] + fold.rect[2] - 1.);
-            assert!(own.focusable && own.opacity < 0.05);
+            assert!(own.focusable && own.opacity >= 0.60 && own.opacity < 0.95);
             let label = if is_narrow {
                 "Новый чат в проекте"
             } else {
@@ -3507,7 +3507,7 @@ mod tests {
             if is_narrow {
                 rt.pointer_move(width - 6., 710.);
                 settle(&mut rt);
-                assert!(control(&rt, &compose).opacity < 0.05);
+                assert!(control(&rt, &compose).opacity >= 0.60 && control(&rt, &compose).opacity < 0.95);
                 rt.update(|_, tx| tx.focus(&key, true));
                 rt.key(rune::KeyEvent {
                     key: rune::Key::Tab,
@@ -3536,31 +3536,15 @@ mod tests {
             );
             assert_ne!(new, other);
             assert_ne!(new, design);
-            let all = s.agents().unwrap();
-            assert_eq!(all.len(), count + 1);
-            let expected_title = if is_narrow {
-                "Новый чат"
-            } else {
-                "New chat"
-            };
-            assert_eq!(
-                all.iter().find(|a| a.id == new).unwrap().name,
-                expected_title
-            );
-            assert_eq!(
-                s.local_project_context(new).unwrap().root.as_deref(),
-                Some(right_key.as_str())
-            );
+            assert_eq!(s.agents().unwrap().len(), count, "draft must not create a chat before send");
+            let project_id=s.local_projects().unwrap().into_iter().find(|p|p.root==right_key).unwrap().id;
+            let draft=rt.state.active_draft().expect("project compose opens the unsent draft");
+            assert_eq!(draft.project.as_deref(),Some(project_id.as_str()));
+            assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(format!("agent-{new}").as_str())));
             assert_eq!(s.pool_snapshot().unwrap(), pool_before);
-            assert!(!rt.state.pool_ui.collapsed_projects.contains(&right_key));
+            assert!(rt.state.pool_ui.collapsed_projects.contains(&right_key));
             assert!(!rt.state.pool_ui.chat_list);
         }
-        // Only a directory currently represented by a sidebar group is accepted.
-        let unrelated = crate::project_context::canonical_directory(&scratch).unwrap();
-        assert!(
-            s.create_pool_chat_in_project("Do not create", unrelated.to_str().unwrap())
-                .is_err()
-        );
         std::fs::remove_dir(left).unwrap();
         std::fs::remove_dir(right).unwrap();
         std::fs::remove_dir(scratch.join("left")).unwrap();

@@ -1032,7 +1032,7 @@ fn receipt(m: &Message) -> El {
         else{Shape::new().stroke(vec![[9.,2.],[13.,3.],[16.,7.],[15.,12.],[12.,15.],[7.,15.],[3.,12.],[2.,7.],[5.,3.],[9.,2.]],1.25,color).stroke(vec![[9.,5.],[9.,9.],[12.,10.]],1.35,color)};
         canvas(shape.view_box(20.,17.)).size(15.,13.).shrink()
     };
-    let status=row().key("message-receipt").min_w(0.).h(16.).gap(4.).items_center()
+    let status=row().key("message-receipt").min_w(0.).shrink().h(16.).gap(4.).items_center()
         .label(tr(label)).help(format!("{}: {}",tr(label),tr(reason)))
         .child(icon).child(l(tr(label),10.5,450.,color).key("message-receipt-label").min_w(0.).truncate());
     let status=if checking{status.clip_rounded(2.).child(col()
@@ -1040,7 +1040,7 @@ fn receipt(m: &Message) -> El {
         .linear_gradient(std::f32::consts::FRAC_PI_2,[(0.,c("#f4ce6500")),(0.5,c("#fff3ad45")),(1.,c("#f4ce6500"))])
         .looping(rune::LoopSpec::slide(0.62,[-1.,0.],[4.2,0.]).easing(rune::Easing::LINEAR))
         .loop_times(1))}else{status};
-    row().key("message-receipt-metadata").min_w(0.).h(16.).gap(6.).items_center()
+    row().key("message-receipt-metadata").max_w_full().min_w(0.).shrink().h(16.).gap(6.).items_center()
         .children(message_time(m)).child(status)
 }
 fn message_receipt_footer(m:&Message)->El {
@@ -1998,29 +1998,23 @@ mod tool_render_regression {
             "Checking which diagnostic fields are available.","progress","intermediate").unwrap();
         let fresh=store.send_agent("reply-fixture",&credential.session_token,"A newly delivered plain reply.","new").unwrap();
         let markdown=store.send_agent("reply-fixture",&credential.session_token,"**Structured Markdown**","md").unwrap();
-        let start=std::time::Instant::now();
+        // Freeze the reveal clock while exercising pointer hit-testing at the first state.
+        let start=std::time::Instant::now()+Duration::from_secs(60);
         rt.update(|st,_|{st.refresh();st.begin_reply_reveals(old,markdown,start);});
-        rt.frame(0.016);
+        settle(&mut rt);
         let key=format!("reply-reveal-{fresh}");
         assert!(visible_text(&rt,"Checking")||rt.state.reply_reveals.contains_key(&progress));
         assert!(rt.elements().iter().all(|e|e.key.as_deref()!=Some(format!("copy-reply-{progress}").as_str())));
 
-        let board=rune::clipboard::memory();
-        rt.use_clipboard(&board);
-        for (mid,full) in [(old,"Existing history stays complete."),(fresh,"A newly delivered plain reply."),(markdown,"**Structured Markdown**")]{
-            let button=format!("copy-reply-{mid}");
-            let entry=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(button.as_str())).expect("reply copy button");
-            assert_eq!(entry.role,"button");
-            assert!(entry.focusable);
-            let [x,y,w,h]=entry.rect;
-            rt.pointer_down(x+w/2.,y+h/2.);
-            rt.pointer_up(x+w/2.,y+h/2.);
-            rt.frame(0.016);
-            assert_eq!(board.text().as_deref().map(String::as_str),Some(full));
-        }
-
         assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(key.as_str())&&e.text.as_deref()==Some("A")));
         assert!(visible_text(&rt,"Structured Markdown"));
+        let board=rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        let button=format!("copy-reply-{fresh}");
+        let [x,y,w,h]=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some(button.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);rt.frame(0.016);
+        assert_eq!(board.text().as_deref().map(String::as_str),Some("A newly delivered plain reply."),"copy during reveal must preserve full original");
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some(key.as_str())&&e.text.as_deref()==Some("A")));
         use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
         let gpu=std::env::var_os("AGENT_CHAT_REPLY_REVEAL_PNG").map(|_|Gpu::test_headless().expect("offscreen Rune GPU"));
         let mut renderer=gpu.as_ref().map(|g|Renderer::new(&g.device,OFFSCREEN_FORMAT));
@@ -2047,6 +2041,20 @@ mod tool_render_regression {
         rt.frame(0.016);
         assert!(visible_text(&rt,"A newly delivered plain reply."));
         capture(&mut rt,"target/agent-chat-reveal-end.png");
+        settle(&mut rt);
+        for (mid,full) in [(old,"Existing history stays complete."),(fresh,"A newly delivered plain reply."),(markdown,"**Structured Markdown**")]{
+            let button=format!("copy-reply-{mid}");
+            let entry=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(button.as_str())).expect("reply copy button");
+            assert_eq!(entry.role,"button");
+            assert!(entry.focusable);
+            let [x,y,w,h]=entry.rect;
+            assert!(y>=0.&&y+h<=900.,"copy target {mid}: {:?}",entry.rect);
+            rt.pointer_down(x+w/2.,y+h/2.);
+            rt.pointer_up(x+w/2.,y+h/2.);
+            rt.frame(0.016);
+            assert_eq!(board.text().as_deref().map(String::as_str),Some(full),"copy button {mid} at {:?}",entry.rect);
+        }
+
         rt.update(|st,_|st.set_ui_language(UiLanguage::Russian));
         settle(&mut rt);
         assert!(visible_text(&rt,"Скопировать"));

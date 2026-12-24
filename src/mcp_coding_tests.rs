@@ -68,12 +68,14 @@ async fn coding_roundtrip_and_steering() {
         .call("managed_list_dir", with(&base, json!({"path":"."})))
         .await;
     assert!(listing["directory_entries"].as_array().unwrap().iter().any(|entry|entry=="code.txt"));
-    let body="*** Begin Patch\n*** Update File: code.txt\n@@\n first\n-second\n+changed\n*** End Patch";
+    let body="*** Begin Patch\n*** Update File: code.txt\n@@\n first\n-second\n+changed\n*** Add File: created.txt\n+exact new bytes\n*** End Patch";
+    let created=cwd.join("created.txt");
     let unsigned=s.send_user_composed_to(&chat,Some(&id),"unsigned fixture",&[],None).unwrap();
     client.call("managed_read_inbox",json!({})).await;
     client.accept_fixture(json!({"message_id":unsigned})).await;
     let refused=client.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":with(&base,json!({"request_id":"unsigned","owner_message_id":unsigned,"patch":body}))}),false).await;
     assert_eq!(refused["isError"],true);
+    assert!(!created.exists());
     s.authorize_synthetic_owner_for_acceptance();
     let task=s.send_user_composed_to(&chat,Some(&id),"signed fixture",&[],None).unwrap();
     client.call("managed_read_inbox",json!({})).await;
@@ -87,6 +89,11 @@ async fn coding_roundtrip_and_steering() {
     );
     let replay = client.call("managed_apply_patch", patch.clone()).await;
     assert_eq!(replay["operation_id"], first["operation_id"]);
+    assert_eq!(fs::read(&created).unwrap(),b"exact new bytes\n");
+    let no_overwrite=client.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":with(&base,json!({"request_id":"patch-existing-destination","owner_message_id":task,"patch":"*** Begin Patch\n*** Add File: created.txt\n+replace attempt\n*** End Patch"}))}),false).await;
+    assert_eq!(no_overwrite["isError"],true,"{no_overwrite}");
+    assert!(no_overwrite.to_string().contains("Add target exists"),"{no_overwrite}");
+    assert_eq!(fs::read(&created).unwrap(),b"exact new bytes\n");
     let img = cwd.join("example.png");
     image::RgbImage::new(4, 4).save(&img).unwrap();
     let preview = client
@@ -196,6 +203,7 @@ async fn coding_roundtrip_and_steering() {
     fs::remove_file(img).unwrap();
     fs::remove_file(outside).unwrap();
     fs::remove_file(source).unwrap();
+    fs::remove_file(created).unwrap();
     fs::remove_dir(cwd).unwrap();
     fs::remove_dir(root).unwrap();
 }

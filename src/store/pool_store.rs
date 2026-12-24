@@ -325,11 +325,6 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(crate) fn create_pool_chat_in_project(&self, title: &str, root: &str) -> Result<String> {
-        self.create_pool_chat_bound(title, false, Some(root), false)
-    }
-
-    #[cfg(test)]
     pub(crate) fn create_new_pool_chat(&self,title:&str,root:Option<&str>)->Result<String>{
         self.create_pool_chat_bound(title,false,root,true)
     }
@@ -3795,7 +3790,11 @@ mod tests {
         let target=p.0.join("fixture.md");
         std::fs::write(&target,wanted.as_bytes()).unwrap();
         std::fs::write(p.0.join(".env"),"synthetic=secret").unwrap();
-        std::fs::hard_link(&target,p.0.join("linked.md")).unwrap();
+        let linked=match std::fs::hard_link(&target,p.0.join("linked.md")) {
+            Ok(())=>true,
+            Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied=>{eprintln!("Host denied synthetic hardlink creation; hardlink-specific denial not exercised");false},
+            Err(e)=>panic!("Cannot create synthetic hardlink: {e}"),
+        };
         let s=store();
         let chat=s.create_pool_chat("Selected fixture",false).unwrap();
         let w=launch(&s,Some(&chat),"gpt-6.3-astra");
@@ -3807,9 +3806,11 @@ mod tests {
         for path in [".env","../elsewhere","C:/elsewhere","NUL","abc:stream","id_rsa.txt","secrets/access.md"] {
             assert!(s.request_pool_read(&w.run_id,&w.runtime_token,&a.id,path,read(path)).is_err(),"{path}");
         }
-        let (op,_)=s.request_pool_read(&w.run_id,&w.runtime_token,&a.id,"hardlink",read("linked.md")).unwrap();
-        assert_eq!(settle_operation(&s,&w,&a.id,op).status,"failed");
-        std::fs::remove_file(p.0.join("linked.md")).unwrap();
+        if linked {
+            let (op,_)=s.request_pool_read(&w.run_id,&w.runtime_token,&a.id,"hardlink",read("linked.md")).unwrap();
+            assert_eq!(settle_operation(&s,&w,&a.id,op).status,"failed");
+            std::fs::remove_file(p.0.join("linked.md")).unwrap();
+        }
         let (op,_)=s.request_pool_read(&w.run_id,&w.runtime_token,&a.id,"no-hello",read("fixture.md")).unwrap();
         let done=settle_operation(&s,&w,&a.id,op);
         assert_eq!(done.status,"succeeded","{}",done.stderr);

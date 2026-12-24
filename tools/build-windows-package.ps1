@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Test,
+    [switch]$FullSuite,
     [switch]$OfflineCargo,
     [switch]$ApplicationOnly,
     [string]$CargoTargetDir = 'target/package-build',
@@ -93,29 +94,43 @@ if ($CargoBuildDir) {
 if ($OfflineCargo) { $argsCargo += '--offline' }
 cargo build @argsCargo
 Assert-Native 'Windows Cargo build'
-if ($Test) {
-    cargo test @argsCargo history_ui_tests
-    Assert-Native 'Native continuous history, search and edge input'
-    $argsEngineTest = @($argsCargo | Where-Object { $_ -notin @('--bin','agent-chat') })
-    cargo test @argsEngineTest --test rune_vertical_wheel_exhaustion
-    Assert-Native 'Rune routed wheel ownership, nested scroll and exhausted edge'
-    foreach ($case in @(
-        'historical_offline_address_unsigned_adoption_preserves_undelivered_queue',
-        'new_worker_without_dot_signer_only_receives_its_new_owner_route_and_can_reenter',
-        'fresh_stale_seat_connect_wait_delivers_only_new_inbox_and_fences_old_session',
-        'fresh_named_worker_prefers_last_vacant_slot_without_inheriting_offline_mail',
-        'owner_restore_ticket_settles_without_reservation_and_does_not_authenticate_fresh_identity',
-        'managed_send_unknown_receipt_is_idempotent_and_does_not_consume_new_steering',
-        'lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects',
-        'native_composer_lists_only_current_slots_and_keeps_selected_owner',
-        'native_composer_keeps_exact_worker_during_steering_and_across_normal_completion',
-        'native_launch_request_copies_metadata_only_without_claiming_a_slot',
-        'signature_receipt_replaces_the_read_state_in_one_native_ru_en_row',
-        'native_wasmi_math_preview_geometry_and_pixels',
-        'literal_math_and_end_of_turn_alert_on_the_managed_http_route'
-    )) {
-        cargo test @argsCargo $case
-        Assert-Native $case
+if ($Test -or $FullSuite) {
+    # Use an ordinary per-run scratch folder, not a redirected executor/AppContainer
+    # TEMP whose ACLs and host path are unsuitable for synthetic Windows child processes.
+    $previousTemp = $env:TEMP; $previousTmp = $env:TMP
+    $fixtureTemp = Join-Path $target ('test-scratch-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixtureTemp | Out-Null
+    $env:TEMP = $fixtureTemp; $env:TMP = $fixtureTemp
+    try {
+        if ($FullSuite) {
+            cargo test @argsCargo
+            Assert-Native 'Complete Agent Chat test suite'
+        }
+        cargo test @argsCargo history_ui_tests
+        Assert-Native 'Native continuous history, search and edge input'
+        $argsEngineTest = @($argsCargo | Where-Object { $_ -notin @('--bin','agent-chat') })
+        cargo test @argsEngineTest --test rune_vertical_wheel_exhaustion
+        Assert-Native 'Rune routed wheel ownership, nested scroll and exhausted edge'
+        foreach ($case in @(
+            'historical_offline_address_unsigned_adoption_preserves_undelivered_queue',
+            'new_worker_without_dot_signer_only_receives_its_new_owner_route_and_can_reenter',
+            'fresh_stale_seat_connect_wait_delivers_only_new_inbox_and_fences_old_session',
+            'fresh_named_worker_prefers_last_vacant_slot_without_inheriting_offline_mail',
+            'owner_restore_ticket_settles_without_reservation_and_does_not_authenticate_fresh_identity',
+            'managed_send_unknown_receipt_is_idempotent_and_does_not_consume_new_steering',
+            'lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects',
+            'native_composer_lists_only_current_slots_and_keeps_selected_owner',
+            'native_composer_keeps_exact_worker_during_steering_and_across_normal_completion',
+            'native_launch_request_copies_metadata_only_without_claiming_a_slot',
+            'signature_receipt_replaces_the_read_state_in_one_native_ru_en_row',
+            'native_wasmi_math_preview_geometry_and_pixels',
+            'literal_math_and_end_of_turn_alert_on_the_managed_http_route'
+        )) {
+            cargo test @argsCargo $case
+            Assert-Native $case
+        }
+    } finally {
+        $env:TEMP = $previousTemp; $env:TMP = $previousTmp
     }
 }
 if ($ApplicationOnly) {

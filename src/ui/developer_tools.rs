@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(stale["isError"],true,"the saved profile is not a replay permission");
         let receipt=client.proof_fixture(extras(&second,json!({"message_id":second_mid}))).await;
         assert_eq!(receipt["current_owner_message"],true);
-        let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows)}))).await;
+        let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows),"wait_until":"exit","yield_time_ms":10000}))).await;
         assert_eq!(out["exit_code"],7,"{out}");
         assert_eq!(out["output_mode"],if cfg!(windows){"terminal_combined"}else{"separate_pipes"});
         assert!(crate::local_tool::vt_preview(out["output_delta"]["stdout"]["data"].as_str().unwrap_or("")).contains("host-output"));
@@ -769,6 +769,7 @@ mod tests {
             }}
         }
         fs::remove_file(unprepared).unwrap();
+        fs::remove_dir(scratch.join("chat-profile-test.sqlite3.artifacts")).unwrap();
         clear_workspace(&scratch,&root);
     }
 
