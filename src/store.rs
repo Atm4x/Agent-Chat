@@ -182,7 +182,13 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS message_kinds(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('intermediate','final')));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS visual_state(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,payload TEXT NOT NULL);").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, info TEXT NOT NULL, source_path TEXT NOT NULL, object_digest TEXT NOT NULL CHECK(length(object_digest)=64));").map_err(err)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chat_project_shortcuts(chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL, PRIMARY KEY(chat,root));").map_err(err)?;
+        // Only pre-v16 databases use per-chat shortcut rows. New projects
+        // are durable and the binding references the one canonical project root.
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='projects' AND type='table')",[],|r|r.get::<_,bool>(0)).map_err(err)? {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,root TEXT NOT NULL REFERENCES projects(root) ON UPDATE CASCADE);").map_err(err)?;
+        }else{
+            db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chat_project_shortcuts(chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL, PRIMARY KEY(chat,root));").map_err(err)?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS diff_snapshots(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,snapshot_id TEXT NOT NULL,manifest TEXT NOT NULL,total_bytes INTEGER NOT NULL CHECK(total_bytes>0),PRIMARY KEY(agent,snapshot_id)); CREATE TABLE IF NOT EXISTS diff_snapshot_files(agent TEXT NOT NULL,snapshot_id TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),payload TEXT NOT NULL,PRIMARY KEY(agent,snapshot_id,ordinal),FOREIGN KEY(agent,snapshot_id) REFERENCES diff_snapshots(agent,snapshot_id) ON DELETE CASCADE);").map_err(err)?;
         Self::reset_proxy(&db)?;
         Self::init_steering(&db)?;
@@ -250,6 +256,8 @@ impl Store {
         }
         Ok(())
     }
+    #[cfg(feature="desktop")]
+    pub(crate) fn desktop_preferences_file(&self)->Option<&std::path::Path>{self.3.desktop_preferences.get().map(std::path::PathBuf::as_path)}
     #[cfg(feature="desktop")]
     pub(crate) fn desktop_language(&self) -> Result<Option<String>> {
         self.desktop_language_in(&self.0.lock().unwrap())
@@ -791,6 +799,7 @@ mod steering_store;
 pub(crate) use steering_store::REQUIRED as STEERING_REQUIRED;
 #[path="store/project_store.rs"]
 mod project_store;
+pub(crate) use project_store::Project;
 mod owner_store;
 mod identity_store;
 mod signing_store;

@@ -192,6 +192,8 @@ pub struct Origin {
 
 #[derive(Debug, Serialize)]
 pub struct InboxEntry {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub chat_title_suggestion: Option<&'static str>,
     pub kind: String,
     pub sender: &'static str,
     pub owner_receipt_available: bool,

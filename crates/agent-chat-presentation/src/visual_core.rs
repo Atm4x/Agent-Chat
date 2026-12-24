@@ -26,7 +26,7 @@ pub fn metric( name: &str, value: &str, unit: &str, tone: Option<dsl::TextTone>)
         col()
             .w_full()
             .gap(3.)
-            .child(label(name, 12., 500., MUTED))
+            .child(label(name, 12., 500., MUTED).selectable(true))
             .child(rune::rich(format!("{value}{unit}"),if unit.is_empty(){vec![]}else{vec![rune::Span::new(value.len(),value.len()+unit.len()).size(13.).weight(450.).color(c(MUTED))]}).font(TextStyle::new(23.,600.).lh(29.).features("'tnum' 1")).color(c(tone_color(tone,value))).wrap().selectable(true))
     }
 
@@ -52,8 +52,8 @@ pub fn document(children: Vec<El>) -> El {
 #[inline(never)]
 pub fn section(title: String, description: String, children: Vec<El>) -> El {
     col().w_full().gap(9.)
-        .child(label(title,16.,650.,INK))
-        .children((!description.is_empty()).then(|| label(description,13.,400.,MUTED)))
+        .child(label(title,16.,650.,INK).selectable(true))
+        .children((!description.is_empty()).then(|| label(description,13.,400.,MUTED).selectable(true)))
         .children(children)
 }
 #[inline(never)]

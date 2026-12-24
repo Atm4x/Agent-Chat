@@ -23,7 +23,29 @@ const STEPS:&[Step]=&[
     Step{version:13,name:"local-mcp-tool-usage",run:local_mcp_tool_usage},
     Step{version:14,name:"streaming-artifact-chunks",run:Store::upgrade_artifact_chunks},
     Step{version:15,name:"reference-and-owned-artifacts",run:Store::upgrade_artifact_references},
+    Step{version:16,name:"persistent-project-catalog",run:persistent_projects},
 ];
+
+fn persistent_projects(db:&Connection)->Result<()> {
+    // One project per previously known directory; never canonicalize or drop
+    // inaccessible historic paths during upgrade. A folder may be offline.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='projects' AND type='table')",[],|r|r.get::<_,bool>(0)).map_err(err)? {
+        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,root TEXT NOT NULL UNIQUE,title TEXT NOT NULL);").map_err(err)?;
+        let roots={let mut q=db.prepare("SELECT root FROM chat_projects UNION SELECT root FROM chat_project_shortcuts ORDER BY root").map_err(err)?;
+            q.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+        for root in roots{
+            let title=Store::project_default_title(&root);
+            db.execute("INSERT INTO projects(id,root,title) VALUES(?1,?2,?3)",params![Uuid::new_v4().simple().to_string(),root,title]).map_err(err)?;
+        }
+        db.execute_batch("ALTER TABLE chat_projects RENAME TO migration_v16_chat_projects;
+          CREATE TABLE chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,root TEXT NOT NULL REFERENCES projects(root) ON UPDATE CASCADE);
+          INSERT INTO chat_projects SELECT agent,root FROM migration_v16_chat_projects;
+          DROP TABLE migration_v16_chat_projects;
+          DROP TABLE chat_project_shortcuts;").map_err(err)?;
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS chat_title_suggestions(chat TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS chat_title_receipts(chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,assignment TEXT NOT NULL,request_id TEXT NOT NULL,title TEXT NOT NULL,PRIMARY KEY(chat,assignment,request_id));").map_err(err)
+}
 
 fn local_mcp_tool_usage(db:&Connection)->Result<()> {
     // Aggregate from actual invocations only. Older operation history cannot
@@ -546,7 +568,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),15);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),16);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -891,7 +913,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),15);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),16);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

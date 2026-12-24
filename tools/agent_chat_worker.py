@@ -295,6 +295,7 @@ SPECS = {
     **CODING_SPECS,
     "request_owner": ("managed_request_owner_authorization", {"message_id"}, {"request_id"}),
     "preview_ui": ("managed_preview_ui", {"jsx"}, {"width", "height"}),
+    "set_chat_title": ("managed_set_chat_title", {"request_id", "title"}, set()),
     "history": ("managed_read_history", set(), {"before_id", "limit", "scope", "message_id", "include_visuals", "include_document"}),
     "report": ("managed_report_activity", {"detail"}, set()),
     "send": ("managed_send_message", set(), {"text", "jsx", "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),

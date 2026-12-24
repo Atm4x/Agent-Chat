@@ -17,6 +17,12 @@ impl Store {
         Self::auth(&db,id,t)?;
         Ok(self.3.signing.lock().unwrap().receipt(id,&approval::session_id(t),message_id,approval::now()))
     }
+    #[cfg(feature="desktop")]
+    pub(crate) fn local_draft_signing_remaining(&self)->u64 {
+        let db=self.0.lock().unwrap();let now=approval::now();
+        let Some((epoch,until)) = current_device_lease(&db).ok().flatten() else { return 0; };
+        self.3.signing.lock().unwrap().device_proof(&epoch,now).map_or(0, |_| (until as u64).saturating_sub(now))
+    }
     pub fn local_message_signing_remaining(&self,id:&str)->u64{
         let db=self.0.lock().unwrap();
         let token=db.query_row("SELECT session FROM agents WHERE id=?1",[id],|r|r.get::<_,Option<String>>(0)).ok().flatten();

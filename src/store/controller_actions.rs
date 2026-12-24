@@ -148,11 +148,10 @@ impl Store{
                 let chat=string(v,"chat_id")?;
                 require_active_chat(&tx,chat)?;
                 let mut result=Self::controller_chat_settings(&tx,chat)?;
-                let mut stmt=tx.prepare("SELECT DISTINCT p.root FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
-                    WHERE c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats x WHERE x.id=c.id) ORDER BY p.root LIMIT 100").map_err(err)?;
+                let mut stmt=tx.prepare("SELECT root FROM projects ORDER BY root LIMIT 100").map_err(err)?;
                 let options=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
                 result["approved_project_options"]=json_macro!(options);
-                result["available_updates"]=json_macro!(["title","detach_project","project_root","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"]);
+                result["available_updates"]=json_macro!(["title","detach_project","project_root","command_profile","forbid_project_writes"]);
                 result
             }
             "get_app_settings"=>{
@@ -200,7 +199,7 @@ impl Store{
             "set_orchestrator"=>&["request_id","enabled"],
             #[cfg(feature="desktop")]
             "update_app_settings"=>&["request_id","language","notification_sound"],
-            "update_settings"=>&["chat_id","request_id","expected_revision","title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"],
+            "update_settings"=>&["chat_id","request_id","expected_revision","title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes"],
             "delete_chat"=>&["chat_id","request_id","confirm_delete"],
             "select_recipient"=>&["chat_id","request_id","run_id"],
             "record_host"|"stop"|"restore"=>&["chat_id","request_id","run_id","host_ref"],
@@ -341,20 +340,8 @@ impl Store{
         if v.get("expected_revision")!=view.get("revision"){
             return Err("Chat settings changed; reload settings before updating".into());
         }
-        if !["title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes","project_shortcut_add","project_shortcut_remove"].iter().any(|k|v.get(*k).is_some()){
+        if !["title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes"].iter().any(|k|v.get(*k).is_some()){
             return Err("Provide an explicit chat settings change".into());
-        }
-        for (name,add) in [("project_shortcut_add",true),("project_shortcut_remove",false)]{
-            if let Some(value)=v.get(name){
-                let root=value.as_str().ok_or("Provide the exact project shortcut path")?;
-                if add{
-                    let known=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
-                        WHERE p.root=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",
-                        [root],|r|r.get::<_,bool>(0)).map_err(err)?;
-                    if !known{return Err("Use an existing active Agent Chat project binding".into());}
-                }
-                Self::change_project_shortcut_in(tx,chat,std::path::Path::new(root),add)?;
-            }
         }
         let flag=|name:&str|v.get(name).map(|p|p.as_bool().filter(|n|*n)
             .ok_or("Only explicit true is accepted for detaching or revoking")).transpose().map_err(str::to_owned);
@@ -362,8 +349,7 @@ impl Store{
         let revoke=flag("revoke_local_commands")?.is_some();
         let bind=v.get("project_root").map(|p|->Result<&str>{
             let wanted=p.as_str().ok_or("Project must be an exact approved binding")?;
-            let known=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_projects p JOIN pool_chats c ON c.id=p.agent
-                WHERE p.root=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",
+            let known=tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE root=?1)",
                 [wanted],|r|r.get::<_,bool>(0)).map_err(err)?;
             if !known{return Err("Choose an existing active Agent Chat project binding".into());}
             let actual=crate::project_context::canonical_directory(std::path::Path::new(wanted))?;
@@ -382,6 +368,7 @@ impl Store{
             let title=title.as_str().ok_or("Title must be a string")?.trim();
             if title.is_empty()||title.len()>160||title.chars().any(char::is_control){return Err("Use a chat title of 1–160 UTF-8 bytes".into());}
             tx.execute("UPDATE agents SET name=?2 WHERE id=?1",params![chat,title]).map_err(err)?;
+            tx.execute("DELETE FROM chat_title_suggestions WHERE chat=?1",[chat]).map_err(err)?;
         }
         if revoke||change_binding{
             if tx.execute("DELETE FROM pool_host_profiles WHERE chat=?1",[chat]).map_err(err)?>0{
@@ -519,9 +506,8 @@ impl Store{
              FROM agents a LEFT JOIN chat_projects p ON p.agent=a.id LEFT JOIN pool_host_profiles h ON h.chat=a.id
              LEFT JOIN pool_project_write_policy w ON w.root=p.root WHERE a.id=?1",[chat],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(err)?;
-        let shortcuts=Self::project_shortcuts_in(db,chat)?;
-        let rev=control::hash(&json(&(chat,&title,&root,&profile,parallel,blocked,write_epoch,&shortcuts))?);
-        Ok(json_macro!({"chat_id":chat,"title":title,"selected_project":root,"project_shortcuts":shortcuts,"command_profile":Self::managed_host_profile_kind(db,chat)?,
+        let rev=control::hash(&json(&(chat,&title,&root,&profile,parallel,blocked,write_epoch))?);
+        Ok(json_macro!({"chat_id":chat,"title":title,"selected_project":root,"command_profile":Self::managed_host_profile_kind(db,chat)?,
             "local_commands_profile_present":profile.is_some(),"local_commands_parallel_configured":parallel,
             "selected_project_write_forbidden":blocked,"revision":rev,
             "available_updates":["title","detach_project","project_root","revoke_local_commands"]}))

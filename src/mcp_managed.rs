@@ -231,7 +231,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_project_context", effects: ToolEffects::A("Reads current project context after delivery; runtime validation may update heartbeat."),
-        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_mode, managed_shell_profile). Restricted is the default and starts isolation on the first authorized command when the profile is isolation_pending. Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: No project / folder icon > Access > Access level. No project selection is required; typed paths remain workspace-relative.",
+        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_mode, managed_shell_profile). Restricted is the default and starts isolation on the first authorized command when the profile is isolation_pending. Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: the composer access control > Access level. No project selection is required; typed paths remain workspace-relative.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -257,6 +257,11 @@ const DEFS: &[Definition] = &[
             "request_id",
         ],
         optional: &["text","jsx","kind","document","finish_through_message_id","reply_to","artifact_ids"],
+    },
+    Definition {
+        name: "managed_set_chat_title", effects: ToolEffects::A("Renames only the current Worker chat after acceptance of its active task; no message history or permissions change."),
+        description: "Choose a concise meaningful title for the current chat, especially after accepting its first owner message. Can rename later when asked. No chat_id: the session supplies the exact current assignment. Use the same request_id for retries.",
+        required:&["run_id","runtime_token","assignment_id","request_id","title"],optional:&[],
     },
     Definition {
         name: "managed_find_repository", effects: ToolEffects::A("Searches bounded local workspace roots after runtime validation and may update last_seen."),
@@ -564,7 +569,10 @@ fn artifact_text_page(bytes:&[u8],start:usize,size:usize)->crate::store::Result<
 pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<RoleServer>)->crate::store::Result<Value>{
     if !crate::code_mode::NESTED.contains(&name){return Err("Tool unavailable in Code Mode".into())}
     let observed=registered_name(name).filter(|name|s.record_mcp_tool_invocation(name,true).is_ok());
-    let result=async {validate_fields(name,v)?;coding::dispatch(s,name,v,ctx).await}.await;
+    let result=async {validate_fields(name,v)?;
+        if name=="managed_set_chat_title"{return s.managed_set_chat_title(string(v,"run_id")?,string(v,"runtime_token")?,string(v,"assignment_id")?,string(v,"request_id")?,string(v,"title")?);}
+        coding::dispatch(s,name,v,ctx).await
+    }.await;
     if let Some(name)=observed{let _=s.record_mcp_tool_finished(name,result.is_err());}
     result
 }
@@ -766,7 +774,7 @@ pub(super) async fn dispatch(
         return crate::code_mode::dispatch(s,name,&v,ctx).await;
     }
     let inbox_image=name=="managed_view_image"&&fields.contains_key("message_id");
-    if crate::code_mode::NESTED.contains(&name)&&!inbox_image{
+    if crate::code_mode::NESTED.contains(&name)&&!inbox_image&&name!="managed_set_chat_title"{
         return coding::dispatch(s,name,&v,ctx).await;
     }
     let positive = |k: &str| {
@@ -775,6 +783,7 @@ pub(super) async fn dispatch(
             .ok_or_else(|| format!("Invalid {k}"))
     };
     match name {
+        "managed_set_chat_title"=>s.managed_set_chat_title(run,token,assignment,string(&v,"request_id")?,string(&v,"title")?),
         "managed_get_plan"=>serde_json::to_value(s.managed_plan(run,token,assignment)?).map_err(|e|e.to_string()),
         "managed_update_plan"=>{
             let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
@@ -1487,6 +1496,7 @@ pub(super) mod lifecycle_http_tests {
             ("managed_report_signature_check",false,false,false,false),
             ("managed_read_history",false,false,false,false),
             ("managed_send_message",false,false,false,false),
+            ("managed_set_chat_title",false,false,false,false),
             ("managed_wait_leader",false,false,false,false),
             ("managed_update_plan",false,false,false,false),
             ("managed_wait",false,true,false,false),
@@ -1571,7 +1581,7 @@ pub(super) mod lifecycle_http_tests {
             && skill.contains("Do not report `checking` for delivered items you have not taken up")
             && skill.contains("\"expected_revision\":7,\"signature_state\":\"checking\""));
         assert!(skill.contains("Before the first workspace action") && skill.contains("managed_shell_mode"));
-        assert!(skill.contains("Без проекта / значок папки → Доступ → Уровень доступа"));
+        assert!(skill.contains("Уровень доступа рядом с кнопкой добавления"));
         assert!(skill.contains("Restricted is the default"));
         assert!(skill.contains("same owner, device and current registration"));
         assert!(skill.contains("to the intended Worker or Leader immediately at launch or restore"));
@@ -1992,6 +2002,62 @@ pub(super) mod lifecycle_http_tests {
         assert!(!s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().delivered,
             "An old logical recipient remains queued, never inherited by a label match");
         assert_eq!(worker.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":mid,"expected_revision":0,"signature_state":"checking"}}),false).await["isError"],true);
+        server.abort();
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn first_draft_send_is_atomic_and_reaches_exact_http_worker(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut worker=Client::connect_strict(url.clone()).await;
+        let mut foreign=Client::connect_strict(url).await;
+        let first=worker.call("managed_connect",json!({"model":"fixture","slot_id":1,"wait_ms":0})).await;
+        let second=foreign.call("managed_connect",json!({"model":"other","slot_id":2,"wait_ms":0})).await;
+        assert!(first["assignment"].is_null()&&second["assignment"].is_null());
+        let run=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.slot==1).unwrap().run_id;
+        let identity=s.agent_ref_for_run(&run).unwrap().unwrap();
+        let chat=format!("chat-{}",uuid::Uuid::new_v4().simple());
+        let before=s.agents().unwrap().len();
+        let recipient=crate::store::OutboundRecipient::SelectedIdentity(&identity);
+        assert!(s.send_new_chat(&chat,"New chat",Some("missing"),None,None,recipient,"not committed",&[],&[]).is_err());
+        assert_eq!(s.agents().unwrap().len(),before);
+        let mid=s.send_new_chat(&chat,"New chat",None,None,None,recipient,"First real message",&[],&[]).unwrap();
+        assert_eq!(s.agents().unwrap().len(),before+1);
+        let page=worker.call("managed_read_inbox",json!({"wait_ms":0})).await;
+        assert_eq!(page["messages"][0]["id"],mid);assert!(page["messages"][0]["chat_title_suggestion"].is_string());
+        let other=foreign.call("managed_read_inbox",json!({"wait_ms":0})).await;
+        assert_eq!(other["messages"],json!([]));
+        assert_eq!(s.history(&chat).unwrap().len(),1);server.abort();
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_names_first_chat_on_real_http_and_cannot_access_foreign_route(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_new_pool_chat("New chat",None).unwrap();let other_chat=s.create_new_pool_chat("Other chat",None).unwrap();
+        let workspace=std::env::current_dir().unwrap().join("target").join(format!("title-route-{}",uuid::Uuid::new_v4()));std::fs::create_dir_all(&workspace).unwrap();
+        s.set_project_root(&chat,Some(&workspace)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut worker=Client::connect_strict(url.clone()).await;let mut foreign=Client::connect_strict(url).await;
+        let conn=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1,"wait_ms":0})).await;
+        let b=foreign.call("managed_connect",json!({"model":"gpt-6.3-astra","slot_id":2,"wait_ms":0})).await;
+        let args=json!({"title":"Descriptive fixture title","request_id":"first-title"});let invoke=|a:Value|json!({"name":"managed_set_chat_title","arguments":a});
+        assert_eq!(foreign.rpc("tools/call",invoke(args.clone()),false).await["isError"],true);
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(conn["agent_ref"].as_str().unwrap())),"Please inspect the fixture",&[],None).unwrap();
+        let page=worker.call("managed_read_inbox",json!({"wait_ms":0})).await;assert_eq!(page["messages"][0]["id"],mid);assert!(page["messages"][0]["chat_title_suggestion"].as_str().unwrap().contains("managed_set_chat_title"));
+        assert_eq!(worker.rpc("tools/call",invoke(args.clone()),false).await["isError"],true);
+        worker.accept_fixture(json!({"message_id":mid})).await;
+        let result=worker.call("managed_set_chat_title",args.clone()).await;assert_eq!(result["chat_id"],chat);assert_eq!(result["title"],"Descriptive fixture title");
+        assert_eq!(worker.call("managed_set_chat_title",args.clone()).await["replayed"],true);
+        assert_eq!(worker.rpc("tools/call",invoke(json!({"title":"bad","request_id":"first-title"})),false).await["isError"],true);
+        assert_eq!(worker.rpc("tools/call",invoke(json!({"title":"bad","request_id":"foreign","chat_id":other_chat})),false).await["isError"],true);
+        let bmid=s.send_user_to_recipient(&other_chat,Some(crate::store::OutboundRecipient::Identity(b["agent_ref"].as_str().unwrap())),"Foreign fixture",&[],None).unwrap();foreign.call("managed_read_inbox",json!({"wait_ms":0})).await;foreign.accept_fixture(json!({"message_id":bmid})).await;
+        assert_eq!(foreign.call("managed_set_chat_title",json!({"title":"Other named","request_id":"own-title"})).await["chat_id"],other_chat);
+        let nested=worker.call("managed_exec",json!({"code":"return await tools.set_chat_title({title:'Nested title',request_id:'nested-title'})","request_id":"cell-title","yield_time_ms":5000})).await;
+        assert_eq!(s.agents().unwrap().iter().find(|a|a.id==chat).unwrap().name,"Nested title","{nested}");
+        assert_eq!(s.agents().unwrap().iter().find(|a|a.id==other_chat).unwrap().name,"Other named");
+        assert_eq!(s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().text,"Please inspect the fixture");
+        let final_reply=worker.call("managed_send_message",json!({"text":"Done","kind":"final","request_id":"done-title","finish_through_message_id":mid})).await;assert!(final_reply["message_id"].is_number());
+        assert_eq!(worker.rpc("tools/call",invoke(json!({"title":"too late","request_id":"late-title"})),false).await["isError"],true);
         server.abort();
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

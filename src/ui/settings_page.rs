@@ -6,21 +6,22 @@ use rune_kit::{Placement,headless::Popover,popover};
 const NAV_BACKGROUND:&str="#141414";
 const NAV_HOVER:&str="#282828";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Section { General, Access, Signatures, CodexMcp }
+pub(super) enum Section { General, Access, Signatures, CodexMcp, Speech }
 impl Section {
-    fn title(self)->&'static str { match self {Self::General=>"General",Self::Access=>"Access",Self::Signatures=>"Signatures",Self::CodexMcp=>"Codex MCP"} }
-    fn icon(self,signature_warning:bool)->Icon {match self{Self::General=>Icon::Gear,Self::Access=>Icon::Key,Self::Signatures=>if signature_warning{Icon::Shield}else{Icon::ShieldVerified},Self::CodexMcp=>Icon::Plug}}
-    fn key(self)->&'static str {match self{Self::General=>"app-settings-general",Self::Access=>"app-settings-access",Self::Signatures=>"app-settings-signatures",Self::CodexMcp=>"app-settings-codex-mcp"}}
+    fn title(self)->&'static str { match self {Self::General=>"General",Self::Access=>"Access",Self::Signatures=>"Signatures",Self::CodexMcp=>"Codex MCP",Self::Speech=>"Speech recognition"} }
+    fn icon(self,signature_warning:bool)->Icon {match self{Self::General=>Icon::Gear,Self::Access=>Icon::Key,Self::Signatures=>if signature_warning{Icon::Shield}else{Icon::ShieldVerified},Self::CodexMcp=>Icon::Plug,Self::Speech=>Icon::Microphone}}
+    fn key(self)->&'static str {match self{Self::General=>"app-settings-general",Self::Access=>"app-settings-access",Self::Signatures=>"app-settings-signatures",Self::CodexMcp=>"app-settings-codex-mcp",Self::Speech=>"app-settings-speech"}}
     fn subtitle(self)->&'static str {match self{
         Self::General=>"Language and notification preferences.",
         Self::Access=>"Defaults for new conversations. Existing conversations are unchanged.",
         Self::Signatures=>"Manage your device authorization and message signing.",
         Self::CodexMcp=>"Manage the local Codex integration.",
+        Self::Speech=>"Dictate text locally; it stays in your draft.",
     }}
 }
 impl State {
     pub(super) fn open_settings(&mut self,section:Section){
-        self.close_controls();
+        self.speech.cancel_recording();self.close_controls();
         agent_pool::close_panel(self);
         self.pool_ui.chat_list=false;
         self.pool_ui.chat_menu=false;
@@ -34,6 +35,7 @@ impl State {
         self.pool_ui.timeout_picker=false;
         self.error.clear();
         if section==Section::CodexMcp{self.run_codex_mcp(crate::codex_mcp::Action::Inspect);}
+        if section==Section::Speech{self.speech.open();}
     }
     pub(super) fn close_settings(&mut self){
         self.pool_ui.remove_hello_binding=None;
@@ -64,6 +66,7 @@ fn general(s:&State)->El{
         .child(surface(setting_row("Notification sound",tr("Play a sound when a turn completes."),
             text_button(if s.store.desktop_sound(){"On"}else{"Off"},s.store.desktop_sound()).key("settings-sound")
                 .on_press(|s:&mut State|s.store.set_desktop_sound(!s.store.desktop_sound())))))
+
 }
 const TIMEOUT_CHOICES:&[(u64,&str)]=&[(600,"10 min"),(1800,"30 min"),(3600,"60 min"),(7200,"120 min"),(14400,"240 min"),(0,"Unlimited")];
 fn timeout_label(value:u64)->&'static str{TIMEOUT_CHOICES.iter().find(|x|x.0==value).map_or("Unknown",|x|x.1)}
@@ -112,7 +115,10 @@ pub(super) fn timeout_picker(s:&State,value:u64,chat:Option<&str>,k:&Kit,overlay
             let list=col().key(format!("{prefix}-timeout-options")).w(145.).padding(5.).gap(3.).children(TIMEOUT_CHOICES.iter().copied().map(|(seconds,label)|{
                 let chat=chat.map(str::to_owned);
                 option(label,value==seconds).key(format!("{prefix}-timeout-{seconds}")).on_press(move|s:&mut State|{
-                    let result=if let Some(id)=&chat{s.store.set_local_shell_timeout(id,seconds)}else{s.store.set_default_chat_timeout(seconds)};
+                    let result=if let Some(id)=&chat{
+                        if s.is_draft_chat(id){s.projects.draft.as_mut().unwrap().timeout=Some(seconds);Ok(())}
+                        else{s.store.set_local_shell_timeout(id,seconds)}
+                    }else{s.store.set_default_chat_timeout(seconds)};
                     match result{Ok(())=>s.error.clear(),Err(e)=>s.error=e}
                     s.pool_ui.timeout_picker=false;s.refresh();
                 })
@@ -345,13 +351,14 @@ pub(super) fn view(s:&State,section:Section,width:f32,k:&Kit,overlays:&mut Vec<E
             .on_press(|s:&mut State|s.close_settings()))
         .child(col().key("settings-nav-divider").h(1.).w_full().fill(c(EDGE)))
         .children((!compact).then(||l(tr("App settings"),11.,650.,MUTED).key("settings-nav-heading").px(9.).pt(12.).pb(4.)))
-        .children([Section::General,Section::Access,Section::Signatures,Section::CodexMcp].into_iter().map(|page|selection_row(s,page,compact)));
+        .children([Section::General,Section::Access,Section::Signatures,Section::CodexMcp,Section::Speech].into_iter().map(|page|selection_row(s,page,compact)));
     if section==Section::Signatures{agent_pool::hello_binding_confirmation(s,k,overlays);}
     let content=match section{
         Section::General=>general(s),
         Section::Access=>default_access(s,k,overlays),
         Section::Signatures=>surface(agent_pool::global_device_settings(s)),
         Section::CodexMcp=>surface(codex_mcp_settings::body(s)),
+        Section::Speech=>speech_ui::settings(s),
     };
     let page=col().key(format!("settings-scroll-{}",section.key())).w_full().grow(1.).min_w(0.).min_h(0.).items_center().scroll(ScrollSpec{stick_bottom:false})
         .child(col().key(format!("settings-content-{}",section.key())).w_full().max_w(720.).min_w(0.).px(if compact{14.}else{32.}).py(if compact{22.}else{38.}).gap(14.)

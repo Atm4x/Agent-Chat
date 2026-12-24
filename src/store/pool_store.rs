@@ -19,7 +19,7 @@ fn now() -> i64 {
 fn hashed(value: &str) -> String {
     approval::b64(&approval::hash(value.as_bytes()))
 }
-fn good_text(value: &str, max: usize) -> bool {
+pub(super) fn good_text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(|c| c.is_control())
 }
 
@@ -321,34 +321,26 @@ impl Store {
     }
 
     pub(crate) fn create_pool_chat(&self, title: &str, main: bool) -> Result<String> {
-        self.create_pool_chat_bound(title, main, None)
+        self.create_pool_chat_bound(title, main, None, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn create_pool_chat_in_project(&self, title: &str, root: &str) -> Result<String> {
-        self.create_pool_chat_bound(title, false, Some(root))
+        self.create_pool_chat_bound(title, false, Some(root), false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_new_pool_chat(&self,title:&str,root:Option<&str>)->Result<String>{
+        self.create_pool_chat_bound(title,false,root,true)
+    }
     fn create_pool_chat_bound(
         &self,
         title: &str,
         main: bool,
         root: Option<&str>,
+        suggest_title: bool,
     ) -> Result<String> {
         self.require_pool_owner()?;
-        if let Some(root) = root {
-            let path = Path::new(root);
-            if crate::project_context::canonical_directory(path)
-                .ok()
-                .as_deref()
-                != Some(path)
-            {
-                return Err("This project directory is unavailable.".into());
-            }
-        }
-        let title = title.trim();
-        if !good_text(title, 160) {
-            return Err("Enter a chat title (1–160 bytes)".into());
-        }
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
         if main {
@@ -362,21 +354,20 @@ impl Store {
                 return Ok(id);
             }
         }
-        if let Some(root) = root {
-            let current = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chat_projects p
-                 LEFT JOIN pool_chats c ON c.id=p.agent
-                 WHERE p.root=?1 AND COALESCE(c.archived,0)=0 AND COALESCE(c.is_main,0)=0)",
-                    [root],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(err)?;
-            if !current {
-                return Err("This project is no longer in the chat list.".into());
-            }
-        }
         let id = format!("chat-{}", Uuid::new_v4().simple());
+        Self::insert_pool_chat_in(&tx,&id,title,main,root,suggest_title)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(id)
+    }
+    pub(super) fn insert_pool_chat_in(tx:&Connection,id:&str,title:&str,main:bool,root:Option<&str>,suggest_title:bool)->Result<()> {
+        let title=title.trim();
+        if !good_text(title,160){return Err("Enter a chat title (1-160 bytes)".into());}
+        if let Some(root)=root {
+            if crate::project_context::canonical_directory(Path::new(root)).ok().as_deref()!=Some(Path::new(root)) {return Err("This project directory is unavailable.".into());}
+            let current=tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE root=?1)",[root],|r|r.get::<_,bool>(0)).map_err(err)?;
+            if !current{return Err("This project is no longer in the chat list.".into());}
+        }
         tx.execute(
             "INSERT INTO agents(id,name,resume) VALUES(?1,?2,?3)",
             params![id, title, secret()],
@@ -395,10 +386,9 @@ impl Store {
             )
             .map_err(err)?;
         }
-        Self::install_new_chat_access_defaults(&tx,&id)?;
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
-        Ok(id)
+        if suggest_title{tx.execute("INSERT INTO chat_title_suggestions(chat) VALUES(?1)",[&id]).map_err(err)?;}
+        Self::install_new_chat_access_defaults(tx,id)?;
+        Ok(())
     }
 
     pub(crate) fn rename_pool_chat(&self, id: &str, title: &str) -> Result<()> {
@@ -407,17 +397,37 @@ impl Store {
         if !good_text(title, 160) {
             return Err("Enter a chat title (1–160 bytes)".into());
         }
-        let wrote = self.0.lock().unwrap().execute(
-            "UPDATE agents SET name=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND is_main=0 AND archived=0)",
-            params![id,title],
-        ).map_err(err)?;
-        if wrote == 0 {
-            return Err("Chat cannot be renamed".into());
-        }
+        let mut db=self.0.lock().unwrap();let tx=db.transaction().map_err(err)?;
+        Self::rename_pool_chat_in(&tx,id,title)?;
+        tx.commit().map_err(err)?;drop(db);
         self.2.notify_waiters();
         Ok(())
     }
 
+    pub(super) fn rename_pool_chat_in(db:&Connection,id:&str,title:&str)->Result<()> {
+        let title=title.trim();if !good_text(title,160){return Err("Enter a chat title (1-160 bytes)".into());}
+        let wrote=db.execute("UPDATE agents SET name=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM pool_chats WHERE id=?1 AND is_main=0 AND archived=0)",params![id,title]).map_err(err)?;
+        if wrote==0{return Err("Chat cannot be renamed".into());}
+        db.execute("DELETE FROM chat_title_suggestions WHERE chat=?1",[id]).map_err(err)?;Ok(())
+    }
+    pub(crate) fn managed_set_chat_title(&self,run:&str,token:&str,assignment:&str,request:&str,title:&str)->Result<Value>{
+        self.require_app_running()?;let title=title.trim();if !good_text(title,160)||!good_text(request,128){return Err("Use a 1-160 byte title and valid request_id".into());}
+        let mut db=self.0.lock().unwrap();let tx=db.transaction().map_err(err)?;let r=check_runtime(&tx,run,token)?;let a=check_assignment(&tx,&r,assignment)?;
+        if r.role!=pool::WORKER{return Err("Only a Worker can rename its current non-main chat".into());}
+        crate::code_mode::check_parent(||self.code_scope_db(&tx,&a))?;
+        if let Some(prior)=tx.query_row("SELECT title FROM chat_title_receipts WHERE chat=?1 AND assignment=?2 AND request_id=?3",params![a.chat_id,a.id,request],|r|r.get::<_,String>(0)).optional().map_err(err)?{
+            if prior!=title{return Err("Chat title request_id collision".into());}
+            return Ok(serde_json::json!({"chat_id":a.chat_id,"title":prior,"replayed":true}));
+        }
+        Self::pool_mutation_revision(&tx,&a.chat_id,a.after_id)?;
+        let accepted:Option<i64>=tx.query_row("SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id JOIN agent_receipts r ON r.message_id=m.id WHERE m.agent=?1 AND o.assignment_id=?2 AND o.source='desktop' AND m.role='user' AND r.acknowledged=1",params![a.chat_id,a.id],|r|r.get(0)).map_err(err)?;
+        let accepted=accepted.ok_or("Read and accept an owner message before naming the chat")?;
+        let finished:Option<i64>=tx.query_row("SELECT finished_through FROM pool_worker_idle WHERE run_id=?1",[run],|r|r.get(0)).optional().map_err(err)?.flatten();
+        if finished.is_some_and(|id|id>=accepted){return Err("Wait for the next owner message before renaming this chat".into());}
+        Self::rename_pool_chat_in(&tx,&a.chat_id,title)?;
+        tx.execute("INSERT INTO chat_title_receipts VALUES(?1,?2,?3,?4)",params![a.chat_id,a.id,request,title]).map_err(err)?;
+        tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();Ok(serde_json::json!({"chat_id":a.chat_id,"title":title,"replayed":false}))
+    }
     pub(crate) fn archive_pool_chat(&self, id: &str, archive: bool) -> Result<()> {
         self.require_pool_owner()?;
         let mut db = self.0.lock().unwrap();
@@ -1682,6 +1692,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?
         };
+        let title_hint:Option<i64>=tx.query_row("SELECT min(m.id) FROM chat_title_suggestions t JOIN messages m ON m.agent=t.chat WHERE t.chat=?1 AND m.role='user'",[&a.chat_id],|r|r.get(0)).map_err(err)?;
         let mut out = Vec::new();
         let mut bytes = 0;
         let mut sidecar_bytes = 0usize;
@@ -1697,6 +1708,7 @@ impl Store {
                 break;
             }
             let entry=InboxEntry {
+                chat_title_suggestion:(title_hint==Some(id)&&kind=="message").then_some("After accepting this first user message, set an informative short chat title with managed_set_chat_title; do not alter the signed message."),
                 sender:match kind.as_str(){"message"=>"user","dot"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
@@ -2266,8 +2278,8 @@ impl Store {
             Tool::ExecCommand{..} if pending_allowed && Self::managed_host_profile_status(db,chat,Some(workspace))?=="isolation_pending"=>Ok(()),
             Tool::ExecCommand{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
                 Err(match Self::managed_host_profile_status(db,chat,Some(workspace))? {
-                    "isolation_scope_unavailable"=>"ACCESS_DENIED: Restricted commands use the app workspace, not a selected project or another folder. Use scoped file tools in this folder, or choose No project to run in the app workspace.".into(),
-                    state=>format!("ACCESS_DENIED: Command isolation is not ready ({state}). Check No project / folder icon > Access > Access level."),
+                    "isolation_scope_unavailable"=>"ACCESS_DENIED: Restricted commands use the app workspace, not a selected project or another folder. Use scoped file tools in this folder, or move the chat to standalone chats to run in the app workspace.".into(),
+                    state=>format!("ACCESS_DENIED: Command isolation is not ready ({state}). Check the composer access control > Access level."),
                 }),
             Tool::Mcp{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?||Self::managed_host_profile_kind(db,chat)?=="restricted"=>
                 Err("ACCESS_DENIED: External MCP effects are not part of the AppContainer command profile.".into()),

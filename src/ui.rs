@@ -21,6 +21,8 @@ mod icons;
 mod i18n;
 mod codex_mcp_settings;
 mod settings_page;
+mod projects;
+mod speech_ui;
 use i18n::{UiLanguage, tr};
 use icons::Icon;
 use conversation_controls::Tab as ControlTab;
@@ -60,6 +62,7 @@ pub(crate) struct State {
     history_visibility: crate::history_visibility::HistoryVisibility,
     active_message_ids: HashSet<i64>,
     draft: TextEdit,
+    speech: speech_ui::SpeechUi,
     drafts: HashMap<String, String>,
     draft_attachments: Vec<String>,
     attachment_drafts: HashMap<String,Vec<String>>,
@@ -122,8 +125,7 @@ pub(crate) struct State {
     controls: Option<ControlTab>,
     drop_over: bool,
     permission_requests: Vec<crate::store::PermissionRequest>,
-    project_draft: TextEdit,
-    project_pick_open: bool,
+    projects: projects::ProjectUi,
     pin: Option<crate::approval::Pin>,
     pending_pin: Option<crate::approval::Pin>,
     approval: Option<crate::approval::Approval>,
@@ -132,6 +134,7 @@ pub(crate) struct State {
     owner_signing_remaining: u64,
     managed_sign_request: Option<crate::store::DeviceSignRequest>,
     managed_write_forbidden: Option<bool>,
+    managed_access_full:bool,
     hello_job: crate::owner_worker::Worker<HelloResult>,
     last_incoming: i64,
     reply_reveals:HashMap<i64,ReplyReveal>,
@@ -206,27 +209,13 @@ impl State {
         self.pool_ui.access_picker=false;
         self.pool_ui.timeout_picker=false;
         self.visual.active_popup=None;
-        if self.controls.is_none() {
-            let path=self.active.as_ref().and_then(|id|self.store.local_project_context(id).ok()).and_then(|c|c.root).unwrap_or_default();
-            self.project_draft.replace_text(path);
-        }
         self.controls=Some(tab);
     }
     fn close_controls(&mut self) {
+        self.speech.close_popup();
         self.pool_ui.access_picker=false;
         self.pool_ui.timeout_picker=false;
         self.controls=None;
-    }
-    fn save_project(&mut self,clear:bool) {
-        let Some(id)=self.active.clone() else{return;};
-        let path=std::path::PathBuf::from(self.project_draft.text.trim());
-        match self.store.set_project_root(&id,if clear{None}else{Some(path.as_path())}) {Ok(())=>{self.error.clear();let path=self.store.local_project_context(&id).ok().and_then(|c|c.root).unwrap_or_default();self.project_draft.replace_text(path);self.open_controls(ControlTab::Access);self.refresh();},Err(e)=>self.error=e}
-    }
-    fn browse_project(&mut self,tx:&mut rune::Tx) {
-        if self.project_pick_open{return;}
-        let Some(id)=self.active.clone() else{return;};self.project_pick_open=true;
-        let options=rune::FileDialogOptions{title:tr("Choose project directory").into(),..Default::default()}.add_to_recent(false);
-        tx.open_folder(options,move|s:&mut State,result,_|{s.project_pick_open=false;if s.active.as_deref()!=Some(&id)||s.controls.is_none(){return;}match result{Ok(Some(p))=>s.project_draft.replace_text(p.to_string_lossy().into_owned()),Ok(None)=>{},Err(e)=>s.error=e.to_string()}});
     }
     pub(crate) fn new(store: Store, endpoint: String) -> Self {
         let mut s = Self {
@@ -250,7 +239,7 @@ impl State {
             history: HistoryProjection::default(),
             history_visibility: Default::default(),
             active_message_ids: HashSet::new(),
-            draft: TextEdit::new(""),
+            draft: TextEdit::new(""),speech:Default::default(),
             drafts: HashMap::new(),
             draft_attachments:vec![],attachment_drafts:HashMap::new(),artifacts:artifacts::Artifacts::default(),questions:vec![],question_draft:TextEdit::new(""),question_draft_id:None,question_drafts:HashMap::new(),
             error: String::new(),
@@ -288,11 +277,13 @@ impl State {
             #[cfg(test)]
             visual_submission_attempts: Vec::new(),
             math: math::Client::default(),
-            controls:None, drop_over:false, permission_requests:vec![], project_draft:TextEdit::new(""), project_pick_open:false,
-            pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,managed_sign_request:None,managed_write_forbidden:None,hello_job:crate::owner_worker::Worker::new(),
+            controls:None, drop_over:false, permission_requests:vec![], projects:Default::default(),
+            pin: None, pending_pin: None, approval: None, approval_seconds: 0, identity:None,owner_signing_remaining:0,managed_sign_request:None,managed_write_forbidden:None,managed_access_full:false,hello_job:crate::owner_worker::Worker::new(),
         };
         s.refresh();
         s.refresh_artifact_browser();
+        let preferences=s.store.desktop_preferences_file().map(std::path::Path::to_path_buf);
+        s.speech.configure(preferences.as_deref());
         s
     }
     fn begin_reply_reveals(&mut self,after:i64,through:i64,now:std::time::Instant){
@@ -312,12 +303,13 @@ impl State {
     fn refresh_history(&mut self,force_follow:bool,mut tx:Option<&mut rune::Tx>)->bool {
         let _refresh_profile=crate::history_profile::phase("refresh");
         let prev = (
-            self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,
+            self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full,
         );
         match self.store.agents() {
             Ok(a) => self.agents = a,
             Err(e) => { self.error=e;return true; }
         }
+        let project_changed=match self.store.local_projects(){Ok(next) if next!=self.projects.catalog=>{self.projects.catalog=next;true},Ok(_)=>false,Err(e)=>{self.error=e;true}};
         let recipient_changed=match self.store.chat_recipient_selections(){
             Ok(next) if next!=self.pool_ui.selected_identity=>{self.pool_ui.selected_identity=next;true},
             Ok(_)=>false,
@@ -328,11 +320,11 @@ impl State {
             Ok(_)=>false,
             Err(e)=>{self.error=e;true},
         };
-        let pool_changed=recipient_changed | enrollment_changed | match self.store.pool_snapshot(){
+        let pool_changed=project_changed | recipient_changed | enrollment_changed | match self.store.pool_snapshot(){
             Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;self.reconcile_pool_handoff();true},
             Ok(_)=>false,Err(e)=>{self.error=e;true},
         };
-        if self.active.as_ref().is_some_and(|id| !self.agents.iter().any(|a| &a.id == id)) {
+        if self.active.as_ref().is_some_and(|id| !self.is_draft_chat(id)&&!self.agents.iter().any(|a| &a.id == id)) {
             if let Some(id)=&self.active {self.artifacts.clear_draft(id);}
             self.artifacts.close();
             self.artifacts.invalidate();
@@ -360,7 +352,7 @@ impl State {
         let selection_invalidated=false;
         let mut history_change=HistoryChange::Unchanged;
         let mut history_error=false;
-        if let Some(id) = &self.active {
+        if let Some(id) = self.active.as_ref().filter(|id|!self.is_draft_chat(id)) {
             let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.pass_is_closed(p))).then_some(*id)).collect::<Vec<_>>();
             self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
             let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
@@ -433,10 +425,11 @@ impl State {
         }
         self.question_drafts.retain(|id,_|self.agents.iter().any(|a|&a.id==id&&a.pending_questions>0));
         self.store.prune_message_signing();
-        self.owner_signing_remaining=self.active.as_ref().map(|id|self.store.local_message_signing_remaining(id)).unwrap_or(0);
+        self.owner_signing_remaining=if self.active_draft().is_some(){self.store.local_draft_signing_remaining()}else{self.active.as_ref().map(|id|self.store.local_message_signing_remaining(id)).unwrap_or(0)};
         let managed_chat=self.active.as_ref().filter(|id|self.agents.iter().any(|a|&a.id==*id&&a.managed));
         self.managed_sign_request=managed_chat.and_then(|id|self.store.local_managed_sign_request(id).ok().flatten());
         self.managed_write_forbidden=managed_chat.and_then(|id|self.store.local_pool_project_write_forbidden(id).ok());
+        self.managed_access_full=if let Some(d)=self.active_draft(){d.profile.as_deref().map(|p|p=="full").unwrap_or_else(||self.store.default_chat_access().is_ok_and(|(p,_)|p=="full"))}else{managed_chat.is_some_and(|id|self.store.local_composer_full_access(id).unwrap_or(false))};
         let clock=crate::approval::now();let clock_changed=self.pool_ui.panel&&self.pool_ui.clock!=clock;
         self.pool_ui.clock=clock;
         let preferences_generation=self.store.desktop_preferences_generation();
@@ -447,7 +440,7 @@ impl State {
                 self.language=UiLanguage::with_default(value.as_deref(),self.store.desktop_locale_default());
             }
         }
-        let metadata_changed=preferences_changed || pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden);
+        let metadata_changed=preferences_changed || pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
         let timeline_profile=crate::history_profile::phase("timeline");
         match &history_change {
             HistoryChange::Unchanged=>{},
@@ -815,7 +808,7 @@ impl State {
         tx.read_clipboard(move|s:&mut State,content,_|{
             if s.active.as_deref()!=Some(&chat)
                 || s.current_managed_assignment(&chat)!=route.as_deref()
-                || s.agents.iter().find(|a|a.id==chat).is_none_or(|a|a.archived) {
+                || (!s.is_draft_chat(&chat)&&s.agents.iter().find(|a|a.id==chat).is_none_or(|a|a.archived)) {
                 return;
             }
             // Explorer copies can offer both CF_HDROP and raster preview.
@@ -824,7 +817,7 @@ impl State {
         });
     }
     fn select(&mut self, id: String) {
-        if self.active.as_deref()!=Some(id.as_str()){self.changes.close();}
+        if self.active.as_deref()!=Some(id.as_str()){self.speech.cancel_recording();self.changes.close();}
         if self.active.as_ref() == Some(&id) {
             return;
         }
@@ -911,20 +904,27 @@ impl State {
         });
     }
     fn send(&mut self) {
+        if self.speech.recording(){return;}
         if self.image_pick_open{return;}
         let active=self.active.as_deref().unwrap_or("");
         if self.artifacts.importing(active){return;}
         if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.artifacts.draft(active).is_empty(){return;}
         self.capture_pool_draft_target();
         if let Some(id) = &self.active {
-            if !self.agents.iter().find(|a|&a.id==id).is_some_and(|a|self.can_send_chat(a)) {
+            if !self.draft_agent().as_ref().or_else(||self.agents.iter().find(|a|&a.id==id)).is_some_and(|a|self.can_send_chat(a)) {
                 self.error=tr("Choose or confirm an available recipient before sending.").into();return;
             }
             let expected=self.outbound_recipient(id);
             let worker=expected.and_then(crate::store::OutboundRecipient::worker_run).map(str::to_owned);
-            let result=self.store.send_user_to_recipient_with_artifacts(id,expected,&self.draft.text,&self.draft_attachments,None,self.artifacts.draft(id));
+            let result=if let Some(d)=self.active_draft(){
+                let _locale=i18n::enter(self.language);self.store.send_new_chat(id,tr("New chat"),d.project.as_deref(),d.profile.as_deref(),d.timeout,expected.unwrap(),&self.draft.text,&self.draft_attachments,self.artifacts.draft(id))
+            }else{self.store.send_user_to_recipient_with_artifacts(id,expected,&self.draft.text,&self.draft_attachments,None,self.artifacts.draft(id))};
             match result {
                 Ok(_) => {
+                    if self.is_draft_chat(id){
+                        let d=self.projects.draft.take().unwrap();
+                        if let Some(p)=self.projects.catalog.iter().find(|p|Some(&p.id)==d.project.as_ref()){self.pool_ui.collapsed_projects.remove(&p.root);}
+                    }
                     self.draft.replace_text("");
                     self.draft_attachments.clear();
                     self.artifacts.clear_draft(id);
@@ -1257,6 +1257,11 @@ fn attachment_card(mid:i64, info:&crate::attachments::ImageInfo, s:&State)->El {
     if let Some(path)=&info.local_path{let path=path.clone();let nav=crate::navigation::code_target(&path).unwrap_or_else(||path.clone());actions=actions.child(action_style::owner_confirmation("Reveal",false).on_press(move|s:&mut State,tx: &mut rune::Tx|s.navigate(&nav,tx))).child(action_style::owner_confirmation("Copy path",false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(path.clone())));}
     root.child(l(&info.name,13.,550.,INK)).child(l(format!("{} × {} · {} · {}",info.width,info.height,size,info.mime),11.,400.,MUTED)).child(actions)
 }
+// Tight toolbar text uses the same optical center as the icon ink. Rune
+// centers line boxes; the UI font's cap/digit ink sits about 1 pt higher.
+fn composer_label(value:impl Into<String>,size:f32,weight:f32,ink:&str)->El{
+    l(value,size,weight,ink).pt(2.)
+}
 fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
     let active=remaining>0;
     let attention=hello.and_then(|device|{
@@ -1273,11 +1278,14 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
     let (button,tip)=if let Some(hint)=attention {
         let warning=col().size(11.,11.).absolute(19.,2.).radius(5.5).fill(c("#d71935"))
             .items_center().justify_center().key("composer-hello-badge").a11y_hidden()
-            .child(l("!",9.,750.,"#ffffff").a11y_hidden());
+            .child(rune::canvas(rune::Shape::new()
+                .stroke(vec![[5.5,2.8],[5.5,6.1]],1.2,c("#ffffff"))
+                .rounded_rect([4.9,7.2,1.2,1.2],0.6,c("#ffffff")).view_box(11.,11.))
+                .size(11.,11.).key("composer-hello-exclamation").a11y_hidden());
         let button=col().size(32.,32.).shrink().radius(7.).items_center().justify_center()
             .chrome_hover(HoverSkin::Pressable).chrome_button().focusable(true)
             .label(format!("{}: {hint}",tr("Message signing")))
-            .child(Icon::Shield.draw(17.,"#ff565f")).child(warning);
+            .child(Icon::Shield.composer_glyph(17.,"#ff565f").key("composer-signing-glyph")).child(warning);
         (button,hint.to_owned())
     }else{
         let tip=if active {
@@ -1286,10 +1294,10 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
         }else{
             tr("Messages are unsigned. Open chat signing settings.").into()
         };
-        ((if active{Icon::ShieldVerified}else{Icon::Shield}).button(tr("Message signing")),tip)
+        ((if active{Icon::ShieldVerified}else{Icon::Shield}).composer_button(tr("Message signing")),tip)
     };
     button.key("composer-signing").help(tip).help_above().on_press(|s: &mut State| {
-            if s.active.as_ref().is_some_and(|chat|s.agents.iter().any(|a|a.id==*chat&&a.managed)){
+            if s.active_draft().is_some()||s.active.as_ref().is_some_and(|chat|s.agents.iter().any(|a|a.id==*chat&&a.managed)){
                 s.open_settings(settings_page::Section::Signatures);
             } else if s.controls == Some(ControlTab::Settings) {
                 s.close_controls();
@@ -1734,7 +1742,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     drop(phase);
     let phase=view_part(ViewPart::Chrome);
     cx.help_look(rune::HelpLook::system(true).fill(c(PANEL)).ink(c(INK)).ring(1.,c(EDGE)).radius(7.).padding(8.,5.).on_focus(true));
-    let selected = s.agents.iter().find(|a| Some(&a.id) == s.active.as_ref());
+    let draft_agent=s.draft_agent();
+    let selected = draft_agent.as_ref().or_else(||s.agents.iter().find(|a| Some(&a.id) == s.active.as_ref()));
     let agent = s.active.as_deref().unwrap_or("");
     let mut overlays=Vec::new();
     let (width, height)=cx.window_size();
@@ -1743,7 +1752,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return rune_kit::root(page,overlays);
     }
     let narrow=width<870.;
-    let header = conversation_controls::header(s,selected,narrow,(width,height),&k,&mut overlays);
+    let header = conversation_controls::header(s,selected.filter(|a|!s.is_draft_chat(&a.id)),narrow,(width,height),&k,&mut overlays);
     drop(phase);
     let phase=view_part(ViewPart::Timeline);
     let generation=s.history_visibility.generation();
@@ -1791,27 +1800,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
     let artifact_drafts=s.artifacts.draft(agent);
     let importing_artifacts=s.artifacts.importing(agent);
-    let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.image_pick_open && !importing_artifacts
+    let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.speech.recording() && !s.image_pick_open && !importing_artifacts
         && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || !artifact_drafts.is_empty());
     let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
-    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).px(11.).py(8.).gap(3.).radius(14.)
+    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).px(11.).py(8.).gap(3.).radius(20.)
         .fill(c(PANEL)).border(1., c(if s.drop_over { ACCENT } else { EDGE }))
         .child(col().min_h(33.).min_w(0.).px(2.).pt(3.).child(rune::auto_grow(input, 1, 6)))
         .children((!s.draft_attachments.is_empty()||!artifact_drafts.is_empty()||importing_artifacts).then(||col().w_full().max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
             .children(importing_artifacts.then(||l(tr("Preparing attachments"),11.,400.,MUTED)))
             .children((!artifact_drafts.is_empty()).then(||artifacts::draft_strip(agent,artifact_drafts)))
             .child(composer::files(&s.draft_attachments,true))))
-        .child(row().key("composer-actions").w_full().min_w(0.).h(34.).px(2.).items_center().gap(2.)
-            .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
-            .child(spacer().grow(1.))
+        .child(row().key("composer-actions").w_full().min_w(0.).h(34.).px(5.).items_center().gap(1.)
             .child(attach)
+            .children(selected.filter(|a|a.managed&&!a.archived&&!s.is_leader_chat(&a.id)).map(|a|conversation_controls::composer_access(s,a,width<610.,&k,&mut overlays)))
+            .child(spacer().grow(1.))
             .child(signing_icon(s.owner_signing_remaining,selected.filter(|a|a.managed).map(|_|&s.pool_ui.snapshot.device)))
+            .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
+            .child(speech_ui::microphone(s,selected.is_some_and(|a|a.managed&&!a.archived),&k,&mut overlays))
             .child(composer::send_button(can_send)));
     let composer = col().w_full().px(if narrow { 14. } else { 32. }).pt(7.).pb(10.).items_center().gap(4.)
         .children(composer_requests(s,agent))
         .children(selected.and_then(|a|agent_pool::draft_confirm(s,a)).map(|button|row().w_full().max_w(CONTENT_WIDTH).items_center().child(button)))
         .child(editor)
-        .children(selected.map(|a| row().w_full().max_w(CONTENT_WIDTH).min_w(0.)
+        .children(selected.filter(|a|s.is_draft_chat(&a.id)).map(|a| row().w_full().max_w(CONTENT_WIDTH).min_w(0.)
             .child(conversation_controls::project_trigger(s,a,&k,&mut overlays))))
         .children((!s.error.is_empty() && s.controls.is_none() && !s.pool_ui.panel && s.pool_ui.modal.is_none()).then(||row().w_full().max_w(CONTENT_WIDTH).items_center().gap(8.).child(l(&s.error,12.,450.,"#f0a8a9").grow(1.).min_w(0.)).child(history_button(tr("Dismiss")).on_press(|s:&mut State|s.error.clear()))));
     drop(phase);
@@ -1819,11 +1830,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar = (!narrow).then(||conversation_controls::sidebar(s,false,&k,&mut overlays).key("chat-sidebar"));
     agent_pool::overlays(s,&k,narrow,width,height,&mut overlays);
     global_search::dialog(s,(width,height),&k,&mut overlays);
-    let center=
-        col().key("chat-center").grow(1.).min_w(0.).h_full()
-            .children(developer_tools::source(s))
-
-            .child(history).child(composer)
+    let fresh=s.active_draft().is_some();
+    let center=col().key("chat-center").grow(1.).min_w(0.).h_full()
+            .children(developer_tools::source(s));
+    let center=if fresh{
+        center.child(spacer().grow(1.))
+            .child(col().key("new-chat-centered-composer").w_full().items_center().gap(10.)
+                .child(l(tr("New chat"),23.,650.,INK)).child(composer))
+            .child(spacer().grow(1.))
+    }else{center.child(history).child(composer)};
+    let center=center
             .on_drop_files(|s:&mut State,paths,_|s.attach_artifact_files(paths))
             .on_drop_hover(|s:&mut State,over,_|s.drop_over=over&&s.active.is_some());
     let workspace = col().grow(1.).min_w(0.).h_full().child(header)
@@ -1848,6 +1864,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     }
     let visual_animate=s.visual.graphics.active(s.visible,&s.active_message_ids);
     let animate=visual_animate;
+    let speech_changed=s.poll_speech();
     let search_changed=s.poll_history_search(tx)|global_search::poll(s,tx);
     let artifact_preview_changed=s.poll_artifact_preview(tx);
     let now=std::time::Instant::now();
@@ -1868,7 +1885,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let paint_in=if s.search_pending.is_some(){Duration::from_millis(16)}
         else if animate{Duration::from_millis(33)}else{cadence};
     tx.wake_after(if data_in.is_zero(){paint_in}else{paint_in.min(data_in)});
-    if !data_in.is_zero(){return animate||search_changed||artifact_preview_changed;}
+    if !data_in.is_zero(){return animate||search_changed||artifact_preview_changed||speech_changed;}
     s.last_tick=Some(now);
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.artifacts.unsaved();
@@ -1877,7 +1894,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let prior_chat=s.active.clone();
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
     s.last_incoming=incoming.0;
-    let mut changed=artifact_preview_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let mut changed=speech_changed | artifact_preview_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if prior_chat.is_some() && prior_chat==s.active {
             let prior_reveals=s.reply_reveals.len();
@@ -1909,10 +1926,10 @@ pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     let mut spec=AppSpec::new("Agent Chat",(1200.,850.),||panic!("initialized by app"),view);
     spec.on_key=Some(global_search::key);
     spec.poll=Some(poll_ui);
-    let mut app=App::new(spec).on_focus(|s,focused,tx|{
+    let mut app=App::new(spec).on_key_capture(speech_ui::key_capture).on_focus(|s,focused,tx|{
         s.focused=focused;s.last_tick=None;
         poll_ui(s,0.,tx);
-    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
+    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.speech.shutdown();s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
     if std::env::var_os("AGENT_CHAT_CPU_ONLY").is_some(){app=app.cpu_first(rune::CpuFirst::Only);}
     app=crate::frame_profile::attach(app);
     let h=app.handle();let notify=store.notifier();
@@ -3560,6 +3577,58 @@ mod history_ui_tests {
             drop(rt);drop(store);std::fs::remove_dir_all(dir).unwrap();
         }
     }
+    #[test]
+    fn native_message_one_markdown_selection_across_code_and_prose(){
+        let store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a=store.connect("a","A",None).unwrap();
+        let source="Opening paragraph here.\n\n## Heading in the middle\n\n```rust\nlet value = 42;\nprintln!(\"value\");\n```\n\nClosing paragraph here.";
+        store.send_agent("a",&a.session_token,source,"selection-mixed").unwrap();
+        let mut rt=rune::Runtime::new(State::new(store,"fixture".into()),view,(950.,720.),rune::Env::new(true,1.));
+        for _ in 0..32{rt.frame(0.016);}
+        let start=rt.elements().into_iter().find(|e|e.text.as_deref()==Some("Opening paragraph here.")).unwrap().rect;
+        let end=rt.elements().into_iter().find(|e|e.text.as_deref()==Some("Closing paragraph here.")).unwrap().rect;
+        rt.pointer_move(start[0]+1.,start[1]+start[3]/2.);rt.pointer_down(start[0]+1.,start[1]+start[3]/2.);
+        rt.pointer_move(end[0]+end[2]-1.,end[1]+end[3]/2.);rt.pointer_up(end[0]+end[2]-1.,end[1]+end[3]/2.);
+        for _ in 0..12{rt.frame(0.016);}
+        let board=rune::clipboard::memory();rt.use_clipboard(&board);
+        rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});
+        for _ in 0..12{rt.frame(0.016);}
+        let copied=board.text().unwrap_or_default();
+        assert!(copied.contains("Opening paragraph here.")&&copied.contains("Heading in the middle")&&copied.contains("let value = 42;")&&copied.contains("println!")&&copied.contains("Closing paragraph here."),"cross-block copy: {copied:?}");
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_PROJECTS_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join("message-selection.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        rt.update(|_,tx|tx.clear_text_selection());rt.frame(0.5);
+        // Select only the middle, across both prose boundaries and the code.
+        rt.pointer_move(start[0]+45.,start[1]+start[3]/2.);rt.pointer_down(start[0]+45.,start[1]+start[3]/2.);
+        rt.pointer_move(end[0]+65.,end[1]+end[3]/2.);rt.pointer_up(end[0]+65.,end[1]+end[3]/2.);
+        for _ in 0..12{rt.frame(0.016);}
+        let logical=rt.selection().unwrap().text().to_owned();
+        assert!(!logical.starts_with("Opening")&&!logical.ends_with("here.")&&logical.contains("let value = 42;"),"{logical:?}");
+        rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});
+        for _ in 0..12{rt.frame(0.016);}
+        assert_eq!(board.text().as_deref().map(String::as_str),Some(logical.as_str()),"clipboard expands beyond exact drag");
+    }
+
+    #[test]
+    fn native_message_one_selection_through_visual_text(){
+        let store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a=store.connect("a","A",None).unwrap();
+        let rich=crate::message_format::frame_jsx_flow("ui; <Document><Section title='Comparison'><Markdown text='Rich evidence in between.'/></Section></Document>").unwrap();
+        let source=format!("Opening before visual.\n\n{rich}\n\nClosing after visual.");
+        store.send_agent("a",&a.session_token,&source,"selection-rich").unwrap();
+        let mut rt=rune::Runtime::new(State::new(store,"fixture".into()),view,(950.,720.),rune::Env::new(true,1.));
+        for _ in 0..32{rt.frame(0.016);}
+        let start=rt.elements().into_iter().find(|e|e.text.as_deref()==Some("Opening before visual.")).unwrap().rect;
+        let end=rt.elements().into_iter().find(|e|e.text.as_deref()==Some("Closing after visual.")).unwrap().rect;
+        rt.pointer_down(start[0]+1.,start[1]+start[3]/2.);rt.pointer_move(end[0]+end[2]-1.,end[1]+end[3]/2.);rt.pointer_up(end[0]+end[2]-1.,end[1]+end[3]/2.);
+        for _ in 0..12{rt.frame(0.016);}
+        let text=rt.selection().unwrap().text().to_owned();assert!(text.contains("Opening before visual.")&&text.contains("Comparison")&&text.contains("Rich evidence in between.")&&text.contains("Closing after visual."),"{text}");
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_PROJECTS_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join("message-rich-selection.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
+
     #[test]
     fn continuous_history_markdown_selection_copies_after_virtual_unmount() {
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..32{rt.frame(0.016);}}

@@ -108,7 +108,7 @@ pub(super) fn send_button(enabled: bool) -> El {
         .help(tr("Send · Enter"))
         .help_above()
         .disabled(!enabled)
-        .child(Icon::Send.draw(19., if enabled { BG } else { DIM }))
+        .child(Icon::Send.composer_glyph(19., if enabled { BG } else { DIM }))
         .on_press(|s: &mut State| s.send())
 }
 
@@ -202,7 +202,7 @@ pub(super) fn attachment_menu(s:&State,selected:Option<&Agent>,kit:&Kit,layer:&m
     use rune_kit::{headless::Popover,Placement,popover};
     use super::{Icon,conversation_controls::menu_item};
     let allowed=selected.is_some_and(|a|!a.archived && !s.artifacts.importing(&a.id)) && !s.image_pick_open;
-    let trigger=Icon::Plus.button(tr("Attach files")).key("attach-files")
+    let trigger=super::action_style::toolbar_button(tr("Attach files"),33.).child(Icon::Plus.composer_glyph(17.,MUTED)).key("attach-files")
         .help(tr("Attach files or paste a clipboard image")).help_above()
         .disabled(!allowed).press_on_return()
         .on_press(|s:&mut State|{

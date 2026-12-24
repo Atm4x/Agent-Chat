@@ -255,7 +255,7 @@ impl Render<'_, '_> {
                 .radius(10.)
                 .fill(c(bg))
                 .border_sides([0., 0., 0., 3.], c(ink))
-                .child(label(self.prop(title)?, 13., 600., ink))
+                .child(label(self.prop(title)?, 13., 600., ink).selectable(true))
                 .children(self.children(children, path))
         };
         Ok(out)
@@ -1481,8 +1481,8 @@ impl Render<'_, '_> {
                     row()
                         .w_full()
                         .justify_between()
-                        .child(label(self.prop(caption)?, 12., 500., MUTED))
-                        .child(label(format!("{:.2}%", ratio * 100.), 12., 600., INK)),
+                        .child(label(self.prop(caption)?, 12., 500., MUTED).selectable(true))
+                        .child(label(format!("{:.2}%", ratio * 100.), 12., 600., INK).selectable(true)),
                 )
                 .child(
                     row()
@@ -1653,7 +1653,7 @@ impl Render<'_, '_> {
             col()
                 .w_full()
                 .gap(5.)
-                .child(label(self.prop(caption)?, 12., 500., MUTED))
+                .child(label(self.prop(caption)?, 12., 500., MUTED).selectable(true))
                 .child(
                     field
                         .key(key)
@@ -2089,7 +2089,7 @@ impl Render<'_, '_> {
                 .px(9.)
                 .py(3.)
                 .fill(c(bg))
-                .child(label(self.string(text), 11., 550., ink))
+                .child(label(self.string(text), 11., 550., ink).selectable(true))
         })
     }
 

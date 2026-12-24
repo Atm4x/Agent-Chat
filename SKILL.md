@@ -19,3 +19,5 @@ User artifacts are references to existing files or app-owned objects for supplie
 ## Optional skill sections
 
 `read_chat_skill` with no `section` returns only this core. Fetch specific sections as needed, not as bootstrap work: `rich_ui` (Intelligent UI), `graphics` (plots, vectors, diagrams and scenes), `scientific` (math/report layout and icons), `diff_review` (trees, benchmarks, snapshots and review), `images` (attachments and comparison). For managed onboarding, use `managed_pool` and, for the named Leader, `leader`.
+
+If the first inbox message carries `chat_title_suggestion`, after accepting it set a concise descriptive title using `managed_set_chat_title(title, request_id)`. This is a label, not a change to the signed content.

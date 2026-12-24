@@ -335,11 +335,13 @@ impl Presentation {
         !self.segments.is_empty() && self.segments.iter().all(|seg|matches!(seg,Segment::Markdown(src) if static_markdown(src)))
     }
     pub fn parse(src: &str) -> Self {
-        let segments:Vec<Segment>=agent_chat_presentation::compile(src,CompiledVisual::parse).into_iter().map(|p|match p {
+        let parts=agent_chat_presentation::compile(src,CompiledVisual::parse);
+        let unified=parts.iter().all(|p|match p{CompiledPart::Markdown(_)=>true,CompiledPart::Code(files)=>files.len()==1&&files[0].name.is_none(),_=>false});
+        let segments:Vec<Segment>=if unified && !src.trim().is_empty(){vec![Segment::Markdown(src.to_owned())]}else{parts.into_iter().map(|p|match p {
             CompiledPart::Markdown(s)=>Segment::Markdown(s),
             CompiledPart::Code(files)=>Segment::Code(files),
             CompiledPart::Visual{result,source,legacy_block}=>Segment::Visual(result,source,legacy_block),
-        }).collect();
+        }).collect()};
         static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let generation=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let retained=segments.iter().map(static_segment).collect();
@@ -387,7 +389,11 @@ impl Presentation {
     }
 
     fn render_inner(&self,message:i64,s:&State,k:&Kit,agent:&str,retain:bool)->El {
-        col()
+        // A single Markdown document already owns a native source-aware selection.
+        // Mixed prose/rich content and file stacks share a message-level flow;
+        // section boundaries change styling, not pointer ownership.
+        let mixed=!matches!(self.segments.as_slice(),[Segment::Markdown(_)]);
+        col().selection_group(mixed)
             .w_full()
             .gap(12.)
             .children(self.segments.iter().enumerate().map(|(i, seg)| {
@@ -396,8 +402,8 @@ impl Presentation {
                     return rune::memo(key,self.generation,||{
                         #[cfg(test)] record_item_build(&format!("message-{message}-static-{i}"));
                         match seg {
-                            Segment::Markdown(src)=>col().w_full().child(md(src,k)),
-                            Segment::Code(files)=>code_stack(files,message,i,s,k),
+                            Segment::Markdown(src)=>col().w_full().child(md(src,k).selection_group(!mixed)),
+                            Segment::Code(files)=>code_stack(files,message,i,s,k).selection_group(false),
                             _=>unreachable!("static segment classification"),
                         }
                     });
@@ -406,8 +412,8 @@ impl Presentation {
                     Segment::Markdown(src) => col()
                         .key(format!("markdown-{i}"))
                         .w_full()
-                        .child(markdown_in_chat(src,&prepare_markdown_style(k),s.artifact_store(),agent)),
-                    Segment::Code(files)=>code_stack(files,message,i,s,k),
+                        .child(markdown_in_chat(src,&prepare_markdown_style(k),s.artifact_store(),agent).selection_group(!mixed)),
+                    Segment::Code(files)=>code_stack(files,message,i,s,k).selection_group(false),
                     Segment::StoredDiff(Ok((snapshot_id,manifest)),block)=>{
                         let scope=Scope{message,block:*block};
                         crate::workspace_ui::stored_diff(manifest,snapshot_id,scope,&format!("v-{message}-{block}-root"),s).unwrap_or_else(|e|label(e,12.,500.,"#e0ad98"))
@@ -469,7 +475,7 @@ impl Presentation {
                         .w_full()
                         .gap(5.)
                         .child(label(format!("Visual block: {e}"), 12., 500., "#e0ad98"))
-                        .child(md(&code_fence(&CodeFile{language:"json".into(),name:None,source:src.clone()}), k)),
+                        .child(md(&code_fence(&CodeFile{language:"json".into(),name:None,source:src.clone()}), k).selection_group(false)),
                 }
             }))
     }
@@ -723,7 +729,7 @@ impl Render<'_, '_> {
     fn markdown(&self, src: &str) -> El {
         // JSX Markdown can be interpolated from mutable state. Only the typed
         // ArtifactImage node may reference a chat artifact in a JSX document.
-        render_markdown(src, self.markdown_style.get_or_init(|| prepare_markdown_style(self.k)))
+        render_markdown(src, self.markdown_style.get_or_init(|| prepare_markdown_style(self.k))).selection_group(false)
     }
     fn binding(&self,name:&str)->String{self.bindings.get(name).cloned().unwrap_or_else(||name.to_owned())}
     fn event_context(&self,handler:&dsl::ChangeHandler)->ControlEventContext{
@@ -2625,20 +2631,20 @@ mod tests {
     fn immutable_chat_segments_retain_and_invalidate_by_source_v94(){
         RECORD_ITEM_BUILDS.with(|v|v.set(true));reset_render_build_counts();
         thread_local!{static FIXTURE:std::cell::RefCell<Presentation>=std::cell::RefCell::new(Presentation::parse("## Static report\n\nRead [source](src/module.rs).\n\n```rust\nlet n = 1;\n```"));}
-        FIXTURE.with(|p|assert_eq!(p.borrow().retained,[true,true]));
+        FIXTURE.with(|p|assert_eq!(p.borrow().retained,[true]));
         for source in ["![preview](local.png)","Equation $x^2$","```math\nx^2\n```","```rust src/a.rs\nlet x=1;\n```","<img src=x>"]{
             let p=Presentation::parse(source);assert!(p.retained.iter().all(|retain|!*retain),"{source}");
         }
         let store=crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut rt=rune::Runtime::new(State::new(store,"test".into()),|s:&State,_|FIXTURE.with(|p|p.borrow().render_chat(94,s,&kit(),"test")),(850.,900.),rune::Env::new(true,1.));
         rt.frame(0.);rt.settle_all();rt.frame(0.);
-        let counts=render_build_counts();assert_eq!(counts.get("message-94-static-0"),Some(&1));assert_eq!(counts.get("message-94-static-1"),Some(&1));
+        let counts=render_build_counts();assert_eq!(counts.get("message-94-static-0"),Some(&1));assert!(!counts.contains_key("message-94-static-1"));
         let scope=Scope{message:94,block:0};
         rt.update(|s,_|s.visual.set(scope,"unrelated".into(),RuntimeValue::Num(1.)));rt.frame(0.);rt.settle_all();rt.frame(0.);
         assert_eq!(render_build_counts(),counts);
         FIXTURE.with(|p|*p.borrow_mut()=Presentation::parse("New source\n\n```rust\nlet n = 2;\n```"));
         rt.update(|s,_|s.visual.set(scope,"unrelated".into(),RuntimeValue::Num(2.)));rt.frame(0.);rt.settle_all();rt.frame(0.);
-        let counts=render_build_counts();assert_eq!(counts.get("message-94-static-0"),Some(&2));assert_eq!(counts.get("message-94-static-1"),Some(&2));
+        let counts=render_build_counts();assert_eq!(counts.get("message-94-static-0"),Some(&2));assert!(!counts.contains_key("message-94-static-1"));
     }
 
 }

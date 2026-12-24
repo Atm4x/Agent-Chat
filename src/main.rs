@@ -63,6 +63,8 @@ mod pool_demo;
 mod database_lock;
 #[cfg(feature="desktop")]
 mod desktop_preferences;
+#[cfg(feature="desktop")]
+mod speech;
 mod codex_mcp;
 mod code_mode;
 #[cfg(feature = "desktop")]

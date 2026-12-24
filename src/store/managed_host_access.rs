@@ -265,6 +265,10 @@ impl Store {
         else {crate::managed_path::check_root(path)}
     }
 
+    #[cfg(feature="desktop")]
+    pub(crate) fn local_composer_full_access(&self,chat:&str)->Result<bool>{
+        Self::full_host_profile_selected(&self.0.lock().unwrap(),chat)
+    }
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn local_managed_host_access(&self,chat:&str)->Result<ManagedHostView> {
         self.require_pool_owner()?;
@@ -287,7 +291,7 @@ impl Store {
     pub(super) fn bind_default_windows_isolation(db:&Connection,chat:&str,work:&ManagedWorkspace)
         ->Result<Option<crate::windows_pty::ProvisionedWorkspace>>{
         if Self::managed_host_profile(db,chat)?.is_some(){return Ok(None);}
-        if work.source!="default_workspace"{return Err("Restricted commands require the app-owned workspace, not a selected project or another approved folder. Use that project's scoped file tools, or choose No project to run in the app workspace.".into());}
+        if work.source!="default_workspace"{return Err("Restricted commands require the app-owned workspace, not a selected project or another approved folder. Use that project's scoped file tools, or move the chat to standalone chats to run in the app workspace.".into());}
         let path=Path::new(&work.root);
         crate::managed_path::validate_default_workspace(path)?;
         let registered:Option<(String,String)>=db.query_row(

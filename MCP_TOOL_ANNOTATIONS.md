@@ -54,6 +54,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_decline_launch` | false | true | false | false | Refuses one exact pending invitation and updates its scoped control state. |
 | `managed_update_stop` | false | true | false | false | Changes local stop-request state; does not establish that the external host stopped. |
 | `managed_connect` | false | false | false | false | Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy. |
+| `managed_set_chat_title` | false | false | false | false | Renames only the current Worker chat after acceptance of its active task; no message history or permissions change. |
 | `managed_status` | false | false | false | false | Runtime validation can update local last_seen; does not perform external I/O. |
 | `managed_read_inbox` | false | false | false | false | Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect. |
 | `managed_disconnect` | false | false | false | false | Voluntarily ends only its own idle local session and releases its own assignment; pending work blocks disconnect and no host termination is claimed. |

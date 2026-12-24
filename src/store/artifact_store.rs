@@ -929,7 +929,7 @@ mod tests {
                 INSERT INTO artifact_reply_links SELECT * FROM saved_links;
                 DROP TABLE saved_links; DROP TABLE saved_artifacts;
                 CREATE TABLE artifact_chunks(artifact_id TEXT NOT NULL REFERENCES chat_artifacts(id) ON DELETE CASCADE,ordinal INTEGER NOT NULL,bytes BLOB NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(artifact_id,ordinal));
-                DELETE FROM schema_migrations WHERE version=15;").unwrap();
+                DELETE FROM schema_migrations WHERE version>=15;").unwrap();
             for (i,chunk) in large_bytes.chunks(CHUNK_BYTES).enumerate(){
                 db.execute("INSERT INTO artifact_chunks VALUES(?1,?2,?3,?4)",params![large.id,i as i64,chunk,digest(chunk)]).unwrap();
             }

@@ -87,7 +87,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
             || a.name.to_lowercase().contains(&needle)
             || a.project_root
                 .as_deref()
-                .is_some_and(|p| project_name(p).to_lowercase().contains(&needle))
+                .is_some_and(|root| s.projects.catalog.iter().find(|p|p.root==root).is_some_and(|p|p.title.to_lowercase().contains(&needle)) || project_name(root).to_lowercase().contains(&needle))
     });
 
     let mut list = col()
@@ -106,29 +106,17 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                 .map(|a| tab(s, a, Some(&a.id) == s.active.as_ref(), false, k)),
         );
     } else {
-        // A project is an actual per-chat directory binding, not a second taxonomy.
-        // Match/group by canonical path so identical display names never share a policy.
-        let mut projects: std::collections::BTreeMap<&str, Vec<&Agent>> = Default::default();
-        for a in matching
-            .clone()
-            .filter(|a| !a.is_main && !s.is_leader_chat(&a.id))
-        {
-            if let Some(root) = a.project_root.as_deref() {
-                projects.entry(root).or_default().push(a);
-            }
-        }
-        let direct = matching
-            .clone()
-            .filter(|a| a.is_main || s.is_leader_chat(&a.id) || a.project_root.is_none());
-        list = list
-            .children(direct.clone().next().map(|_| side_heading(tr("Chats"))))
-            .children(direct.map(|a| tab(s, a, Some(&a.id) == s.active.as_ref(), false, k)));
-        if !projects.is_empty() {
-            list = list.child(side_heading(tr("Projects")).pt(13.));
-        }
-        for (root, chats) in projects {
+        let direct = matching.clone().filter(|a| a.is_main || s.is_leader_chat(&a.id) || a.project_root.is_none());
+        list=list.child(row().key("sidebar-projects-heading").w_full().items_center().gap(4.)
+            .child(side_heading(tr("Projects")).grow(1.))
+            .child(Icon::Plus.button_sized(tr("Add project"),25.,15.).key("sidebar-add-project").press_on_return().on_press(|s:&mut State|s.new_project())));
+        for p in &s.projects.catalog {
+            let root=p.root.as_str();
+            let chats=matching.clone().filter(|a|!a.is_main&&!s.is_leader_chat(&a.id)&&a.project_root.as_deref()==Some(root)).collect::<Vec<_>>();
+            if filtering&&chats.is_empty()&&!p.title.to_lowercase().contains(&needle){continue;}
             let opened = filtering || !s.pool_ui.collapsed_projects.contains(root);
-            let name = project_name(root);
+            let name = p.title.as_str();
+            let edit_id=p.id.clone();
             let toggle_root = root.to_owned();
             let compose_root = root.to_owned();
             let compose = tr("New chat in project");
@@ -185,6 +173,8 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                                     }
                                 }),
                         )
+                        .child(Icon::More.button_sized(tr("Project settings"),23.,14.).key(format!("project-settings-{}",p.id))
+                            .group_opacity(0.65,1.).focus_ring(1.,-1.,c(MUTED)).press_on_return().on_press(move|s:&mut State|s.edit_project(&edit_id)))
                         .child(
                             // The single focusable action stays mounted and inside the row's
                             // hover group; only paint changes, never the label's available width.
@@ -192,7 +182,7 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                                 .button_sized(compose, 23., 14.)
                                 .key(format!("chat-project-compose-{root}"))
                                 .label(format!("{compose}: {name}"))
-                                .group_opacity(0., 1.)
+                                .group_opacity(0.65, 1.)
                                 .focus_ring(1., -1., c(MUTED))
                                 .press_on_return()
                                 .on_press(move |s: &mut State| {
@@ -200,16 +190,18 @@ pub(super) fn sidebar(s: &State, narrow: bool, k: &Kit, layer: &mut Vec<El>) -> 
                                 }),
                         ),
                 )
-                .children(opened.then(|| {
-                    col().w_full().gap(1.).pb(5.).children(
+                .children((opened&&!chats.is_empty()).then(|| {
+                    col().w_full().gap(1.).pb(6.).children(
                         chats
                             .into_iter()
                             .map(|a| tab(s, a, Some(&a.id) == s.active.as_ref(), true, k)),
                     )
                 }));
         }
+        list=list.child(side_heading(tr("Chats")).key("sidebar-chats-heading").pt(13.))
+            .children(direct.map(|a|tab(s,a,Some(&a.id)==s.active.as_ref(),false,k)));
     }
-    if filtering && matching.clone().next().is_none() {
+    if filtering && matching.clone().next().is_none() && (s.pool_ui.show_archived||!s.projects.catalog.iter().any(|p|p.title.to_lowercase().contains(&needle))) {
         list = list.child(l(tr("No matching chats"), 12., 420., MUTED).px(8.).py(5.));
     }
     let top = if s.pool_ui.show_archived {
@@ -307,7 +299,7 @@ pub(super) fn header(
                 a.name.as_str()
             }
         })
-        .unwrap_or_else(|| tr("No conversation"));
+        .unwrap_or_else(|| if s.active_draft().is_some(){""}else{tr("No conversation")});
     let status = selected.map(|a| {
         let line = row().min_w(0.).items_center().gap(5.);
         if a.managed {
@@ -340,7 +332,7 @@ pub(super) fn header(
     let title = l(name, if compact { 14. } else { 15. }, 650., INK)
         .truncate()
         .min_w(0.);
-    let actions = chat_actions(s, selected, narrow, k, layer);
+    let actions = (!s.active_draft().is_some()).then(||chat_actions(s, selected, narrow, k, layer));
     let base = row()
         .key("chat-header")
         .w_full()
@@ -366,10 +358,10 @@ pub(super) fn header(
         }));
     let base = if compact {
         base.child(col().grow(1.).min_w(0.).child(title).children(status))
-            .child(actions)
+            .children(actions)
     } else {
         base.child(title)
-            .child(actions)
+            .children(actions)
             .child(spacer().grow(1.))
             .children(status)
     };
@@ -401,6 +393,10 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
                     s.open_pool_form(Form::Rename { chat: id.clone() });
                 }),
         );
+    }
+    if a.managed&&!a.is_main&&!a.archived&&!s.is_leader_chat(chat){
+        let id=chat.clone();menu=menu.item(action_row(Icon::Folder,tr("Move chat to project"),"chat-move-project")
+            .on_select(move|s:&mut State|s.move_project_dialog(&id)));
     }
     if let Some(slot) = slot
         && let Some(assignment) = slot.assignment_id.clone()
@@ -666,13 +662,22 @@ pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
     })
 }
 
+pub(super) fn composer_access(s:&State,a:&Agent,compact:bool,k:&Kit,overlays:&mut Vec<El>)->El{
+    let full=a.managed&&s.managed_access_full;
+    let label=tr(if full{"Full Access"}else{"Restricted"});
+    let trigger=quiet_button(label).key("composer-access").gap(3.).px(4.).shrink()
+        .child((if full{Icon::ShieldVerified}else{Icon::Shield}).composer_glyph(17.,if full{"#e8ae72"}else{MUTED}).key("composer-access-glyph"))
+        .children((!compact).then(||l(label,11.5,550.,if full{"#e8ae72"}else{MUTED}).pt(if s.language==UiLanguage::Russian{0.}else{2.}).key("composer-access-label").truncate()))
+        .cursor(rune::Cursor::Pointer).press_on_return().help(label).on_press(|s:&mut State|{
+            s.open_controls(Tab::Access);s.attachment_menu=false;s.pool_ui.pick_chat=None;
+        });
+    let mut children=Vec::new();
+    let trigger=Popover::new("chat-access-controls").trigger(trigger).open(s.controls.is_some_and(|t|t!=Tab::Project)).placement(Placement::TopStart).gap(7.)
+        .on_close(|s:&mut State|s.close_controls()).content_with(||panel(s,Some(a),k,&mut children)).build(overlays);
+    overlays.extend(children);trigger
+}
 pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<El>) -> El {
-    let root = a
-        .project_root
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|n| n.to_str());
-    let label = root.unwrap_or(tr(if a.managed {"No project"} else {"Local project"}));
+    let label=a.project_root.as_deref().map(|root|s.projects.catalog.iter().find(|p|p.root==root).map(|p|p.title.clone()).unwrap_or_else(||project_name(root).to_owned())).unwrap_or_else(||tr("Choose project").to_owned());
     let trigger = quiet_button(format!("Project: {label}"))
         .key("composer-project")
         .px(13.)
@@ -695,7 +700,7 @@ pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<
     let mut children=Vec::new();
     let trigger=Popover::new("chat-controls")
         .trigger(trigger)
-        .open(s.controls.is_some())
+        .open(s.controls==Some(Tab::Project))
         .placement(Placement::TopStart)
         .gap(7.)
         .label(tr("Project and access"))
@@ -715,7 +720,7 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) ->
         .padding(3.)
         .radius(9.)
         .fill(c(BG));
-    for t in [Tab::Project, Tab::Access, Tab::Activity, Tab::Settings] {
+    for t in [Tab::Access, Tab::Activity, Tab::Settings].into_iter().filter(|_|s.active_draft().is_none()) {
         let active = t == current;
         tabs = tabs.child(
             row()
@@ -758,7 +763,7 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) ->
         .min_h(0.)
         .gap(12.)
         .padding(12.)
-        .child(tabs)
+        .children(s.active_draft().is_none().then_some(tabs))
         .child(popover::fit_scroll(col().w_full().gap(12.).child(content.key(match current {Tab::Project=>"controls-project-page",Tab::Access=>"controls-access-page",Tab::Activity=>"controls-activity-page",Tab::Settings=>"controls-settings-page"}))))
         .children((!s.error.is_empty()).then(|| {
             row()
@@ -770,58 +775,35 @@ fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) ->
         }));
     popover::raised(k, body, 12.).fill(c(PANEL))
 }
-fn project(s: &State, selected: Option<&Agent>) -> El {
-    let Some(a) = selected else {
-        return note(tr("No conversation selected."));
-    };
-    let mut body=col().w_full().gap(8.).child(heading(tr("Project folders")));
-    let selected=a.project_root.as_deref();
-    for (index,root) in s.store.local_project_shortcuts(&a.id).unwrap_or_default().into_iter().enumerate(){
-        let shown=root.rsplit(['\\','/']).next().filter(|v|!v.is_empty()).unwrap_or(&root).to_owned();
-        let folder=root.clone();let choose=root.clone();let remove=root.clone();
-        let chat=a.id.clone();let remove_chat=a.id.clone();
-        let active=selected==Some(root.as_str());
-        body=body.child(row().w_full().min_w(0.).items_center().gap(6.).padding(6.).radius(7.).fill(c(SURFACE))
-            .child(Icon::Folder.draw(15.,INK))
-            .child(l(shown,12.,600.,INK).truncate().min_w(0.).grow(1.).help(root))
-            .child(action_style::text_button("Open folder",true).key(format!("project-shortcut-open-{index}")).on_press(move|s:&mut State,tx:&mut rune::Tx|{
-                match crate::project_context::canonical_directory(std::path::Path::new(&folder))
-                    .and_then(|p|tx.open_path(p).map_err(|e|e.to_string())){
-                    Ok(())=>s.error.clear(),Err(e)=>s.error=e,
-                }
-            }))
-            .child(action_style::text_button(if active{"Selected"}else{"Use"},false).key(format!("project-shortcut-use-{index}")).disabled(active)
-                .on_press(move|s:&mut State|{
-                    match s.store.set_project_root(&chat,Some(std::path::Path::new(&choose))){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
-                    s.refresh();
-                }))
-            .child(action_style::text_button("Remove",false).disabled(active)
-                .on_press(move|s:&mut State|{
-                    match s.store.change_project_shortcut(&remove_chat,std::path::Path::new(&remove),false){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
-                    s.refresh();
-                })));
-    }
-    let chat=a.id.clone();
-    body.child(row().w_full().items_center().gap(6.)
-        .child(text_input(&s.project_draft,TextStyle::new(12.5,400.)).key("project-path")
-            .label(tr("Absolute project directory")).grow(1.).min_w(0.).padding(8.).color(c(INK)).fill(c(BG)).radius(7.)
-            .on_edit(|s:&mut State|&mut s.project_draft))
-        .child(action_style::text_button("Browse…",true).disabled(s.project_pick_open).on_press(|s:&mut State,tx:&mut rune::Tx|s.browse_project(tx)))
-        .child(action_style::text_button("Add folder",true).key("project-shortcut-add").disabled(s.project_pick_open||s.project_draft.text.trim().is_empty())
-            .on_press(move|s:&mut State|{
-                match s.store.change_project_shortcut(&chat,std::path::Path::new(s.project_draft.text.trim()),true){
-                    Ok(())=>{s.project_draft.replace_text(String::new());s.error.clear();},Err(e)=>s.error=e,
-                }
-                s.refresh();
-            })))
-        .child(action_style::text_button(if a.managed{"No project"}else{"Use default"},false)
-            .disabled(selected.is_none()).on_press(|s:&mut State|s.save_project(true)))
-
+fn project(s:&State,selected:Option<&Agent>)->El{
+    let Some(a)=selected else{return note(tr("No conversation selected."));};
+    let is_new=s.is_draft_chat(&a.id);
+    projects::choices(s,a,is_new&&!a.is_main&&a.managed&&!a.archived)
 }
+
 fn access(s: &State, selected: Option<&Agent>, k:&Kit, overlays:&mut Vec<El>) -> El {
     let Some(a) = selected else {
         return note(tr("No conversation selected."));
     };
+    if let Some(draft)=s.active_draft(){
+        let seconds=draft.timeout.or_else(||s.store.default_chat_access().ok().map(|(_,seconds)|seconds)).unwrap_or(1800);
+        let full=s.managed_access_full;
+        let trigger=super::settings_page::access_combo_trigger(full,"draft-access-picker","Access level")
+            .on_press(|s:&mut State|{s.pool_ui.access_picker=!s.pool_ui.access_picker;s.pool_ui.timeout_picker=false;});
+        let picker=Popover::new("draft-profile-picker").trigger(trigger).open(s.pool_ui.access_picker)
+            .role("listbox").has_popup(Some(rune::HasPopup::Listbox)).placement(Placement::TopEnd).gap(6.).label(tr("Access level"))
+            .on_close(|s:&mut State|s.pool_ui.access_picker=false)
+            .content_with(||popover::raised(k,col().w(310.).padding(6.).gap(3.).children(
+                [("restricted","Restricted",Icon::Shield),("full","Full Access",Icon::ShieldVerified)].map(|(profile,label,icon)|{
+                    super::settings_page::access_combo_option(label,if profile=="full"{"Windows account rights. No AppContainer."}else{"Default. Commands stay in the app workspace."},icon,full==(profile=="full"))
+                        .key(format!("draft-access-{profile}")).disabled(profile=="full"&&!cfg!(windows))
+                        .on_press(move|s:&mut State|{if let Some(d)=s.projects.draft.as_mut(){d.profile=Some(profile.into());}s.managed_access_full=profile=="full";s.pool_ui.access_picker=false;})
+                })),9.).fill(c(PANEL))).build(overlays);
+        return col().w_full().gap(7.)
+            .child(row().w_full().items_center().gap(8.).child(l(tr("Access level"),12.,650.,INK).grow(1.)).child(picker))
+            .child(row().w_full().items_center().gap(8.).child(l(tr("Command timeout"),12.,650.,INK).grow(1.))
+                .child(super::settings_page::timeout_picker(s,seconds,Some(&a.id),k,overlays)));
+    }
     agent_pool::managed_access(s,a,k,overlays)
 }
 

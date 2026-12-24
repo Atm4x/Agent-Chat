@@ -316,7 +316,7 @@ impl State {
     fn stage_artifact_import<I>(&mut self, count: usize, build: impl FnOnce() -> I + Send + 'static)
     where I: Iterator<Item=crate::store::Result<ArtifactDraft>> {
         let Some(chat) = self.active.clone() else { return; };
-        if count == 0 || !self.agents.iter().any(|a| a.id == chat && !a.archived) { return; }
+        if count == 0 || (!self.is_draft_chat(&chat)&&!self.agents.iter().any(|a| a.id == chat && !a.archived)) { return; }
         if self.artifacts.job.is_some() {
             self.error = tr("An attachment is being prepared").into();
             return;
@@ -342,7 +342,7 @@ impl State {
         let chat = chat.clone();
         self.artifacts.job = None;
         match result {
-            Ok(files) if self.agents.iter().any(|a| a.id == chat && !a.archived) => {
+            Ok(files) if self.is_draft_chat(&chat)||self.agents.iter().any(|a| a.id == chat && !a.archived) => {
                 self.artifacts.drafts.entry(chat).or_default().extend(files);
             }
             Ok(_) => self.error = tr("Chat is no longer available for attachments").into(),
@@ -358,6 +358,7 @@ impl State {
         }
         self.artifacts.last_refresh = Some(now);
         let Some(chat) = self.active.as_deref() else { return false; };
+        if self.is_draft_chat(chat){return false;}
         match self.store.list_chat_artifacts(chat).and_then(|rows|
             self.store.list_chat_artifact_references(chat).map(|refs|(rows,refs))) {
             Ok((rows,refs)) => {

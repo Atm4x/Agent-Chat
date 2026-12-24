@@ -249,6 +249,12 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
         let root = tree.first()?;
         return slice_within_node(block_src, root, prefix, sel);
     }
+    // A cross-block drag with partial endpoints must copy the selected glyph
+    // ranges, not expand them to entire source blocks. Whole-block source
+    // copies retain their original Markdown (and code fences).
+    if first != last && sel.texts().iter().any(|t| t.is_selected() && !(t.is_whole() || t.is_empty())) {
+        return None;
+    }
     if (first == 0 && last + 1 >= starts.len()) || sel.texts().iter().all(|t| t.is_whole() || t.is_empty()) {
         return Some(src.to_owned());
     }

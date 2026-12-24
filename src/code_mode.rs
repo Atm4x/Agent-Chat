@@ -33,6 +33,7 @@ pub(crate) const NESTED: &[&str] = &[
     "managed_read_mcp_resource",
     "managed_call_mcp_tool",
     "managed_tool_search",
+    "managed_set_chat_title",
 ];
 const MAX_FRAME: usize = 6 * 1024 * 1024;
 type Scope = (i64, i64, String);

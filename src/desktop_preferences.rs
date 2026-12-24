@@ -60,6 +60,24 @@ pub(crate) fn write(path:&Path,language:&str)->std::io::Result<()> {
     saved
 }
 
+/// Separate app-level speech preference, not part of chat data.
+pub(crate) fn speech_autoload(language_path:&Path)->std::io::Result<bool>{
+    let path=language_path.with_file_name("speech-autoload");
+    let file=match std::fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e)};
+    let mut raw=String::new();file.take(8).read_to_string(&mut raw)?;
+    Ok(raw.trim()=="true")
+}
+pub(crate) fn write_speech_autoload(language_path:&Path,enabled:bool)->std::io::Result<()> {
+    if !language_path.is_absolute(){return Err(std::io::Error::new(ErrorKind::InvalidInput,"Invalid desktop preference path"));}
+    let path=language_path.with_file_name("speech-autoload");
+    let parent=path.parent().ok_or_else(||std::io::Error::new(ErrorKind::InvalidInput,"No app settings directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp=parent.join(format!(".speech-{}.tmp",uuid::Uuid::new_v4()));
+    let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result=(||{writeln!(f,"{enabled}")?;f.sync_all()?;drop(f);std::fs::rename(&tmp,path)})();
+    if result.is_err(){let _=std::fs::remove_file(&tmp);}result
+}
+
 pub(crate) fn system_language() -> &'static str {
     #[cfg(target_os="windows")]
     {

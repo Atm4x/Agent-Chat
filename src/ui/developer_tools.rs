@@ -405,8 +405,7 @@ mod tests {
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
         rt.update(|st,_|st.select(chat.into()));
         settle(&mut rt);
-        click(&mut rt,"composer-project");
-        click(&mut rt,"controls-access");
+        click(&mut rt,"composer-access");
         rt
     }
 

@@ -143,6 +143,7 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_read_history"=>(Icon::Chat,"Read permitted conversation history","Прочитать доступную историю чата"),
         "managed_get_project_context"=>(Icon::Folder,"Inspect workspace and execution profile","Узнать рабочую папку и режим выполнения"),
         "managed_report_activity"=>(Icon::Bot,"Report public activity","Сообщить о текущей работе"),
+        "managed_set_chat_title"=>(Icon::Edit,"Rename the current chat","Назвать текущий чат"),
         "managed_send_message"=>(Icon::Send,"Send progress, a reply or final result","Отправить промежуточный или итоговый ответ"),
         "managed_disconnect"=>(Icon::Release,"Disconnect the idle local agent","Отключить свободного локального агента"),
         "managed_request_owner_authorization"=>(Icon::Shield,"Ask for authorization to sign new messages","Запросить авторизацию для подписи новых сообщений"),

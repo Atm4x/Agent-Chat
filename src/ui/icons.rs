@@ -21,6 +21,7 @@ pub(super) enum Icon {
     Leader,
     Plug,
     Send,
+    Microphone,
     Shield,
     ShieldVerified,
     Key,
@@ -206,6 +207,11 @@ impl Icon {
                     [6., 8.],
                 ],
                 &[[12., 16.5], [12., 21.]],
+            ],
+            Microphone => &[
+                &[[9.,5.],[10.,3.5],[14.,3.5],[15.,5.],[15.,12.],[14.,14.],[10.,14.],[9.,12.],[9.,5.]],
+                &[[6.5,10.5],[6.5,12.5],[8.,15.5],[10.5,17.],[13.5,17.],[16.,15.5],[17.5,12.5],[17.5,10.5]],
+                &[[12.,17.],[12.,21.]],&[[8.5,21.],[15.5,21.]],
             ],
             Send => &[
                 &[[6., 11.], [12., 5.], [18., 11.]],
@@ -458,6 +464,21 @@ impl Icon {
             _ => shape,
         };
         canvas(shape.view_box(24., 24.)).size(size, size).shrink()
+    }
+
+    /// The composer aligns ink as well as the hit boxes. Center the actual
+    /// path bounds inside the glyph viewport (the down chevron and microphone
+    /// have slightly asymmetric geometry).
+    pub(super) fn composer_glyph(self,size:f32,ink:&str)->El {
+        let (paths,dots)=self.paths();
+        let mut min=24f32;let mut max=0f32;
+        for path in paths {for p in *path {min=min.min(p[1]);max=max.max(p[1]);}}
+        for p in dots {min=min.min(p[1]-1.15);max=max.max(p[1]+1.15);}
+        let dy=if min<=max {(12.-(min+max)*0.5)*size/24.}else{0.};
+        self.draw(size,ink).transform_matrix([1.,0.,0.,1.,0.,dy])
+    }
+    pub(super) fn composer_button(self,label:&str)->El{
+        super::action_style::toolbar_button(label,32.).child(self.composer_glyph(17.,MUTED))
     }
 
     pub(super) fn button(self, label: &str) -> El {

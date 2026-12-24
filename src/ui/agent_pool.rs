@@ -66,7 +66,6 @@ struct LaunchDraft {
 }
 #[derive(Clone)]
 pub(super) enum Form {
-    New,
     Rename {
         chat: String,
     },
@@ -177,7 +176,7 @@ impl State {
     }
     pub(super) fn capture_pool_draft_target(&mut self) {
         let Some(chat)=self.active.clone() else{return;};
-        if !self.agents.iter().any(|a|a.id==chat&&a.managed)
+        if !self.is_draft_chat(&chat)&&!self.agents.iter().any(|a|a.id==chat&&a.managed)
             || self.pool_ui.draft_recipient.contains_key(&chat){return;}
         let selected=self.pool_ui.preferred_worker.get(&chat).map(String::as_str);
         let target=match self.pool_slot_for_chat(&chat).filter(|r|r.assignment_id.is_some()) {
@@ -187,6 +186,10 @@ impl State {
                 .map(|run|DraftRecipient::Worker(run.into())).unwrap_or(DraftRecipient::Unresolved),
         };
         self.pool_ui.draft_recipient.insert(chat,target);
+    }
+    fn recipient_identity(&self,chat:&str)->Option<&String>{
+        if self.is_draft_chat(chat){return self.projects.draft.as_ref()?.recipient.as_ref();}
+        self.pool_ui.selected_identity.get(chat)
     }
     fn preferred_worker_run(&self,chat:&str)->Option<&str> {
         self.pool_ui.preferred_worker.get(chat).map(String::as_str)
@@ -212,7 +215,7 @@ impl State {
         use crate::store::OutboundRecipient::*;
         let current=self.live_slot_for_chat(chat);
         let leader=self.is_leader_chat(chat);
-        if !leader && let Some(agent_ref)=self.pool_ui.selected_identity.get(chat){
+        if !leader && let Some(agent_ref)=self.recipient_identity(chat){
             // Don't retarget a saved draft to another occupant, and don't
             // keep creating new mail for an identity without a current slot.
             return self.pool_ui.enrolled_identities.iter().find(|identity| &identity.agent_ref==agent_ref)
@@ -275,27 +278,15 @@ impl State {
         self.pool_ui.modal = Some(form);
         self.error.clear();
     }
-    pub(super) fn open_new_chat(&mut self) {
-        self.pool_ui.name.replace_text("");
-        self.open_pool_form(Form::New);
-    }
-    pub(super) fn new_chat_in_project(&mut self, root: &str) {
-        let title = {
-            let _locale = i18n::enter(self.language);
-            tr("New chat").to_owned()
+    pub(super) fn open_new_chat(&mut self){self.new_chat_with_root(None);}
+    pub(super) fn new_chat_in_project(&mut self,root:&str){self.new_chat_with_root(Some(root));}
+    fn new_chat_with_root(&mut self,root:Option<&str>){
+        let project=root.and_then(|root|self.projects.catalog.iter().find(|p|p.root==root)).map(|p|p.id.clone());
+        let id=if let Some(d)=self.projects.draft.as_mut(){d.project=project;d.id.clone()}else{
+            let id=format!("chat-{}",uuid::Uuid::new_v4().simple());
+            self.projects.draft=Some(super::projects::DraftChat{id:id.clone(),project,recipient:None,profile:None,timeout:None});id
         };
-        match self.store.create_pool_chat_in_project(&title, root) {
-            Ok(chat) => {
-                self.pool_ui.collapsed_projects.remove(root);
-                self.pool_ui.show_archived = false;
-                self.pool_ui.sidebar_search = false;
-                self.pool_ui.sidebar_filter.replace_text("");
-                self.error.clear();
-                self.refresh();
-                self.select(chat);
-            }
-            Err(e) => self.error = e,
-        }
+        self.pool_ui.show_archived=false;self.pool_ui.sidebar_search=false;self.pool_ui.sidebar_filter.replace_text("");self.pool_ui.chat_list=false;self.pool_ui.modal=None;self.error.clear();self.select(id);
     }
 
     fn show_launch(&mut self, chat: Option<String>, slot: Option<i64>, tx: &mut rune::Tx) {
@@ -331,25 +322,9 @@ impl State {
         // A newly exposed seat can be below many occupied rows.
         tx.scroll_into_view("worker-launch-inline");
     }
-    fn create_chat(&mut self, rename: Option<&str>) {
-        let title = self.pool_ui.name.text.trim();
-        let result = if let Some(chat) = rename {
-            self.store
-                .rename_pool_chat(chat, title)
-                .map(|_| chat.to_owned())
-        } else {
-            self.store.create_pool_chat(title, false)
-        };
-        match result {
-            Ok(chat) => {
-                self.pool_ui.modal = None;
-                self.error.clear();
-                if rename.is_none() {
-                    self.select(chat);
-                }
-                self.refresh();
-            }
-            Err(e) => self.error = e,
+    fn rename_chat(&mut self,chat:&str){
+        match self.store.rename_pool_chat(chat,self.pool_ui.name.text.trim()){
+            Ok(())=>{self.pool_ui.modal=None;self.error.clear();self.refresh();},Err(e)=>self.error=e
         }
     }
     fn queue_launch(&mut self, request_id:&str, slot:Option<i64>, tx:&mut rune::Tx) {
@@ -365,6 +340,10 @@ impl State {
     }
     fn choose_identity(&mut self,chat:&str,agent_ref:&str) {
         if self.active.as_deref()!=Some(chat){return;}
+        if self.is_draft_chat(chat){
+            self.projects.draft.as_mut().unwrap().recipient=Some(agent_ref.into());
+            self.pool_ui.draft_recipient.remove(chat);self.pool_ui.pick_chat=None;self.error.clear();return;
+        }
         match self.store.select_chat_recipient(chat,agent_ref) {
             Ok(())=>{
                 self.pool_ui.selected_identity.insert(chat.into(),agent_ref.into());
@@ -890,9 +869,9 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .gap(6.)
             .max_w(188.)
             .min_w(0.)
-            .child(Icon::Leader.draw(16., MUTED))
+            .child(Icon::Leader.composer_glyph(16., MUTED))
             .child(
-                l(
+                composer_label(
                     assigned
                         .map(|r| pool::model_label(&r.model))
                         .unwrap_or(tr("Leader disconnected")),
@@ -911,7 +890,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
     }
     let pending = s.pool_launch_for_chat(&chat);
     let identities=&s.pool_ui.enrolled_identities;
-    let selected_identity=s.pool_ui.selected_identity.get(&chat);
+    let selected_identity=s.recipient_identity(&chat);
     let exact=selected_identity.and_then(|selected|identities.iter().find(|identity| &identity.agent_ref==selected));
     let pinned=s.pool_ui.draft_recipient.get(&chat).and_then(DraftRecipient::run)
         .or_else(||s.pool_ui.preferred_worker.get(&chat).map(String::as_str));
@@ -929,8 +908,9 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         .unwrap_or_else(|| if selected_identity.is_some(){tr("Worker disconnected")}else{tr("Choose agent")});
     let trigger = quiet_button(format!("Recipient: {title}"))
         .key("pool-pick")
+        .gap(3.)
         .px(0.)
-        .pr(4.)
+        .pr(2.)
         .max_w(189.)
         .shrink()
         .help(
@@ -954,8 +934,9 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .min_w(0.)
             .max_w(148.),
         )
+        .children(shown.map(|p|p.slot).or_else(||exact.and_then(|i|i.last_slot)).map(|slot|composer_label(format!("{slot:02}"),11.5,500.,MUTED).key("recipient-slot-number").shrink()))
         .children(shown.map(|p| slot_status(p, false)).or_else(||saved_offline.then(||status_indicator(tr("Inactive").into(),tr("Worker disconnected").into(),OFFLINE,false))))
-        .child(Icon::Down.draw(14., MUTED))
+        .child(Icon::Down.composer_glyph(14., MUTED).key("recipient-chevron"))
         .on_press(move |s: &mut State| {
             s.close_controls();
             s.pool_ui.chat_menu = false;
@@ -969,7 +950,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
     let picker = Popover::new("inline-worker-picker")
         .trigger(trigger)
         .open(open)
-        .placement(Placement::TopStart)
+        .placement(Placement::TopEnd)
         .gap(7.)
         .label(tr("Choose a subagent"))
         .on_close(|s: &mut State| s.pool_ui.pick_chat = None)
@@ -1050,7 +1031,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
                     menu_item(Icon::Plus, tr("Launch worker…"))
                         .key("pool-launch-from-chat")
                         .disabled(!has_worker_room(&s.pool_ui.snapshot))
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.show_launch(Some(chat.clone()), None, tx)),
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.show_launch((!s.is_draft_chat(&chat)).then(||chat.clone()), None, tx)),
                 );
             }
             let scroller = col().w(286.).max_h(340.).min_h(0.)
@@ -2019,26 +2000,14 @@ pub(super) fn overlays(
         layer.extend(menus);
     }
     conversation_controls::row_menu_overlay(s, k, layer);
+    projects::overlay(s,k,layer);
 
     let Some(form) = s.pool_ui.modal.as_ref() else {
         return;
     };
     let (title, context, content, submit) = match form {
-        Form::New | Form::Rename { .. } => {
-            let id = match form {
-                Form::Rename { chat } => Some(chat.clone()),
-                _ => None,
-            };
-            let title = if id.is_some() {
-                tr("Rename conversation")
-            } else {
-                tr("New conversation")
-            };
-            let action = if id.is_some() {
-                tr("Save")
-            } else {
-                tr("Create conversation")
-            };
+        Form::Rename {chat} => {
+            let id=chat.clone();let title=tr("Rename conversation");let action=tr("Save");
             (
                 title,
                 tr("The conversation and its files stay here when an agent leaves.").into(),
@@ -2058,7 +2027,7 @@ pub(super) fn overlays(
                     btn(action, true)
                         .key("pool-save-chat")
                         .disabled(s.pool_ui.name.text.trim().is_empty())
-                        .on_press(move |s: &mut State| s.create_chat(id.as_deref())),
+                        .on_press(move |s: &mut State| s.rename_chat(&id)),
                 ),
             )
         }
@@ -2506,6 +2475,7 @@ mod tests {
         assert_eq!(s.managed_inbox(&sol.run_id,&sol.runtime_token,assignment).unwrap()[0].id,other_id);
 
         // A fresh user choice is allowed and wins, not an automatic switch.
+        assert!(rt.state.pool_ui.settings_page.is_none(),"Enter on failed send must not open microphone settings");
         click(&mut rt,"pool-pick");
         click(&mut rt,"picker-slot-2");
         click(&mut rt,"send-message");
@@ -2815,46 +2785,6 @@ mod tests {
         assert!(clipboard.text().is_none());
     }
 
-    #[test]
-    fn native_project_shortcuts_add_two_and_open_without_binding() {
-        let target=std::env::current_dir().unwrap().join("target");
-        let parent=target.join(format!("shortcut-fixture-{}",uuid::Uuid::new_v4()));
-        let one=parent.join("one");let two=parent.join("two");
-        std::fs::create_dir_all(&one).unwrap();std::fs::create_dir(&two).unwrap();
-        let db=parent.join("fixture.sqlite3");
-        let store=Store::open_with_desktop(&db,true).unwrap();
-        let chat=store.create_pool_chat("Project shortcut fixture",true).unwrap();
-        let mut state=State::new(store.clone(),"https://example.test/mcp".into());
-        state.select(chat.clone());state.open_controls(conversation_controls::Tab::Project);
-        let mut rt=rune::Runtime::new(state,super::super::view,(690.,850.),rune::Env::new(true,1.));
-        settle(&mut rt);
-        for path in [&one,&two]{
-            rt.update(|s,_|{s.project_draft.replace_text(path.to_string_lossy().into_owned());});
-            settle(&mut rt);click(&mut rt,"project-shortcut-add");
-        }
-        assert_eq!(store.local_project_shortcuts(&chat).unwrap().len(),2);
-        assert!(store.local_project_context(&chat).unwrap().root.is_none());
-        click(&mut rt,"project-shortcut-open-1");
-        let paths=rt.take_path_requests();
-        assert_eq!(paths.len(),1);
-        assert_eq!(paths[0].path,crate::project_context::canonical_directory(&two).unwrap());
-        assert_eq!(paths[0].action,rune::PathAction::Open);
-        drop(rt);drop(store);
-        let reopened=Store::open_with_desktop(&db,true).unwrap();
-        assert_eq!(reopened.local_project_shortcuts(&chat).unwrap().len(),2);
-        assert!(reopened.local_project_context(&chat).unwrap().root.is_none());
-        let mut state=State::new(reopened.clone(),"https://example.test/mcp".into());
-        state.select(chat.clone());state.open_controls(conversation_controls::Tab::Project);
-        let mut rt=rune::Runtime::new(state,super::super::view,(690.,850.),rune::Env::new(true,1.));
-        settle(&mut rt);
-        click(&mut rt,"project-shortcut-open-1");
-        assert_eq!(rt.take_path_requests()[0].path,crate::project_context::canonical_directory(&two).unwrap());
-        click(&mut rt,"project-shortcut-use-1");
-        assert_eq!(reopened.local_project_context(&chat).unwrap().root.as_deref(),crate::project_context::canonical_directory(&two).unwrap().to_str());
-        assert!(reopened.local_managed_host_access(&chat).unwrap().profile_id.is_none());
-        if let Some((gpu,mut renderer,_))=make_fixture_renderer(){let target=rune::render::Offscreen::new(&gpu.device,690,850);capture_fixture_frame(&mut rt,&gpu,&mut renderer,&target,"project-folders.png");}
-    }
-
     #[cfg(windows)]
     #[test]
     fn native_unified_access_migrates_durable_chats_on_reopen(){
@@ -2932,7 +2862,7 @@ mod tests {
         settle(&mut rt);
         let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
             .find(|e|e.key.as_deref()==Some(key)&&!e.exiting).map(|e|e.rect);
-        let parent=rect(&rt,"chat-controls-content").unwrap();
+        let parent=rect(&rt,"chat-access-controls-content").unwrap();
         let tab=rect(&rt,"controls-access").unwrap();
         let trigger=rect(&rt,"managed-access-picker").unwrap();
         let title=rect(&rt,"managed-access-title").unwrap();let timeout=rect(&rt,"managed-timeout-title").unwrap();
@@ -2958,7 +2888,7 @@ mod tests {
         click(&mut rt,"managed-access-picker");
         let menu=rect(&rt,"managed-profile-picker-content").unwrap();
         capture(&mut rt,"project-access-popup-menu.png");
-        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        assert_eq!(rect(&rt,"chat-access-controls-content"),Some(parent));
         assert_eq!(rect(&rt,"controls-access"),Some(tab));
         assert_eq!(rect(&rt,"managed-access-picker"),Some(trigger));
         assert!(menu[1]+menu[3]<=trigger[1]+1. && (menu[0]+menu[2]-trigger[0]-trigger[2]).abs()<16.,"not anchored: {menu:?}, {trigger:?}");
@@ -2967,18 +2897,18 @@ mod tests {
         assert!(rect(&rt,"managed-host-revoke").is_none());
         rt.key(rune::KeyEvent::from(rune::Key::Escape));settle(&mut rt);
         assert!(rect(&rt,"managed-profile-picker-content").is_none());
-        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        assert_eq!(rect(&rt,"chat-access-controls-content"),Some(parent));
         click(&mut rt,"managed-access-picker");
         rt.pointer_down(3.,3.);rt.pointer_up(3.,3.);settle(&mut rt);
         assert!(rect(&rt,"managed-profile-picker-content").is_none());
-        assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+        assert_eq!(rect(&rt,"chat-access-controls-content"),Some(parent));
         #[cfg(windows)]{
             click(&mut rt,"managed-access-picker");
             click(&mut rt,"managed-host-enable-owner-full");
             assert!(rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
             capture(&mut rt,"project-access-popup-full.png");
             assert!(rect(&rt,"managed-profile-picker-content").is_none());
-            assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
+            assert_eq!(rect(&rt,"chat-access-controls-content"),Some(parent));
             click(&mut rt,"managed-access-picker");
             click(&mut rt,"managed-host-enable-restricted");
             assert!(!rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
@@ -3297,14 +3227,15 @@ mod tests {
     fn graphite_composer_keeps_a_left_edge_and_a_shared_toolbar_baseline() {
         let (s, main, _, worker) = fixture();
         s.assign_pool_runtime(&worker.run_id, &main).unwrap();
-        for width in [1200., 664., 371.] {
+        for (width,scale) in [(1200.,1.),(664.,1.),(371.,1.),(1200.,1.25),(430.,1.5)] {
             for long in [false, true] {
                 let mut rt = rune::Runtime::new(
                     State::new(s.clone(), "test".into()),
                     super::super::view,
                     (width, 720.),
-                    rune::Env::new(true, 1.),
+                    rune::Env::new(true, scale),
                 );
+                if scale>1. {rt.update(|s,_|s.language=UiLanguage::Russian);}
                 if long {
                     rt.update(|s, _| {
                         s.pool_ui.snapshot.slots[0].model =
@@ -3327,10 +3258,19 @@ mod tests {
                 let send = by_key("send-message");
                 let model = by_key("pool-pick");
                 let center = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.;
-                assert!(
-                    (name.rect[0] - input.rect[0]).abs() <= 1.,
-                    "{width}: model and input misalign"
-                );
+                let access=by_key("composer-access");let microphone=by_key("composer-microphone");
+                let slot=by_key("recipient-slot-number");assert_eq!(slot.text.as_deref(),Some("01"));
+                if std::env::var_os("AGENT_CHAT_COMPOSER_ALIGN_PROBE").is_some() && !long {
+                    eprintln!("ALIGN {width} send_center={}",center(send));
+                    for e in elements.iter().filter(|e|!e.exiting&&e.path.contains("composer-actions")){eprintln!("{} {:?} {:?} center={}",e.path,e.text,e.rect,center(e));}
+                    if let Some(dir)=std::env::var_os("AGENT_CHAT_COMPOSER_ALIGN_PNG"){
+                        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(format!("composer-{width}-{scale}.png")),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+                    }
+                }
+                let controls=[attach,access,sign,model,microphone,send];
+                for pair in controls.windows(2){assert!(pair[0].rect[0]+pair[0].rect[2]<=pair[1].rect[0]+0.5,"{width}: toolbar overlaps: {:?}, {:?}",pair[0].rect,pair[1].rect);}
+                let left_gap=attach.rect[0]-frame.rect[0];let right_gap=frame.rect[0]+frame.rect[2]-send.rect[0]-send.rect[2];
+                assert!((left_gap-right_gap).abs()<=0.05&&left_gap>=15.,"asymmetric composer margins {left_gap} {right_gap}");
                 assert!(
                     name.rect[2] <= 149.,
                     "{width}: model label is not constrained"
@@ -3341,10 +3281,15 @@ mod tests {
                 );
                 assert!((center(model) - center(attach)).abs() <= 1.);
                 assert!((center(sign) - center(send)).abs() <= 1.);
-                assert!(
-                    attach.rect[0] >= model.rect[0] + model.rect[2],
-                    "{width}: attachment obscured"
-                );
+                // Not just the outer buttons: all nested controls and leaves
+                // share the send axis, including the formerly offset warning.
+                for e in elements.iter().filter(|e| !e.exiting&&e.path.contains("composer-actions")&&!e.path.contains("composer-hello-badge")&&e.rect[3]>0.){
+                    assert!((center(e)-center(send)).abs()<=1.05,"{width}@{scale}: displaced {} {:?}, target={}",e.path,e.rect,center(send));
+                }
+                for key in ["composer-access-glyph","recipient-chevron","recipient-slot-number","slot-status-dot","composer-signing-glyph","composer-hello-badge","composer-hello-exclamation"]{let _=by_key(key);}
+                assert!(center(by_key("composer-hello-badge"))<center(sign)-7.);
+
+
                 assert!(send.rect[0] + send.rect[2] <= frame.rect[0] + frame.rect[2]);
                 assert!(
                     model
@@ -3496,7 +3441,12 @@ mod tests {
                     mods: rune::Mods::default(),
                 });
                 settle(&mut rt);
-                let focused = control(&rt, &compose);
+                // The new project settings action is a real keyboard stop before compose.
+                let project_id=s.local_projects().unwrap().into_iter().find(|p|p.root==right_key).unwrap().id;
+                let settings=control(&rt,&format!("project-settings-{project_id}"));
+                assert!(settings.focused&&settings.focus_visible&&settings.opacity>0.95);
+                rt.key(rune::KeyEvent{key:rune::Key::Tab,mods:rune::Mods::default()});settle(&mut rt);
+            let focused = control(&rt, &compose);
                 assert!(focused.focused && focused.focus_visible && focused.opacity > 0.95);
                 rt.key(rune::KeyEvent {
                     key: rune::Key::Enter,
