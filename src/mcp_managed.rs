@@ -277,20 +277,20 @@ const DEFS: &[Definition] = &[
         optional: &["width","height"],
     },
     Definition {
-        name: "managed_list_artifacts", effects: ToolEffects::A("Lists scoped immutable chat artifacts after live runtime validation."),
-        description: "List typed artifacts from exact messages delivered to the active assignment and outputs created by that assignment. Optionally select one message_id. Returns immutable original metadata, not file bytes or path grants.",
+        name: "managed_list_artifacts", effects: ToolEffects::A("Lists scoped chat artifact metadata after live runtime validation; local references are not file copies."),
+        description: "List typed artifacts from exact messages delivered to the active assignment and outputs created by that assignment. Optionally select one message_id. Returns registered filename, SHA-256, size and storage metadata, not file bytes or path grants. A referenced local file is available only while its exact registered contents remain available.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &["message_id"],
     },
     Definition {
-        name: "managed_read_artifact", effects: ToolEffects::A("Reads a scoped immutable chat artifact after live runtime validation."),
-        description: "Read one permitted artifact ID (not a path). Default preview mode returns a native MCP image preview, paged UTF-8 text, or metadata only for an opaque file. Use mode=original for bounded pages of the original bytes in base64. The artifact digest and size describe the original.",
+        name: "managed_read_artifact", effects: ToolEffects::A("Reads scoped reference or owned artifact bytes after live runtime validation."),
+        description: "Read one permitted artifact ID (not a path). Default preview mode returns a native MCP image preview, paged UTF-8 text, or metadata only for an opaque file. Use mode=original for bounded pages of the original bytes in base64. The digest and size describe the registered content. For storage=reference the file must still exist unchanged; moved, missing or modified sources are refused, never silently substituted. Owned inline bytes remain available until removed.",
         required: &["run_id","runtime_token","assignment_id","artifact_id"],
         optional: &["mode","byte_offset","max_bytes"],
     },
     Definition {
-        name: "managed_publish_artifact", effects: ToolEffects::A("Adds immutable bytes to this chat; local paths use the exact authorized workspace or existing Full host scope, with protected paths denied."),
-        description: "Publish an immutable file in the active assignment. Use filename (plain display name) and path (checked local source inside the authorized workspace, or an ordinary absolute path under an existing Full host profile without a selected/enrolled project) for existing or generated files; data stays local. For genuinely inline material provide text or content_base64 instead of path. Exactly one source. The HTTP JSON body is bounded to 4 MiB; use path for larger files. The app preserves original bytes and SHA-256, with bounded previews. Returns the stable artifact ID.",
+        name: "managed_publish_artifact", effects: ToolEffects::A("Registers local references or stores genuinely inline bytes; local paths use the exact authorized workspace or existing Full host scope, with protected paths denied."),
+        description: "Register an artifact in the active assignment. Use filename (plain display name) and path (checked local source inside the authorized workspace, or ordinary absolute path under existing Full host profile without a selected/enrolled project) for an existing file. Path is a reference only: no payload copy; keep the exact file unchanged and available. Missing or modified source cannot be read as the prior artifact; deleting the chat never deletes your source file. For genuinely inline material without a local file, provide text or content_base64; bytes are stored once as an owned local object. Exactly one source. HTTP JSON body is bounded to 4 MiB; use path for larger files. Returns a stable artifact ID and registered SHA-256.",
         required: &["run_id","runtime_token","assignment_id","filename"],
         optional: &["path","text","content_base64"],
     },
@@ -430,8 +430,8 @@ pub(super) fn tools() -> Vec<Tool> {
                             "filename" => json!({"type":"string","minLength":1,"maxLength":200,"description":"A plain filename, not a local path; up to 200 UTF-8 bytes."}),
                             "content_base64" => json!({"type":"string","maxLength":4194304,"description":"Standard RFC 4648 base64. Entire HTTP JSON request is at most 4 MiB, including envelope; usable decoded payload is below 3 MiB. Prefer path for a local file."}),
                             "artifact_ids" => json!({"type":"array","uniqueItems":true,
-                                "items":{"type":"string","format":"uuid"},"description":"IDs returned by managed_publish_artifact for this exact run and assignment. Attaches the original bytes to the reply, without republishing them."}),
-                            "path" if d.name=="managed_publish_artifact" => json!({"type":"string","minLength":1,"maxLength":1024,"description":"Existing regular local file. Use workspace-relative path (/) or a canonical absolute path inside the authorized workspace. Outside paths require already-authorized Windows Full host access with no selected/enrolled project. No traversal, links, system or protected files."}),
+                                "items":{"type":"string","format":"uuid"},"description":"IDs returned by managed_publish_artifact for this exact run and assignment. Associates existing artifact IDs with the reply, without copying or republishing their bytes."}),
+                            "path" if d.name=="managed_publish_artifact" => json!({"type":"string","minLength":1,"maxLength":1024,"description":"Existing regular local file, registered by reference without a payload copy. Use workspace-relative path (/) or canonical absolute path inside the authorized workspace. Outside paths require already-authorized Windows Full with no selected/enrolled project. Keep the file unchanged and available; no traversal, links, system or protected files."}),
                             "text" if d.name=="managed_publish_artifact" => json!({"type":"string","maxLength":4194304,"description":"Literal inline UTF-8 bytes, at most 4 MiB; entire serialized HTTP JSON request including escaping and envelope must also fit 4 MiB. Prefer path for a local file."}),
                             "output_cursor" => json!({"type":"object","additionalProperties":false,
                                 "required":["stdout","stderr"],"properties":{
@@ -887,7 +887,7 @@ pub(super) async fn dispatch(
                     return Err("An image preview is not paginated; request mode=original to page the original".into());
                 }
                 const MAX_PREVIEW_SOURCE:usize=4*1024*1024;
-                if artifact.size>MAX_PREVIEW_SOURCE{return Ok(json!({"artifact":artifact,"preview":null,"preview_unavailable":"image preview exceeds bounded source budget; use mode=original"}));}
+                if artifact.size>MAX_PREVIEW_SOURCE{s.managed_artifact_page(run,token,assignment,id,0,0)?;return Ok(json!({"artifact":artifact,"preview":null,"preview_unavailable":"image preview exceeds bounded source budget; use mode=original"}));}
                 static PREVIEWS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
                 let permit=PREVIEWS.try_acquire().map_err(|_|"Both artifact preview workers are busy")?;
                 let (artifact,bytes)=s.managed_artifact_page(run,token,assignment,id,0,MAX_PREVIEW_SOURCE)?;
@@ -913,6 +913,7 @@ pub(super) async fn dispatch(
                 if fields.contains_key("byte_offset") || fields.contains_key("max_bytes"){
                     return Err("An opaque file has no preview; request mode=original to page the original".into());
                 }
+                s.managed_artifact_page(run,token,assignment,id,0,0)?;
                 Ok(json!({"artifact":artifact,"preview":null}))
             }
         }
@@ -3042,9 +3043,12 @@ pub(super) mod lifecycle_http_tests {
         // This is the original persistent table plus original author attribution,
         // not a newly created snapshot/link or a copied artifact payload.
         let source=rusqlite::Connection::open_with_flags(&db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let original:Vec<u8>=source.query_row("SELECT content FROM pool_chat_documents WHERE message_id=?1",
+        let object:String=source.query_row("SELECT object_digest FROM pool_chat_documents WHERE message_id=?1",
             [mid],|r|r.get(0)).unwrap();
+        let original=std::fs::read(s.chat_artifact_local_path(&chat,&id).unwrap()).unwrap();
         assert_eq!(original,markdown.as_bytes());
+        assert_eq!(object,s.chat_artifact_metadata(&chat,&id).unwrap().sha256);
+        assert_eq!(source.query_row("SELECT count(*) FROM pragma_table_info('pool_chat_documents') WHERE name='content'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         let snapshots:i64=source.query_row("SELECT count(*) FROM chat_artifacts",[],|r|r.get(0)).unwrap();
         assert_eq!(snapshots,0);
         drop(source);
@@ -3111,8 +3115,9 @@ pub(super) mod lifecycle_http_tests {
         struct Source(std::path::PathBuf,std::path::PathBuf);
         impl Drop for Source {fn drop(&mut self){
             let _=std::fs::remove_file(self.0.join("fixture.bin"));
-            let _=std::fs::remove_file(self.0.join("export.bin"));
+            let _=std::fs::remove_file(self.0.join("lifetime.txt"));
             let _=std::fs::remove_dir(&self.0);
+            let mut object_dir=self.1.as_os_str().to_owned();object_dir.push(".artifacts");let _=std::fs::remove_dir(std::path::PathBuf::from(object_dir));
             for suffix in ["","-wal","-shm",".agent-chat.lock"]{
                 let mut name=self.1.as_os_str().to_owned();name.push(suffix);let _=std::fs::remove_file(std::path::PathBuf::from(name));
             }
@@ -3161,16 +3166,26 @@ pub(super) mod lifecycle_http_tests {
         assert!(s.list_chat_artifacts(&chat).unwrap().is_empty());
         let began=std::time::Instant::now();
         let result=client.call("managed_publish_artifact",args.clone()).await;
-        eprintln!("disk-backed import wall: {:.3}s",began.elapsed().as_secs_f64());
+        eprintln!("reference registration wall: {:.3}s",began.elapsed().as_secs_f64());
         let artifact=&result["artifact"];
-        assert_eq!(artifact["size"],SIZE);assert_eq!(artifact["sha256"],DIGEST);assert_eq!(artifact["kind"],"opaque");
+        assert_eq!(artifact["size"],SIZE);assert_eq!(artifact["sha256"],DIGEST);assert_eq!(artifact["kind"],"opaque");assert_eq!(artifact["storage"],"reference");
+        assert!(!artifact.to_string().contains("fixture.bin")&&!artifact.to_string().contains(root.to_str().unwrap()),"reference source path must stay private");
         let id=artifact["id"].as_str().unwrap();
-        // Re-import same immutable name/content is idempotent.
+        // Re-register the same source and content identity idempotently.
         assert_eq!(client.call("managed_publish_artifact",args).await["artifact"]["id"],id);
         assert_eq!(client.call("managed_publish_artifact",json!({"filename":"report.bin","path":file_path})).await["artifact"]["id"],id);
-        // Original survives the source deletion; never materialize it all in
-        // the HTTP result, only exact bounded original pages.
-        std::fs::remove_file(&file_path).unwrap();
+        // A 290MiB reference is metadata-only in SQLite, not a local
+        // attachment copy. Include WAL (uncheckpointed committed pages).
+        let disk_bytes=["","-wal"].iter().map(|suffix|{
+            let mut path=source.1.as_os_str().to_owned();path.push(*suffix);
+            std::fs::metadata(std::path::PathBuf::from(path)).map_or(0,|m|m.len())
+        }).sum::<u64>();
+        assert!(disk_bytes<16*1024*1024,"reference payload unexpectedly stored in the database: {disk_bytes} bytes");
+        let mut object_dir=source.1.as_os_str().to_owned();object_dir.push(".artifacts");
+        let object_dir=std::path::PathBuf::from(object_dir);
+        assert_eq!(std::fs::read_dir(&object_dir).unwrap().count(),0,"reference creates no owned-file copy");
+        eprintln!("after 290MiB reference: DB+WAL={disk_bytes} bytes, owned object files=0");
+        assert_eq!(std::fs::metadata(&file_path).unwrap().len(),SIZE as u64);
         let list=client.call("managed_list_artifacts",json!({})).await;
         assert_eq!(list["artifacts"].as_array().unwrap().len(),1);assert!(list.to_string().len()<2048);
         let preview=client.call("managed_read_artifact",json!({"artifact_id":id})).await;
@@ -3188,6 +3203,23 @@ pub(super) mod lifecycle_http_tests {
         let eof=client.call("managed_read_artifact",json!({"artifact_id":id,"mode":"original","byte_offset":SIZE})).await;
         assert_eq!(eof["content_base64"],"");assert!(eof["next_byte_offset"].is_null());
         assert_eq!(client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":id,"mode":"original","byte_offset":SIZE+1}}),false).await["isError"],true);
+        // A reference does not silently follow edits or deleted files.
+        let lifetime=source.0.join("lifetime.txt");
+        std::fs::write(&lifetime,b"original lifetime fixture").unwrap();
+        let old=client.call("managed_publish_artifact",json!({"filename":"lifetime.txt","path":"lifetime.txt"})).await;
+        assert_eq!(old["artifact"]["storage"],"reference");
+        let old_id=old["artifact"]["id"].as_str().unwrap();
+        assert_eq!(client.call("managed_read_artifact",json!({"artifact_id":old_id})).await["text"],"original lifetime fixture");
+        std::fs::write(&lifetime,b"changed_ lifetime fixture").unwrap();
+        let changed=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":old_id,"mode":"original"}}),false).await;
+        assert_eq!(changed["isError"],true,"changed reference must not return different content");
+        let detail=changed["structuredContent"]["error"]["message"].as_str().unwrap().to_ascii_lowercase();
+        assert!(detail.contains("artifact source changed"),"{detail}");
+        std::fs::remove_file(&lifetime).unwrap();
+        let deleted=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":old_id,"mode":"original"}}),false).await;
+        assert_eq!(deleted["isError"],true,"deleted reference must not return cached bytes");
+        let detail=deleted["structuredContent"]["error"]["message"].as_str().unwrap().to_ascii_lowercase();
+        assert!(detail.contains("artifact source is missing or unavailable"),"{detail}");
         let mut other=Client::connect(url).await;
         let foreign=other.call("managed_connect",json!({"model":"foreign-fixture","wait_ms":0})).await;
         let foreign_assignment=s.assign_pool_runtime(foreign["run_id"].as_str().unwrap(),&other_chat).unwrap();
@@ -3197,6 +3229,7 @@ pub(super) mod lifecycle_http_tests {
         let mut ids=vec![id.to_owned()];
         for i in 0..10{
             let small=client.call("managed_publish_artifact",json!({"filename":format!("item-{i}.txt"),"text":format!("inline {i}")})).await;
+            assert_eq!(small["artifact"]["storage"],"owned");
             ids.push(small["artifact"]["id"].as_str().unwrap().to_owned());
         }
         let reply=client.call("managed_send_message",json!({"text":"Synthetic exact files","request_id":"artifact-boundary-reply","kind":"final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid,"artifact_ids":ids})).await;
@@ -3212,21 +3245,20 @@ pub(super) mod lifecycle_http_tests {
             assert!(std::time::Instant::now()<deadline,"isolated database did not reopen: {e}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }}};
-        let destination=source.0.join("export.bin");
-        let began=std::time::Instant::now();reopened.export_chat_artifact(&chat,id,&destination).unwrap();
-        let exported=std::fs::File::open(&destination).unwrap();assert_eq!(exported.metadata().unwrap().len(),SIZE as u64);
-        let mut reader=std::io::BufReader::new(exported);
-        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buf=vec![0u8;1024*1024];
-        use std::io::Read;
-        loop{let n=reader.read(&mut buf).unwrap();if n==0{break;}hash.update(&buf[..n]);}
-        let actual=hash.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
-        assert_eq!(actual,DIGEST);drop(reader);
-        eprintln!("export after reopen exact full digest, wall: {:.3}s",began.elapsed().as_secs_f64());
-        assert!(reopened.export_chat_artifact(&chat,id,&destination).is_err());
-        assert!(reopened.export_chat_artifact(&other_chat,id,&source.0.join("foreign.bin")).is_err());
+        // Reopening retains the reference metadata, not a second file.
+        let meta=reopened.chat_artifact_metadata(&chat,id).unwrap();
+        assert_eq!(meta.sha256,DIGEST);assert_eq!(meta.size,SIZE);
+        let (_,read)=reopened.chat_artifact_page(&chat,id,CROSS,15).unwrap();
+        assert_eq!(read,b"CROSS-BOUNDARY!");
+        assert!(reopened.chat_artifact_page(&other_chat,id,CROSS,15).is_err());
         reopened.delete_pool_chat(&chat).unwrap();
         assert!(reopened.chat_artifact_metadata(&chat,id).is_err());
+        assert_eq!(std::fs::read_dir(&object_dir).unwrap().count(),0,"chat deletion collects owned objects, never the source reference");
+        assert_eq!(std::fs::metadata(&file_path).unwrap().len(),SIZE as u64,"deleting chat must not delete user source");
+        let mut source_file=std::fs::File::open(&file_path).unwrap();
+        source_file.seek(SeekFrom::Start(CROSS as u64)).unwrap();
+        let mut marker=[0u8;15];std::io::Read::read_exact(&mut source_file,&mut marker).unwrap();
+        assert_eq!(&marker,b"CROSS-BOUNDARY!");
         drop(reopened);
     }
 
@@ -3269,6 +3301,7 @@ pub(super) mod lifecycle_http_tests {
             let result=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":{"filename":"report.bin","path":source}}),false).await;
             assert_eq!(result["isError"]!=true,allowed,"Full default is the only authorized external path route: {}",result["structuredContent"]["error"]);
             if allowed {
+                assert_eq!(result["structuredContent"]["artifact"]["storage"],"reference");
                 let id=result["structuredContent"]["artifact"]["id"].as_str().unwrap();
                 assert_eq!(s.chat_artifact_blob(chat,id).unwrap().1,b"Library materialization fixture");
                 let blocked=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":{"filename":"env.txt","path":downloads.join(".env")}}),false).await;
@@ -3316,7 +3349,6 @@ pub(super) mod lifecycle_http_tests {
         let fixture=std::env::current_dir().unwrap().join("target").join(format!("artifact-http-{}.zip",uuid::Uuid::new_v4()));
         std::fs::write(&fixture,opaque).unwrap();
         let picked=crate::store::ArtifactDraft::from_path(&fixture).unwrap();
-        std::fs::remove_file(&fixture).unwrap();
         let artifacts=[
             crate::store::ArtifactDraft::new("evidence.png",png.clone()).unwrap(),
             crate::store::ArtifactDraft::new("notes.md",input.as_bytes().to_vec()).unwrap(),
@@ -3335,6 +3367,7 @@ pub(super) mod lifecycle_http_tests {
         let from_picker=listed.iter().find(|a|a["kind"]=="opaque").unwrap();
         assert_eq!(from_picker["mime"],"application/octet-stream");
         assert_eq!(from_picker["source"],"attached_file");
+        assert_eq!(from_picker["storage"],"reference");
         let opaque_id=from_picker["id"].as_str().unwrap();
         let metadata=client.call("managed_read_artifact",with(&route,json!({"artifact_id":opaque_id}))).await;
         assert_eq!(metadata["preview"],Value::Null);
@@ -3351,6 +3384,9 @@ pub(super) mod lifecycle_http_tests {
         }
         assert_eq!(original.as_slice(),opaque);
         assert_eq!(from_picker["sha256"],crate::approval::hash(opaque).iter().map(|b|format!("{b:02x}")).collect::<String>());
+        std::fs::remove_file(&fixture).unwrap();
+        let unavailable=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":opaque_id,"mode":"original"}}),false).await;
+        assert_eq!(unavailable["isError"],true,"picker references do not retain deleted source bytes");
         let artifact_id=|name:&str|listed.iter().find(|a|a["name"]==name).unwrap()["id"].as_str().unwrap();
         let image_id=artifact_id("evidence.png");
         let read_png=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":image_id}))}),false).await;

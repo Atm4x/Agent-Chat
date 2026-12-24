@@ -803,7 +803,6 @@ impl State {
         self.paste_image_payload(image)
     }
     fn paste_image_payload(&mut self,image:&rune::clipboard::ClipboardImage)->bool {
-        if image.png().len()>4*1024*1024{self.error="Clipboard image exceeds 4 MiB".into();return true;}
         self.attach_artifact_clipboard_png(image.png().to_vec());
         true
     }
@@ -817,8 +816,9 @@ impl State {
                 || s.agents.iter().find(|a|a.id==chat).is_none_or(|a|a.archived) {
                 return;
             }
-            if let Some(image)=content.image(){s.paste_image_payload(image);}
-            else{s.error=tr("No image in the current clipboard selection.").into();}
+            // Explorer copies can offer both CF_HDROP and raster preview.
+            // Always retain the file links when actual files are present.
+            if !s.paste_attachment(&content){s.error=tr("No image in the current clipboard selection.").into();}
         });
     }
     fn select(&mut self, id: String) {
@@ -2311,9 +2311,8 @@ mod owner_card_tests {
             std::thread::sleep(Duration::from_millis(6));
         }
         assert_eq!(rt.state.artifacts.draft(&chat).len(),4);
-        assert!(rt.state.draft_attachments.is_empty(),"snapshots are not path references");
+        assert!(rt.state.draft_attachments.is_empty(),"artifact references are not workspace path grants");
         assert!(store.list_chat_artifacts(&chat).unwrap().is_empty(),"drafts must not publish");
-        for path in [&png_path,&md_path,&txt_path,&opaque_path] {std::fs::remove_file(path).unwrap();}
         rt.update(|s,_|{s.draft.replace_text("Persist these snapshots.");s.send();});
         let entries=store.list_chat_artifacts(&chat).unwrap();
         assert_eq!(entries.len(),4,"{}",rt.state.error);
@@ -2356,7 +2355,8 @@ mod owner_card_tests {
         assert!(reopened.iter().any(|a|a.id==image_id));
         let native_export=dir.join("native-export.png");
         let (_,native_bytes)=store.chat_artifact_blob(&chat,&image_id).unwrap();
-        artifacts::export_new_file(&native_export,&native_bytes).unwrap();
+        assert_eq!(native_bytes,*png.get_ref());
+        store.export_chat_artifact(&chat,&image_id,&native_export).unwrap();
         assert_eq!(&std::fs::read(&native_export).unwrap(),png.get_ref());
         std::fs::remove_file(native_export).unwrap();
         assert!(store.chat_artifact_blob(&foreign,&image_id).is_err());
@@ -2366,7 +2366,7 @@ mod owner_card_tests {
         assert_eq!(opaque.kind,crate::store::ArtifactKind::Opaque);
         assert_eq!(bytes,opaque_bytes);
         let binary_export=dir.join("export-data.bin");
-        artifacts::export_new_file(&binary_export,&bytes).unwrap();
+        store.export_chat_artifact(&chat,&opaque_id,&binary_export).unwrap();
         assert_eq!(std::fs::read(&binary_export).unwrap(),opaque_bytes);
         std::fs::remove_file(binary_export).unwrap();
         assert!(store.chat_artifact_blob(&foreign,&opaque_id).is_err());
@@ -2374,9 +2374,10 @@ mod owner_card_tests {
             let id=&entries.iter().find(|e|e.name==name).unwrap().id;
             let (_,original)=store.chat_artifact_blob(&chat,id).unwrap();
             let export=dir.join(format!("export-{name}"));
-            artifacts::export_new_file(&export,&original).unwrap();
+            assert_eq!(original,expected);
+            store.export_chat_artifact(&chat,id,&export).unwrap();
             assert_eq!(std::fs::read(&export).unwrap(),expected);
-            assert!(artifacts::export_new_file(&export,b"do not replace").is_err());
+            assert!(store.export_chat_artifact(&chat,id,&export).is_err());
             assert_eq!(std::fs::read(&export).unwrap(),expected);
             std::fs::remove_file(export).unwrap();
         }
@@ -2418,7 +2419,7 @@ mod owner_card_tests {
         assert_eq!(requests.len(),1,"Open file must queue exactly one Explorer reveal");
         assert_eq!(requests[0].action,rune::PathAction::Reveal);
         assert_eq!(std::fs::read(&requests[0].path).unwrap(),opaque_bytes);
-        assert!(std::fs::metadata(&requests[0].path).unwrap().permissions().readonly());
+        assert_eq!(requests[0].path,crate::project_context::canonical_existing(&opaque_path).unwrap(),"Explorer must reveal original file, not a stored copy");
         if !rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(&format!("preview-artifact-{opaque_id}"))){
             click(&mut rt,"chat-artifacts");
         }
@@ -2490,7 +2491,51 @@ mod owner_card_tests {
         rt.frame(0.016);
         assert!(!artifacts::preview_open(&rt.state));
         assert!(!rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("artifact-image-preview")));
+        // The reference survives as history but is no longer readable after
+        // removal/changes. It must not be silently replaced by stored bytes.
+        std::fs::write(&txt_path,b"changed fixture").unwrap();
+        let text_id=&entries.iter().find(|e|e.name=="log.txt").unwrap().id;
+        assert!(store.chat_artifact_blob(&chat,text_id).is_err());
+        for path in [&png_path,&md_path,&txt_path,&opaque_path]{std::fs::remove_file(path).unwrap();}
+        assert!(store.chat_artifact_blob(&chat,&opaque_id).is_err());
+        assert!(store.chat_artifact_local_path(&chat,&opaque_id).is_err());
+
     }
+
+    // Exercise the real Windows DROPFILES wire format and DragQueryFileW
+    // without replacing the user's live system clipboard. Rune's native
+    // CF_HDROP reader uses this same OS parser before producing file paths.
+    #[cfg(windows)]
+    fn decode_cf_hdrop_fixture(paths:&[std::path::PathBuf])->Vec<std::path::PathBuf>{
+        use std::{ffi::{c_void,OsString},os::windows::ffi::{OsStrExt,OsStringExt}};
+        #[link(name="kernel32")]
+        unsafe extern "system"{
+            fn GlobalAlloc(flags:u32,bytes:usize)->*mut c_void;
+            fn GlobalLock(handle:*mut c_void)->*mut c_void;
+            fn GlobalUnlock(handle:*mut c_void)->i32;
+            fn GlobalFree(handle:*mut c_void)->*mut c_void;
+        }
+        #[link(name="shell32")]
+        unsafe extern "system"{fn DragQueryFileW(hdrop:*mut c_void,index:u32,output:*mut u16,len:u32)->u32;}
+        let mut bytes=vec![0u8;20];
+        bytes[..4].copy_from_slice(&20u32.to_le_bytes());bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+        for path in paths {for c in path.as_os_str().encode_wide().chain(std::iter::once(0)){bytes.extend_from_slice(&c.to_le_bytes());}}
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        struct Handle(*mut c_void);impl Drop for Handle{fn drop(&mut self){unsafe{GlobalFree(self.0);}}}
+        let handle=Handle(unsafe{GlobalAlloc(0x0002,bytes.len())});assert!(!handle.0.is_null());
+        let target=unsafe{GlobalLock(handle.0)};assert!(!target.is_null());
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),target.cast::<u8>(),bytes.len());GlobalUnlock(handle.0);}
+        let count=unsafe{DragQueryFileW(handle.0,u32::MAX,std::ptr::null_mut(),0)};
+        assert_eq!(count as usize,paths.len());
+        (0..count).map(|i|{
+            let len=unsafe{DragQueryFileW(handle.0,i,std::ptr::null_mut(),0)};
+            let mut wide=vec![0u16;len as usize+1];
+            assert_eq!(unsafe{DragQueryFileW(handle.0,i,wide.as_mut_ptr(),len+1)},len);
+            std::path::PathBuf::from(OsString::from_wide(&wide[..len as usize]))
+        }).collect()
+    }
+    #[cfg(not(windows))]
+    fn decode_cf_hdrop_fixture(paths:&[std::path::PathBuf])->Vec<std::path::PathBuf>{paths.to_vec()}
 
     #[test]
     fn paste_routes_file_paths_and_image_without_sending_or_replacing_text(){
@@ -2508,33 +2553,48 @@ mod owner_card_tests {
         let fixture=crate::attachments::fixture();
         let path=std::env::current_dir().unwrap().join("target").join(format!("clipboard-{}.bin",uuid::Uuid::new_v4()));
         std::fs::write(&path,[0u8,31,255]).unwrap();
+        let png_path=path.with_extension("png");
+        let mut png=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8,8,image::Rgba([1,100,200,255])))
+            .write_to(&mut png,image::ImageFormat::Png).unwrap();
+        std::fs::write(&png_path,png.get_ref()).unwrap();
         let photo=rune::clipboard::ClipboardImage::from_png(fixture.bytes.clone()).unwrap();
         let wait=|s:&mut State|{
             let deadline=std::time::Instant::now()+Duration::from_secs(5);
             while !s.poll_artifact_import(){assert!(std::time::Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
         };
         assert!(!s.paste_attachment(&rune::ClipboardContent::new("ordinary text")));
-        assert!(s.paste_attachment(&rune::ClipboardContent::new("file manager text").with_files([path.clone()]).with_image(photo.clone())));
+        let files=decode_cf_hdrop_fixture(&[path.clone(),png_path.clone()]);assert_eq!(files,vec![path.clone(),png_path.clone()]);
+        assert!(s.paste_attachment(&rune::ClipboardContent::new("file manager text").with_files(files).with_image(photo.clone())));
         wait(&mut s);
-        assert!(s.draft_attachments.is_empty(),"file manager paste takes a snapshot, not a path grant");
-        assert_eq!(s.artifacts.draft(&a).len(),1);
+        assert!(s.draft_attachments.is_empty(),"file manager paste takes artifact references, not workspace path grants");
+        assert_eq!(s.artifacts.draft(&a).len(),2);
+        assert!(s.artifacts.draft(&a).iter().all(|a|a.is_reference()));
         assert!(s.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));
         s.select(b.clone());wait(&mut s);
         assert!(s.artifacts.draft(&b).is_empty());assert!(store.history(&a).unwrap().is_empty());
-        s.select(a.clone());assert_eq!(s.draft.text,"draft");assert_eq!(s.artifacts.draft(&a).len(),2);
+        s.select(a.clone());assert_eq!(s.draft.text,"draft");assert_eq!(s.artifacts.draft(&a).len(),3);
+        assert_eq!(s.artifacts.draft(&a).iter().filter(|a|a.is_reference()).count(),2);
         // The user explicitly requests a path reference through the separate operation.
         s.append_file_paths(std::slice::from_ref(&path));
-        std::fs::remove_file(&path).unwrap();
         s.send();assert!(s.artifacts.draft(&a).is_empty());assert!(s.draft_attachments.is_empty());
         let page=store.managed_inbox(&run,&worker.runtime_token,assignment).unwrap();
         let msg=&page[0];assert!(msg.text.starts_with("draft"));
         assert_eq!(msg.attachments,vec![path.to_str().unwrap()]);
         assert!(msg.image.is_none(),"clipboard must not write the retired image-specific route");
-        assert_eq!(msg.artifacts.len(),2);
-        let img=msg.artifacts.iter().find(|f| f.mime=="image/png").unwrap();
+        assert_eq!(msg.artifacts.len(),3);
+        let img=msg.artifacts.iter().find(|f| f.name=="Clipboard image.png").unwrap();
+        let png_file=msg.artifacts.iter().find(|f|f.name==png_path.file_name().unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(store.chat_artifact_local_path(&a,&png_file.id).unwrap(),crate::project_context::canonical_existing(&png_path).unwrap());
+        assert_eq!(store.chat_artifact_blob(&a,&png_file.id).unwrap().1,*png.get_ref());
         let opaque=msg.artifacts.iter().find(|f| f.mime=="application/octet-stream").unwrap();
         assert_eq!(store.chat_artifact_blob(&a,&img.id).unwrap().1,fixture.bytes);
         assert_eq!(store.chat_artifact_blob(&a,&opaque.id).unwrap().1,vec![0,31,255]);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&png_path).unwrap();
+        assert!(store.chat_artifact_blob(&a,&opaque.id).is_err());
+        assert!(store.chat_artifact_blob(&a,&png_file.id).is_err());
+        assert_eq!(store.chat_artifact_blob(&a,&img.id).unwrap().1,fixture.bytes);
         assert!(store.history(&b).unwrap().is_empty());
     }
     #[test]
@@ -2583,9 +2643,65 @@ mod owner_card_tests {
         click(&mut rt,"paste-clipboard-image");
         await_image(&mut rt);
         assert_eq!(rt.state.artifacts.draft("a")[0].size(),image.bytes.len());
+        assert!(!rt.state.artifacts.draft("a")[0].is_reference());
         assert_eq!(rt.state.draft.text,"Keep the draft");
         assert!(s.history("a").unwrap().is_empty());
+        // The same native Rune event path, but an OS-style clipboard file
+        // list and its raster preview are both present. Prefer the file.
+        let path=std::env::current_dir().unwrap().join("target").join(format!("clipboard-route-{}.png",uuid::Uuid::new_v4()));
+        std::fs::write(&path,&image.bytes).unwrap();
+        let form=rune::ClipboardContent::new("").with_files([path.clone()])
+            .with_image(rune::clipboard::ClipboardImage::from_png(image.bytes.clone()).unwrap());
+        board.set_content(form);
+        rt.update(|st,tx|{st.artifacts.clear_draft("a");tx.focus("composer-a",true);});
+        rt.key(rune::KeyEvent {key:rune::Key::Command('v'),mods:rune::Mods{cmd:true,ctrl:true,..Default::default()}});
+        await_image(&mut rt);
+        assert_eq!(rt.state.artifacts.draft("a").len(),1);
+        assert!(rt.state.artifacts.draft("a")[0].is_reference());
+        rt.update(|st,_|st.artifacts.clear_draft("a"));
+        click(&mut rt,"attach-files");
+        click(&mut rt,"paste-clipboard-image");
+        await_image(&mut rt);
+        assert_eq!(rt.state.artifacts.draft("a").len(),1);
+        assert!(rt.state.artifacts.draft("a")[0].is_reference());
+        rt.update(|st,_|st.artifacts.clear_draft("a"));
+        std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn clipboard_raster_above_old_four_mib_cap_is_staged_as_owned_original(){
+        let store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.connect("large-image","Fixture",None).unwrap();
+        let mut state=State::new(store,"fixture".into());
+        state.select("large-image".into());
+        let mut pixels=image::RgbaImage::new(1300,1300);
+        let mut r=1u32;
+        for px in pixels.pixels_mut(){
+            r^=r<<13;r^=r>>17;r^=r<<5;
+            *px=image::Rgba(r.to_le_bytes());
+        }
+        let mut encoded=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut encoded,image::ImageFormat::Png).unwrap();
+        assert!(encoded.get_ref().len()>4*1024*1024);
+        let len=encoded.get_ref().len();
+        let photo=rune::clipboard::ClipboardImage::from_png(encoded.into_inner()).unwrap();
+        assert!(state.paste_attachment(&rune::ClipboardContent::new("").with_image(photo)));
+        let deadline=std::time::Instant::now()+Duration::from_secs(10);
+        while !state.poll_artifact_import(){
+            assert!(std::time::Instant::now()<deadline,"{}",state.error);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+        let drafts=state.artifacts.draft("large-image");
+        assert_eq!(drafts.len(),1,"{}",state.error);
+        assert_eq!(drafts[0].size(),len);
+        let mid=state.store.send_user_to_recipient_with_artifacts("large-image",None,"Raster fixture",&[],None,drafts).unwrap();
+        let meta=state.store.list_message_artifacts("large-image",mid).unwrap().pop().unwrap();
+        assert_eq!(meta.storage,"owned");assert_eq!(meta.size,len);
+        let object=state.store.chat_artifact_local_path("large-image",&meta.id).unwrap();
+        assert_eq!(std::fs::metadata(object).unwrap().len(),len as u64);
+
+        assert!(!drafts[0].is_reference());
+    }
+
     #[test]
     fn file_paths_are_separate_and_preserve_unusual_names() {
         let root=std::env::temp_dir();

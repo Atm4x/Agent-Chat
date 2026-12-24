@@ -53,15 +53,15 @@ See [local administration and host handoffs](DOT_LIFECYCLE.md) for the unsigned 
 
 ## Chat artifacts
 
-Use **Attach files**, drop files, or paste files/a raster image into the
-composer to take immutable snapshots. Local files can be attached as immutable originals with bounded previews,
-including formats without an in-app preview. Send the message to put the originals in the chat's
-**Artifacts** menu. Preview or save it from that menu even after removing the
-source file. **Attach path** is a separate reference to a working file and does
-not copy it or grant the agent filesystem access. Markdown documents attached
-to agent replies and saved image attachments also appear in that chat's
-library, including earlier messages. This does not grant agents access to
-other assignments' files.
+Use **Attach files**, drop files, or paste files into the composer to register
+existing files by reference. Agent-published local files use the same model:
+the app records the original's name, size and digest without copying its
+payload. A reference can be previewed or exported only while the exact file
+is still present and unchanged; missing or changed sources are reported.
+Deleting a chat does not delete these files. Clipboard raster or inline agent
+bytes without a source file are stored once as app-owned local objects.
+The **Artifacts** menu lists both kinds with bounded previews; an attachment
+neither exposes another chat's local path nor grants general filesystem access.
 
 ## Older conversations
 

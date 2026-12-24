@@ -69,6 +69,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Attach a path reference, not a file snapshot" => "Добавить ссылку на путь, не копируя файл",
         "Supported files" => "Поддерживаемые файлы",
         "Snapshot" => "Снимок",
+        "File reference" => "Ссылка на файл",
         "An attachment is being prepared" => "Вложение подготавливается",
         "Preparing attachments" => "Подготовка вложений",
         "At most eight artifact snapshots per message" => "До восьми снимков файлов на сообщение",

@@ -385,7 +385,7 @@ state note = "";
   against a known current conversation workspace (selected project or
   actual managed workspace); they are never guessed from a tool's cwd.
   Use `[Report](artifact:<id>)` for a stored artifact (or its returned
-  `agent-chat-artifact://<id>` URI): it opens a preview of the immutable
+  `agent-chat-artifact://<id>` URI): it opens a preview of the registered
   snapshot in the current chat, not a local path. UNC/device paths,
   automatic navigation and remote image fetch are unsupported.
 - If the report is long, use an actual Markdown attachment on the supported

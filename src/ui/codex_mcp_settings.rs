@@ -143,7 +143,7 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_get_operation"=>(Icon::Info,"Inspect existing operation and output","Получить состояние и вывод существующей операции"),
         "managed_list_artifacts"=>(Icon::ArtifactLibrary,"List accessible chat artifacts","Получить список доступных артефактов"),
         "managed_read_artifact"=>(Icon::File,"Read an artifact preview or original bytes","Прочитать предпросмотр или оригинал артефакта"),
-        "managed_publish_artifact"=>(Icon::ArtifactLibrary,"Publish supplied file bytes","Опубликовать переданные байты файла"),
+        "managed_publish_artifact"=>(Icon::ArtifactLibrary,"Reference a local file or publish supplied bytes","Добавить ссылку на файл или переданные байты"),
         "managed_exec_command"=>(Icon::Go,"Run an authorized local command","Выполнить разрешённую локальную команду"),
         "managed_write_stdin"=>(Icon::Send,"Send input to a running process","Передать ввод запущенному процессу"),
         "managed_apply_patch"=>(Icon::Edit,"Apply a checked file patch","Применить проверенный патч к файлам"),

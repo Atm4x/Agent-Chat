@@ -422,8 +422,8 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
             l(
                 loc(
                     s,
-                    "Stored UTF-8 text up to 256 KiB.",
-                    "Сохранённый текст UTF-8 до 256 КиБ.",
+                    "Unchanged UTF-8 files up to 256 KiB; missing or changed files are excluded.",
+                    "Неизменённые файлы UTF-8 до 256 КиБ; отсутствующие и изменённые исключены.",
                 ),
                 11.,
                 400.,
@@ -909,7 +909,11 @@ mod tests {
         drop(rt);
         drop(store);
         for f in std::fs::read_dir(&dir).unwrap() {
-            std::fs::remove_file(f.unwrap().path()).unwrap();
+            let entry=f.unwrap();let path=entry.path();
+            if entry.file_type().unwrap().is_dir()&&entry.file_name().to_string_lossy().ends_with(".artifacts"){
+                for object in std::fs::read_dir(&path).unwrap(){let object=object.unwrap();assert!(object.file_type().unwrap().is_file());std::fs::remove_file(object.path()).unwrap();}
+                std::fs::remove_dir(path).unwrap();
+            }else{std::fs::remove_file(path).unwrap();}
         }
         std::fs::remove_dir(dir).unwrap();
     }

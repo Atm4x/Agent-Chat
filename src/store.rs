@@ -30,6 +30,7 @@ struct OwnerRuntime {
     harness: std::sync::OnceLock<(std::path::PathBuf,String,bool)>,
     #[cfg(test)] fixture_process_timeout_ms_per_second:std::sync::atomic::AtomicU64,
     closing_at: std::sync::OnceLock<Instant>,
+    _artifact_root: artifact_store::ArtifactRoot,
 }
 const SHUTDOWN_DRAIN: Duration=Duration::from_millis(650);
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -180,7 +181,7 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO owner_config(singleton,device) VALUES(1,?1)",[Uuid::new_v4().to_string()]).map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS message_kinds(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('intermediate','final')));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS visual_state(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,payload TEXT NOT NULL);").map_err(err)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, info TEXT NOT NULL, source_path TEXT NOT NULL, bytes BLOB NOT NULL);").map_err(err)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, info TEXT NOT NULL, source_path TEXT NOT NULL, object_digest TEXT NOT NULL CHECK(length(object_digest)=64));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS chat_projects(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chat_project_shortcuts(chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, root TEXT NOT NULL, PRIMARY KEY(chat,root));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS diff_snapshots(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,snapshot_id TEXT NOT NULL,manifest TEXT NOT NULL,total_bytes INTEGER NOT NULL CHECK(total_bytes>0),PRIMARY KEY(agent,snapshot_id)); CREATE TABLE IF NOT EXISTS diff_snapshot_files(agent TEXT NOT NULL,snapshot_id TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),payload TEXT NOT NULL,PRIMARY KEY(agent,snapshot_id,ordinal),FOREIGN KEY(agent,snapshot_id) REFERENCES diff_snapshots(agent,snapshot_id) ON DELETE CASCADE);").map_err(err)?;
         Self::reset_proxy(&db)?;
@@ -198,9 +199,11 @@ impl Store {
         Self::init_change_audit(&db)?;
         Self::init_composer(&db)?;
         Self::init_history_projection(&db)?;
+        let artifact_root=Self::init_artifact_root(&db,path)?;
         Self::init_pool(&db)?;
         Self::init_agent_passes(&db)?;
         Self::init_artifacts(&db)?;
+        Self::collect_artifact_objects_in(&db)?;
         Self::init_controller_actions(&db)?;
         Self::init_host_launch(&db)?;
         Self::init_host_read(&db)?;
@@ -218,6 +221,7 @@ impl Store {
             desktop_preferences_generation:std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)] fixture_process_timeout_ms_per_second:std::sync::atomic::AtomicU64::new(0),
             closing_at:std::sync::OnceLock::new(),
+            _artifact_root:artifact_root,
         }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
     }
     #[cfg(test)]
@@ -456,6 +460,7 @@ impl Store {
         tx.execute("DELETE FROM messages WHERE agent=?1", [id]).map_err(err)?;
         tx.execute("DELETE FROM agents WHERE id=?1", [id]).map_err(err)?;
         tx.commit().map_err(err)?;
+        let _=Self::collect_artifact_objects_in(&db);
         self.2.notify_waiters();
         Ok(())
     }

@@ -1216,8 +1216,8 @@ mod tests {
         assert!(s.connect("old","Old",Some("resume")).is_err(),"reopen must not revive the fixed-chat route");
         let mut p=HistoryProjection::default();p.refresh(&s,"old",req,&[],None).unwrap();assert_eq!(p.rows[0].text,"saved message");let mid=p.rows[0].id;
         assert_eq!(s.0.lock().unwrap().query_row("SELECT count(*) FROM history_changed_rows",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        let info=crate::attachments::ImageInfo{name:"fixture.png".into(),mime:"image/png".into(),width:1,height:1,size_bytes:0,sha256:"fixture".into(),local_path:None};
-        {let db=s.0.lock().unwrap();db.execute("INSERT INTO message_images(message_id,info,source_path,bytes) VALUES(?1,?2,'/fixture.png',x'')",params![mid,json(&info).unwrap()]).unwrap();}
+        let info=crate::attachments::fixture().info;
+        {let db=s.0.lock().unwrap();let image=crate::attachments::fixture();Store::insert_image(&db,mid,"/fixture.png",&image).unwrap();}
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert_eq!(p.rows[0].image.as_ref(),Some(&info));
         {let db=s.0.lock().unwrap();db.execute("DELETE FROM message_images WHERE message_id=?1",[mid]).unwrap();}
         assert_loaded(p.refresh(&s,"old",req,&[],None).unwrap(),1);assert!(p.rows[0].image.is_none());

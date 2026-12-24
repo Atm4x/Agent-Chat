@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DOCUMENT_BYTES: usize = 64 * 1024;
-const CHAT_DOCUMENT_BYTES: i64 = 8 * 1024 * 1024;
 const PRIOR_CHAT_BYTES:usize=2048;
 
 /// This projection exports visible message text only. Credentials and private
@@ -179,7 +178,7 @@ impl Store {
             "
            CREATE TABLE IF NOT EXISTS pool_chat_documents (
               message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-              info TEXT NOT NULL, content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 65536)
+              info TEXT NOT NULL, object_digest TEXT NOT NULL CHECK(length(object_digest)=64)
            );
            CREATE TABLE IF NOT EXISTS pool_signed_patch_plans (
               operation_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE,
@@ -416,16 +415,16 @@ impl Store {
 
     pub(super) fn persist_pool_document(
         db: &Connection,
-        chat: &str,
+        _chat: &str,
         mid: i64,
         payload: Option<&DocumentPayload>,
         idempotent_reply: bool,
     ) -> Result<()> {
         let prior = db
             .query_row(
-                "SELECT info,content FROM pool_chat_documents WHERE message_id=?1",
+                "SELECT info,object_digest FROM pool_chat_documents WHERE message_id=?1",
                 [mid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
             .map_err(err)?;
@@ -433,9 +432,10 @@ impl Store {
         if idempotent_reply {
             match (payload, info, prior) {
                 (None, None, None) => return Ok(()),
-                (Some(p), Some(i), Some((stored, bytes)))
+                (Some(p), Some(i), Some((stored, digest)))
                     if i == from_json::<DocumentInfo>(&stored)?
-                        && p.markdown.as_bytes() == bytes =>
+                        && digest==i.sha256
+                        && p.markdown.as_bytes() == Self::read_owned_artifact_object(db,&digest,DOCUMENT_BYTES)? =>
                 {
                     return Ok(());
                 }
@@ -445,22 +445,12 @@ impl Store {
         let (Some(payload), Some(info)) = (payload, info) else {
             return Ok(());
         };
-        let used: i64 = db
-            .query_row(
-                "SELECT coalesce(sum(length(d.content)),0) FROM pool_chat_documents d
-             JOIN messages m ON m.id=d.message_id WHERE m.agent=?1",
-                [chat],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        if used + info.size_bytes as i64 > CHAT_DOCUMENT_BYTES {
-            return Err("Conversation Markdown attachment quota (8 MiB) reached".into());
-        }
+        let digest=Self::put_owned_artifact_object(db,payload.markdown.as_bytes())?;
+        if digest!=info.sha256{return Err("Invalid Markdown attachment metadata".into());}
         db.execute(
-            "INSERT INTO pool_chat_documents VALUES(?1,?2,?3)",
-            params![mid, super::json(&info)?, payload.markdown.as_bytes()],
-        )
-        .map_err(err)?;
+            "INSERT INTO pool_chat_documents(message_id,info,object_digest) VALUES(?1,?2,?3)",
+            params![mid, super::json(&info)?, digest],
+        ).map_err(err)?;
         Ok(())
     }
 
@@ -503,16 +493,24 @@ impl Store {
         let db = self.0.lock().unwrap();
         let data = db
             .query_row(
-                "SELECT d.info,d.content FROM pool_chat_documents d
+                "SELECT d.info,d.object_digest FROM pool_chat_documents d
              JOIN messages m ON m.id=d.message_id JOIN pool_message_origin o ON o.message_id=m.id
              WHERE m.id=?1 AND m.agent=?2 AND m.role='agent' AND o.source='managed_mcp'",
                 params![mid, chat],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
             .map_err(err)?
             .ok_or("Markdown attachment does not belong to this conversation")?;
-        Ok((from_json(&data.0)?, data.1))
+        Self::read_legacy_document_object(&db,&data.0,&data.1)
+    }
+
+    fn read_legacy_document_object(db:&Connection,raw_info:&str,digest:&str)->Result<(DocumentInfo,Vec<u8>)>{
+        let info:DocumentInfo=from_json(raw_info)?;
+        if info.sha256!=digest||info.size_bytes>DOCUMENT_BYTES{return Err("Invalid stored Markdown metadata".into());}
+        let bytes=Self::read_owned_artifact_object(db,digest,DOCUMENT_BYTES)?;
+        if bytes.len()!=info.size_bytes{return Err("Invalid stored Markdown size".into());}
+        Ok((info,bytes))
     }
 
     pub(crate) fn managed_conversation(
@@ -641,12 +639,12 @@ impl Store {
             let published=exact.is_some()&&!cropped&&role=="agent"&&source.as_deref()==Some("managed_mcp")
                 &&kind.as_deref()==Some("final")&&!text.contains("[private content omitted]");
             let document=if include_document&&published {
-                let content:Option<(String,Vec<u8>)>=db.query_row(
-                    "SELECT info,content FROM pool_chat_documents WHERE message_id=?1 AND length(content)<=?2",
-                    params![id,DOCUMENT_BYTES as i64],|r|Ok((r.get(0)?,r.get(1)?)))
+                let content:Option<(String,String)>=db.query_row(
+                    "SELECT info,object_digest FROM pool_chat_documents WHERE message_id=?1",
+                    [id],|r|Ok((r.get(0)?,r.get(1)?)))
                     .optional().map_err(err)?;
-                content.and_then(|(info,bytes)|{
-                    let meta=from_json::<DocumentInfo>(&info).ok()?;
+                content.and_then(|(info,digest)|{
+                    let (meta,bytes)=Self::read_legacy_document_object(&db,&info,&digest).ok()?;
                     let exact=std::str::from_utf8(&bytes).ok()?;
                     let (public,redacted)=prior_public_text(exact.as_bytes(),DOCUMENT_BYTES);
                     if redacted||public!=exact{return None;}

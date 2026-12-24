@@ -90,7 +90,7 @@ const MESSAGE: &str = "SELECT m.agent,a.name,m.id,NULL,m.role,m.text,
     ORDER BY m.id DESC";
 const ARTIFACTS: &str = "SELECT x.chat,a.name,coalesce(x.message_id,
     (SELECT max(l.message_id) FROM artifact_reply_links l JOIN messages m ON m.id=l.message_id
-     WHERE l.artifact_id=x.id AND m.agent=x.chat),0),x.id,x.name,x.bytes,
+     WHERE l.artifact_id=x.id AND m.agent=x.chat),0),x.id,x.name,NULL,
     (SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times
      WHERE message_id=coalesce(x.message_id,(SELECT max(l.message_id) FROM artifact_reply_links l
          JOIN messages m ON m.id=l.message_id WHERE l.artifact_id=x.id AND m.agent=x.chat)))
@@ -139,14 +139,20 @@ pub(crate) fn search(
             return Err("Search cancelled".into());
         }
         let result = if group == SearchGroup::Artifacts {
-            // Catalog includes older document snapshots; never opens source paths.
-            let bytes = match row.get_ref(5).map_err(err)? {
-                rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b,
-                _ => continue,
+            // Only metadata is projected from the catalogue. The storage
+            // layer reads at most TEXT_LIMIT verified bytes for this exact
+            // chat/id, including a linked file only while its captured
+            // identity/content still match. Missing/changed/unreadable/invalid
+            // artifacts are skipped, never searched as replacement content.
+            let chat: String = row.get(0).map_err(err)?;
+            let id: String = row.get(3).map_err(err)?;
+            let bytes = match Store::artifact_search_bytes(db, &chat, &id, TEXT_LIMIT as usize) {
+                Ok(bytes) => bytes,
+                Err(_) if cancelled() => return Err("Search cancelled".into()),
+                Err(_) => continue,
             };
-            std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|b| context(b, &folded))
+            if cancelled() { return Err("Search cancelled".into()); }
+            std::str::from_utf8(&bytes).ok().and_then(|b| context(b, &folded))
         } else {
             let value = row.get_ref(5).map_err(err)?;
             let body = value.as_str().map_err(|e| e.to_string())?;
@@ -336,6 +342,9 @@ impl Drop for GlobalLane {
 }
 
 impl Store {
+    /// The exact asynchronous search above revalidates external file bytes
+    /// on every reveal. This last UI-thread guard checks the catalog/chat
+    /// still exists without doing filesystem work in the desktop mutex.
     pub(crate) fn global_hit_exists(&self, hit: &Hit) -> bool {
         let db = self.0.lock().unwrap();
         db.query_row("SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=?1
@@ -356,15 +365,16 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("fixture.sqlite3")).unwrap();
+        let store = Store::open_with_desktop(&dir.join("fixture.sqlite3"),true).unwrap();
         store.connect("a", "One", None).unwrap();
         store.connect("b", "Two", None).unwrap();
         f(&store);
         drop(store);
-        for entry in fs::read_dir(&dir).unwrap() {
-            fs::remove_file(entry.unwrap().path()).unwrap();
-        }
-        fs::remove_dir(&dir).unwrap();
+        let dir=dir.canonicalize().unwrap();
+        let target=PathBuf::from("target").canonicalize().unwrap();
+        assert_eq!(dir.parent(),Some(target.as_path()));
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("global-search-test-"));
+        fs::remove_dir_all(&dir).unwrap();
     }
     fn await_reply(lane: &GlobalLane, id: u64) -> Page {
         let until = Instant::now() + Duration::from_secs(8);
@@ -469,46 +479,83 @@ mod tests {
     #[test]
     fn global_search_typed_tool_output_and_stored_text_only() {
         test("typed", |store| {
-            let message = store.send_user("a", "plain").unwrap();
+            store.send_user("a", "plain").unwrap();
+            let owned=crate::store::ArtifactDraft::new("owned.txt","\u{043d}\u{0430}\u{0434}\u{043f}\u{0438}\u{0441}\u{044c} needle".as_bytes().to_vec()).unwrap();
+            let opaque=crate::store::ArtifactDraft::new("fixture.bin",b"needle".to_vec()).unwrap();
+            let invalid=crate::store::ArtifactDraft::new("fixture-invalid.txt",b"needle\xFF\xFE".to_vec()).unwrap();
+            let mut large=b"needle".to_vec();
+            large.resize(TEXT_LIMIT as usize+1,b'a');
+            let large=crate::store::ArtifactDraft::new("large.txt",large).unwrap();
+            store.send_user_composed_with_artifacts("a",None,"Fixture artifacts",&[],None,&[owned,opaque,invalid,large]).unwrap();
+            let owned_id=store.list_chat_artifacts("a").unwrap().into_iter().find(|a|a.name=="owned.txt").unwrap().id;
             let db = store.0.lock().unwrap();
             db.execute("INSERT INTO messages(agent,role,text,request_id) VALUES('b','tool',?1,'output')",
-                [serde_json::json!({"stdout":"OUT игла","stderr":"error игла","token":"do-not-search-me"}).to_string()]).unwrap();
-            let body = "Локальный ОТЧЁТ".as_bytes();
-            for (id, kind, bytes) in [
-                ("fixture-text", "text", body),
-                ("fixture-opaque", "opaque", body),
-                ("fixture-invalid", "text", b"\xFF\xFE".as_slice()),
-            ] {
-                db.execute("INSERT INTO chat_artifacts (id,chat,name,kind,mime,size,sha256,bytes,message_id)
-                    VALUES(?1,'a','fixture.dat',?2,'text/plain',?3,'fixture-digest',?4,?5)",
-                    params![id,kind,bytes.len() as i64,bytes,message]).unwrap();
-            }
-            let tool = search(&db, SearchGroup::Tools, "ИГЛА", None, None, || false).unwrap();
+                [serde_json::json!({"stdout":"OUT tool witness","stderr":"error tool witness","token":"do-not-search-me"}).to_string()]).unwrap();
+            let tool = search(&db, SearchGroup::Tools, "tool witness", None, None, || false).unwrap();
             assert_eq!(tool.hits[0].chat, "b");
-            assert!(
-                search(
-                    &db,
-                    SearchGroup::Tools,
-                    "do-not-search-me",
-                    None,
-                    None,
-                    || false
-                )
-                .unwrap()
-                .hits
-                .is_empty()
-            );
-            assert!(
-                search(&db, SearchGroup::Messages, "игла", None, None, || false)
-                    .unwrap()
-                    .hits
-                    .is_empty()
-            );
-            let artifact =
-                search(&db, SearchGroup::Artifacts, "отчёт", None, None, || false).unwrap();
-            assert_eq!(artifact.hits.len(), 1);
-            assert_eq!(artifact.hits[0].artifact.as_deref(), Some("fixture-text"));
-            assert_eq!(artifact.hits[0].context[1], "ОТЧЁТ");
+            assert!(search(&db,SearchGroup::Tools,"do-not-search-me",None,None,||false).unwrap().hits.is_empty());
+            assert!(search(&db,SearchGroup::Messages,"tool witness",None,None,||false).unwrap().hits.is_empty());
+            let artifact=search(&db,SearchGroup::Artifacts,"NEEDLE",None,None,||false).unwrap();
+            assert_eq!(artifact.hits.len(),1);
+            assert_eq!(artifact.hits[0].artifact.as_deref(),Some(owned_id.as_str()));
+            assert_eq!(artifact.hits[0].context[1],"needle");
+            assert!(Store::artifact_search_bytes(&db,"b",&owned_id,TEXT_LIMIT as usize).is_err());
         });
     }
+
+    #[test]
+    fn global_search_reference_files_are_revalidated_on_exact_reveal() {
+        test("references",|store|{
+            let directory={let db=store.0.lock().unwrap();PathBuf::from(db.path().unwrap()).parent().unwrap().to_owned()};
+            let valid=directory.join("valid.md");
+            let changed=directory.join("changed.md");
+            let missing=directory.join("missing.md");
+            for path in [&valid,&changed,&missing]{fs::write(path,b"Reference needle").unwrap();}
+            let drafts=[&valid,&changed,&missing].into_iter().map(|p|crate::store::ArtifactDraft::from_path(p).unwrap()).collect::<Vec<_>>();
+            store.send_user_composed_with_artifacts("a",None,"Local references",&[],None,&drafts).unwrap();
+            let lane=store.global_search_lane().unwrap();
+            let req=lane.submit(SearchGroup::Artifacts,"Needle".into(),None,None).unwrap();
+            let initial=await_reply(&lane,req);
+            assert_eq!(initial.hits.len(),3);
+            let changed_hit=initial.hits.iter().find(|h|h.label=="changed.md").unwrap().clone();
+            let missing_hit=initial.hits.iter().find(|h|h.label=="missing.md").unwrap().clone();
+            // Same byte length: size-only checking cannot establish content.
+            fs::write(&changed,b"Reference noodle").unwrap();
+            fs::remove_file(&missing).unwrap();
+            for stale in [changed_hit,missing_hit]{
+                let req=lane.submit(SearchGroup::Artifacts,"Needle".into(),None,Some(stale)).unwrap();
+                assert!(await_reply(&lane,req).hits.is_empty(),"stale search hit cannot be adopted");
+            }
+            let req=lane.submit(SearchGroup::Artifacts,"Needle".into(),None,None).unwrap();
+            let result=await_reply(&lane,req);
+            assert_eq!(result.hits.len(),1);
+            assert_eq!(result.hits[0].label,"valid.md");
+            let req=lane.submit(SearchGroup::Artifacts,"noodle".into(),None,None).unwrap();
+            assert!(await_reply(&lane,req).hits.is_empty(),"changed reference must not search replacement bytes");
+        });
+    }
+    #[test]
+    fn global_search_includes_legacy_managed_document_and_exact_chat(){
+        test("legacy-document",|store|{
+            let chat=store.create_pool_chat("Legacy document fixture",false).unwrap();
+            let (_,worker)=store.connect_fresh_worker("gpt-6.2-sol",None,None,None).unwrap();
+            let assignment=store.assign_pool_runtime(&worker.run_id,&chat).unwrap();
+            store.authorize_synthetic_owner_for_acceptance();
+            let mid=store.send_user_composed_to(&chat,Some(&assignment.id),"Fixture task",&[],None).unwrap();
+            store.managed_inbox(&worker.run_id,&worker.runtime_token,&assignment.id).unwrap();
+            store.ack_managed_message(&worker.run_id,&worker.runtime_token,&assignment.id,mid).unwrap();
+            let document=crate::store::DocumentPayload{name:"legacy.md".into(),markdown:"# Legacy search witness".into()};
+            let (answer,_)=store.send_pool_composed_bound(&worker.run_id,&worker.runtime_token,&assignment.id,
+                "Fixture final","legacy-search-fixture","final",Some(&document),Some(mid)).unwrap();
+            let id=format!("reply-document:{answer}");
+            let db=store.0.lock().unwrap();
+            let page=search(&db,SearchGroup::Artifacts,"legacy search witness",None,None,||false).unwrap();
+            assert_eq!(page.hits.len(),1);
+            assert_eq!(page.hits[0].chat,chat);
+            assert_eq!(page.hits[0].id,answer);
+            assert_eq!(page.hits[0].artifact.as_deref(),Some(id.as_str()));
+            assert!(Store::artifact_search_bytes(&db,"a",&id,TEXT_LIMIT as usize).is_err());
+        });
+    }
+
 }

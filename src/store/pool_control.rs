@@ -1361,6 +1361,9 @@ impl Store {
         let tx = db.transaction().map_err(err)?;
         Self::delete_pool_chat_in(&tx,chat)?;
         tx.commit().map_err(err)?;
+        // Best effort: metadata deletion is already committed and must never
+        // be retried as a destructive operation. Startup also collects orphans.
+        let _=Self::collect_artifact_objects_in(&db);
         self.2.notify_waiters();
         Ok(())
     }

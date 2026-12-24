@@ -250,8 +250,7 @@ A confirmed MCP session DELETE fences that exact local transport without claimin
 
 The private pipe `publish_artifact` command accepts a plain `filename` and
 exactly one of `path`, `text`, `content_base64`. Prefer the existing authorized
-workspace-relative `path` for generated files; canonical absolute paths within that workspace, or outside it only under existing Windows Full access without a selected/enrolled project, also work. The tool reads and stores the
-file locally with exact hash, not via a serialized payload. The private pipe
+workspace-relative `path` for generated files; canonical absolute paths within that workspace, or outside it only under existing Windows Full access without a selected/enrolled project, also work. The tool registers a local reference with exact hash, not a byte copy or serialized payload. Keep the source unchanged and available; missing or changed references cannot be read as the prior artifact. Inline bytes without a source file are stored once as an app-owned local object. The private pipe
 and MCP HTTP request are bounded independently; do not upload large file
 bytes through either. The returned artifact ID can be attached through
 `send` with `artifact_ids`. Original reads use bounded pages and

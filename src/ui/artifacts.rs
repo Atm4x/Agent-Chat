@@ -4,7 +4,7 @@ use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::*;
 use crate::store::{ArtifactDraft, ArtifactKind, ChatArtifact};
 use rune_kit::{headless::Popover, popover, Placement};
-use std::{io::{Read,Write}, path::PathBuf, sync::mpsc};
+use std::{path::PathBuf, sync::mpsc};
 
 /// Drop only the exact machine-generated manifest from the *view*. This
 /// never changes signed text, and a forged same-looking fence remains prose.
@@ -40,8 +40,7 @@ pub(super) struct Artifacts {
     preview: Option<(ChatArtifact, Preview)>,
     tabs: HashMap<String,(ChatArtifact,usize)>,
     menu: Option<String>,
-    materialized: Materialized,
-    io_job: Option<mpsc::Receiver<(Materialized,Result<Option<(String,PathBuf)>,String>)>>,
+    io_job: Option<mpsc::Receiver<Result<Option<(String,PathBuf)>,String>>>,
     thumbnails: HashMap<String, rune::Image>,
     drafts: HashMap<String, Vec<ArtifactDraft>>,
     job: Option<(String, mpsc::Receiver<crate::store::Result<Vec<ArtifactDraft>>>)>,
@@ -114,11 +113,9 @@ impl State {
             if image::guess_format(&bytes).ok() != Some(image::ImageFormat::Png) {
                 return Err("Clipboard image is not a valid PNG".into());
             }
-            let draft = ArtifactDraft::new("Clipboard image.png", bytes)?;
-            if draft.kind() != ArtifactKind::Image {
-                return Err("Clipboard image is not a valid PNG".into());
-            }
-            Ok(draft)
+            // The original clipboard bytes are preserved even when too
+            // large/complex for the bounded preview decoder.
+            ArtifactDraft::new("Clipboard image.png", bytes)
         }));
     }
 
@@ -195,7 +192,7 @@ pub(super) fn draft_strip(chat: &str, drafts: &[ArtifactDraft]) -> El {
             .child(Icon::File.draw(18., MUTED))
             .child(col().grow(1.).min_w(0.)
                 .child(l(&file.name, 12.5, 550., INK).truncate())
-                .child(l(format!("{} · {}", tr("Snapshot"), size_label(file.size() as u64)), 10.5, 450., MUTED)))
+                .child(l(format!("{} · {}", tr(if file.is_reference(){"File reference"}else{"Snapshot"}), size_label(file.size() as u64)), 10.5, 450., MUTED)))
             .child(Icon::Close.button(tr("Remove attachment")).key(format!("remove-draft-artifact-{i}"))
                 .on_press(move |s: &mut State| {
                     if s.active.as_deref() != Some(&chat) { return; }
@@ -221,6 +218,9 @@ pub(super) fn reveal_searched_artifact(s: &mut State, chat: &str, id: &str) {
 
 pub(super) fn open_preview(s:&mut State,chat:&str,id:&str){
     if s.active.as_deref()!=Some(chat){return;}
+    // Explicit opening checks the reference anew, even on the current tab.
+    // No stale bitmap should pass as the changed source file.
+    if s.artifacts.preview.as_ref().is_some_and(|(meta,_)|meta.id==id){s.artifacts.preview=None;}
     if !activate_preview(s,id){return;}
     let name=s.artifacts.tabs[id].0.name.clone();
     s.artifacts.close_browser();
@@ -240,7 +240,7 @@ pub(super) fn activate_preview(s:&mut State,id:&str)->bool{
     let load=s.store.chat_artifact_metadata(&chat,id).and_then(|info|{
         let content=match info.kind{
             ArtifactKind::Image if info.size<=IMAGE_PREVIEW_BYTES=>Preview::Image(crate::inline_image::attachment_preview(s.store.chat_artifact_blob(&chat,id)?.1)),
-            ArtifactKind::Image|ArtifactKind::Opaque=>Preview::Opaque,
+            ArtifactKind::Image|ArtifactKind::Opaque=>{s.store.chat_artifact_page(&chat,id,0,0)?;Preview::Opaque},
             ArtifactKind::Markdown|ArtifactKind::Text=>read_text_page(&s.store,&chat,&info,previous_page)?,
         };
         Ok((info,content))
@@ -304,160 +304,28 @@ fn save(s: &mut State, tx: &mut rune::Tx, chat: &str, id: &str) {
     tx.save_file(options, move |s: &mut State, result, _| match result {
         Ok(Some(path)) => {
             let (store,chat,id)=(s.store.clone(),chat.clone(),id.clone());
-            start_artifact_io(s,move|_|store.export_chat_artifact(&chat,&id,&path).map(|()|None));
+            start_artifact_io(s,move||store.export_chat_artifact(&chat,&id,&path).map(|()|None));
         }
         Ok(None) => {},
         Err(e) => s.error = e.to_string(),
     });
 }
 
-pub(super) fn export_new_file(path: &std::path::Path,bytes:&[u8])->std::io::Result<()> {
-    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Session-local copies used only for shell reveal, never for execution.
-#[derive(Default)]
-struct Materialized {
-    root: Option<PathBuf>,
-    files: HashMap<String,(PathBuf,usize)>,
-}
-
-fn is_link(meta:&std::fs::Metadata)->bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes()&0x400!=0 {return true;}
-    }
-    meta.file_type().is_symlink()
-}
-
-impl Materialized {
-    fn get(&mut self,artifact:&ChatArtifact,export:impl FnOnce(&std::path::Path)->Result<(),String>)->Result<PathBuf,String> {
-        use std::{fs,path::Path};
-        let failure=|e:std::io::Error|e.to_string();
-        let name=Path::new(&artifact.name);
-        let stem=artifact.name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        if name.file_name().and_then(|n|n.to_str())!=Some(&artifact.name)
-            || artifact.name.ends_with(['.',' '])
-            || artifact.name.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|':'|'<'|'>'|'|'|'?'|'*'|'"'))
-            || matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"|"CLOCK$")
-            || ["COM","LPT"].iter().any(|key|stem.strip_prefix(key).is_some_and(|s|
-                matches!(s,"0"|"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
-            || artifact.sha256.len()!=64 || !artifact.sha256.bytes().all(|b|b.is_ascii_hexdigit()) {
-            return Err("Invalid stored artifact name or digest".into());
-        }
-        let key=artifact.sha256.clone();
-        if let Some((path,size))=self.files.get(&key){
-            self.check_root()?;
-            let parent=path.parent().ok_or("Invalid materialized artifact location")?;
-            let folder=fs::symlink_metadata(parent).map_err(failure)?;
-            let meta=fs::symlink_metadata(path).map_err(failure)?;
-            if !folder.is_dir()||is_link(&folder)||!meta.is_file()||is_link(&meta)||meta.len()!=*size as u64
-                || !meta.permissions().readonly() {
-                return Err("Materialized artifact was changed; use Download for the original".into());
-            }
-            let file=fs::File::open(path).map_err(failure)?;
-            let mut reader=file.take(size.saturating_add(1) as u64);
-            let mut digest=ring::digest::Context::new(&ring::digest::SHA256);
-            let mut buffer=[0;64*1024];
-            let mut observed_size=0usize;
-            loop{
-                let n=reader.read(&mut buffer).map_err(failure)?;
-                if n==0{break;}
-                observed_size+=n;
-                digest.update(&buffer[..n]);
-            }
-            let observed=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
-            if observed_size!=artifact.size||!observed.eq_ignore_ascii_case(&artifact.sha256) {
-                return Err("Materialized artifact was changed; use Download for the original".into());
-            }
-            return Ok(path.clone());
-        }
-        if self.root.is_none(){
-            let base=std::env::temp_dir().canonicalize().map_err(failure)?;
-            let root=base.join(format!("agent-chat-artifacts-{}",uuid::Uuid::new_v4()));
-            fs::create_dir(&root).map_err(failure)?;
-            self.root=Some(root);
-        }
-        let root=self.check_root()?;
-        let folder=root.join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&folder).map_err(failure)?;
-        let path=folder.join(name);
-        let created=export(&path).and_then(|()|{
-            let meta=fs::symlink_metadata(&path).map_err(failure)?;
-            if !meta.is_file()||is_link(&meta)||meta.len()!=artifact.size as u64{
-                return Err("Export did not create an exact regular artifact".into());
-            }
-            let mut permissions=meta.permissions();
-            permissions.set_readonly(true);
-            fs::set_permissions(&path,permissions).map_err(failure)
-        });
-        if let Err(e)=created{
-            remove_materialized(&path);
-            let _=fs::remove_dir(&folder);
-            return Err(e);
-        }
-        self.files.insert(key,(path.clone(),artifact.size));
-        Ok(path)
-    }
-
-    fn check_root(&self)->Result<&std::path::Path,String>{
-        let root=self.root.as_deref().ok_or("Artifact temporary folder is unavailable")?;
-        let meta=std::fs::symlink_metadata(root).map_err(|e|e.to_string())?;
-        if !meta.is_dir()||is_link(&meta)||root.canonicalize().map_err(|e|e.to_string())?!=root{
-            return Err("Artifact temporary folder was replaced".into());
-        }
-        Ok(root)
-    }
-}
-
-fn remove_materialized(path:&std::path::Path){
-    if let Ok(meta)=std::fs::symlink_metadata(path) {
-        if !meta.is_file()||is_link(&meta){return;}
-        #[cfg(windows)]
-        if meta.permissions().readonly(){
-            let mut p=meta.permissions();p.set_readonly(false);
-            if std::fs::set_permissions(path,p).is_err(){return;}
-        }
-        let _=std::fs::remove_file(path);
-    }
-}
-
-impl Drop for Materialized {
-    fn drop(&mut self){
-        let Ok(root)=self.check_root() else{return};
-        for (path,_) in self.files.values(){
-            let Some(folder)=path.parent() else{continue};
-            if folder.parent()!=Some(root){continue;}
-            if std::fs::symlink_metadata(folder).is_ok_and(|m|m.is_dir()&&!is_link(&m)){
-                remove_materialized(path);
-                let _=std::fs::remove_dir(folder);
-            }
-        }
-        let _=std::fs::remove_dir(root);
-    }
-}
-
 fn reveal(s:&mut State,tx:&mut rune::Tx,chat:&str,id:&str){
     if s.active.as_deref()!=Some(chat){return;}
     let (store,chat,id)=(s.store.clone(),chat.to_owned(),id.to_owned());
-    start_artifact_io(s,move|materialized|{
-        let info=store.chat_artifact_metadata(&chat,&id)?;
-        let path=materialized.get(&info,|path|store.export_chat_artifact(&chat,&id,path))?;
+    start_artifact_io(s,move||{
+        let path=store.chat_artifact_local_path(&chat,&id)?;
         Ok(Some((chat,path)))
     });
     tx.wake_after(Duration::from_millis(16));
 }
 
-fn start_artifact_io(s:&mut State,work:impl FnOnce(&mut Materialized)->Result<Option<(String,PathBuf)>,String>+Send+'static){
+fn start_artifact_io(s:&mut State,work:impl FnOnce()->Result<Option<(String,PathBuf)>,String>+Send+'static){
     if s.artifacts.io_job.is_some(){s.error=tr("An attachment is being prepared").into();return;}
-    let mut files=std::mem::take(&mut s.artifacts.materialized);
     let (send,recv)=mpsc::channel();
     match std::thread::Builder::new().name("artifact-export".into()).spawn(move||{
-        let result=work(&mut files);
-        let _=send.send((files,result));
+        let _=send.send(work());
     }){
         Ok(_)=>{s.artifacts.io_job=Some(recv);s.error.clear();}
         Err(e)=>s.error=e.to_string(),
@@ -467,13 +335,12 @@ fn start_artifact_io(s:&mut State,work:impl FnOnce(&mut Materialized)->Result<Op
 impl State{
     pub(super) fn poll_artifact_io(&mut self,tx:&mut rune::Tx)->bool{
         let Some(rx)=self.artifacts.io_job.as_ref() else{return false};
-        let (files,result)=match rx.try_recv(){
+        let result=match rx.try_recv(){
             Ok(value)=>value,
             Err(mpsc::TryRecvError::Empty)=>{tx.wake_after(Duration::from_millis(50));return false;}
             Err(_)=>{self.artifacts.io_job=None;self.error="Artifact export worker stopped".into();return true;}
         };
         self.artifacts.io_job=None;
-        self.artifacts.materialized=files;
         match result{
             Ok(Some((chat,path))) if self.active.as_deref()==Some(&chat)=>{
                 if let Err(e)=tx.reveal_path(path){self.error=e.to_string()}else{self.error.clear()}
@@ -742,25 +609,27 @@ mod tests{
 
     }
 
+
     #[test]
-    fn artifact_explorer_materializes_exact_read_only_bytes_and_reuses_digest(){
-        let mut files=Materialized::default();
-        let bytes=b"test-only immutable artifact";
-        let mut meta=ChatArtifact{id:uuid::Uuid::new_v4().to_string(),name:"result.txt".into(),
-            mime:"text/plain".into(),kind:ArtifactKind::Text,size:bytes.len(),source:crate::store::ArtifactSource::AttachedFile,
-            sha256:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect(),message_id:None};
-        let path=files.get(&meta,|p|export_new_file(p,bytes).map_err(|e|e.to_string())).unwrap();
-        meta.name="second-reference.txt".into();
-        assert_eq!(files.get(&meta,|p|export_new_file(p,bytes).map_err(|e|e.to_string())).unwrap(),path);
-        assert_eq!(std::fs::read(&path).unwrap(),bytes);
-        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
-        meta.size+=1;
-        assert!(files.get(&meta,|_|panic!("reuse must not export again")).is_err());
-        meta.size-=1;
-        meta.name="../outside.txt".into();
-        assert!(files.get(&meta,|p|export_new_file(p,bytes).map_err(|e|e.to_string())).is_err());
-        let root=files.root.clone().unwrap();
-        drop(files);
-        assert!(!root.exists());
+    fn artifact_explorer_reveals_original_reference_and_owned_clipboard_path(){
+        let store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.connect("open-fixture","Fixture",None).unwrap();
+        let source=std::env::current_dir().unwrap().join("target").join(format!("open-original-{}.txt",uuid::Uuid::new_v4()));
+        std::fs::write(&source,b"original reference").unwrap();
+        let reference=ArtifactDraft::from_path(&source).unwrap();
+        let owned=ArtifactDraft::new("Clipboard image.png",crate::attachments::fixture().bytes).unwrap();
+        assert!(reference.is_reference());assert!(!owned.is_reference());
+        store.send_user_composed_with_artifacts("open-fixture",None,"Fixture",&[],None,&[reference,owned]).unwrap();
+        let rows=store.list_chat_artifacts("open-fixture").unwrap();
+        let original=&rows.iter().find(|r|r.name!="Clipboard image.png").unwrap().id;
+        let image=&rows.iter().find(|r|r.name=="Clipboard image.png").unwrap().id;
+        assert_eq!(store.chat_artifact_local_path("open-fixture",original).unwrap(),source.canonicalize().unwrap());
+        let local=store.chat_artifact_local_path("open-fixture",image).unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(),crate::attachments::fixture().bytes);
+        assert_eq!(store.chat_artifact_local_path("open-fixture",image).unwrap(),local);
+        std::fs::write(&source,b"changed reference").unwrap();
+        assert!(store.chat_artifact_local_path("open-fixture",original).is_err());
+        std::fs::remove_file(source).unwrap();
+        assert!(store.chat_artifact_local_path("open-fixture",original).is_err());
     }
 }

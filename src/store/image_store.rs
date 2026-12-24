@@ -2,6 +2,56 @@ use super::*;
 use crate::attachments::ImageAttachment;
 
 impl Store {
+    /// V15 migrates the legacy payload rows under the existing schema
+    /// transaction. Only exact owned bytes are exported; IDs, metadata and
+    /// provenance are copied verbatim. At most one bounded old payload is in RAM.
+    pub(super) fn upgrade_legacy_artifact_payloads(db:&Connection)->Result<()> {
+        let has_image_bytes:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_images') WHERE name='bytes')",[],|r|r.get(0)).map_err(err)?;
+        if has_image_bytes {
+            // Renaming moves the attached history triggers with the old table.
+            // Save their original SQL and re-create after replacing the table;
+            // no migration-only invalidation or silent loss of live projection.
+            let triggers={let mut q=db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='message_images' ORDER BY name").map_err(err)?;
+                q.query_map([],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+            db.execute_batch("ALTER TABLE message_images RENAME TO migration_v15_message_images;
+                CREATE TABLE message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    info TEXT NOT NULL,source_path TEXT NOT NULL,object_digest TEXT NOT NULL CHECK(length(object_digest)=64));").map_err(err)?;
+            let mut last=i64::MIN;
+            loop {
+                let row:Option<(i64,String,String,Option<Vec<u8>>)>=db.query_row("SELECT message_id,info,source_path,CASE WHEN length(bytes)<=?2 THEN bytes END FROM migration_v15_message_images WHERE message_id>?1 ORDER BY message_id LIMIT 1",
+                    params![last,crate::attachments::MAX_BYTES as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?;
+                let Some((mid,info,path,bytes))=row else{break};
+                let bytes=bytes.ok_or("Stored image exceeds migration limit")?;
+                let digest=Self::put_owned_artifact_object(db,&bytes)?;
+                let metadata:crate::attachments::ImageInfo=from_json(&info)?;
+                if metadata.sha256!=digest||metadata.size_bytes!=bytes.len(){return Err("Stored image metadata does not match owned bytes; migration retained original data".into());}
+                db.execute("INSERT INTO message_images VALUES(?1,?2,?3,?4)",params![mid,info,path,digest]).map_err(err)?;last=mid;
+            }
+            // DROP old table removes its triggers, not the new image table.
+            db.execute_batch("DROP TABLE migration_v15_message_images;").map_err(err)?;
+            for sql in triggers {db.execute_batch(&sql).map_err(err)?;}
+        }
+        let has_document_content:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_chat_documents') WHERE name='content')",[],|r|r.get(0)).map_err(err)?;
+        if has_document_content {
+            db.execute_batch("ALTER TABLE pool_chat_documents RENAME TO migration_v15_chat_documents;").map_err(err)?;
+        }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS pool_chat_documents(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            info TEXT NOT NULL,object_digest TEXT NOT NULL CHECK(length(object_digest)=64));").map_err(err)?;
+        if has_document_content {
+            let mut last=i64::MIN;
+            loop {
+                let row:Option<(i64,String,Option<Vec<u8>>)>=db.query_row("SELECT message_id,info,CASE WHEN length(content)<=65536 THEN content END FROM migration_v15_chat_documents WHERE message_id>?1 ORDER BY message_id LIMIT 1",[last],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+                let Some((mid,info,bytes))=row else{break};
+                let bytes=bytes.ok_or("Stored Markdown exceeds migration limit")?;
+                let digest=Self::put_owned_artifact_object(db,&bytes)?;
+                let metadata:super::pool_harness::DocumentInfo=from_json(&info)?;
+                if metadata.sha256!=digest||metadata.size_bytes!=bytes.len(){return Err("Stored Markdown metadata does not match owned bytes; migration retained original data".into());}
+                db.execute("INSERT INTO pool_chat_documents VALUES(?1,?2,?3)",params![mid,info,digest]).map_err(err)?;last=mid;
+            }
+            db.execute_batch("DROP TABLE migration_v15_chat_documents;").map_err(err)?;
+        }
+        Ok(())
+    }
     fn existing_image(db: &Connection, id: &str, key: &str, path: &str, caption: &str, kind: &str) -> Result<Option<i64>> {
         let old: Option<(i64,String,String,Option<String>)> = db.query_row("SELECT m.id,m.text,coalesce(k.kind,'final'),i.source_path FROM messages m LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN message_images i ON i.message_id=m.id WHERE m.agent=?1 AND m.role='agent' AND m.request_id=?2",params![id,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?;
         match old {
@@ -50,7 +100,9 @@ impl Store {
         self.send_user_composed(id,&text,&[],Some((target,&attachment)))
     }
     pub(super) fn insert_image(db:&Connection,mid:i64,path:&str,attachment:&ImageAttachment)->Result<()>{
-        db.execute("INSERT INTO message_images(message_id,info,source_path,bytes) VALUES(?1,?2,?3,?4)",params![mid,json(&attachment.info)?,path,attachment.bytes]).map_err(err)?;Ok(())
+        let digest=Self::put_owned_artifact_object(db,&attachment.bytes)?;
+        if digest!=attachment.info.sha256||attachment.bytes.len()!=attachment.info.size_bytes{return Err("Invalid image metadata".into());}
+        db.execute("INSERT INTO message_images(message_id,info,source_path,object_digest) VALUES(?1,?2,?3,?4)",params![mid,json(&attachment.info)?,path,digest]).map_err(err)?;Ok(())
     }
     pub(super) fn check_attachment_ref(db: &Connection, id: &str, spec: &crate::image_comparison::ComparisonSpec) -> Result<()> {
         spec.validate()?;
@@ -67,26 +119,98 @@ impl Store {
         spec.validate()?;
         let db=self.0.lock().unwrap();
         let load=|mid:i64|->Result<ImageAttachment>{
-            let (info,bytes):(String,Vec<u8>)=db.query_row("SELECT i.info,i.bytes FROM message_images i JOIN messages src ON src.id=i.message_id JOIN messages dst ON dst.agent=src.agent WHERE dst.id=?1 AND dst.role='agent' AND src.id=?2 AND src.id<dst.id",params![message,mid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?.ok_or("Image attachment missing or not owned by this chat")?;
-            let info:crate::attachments::ImageInfo=from_json(&info)?;
-            if bytes.len()!=info.size_bytes||bytes.len()>crate::attachments::MAX_BYTES{return Err("Invalid stored image size".into());}
-            Ok(ImageAttachment{info,bytes})
+            let (info,digest):(String,String)=db.query_row("SELECT i.info,i.object_digest FROM message_images i JOIN messages src ON src.id=i.message_id JOIN messages dst ON dst.agent=src.agent WHERE dst.id=?1 AND dst.role='agent' AND src.id=?2 AND src.id<dst.id",params![message,mid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?.ok_or("Image attachment missing or not owned by this chat")?;
+            Self::read_legacy_image_object(&db,&info,&digest)
         };
         Ok([load(spec.before_message_id)?,load(spec.after_message_id)?])
     }
     pub(crate) fn user_message_image(&self,id:&str,t:&str,mid:i64)->Result<ImageAttachment>{
         let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;
-        let (info,bytes):(String,Vec<u8>)=db.query_row("SELECT i.info,i.bytes FROM message_images i JOIN messages m ON m.id=i.message_id WHERE m.agent=?1 AND m.id=?2 AND m.role='user'",params![id,mid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?.ok_or("User image not found in this conversation")?;
-        Ok(ImageAttachment{info:from_json(&info)?,bytes})
+        let (info,digest):(String,String)=db.query_row("SELECT i.info,i.object_digest FROM message_images i JOIN messages m ON m.id=i.message_id WHERE m.agent=?1 AND m.id=?2 AND m.role='user'",params![id,mid],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?.ok_or("User image not found in this conversation")?;
+        Self::read_legacy_image_object(&db,&info,&digest)
+    }
+    pub(super) fn read_legacy_image_object(db:&Connection,raw_info:&str,digest:&str)->Result<ImageAttachment>{
+        let info:crate::attachments::ImageInfo=from_json(raw_info)?;
+        if info.sha256!=digest||info.size_bytes>crate::attachments::MAX_BYTES{return Err("Invalid stored image metadata".into());}
+        let bytes=Self::read_owned_artifact_object(db,digest,crate::attachments::MAX_BYTES)?;
+        if bytes.len()!=info.size_bytes{return Err("Invalid stored image size".into());}
+        Ok(ImageAttachment{info,bytes})
     }
     pub fn image_bytes(&self,mid:i64)->Result<Vec<u8>>{
-        self.0.lock().unwrap().query_row("SELECT bytes FROM message_images WHERE message_id=?1",[mid],|r|r.get(0)).map_err(err)
+        let db=self.0.lock().unwrap();
+        let (info,digest):(String,String)=db.query_row("SELECT info,object_digest FROM message_images WHERE message_id=?1",[mid],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        Ok(Self::read_legacy_image_object(&db,&info,&digest)?.bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature="desktop")]
+    #[test]
+    fn v15_legacy_image_document_payloads_preserve_ids_bytes_and_history_triggers(){
+        let root=std::env::current_dir().unwrap().join("target").join(format!("legacy-artifact-v15-{}",Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path=root.join("fixture.sqlite3");
+        let image=crate::attachments::fixture();
+        let document=DocumentPayload{name:"legacy.md".into(),markdown:"# Synthetic legacy\r\nexact bytes".into()};
+        let doc_info=document.info().unwrap();
+        let (chat,other,image_mid,doc_mid)={
+            let s=Store::open_with_desktop(&path,true).unwrap();
+            let chat=s.create_pool_chat("Synthetic legacy payloads",false).unwrap();
+            let other=s.create_pool_chat("Other chat",false).unwrap();
+            let (_,worker)=s.connect_fresh_worker("fixture",None,None,None).unwrap();
+            let assignment=s.assign_pool_runtime(&worker.run_id,&chat).unwrap();
+            let db=s.0.lock().unwrap();
+            let image_mid=Store::append(&db,&chat,"user","Legacy photo","fixture-photo").unwrap();
+            let doc_mid=Store::append(&db,&chat,"agent","Legacy reply","fixture-doc").unwrap();
+            db.execute("INSERT INTO pool_message_origin(message_id,run_id,assignment_id,model,role,source) VALUES(?1,?2,?3,'fixture','worker','managed_mcp')",params![doc_mid,worker.run_id,assignment.id]).unwrap();
+            // Recreate the actual pre-V15 column types and image projection
+            // triggers. The old fixture contains payloads only inside SQLite.
+            let triggers={let mut q=db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='message_images' ORDER BY name").unwrap();
+                q.query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
+            assert_eq!(triggers.len(),3);
+            db.execute_batch("DROP VIEW artifact_catalog; DROP TABLE message_images; DROP TABLE pool_chat_documents;
+                CREATE TABLE message_images(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    info TEXT NOT NULL,source_path TEXT NOT NULL,bytes BLOB NOT NULL);
+                CREATE TABLE pool_chat_documents(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    info TEXT NOT NULL,content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 65536));
+                DELETE FROM schema_migrations WHERE version>=15;").unwrap();
+            for sql in triggers {db.execute_batch(&sql).unwrap();}
+            db.execute("INSERT INTO message_images VALUES(?1,?2,'synthetic-nonexistent-source',?3)",params![image_mid,json(&image.info).unwrap(),image.bytes]).unwrap();
+            db.execute("INSERT INTO pool_chat_documents VALUES(?1,?2,?3)",params![doc_mid,json(&doc_info).unwrap(),document.markdown.as_bytes()]).unwrap();
+            (chat,other,image_mid,doc_mid)
+        };
+        let check=|s:&Store|{
+            let blobs=s.list_chat_artifacts(&chat).unwrap();
+            assert_eq!(blobs.len(),2);
+            assert_eq!(s.image_bytes(image_mid).unwrap(),image.bytes);
+            assert_eq!(s.desktop_pool_document(&chat,doc_mid).unwrap(),(doc_info.clone(),document.markdown.as_bytes().to_vec()));
+            assert!(s.desktop_pool_document(&other,doc_mid).is_err());
+            for (id,original) in [(format!("message-image:{image_mid}"),image.bytes.as_slice()),(format!("reply-document:{doc_mid}"),document.markdown.as_bytes())]{
+                assert_eq!(s.chat_artifact_blob(&chat,&id).unwrap().1,original);
+                assert!(s.chat_artifact_blob(&other,&id).is_err());
+            }
+            let history=s.history(&chat).unwrap();
+            assert_eq!(history.iter().find(|m|m.id==image_mid).unwrap().image.as_ref(),Some(&image.info));
+            assert_eq!(history.iter().find(|m|m.id==doc_mid).unwrap().document.as_ref(),Some(&doc_info));
+            let db=s.0.lock().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM schema_migrations WHERE version=15",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('message_images') WHERE name='bytes'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('pool_chat_documents') WHERE name='content'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='message_images'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+            Store::persist_pool_document(&db,&chat,doc_mid,Some(&document),true).unwrap();
+            let different=DocumentPayload{name:document.name.clone(),markdown:"different".into()};
+            assert!(Store::persist_pool_document(&db,&chat,doc_mid,Some(&different),true).is_err());
+        };
+        {let s=Store::open_with_desktop(&path,true).unwrap();check(&s);}
+        {let s=Store::open_with_desktop(&path,true).unwrap();check(&s);}
+        // Exact synthetic fixture only; no recursive removal.
+        std::fs::remove_file(&path).unwrap();
+        let objects=root.join("fixture.sqlite3.artifacts");
+        for digest in [&image.info.sha256,&doc_info.sha256]{std::fs::remove_file(objects.join(format!("{digest}.blob"))).unwrap();}
+        let _=std::fs::remove_dir(&objects);let _=std::fs::remove_dir(&root);
+    }
     #[test]
     fn composed_clipboard_image_is_atomic_scoped_and_pathless() {
         let db_path=std::env::temp_dir().join(format!("ac-clipboard-{}.sqlite3",Uuid::new_v4()));

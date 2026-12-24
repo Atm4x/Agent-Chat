@@ -2,9 +2,9 @@
 //! image and reply-document rows remain their original backing, never copied
 //! into another attachment record.
 use super::*;
-use std::{io::{Read,Write}, path::{Path,PathBuf}};
+use std::{io::{Read,Write,Seek,SeekFrom}, path::{Path,PathBuf}};
 
-const INLINE_BYTES: usize = 256 * 1024;
+
 const CHUNK_BYTES: usize = 1024 * 1024;
 const PREVIEW_BYTES: usize = crate::attachments::MAX_BYTES;
 
@@ -41,6 +41,7 @@ pub(crate) struct Artifact {
     pub size: usize,
     pub sha256: String,
     pub message_id: Option<i64>,
+    pub storage: &'static str,
 }
 pub(crate) type ChatArtifact = Artifact;
 
@@ -55,18 +56,85 @@ pub(crate) struct ArtifactDraft {
 }
 
 #[derive(Clone)]
-enum DraftData { Inline(std::sync::Arc<[u8]>), Staged(std::sync::Arc<StagedFile>) }
-struct StagedFile(PathBuf);
-impl Drop for StagedFile { fn drop(&mut self){let _=std::fs::remove_file(&self.0);} }
-impl DraftData {
-    fn reader(&self)->Result<Box<dyn Read>> {
-        match self {
-            Self::Inline(bytes)=>Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
-            Self::Staged(file)=>Ok(Box::new(std::fs::File::open(&file.0).map_err(|e|e.to_string())?)),
+enum DraftData { Owned(std::sync::Arc<[u8]>), Reference{path:PathBuf,stamp:String,hashes:Vec<String>} }
+pub(super) struct ArtifactRoot { path:PathBuf, ephemeral:bool }
+impl Drop for ArtifactRoot{
+    fn drop(&mut self){
+        if self.ephemeral{
+            if let Ok(entries)=std::fs::read_dir(&self.path){for entry in entries.flatten(){if entry.file_type().is_ok_and(|t|t.is_file()){let _=std::fs::remove_file(entry.path());}}}
+            let _=std::fs::remove_dir(&self.path);
         }
     }
 }
 fn hex_digest(digest:&[u8])->String{digest.iter().map(|b|format!("{b:02x}")).collect()}
+fn object_id_valid(digest:&str)->bool{digest.len()==64&&digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+fn root_for_database(path:&Path)->Result<PathBuf>{
+    let absolute=std::path::absolute(path).map_err(|e|e.to_string())?;
+    let parent=absolute.parent().ok_or("Database requires a parent directory")?;
+    let parent=crate::project_context::canonical_directory(parent)?;
+    let mut name=absolute.file_name().ok_or("Database filename missing")?.to_os_string();name.push(".artifacts");
+    Ok(parent.join(name))
+}
+fn object_root(db:&Connection)->Result<PathBuf>{
+    let filename:String=db.query_row("SELECT file FROM pragma_database_list WHERE name='main'",[],|r|r.get(0)).map_err(err)?;
+    let root=if filename.is_empty(){
+        PathBuf::from(db.query_row("SELECT path FROM temp.agent_chat_artifact_root",[],|r|r.get::<_,String>(0)).map_err(err)?)
+    }else{root_for_database(Path::new(&filename))?};
+    let meta=std::fs::symlink_metadata(&root).map_err(|_|"Artifact object directory unavailable")?;
+    if !meta.is_dir()||crate::managed_path::is_link(&meta)||crate::project_context::canonical_directory(&root)?!=root {
+        return Err("Artifact object directory is not a canonical local directory".into());
+    }
+    Ok(root)
+}
+fn object_path(db:&Connection,id:&str)->Result<PathBuf>{
+    if !object_id_valid(id){return Err("Invalid owned artifact digest".into());}
+    Ok(object_root(db)?.join(format!("{id}.blob")))
+}
+fn file_stamp(file:&std::fs::File)->Result<String>{
+    let m=file.metadata().map_err(|_|"Artifact source is missing or unavailable")?;
+    if !m.is_file(){return Err("Artifact source is missing or unavailable".into());}
+    let modified=m.modified().map_err(|_|"Artifact source timestamp unavailable")?;
+    let since=modified.duration_since(std::time::UNIX_EPOCH);
+    Ok(match since{Ok(d)=>format!("{}:{}:{}",m.len(),d.as_secs(),d.subsec_nanos()),Err(e)=>format!("{}:-{}:{}",m.len(),e.duration().as_secs(),e.duration().subsec_nanos())})
+}
+fn checked_reference(path:&Path,size:usize,stamp:&str)->Result<std::fs::File>{
+    let m=std::fs::symlink_metadata(path).map_err(|_|"Artifact source is missing or unavailable")?;
+    if !m.is_file()||crate::managed_path::is_link(&m)||crate::project_context::canonical_existing(path).ok().as_deref()!=Some(path){
+        return Err("Artifact source is missing or unavailable".into());
+    }
+    let file=crate::managed_path::checked_open(path).map_err(|_|"Artifact source is missing or unavailable")?;
+    if file.metadata().map_err(|_|"Artifact source is missing or unavailable")?.len()!=size as u64||file_stamp(&file)?!=stamp{
+        return Err("Artifact source changed since it was attached".into());
+    }
+    Ok(file)
+}
+fn write_owned_stream(db:&Connection,expected:&str,mut write:impl FnMut(&mut std::fs::File,&mut ring::digest::Context,&mut Vec<String>)->Result<()>)->Result<Vec<String>>{
+    let final_path=object_path(db,expected)?;
+    let root=final_path.parent().ok_or("Artifact object root unavailable")?;
+    let temp=root.join(format!("{}.part",Uuid::new_v4()));
+    let mut opts=std::fs::OpenOptions::new();opts.write(true).create_new(true);
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+    let mut file=opts.open(&temp).map_err(|e|e.to_string())?;
+    let outcome=(||->Result<Vec<String>>{
+        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);let mut hashes=Vec::new();
+        write(&mut file,&mut hash,&mut hashes)?;
+        if hex_digest(hash.finish().as_ref())!=expected{return Err("Stored artifact failed integrity check".into());}
+        file.sync_all().map_err(|e|e.to_string())?;
+        Ok(hashes)
+    })();drop(file);
+    match outcome{
+        Ok(hashes)=>{
+            if final_path.exists(){
+                let result=crate::managed_path::checked_open(&final_path).and_then(|file|scan_file(file,None))
+                    .and_then(|(digest,_,_,_)|if digest==expected{Ok(())}else{Err("Existing owned artifact failed integrity check".into())});
+                let removed=std::fs::remove_file(&temp).map_err(|e|e.to_string());
+                result?;removed?;
+            }else if let Err(e)=std::fs::rename(&temp,&final_path){let _=std::fs::remove_file(&temp);return Err(e.to_string());}
+            Ok(hashes)
+        },
+        Err(e)=>{let _=std::fs::remove_file(&temp);Err(e)}
+    }
+}
 
 fn safe_filename(name: &str)->Result<()> {
     if name.is_empty() || name.len() > 200 || name.ends_with(['.',' ']) ||
@@ -127,59 +195,57 @@ fn valid_text_chunk(carry:&mut Vec<u8>,bytes:&[u8])->bool {
     if std::str::from_utf8(&carry[..valid]).unwrap().chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\n'|'\r')){return false;}
     carry.drain(..valid);true
 }
+fn scan_file(mut file:std::fs::File,name:Option<&str>)->Result<(String,Vec<String>,usize,Option<(ArtifactKind,&'static str)>)>{
+    let initial=file_stamp(&file)?;
+    let expected_size=usize::try_from(file.metadata().map_err(|e|e.to_string())?.len()).map_err(|_|"File too large for this platform")?;
+    let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
+    let mut chunk_hashes=Vec::new();let mut buf=vec![0;CHUNK_BYTES];let mut carry=Vec::new();
+    let mut valid_text=name.and_then(text_name_kind).is_some();
+    let mut sample=if name.is_some()&&expected_size<=PREVIEW_BYTES{Some(Vec::with_capacity(expected_size))}else{None};
+    let mut size=0usize;
+    loop {
+        let mut n=0;while n<buf.len(){let read=file.read(&mut buf[n..]).map_err(|e|e.to_string())?;if read==0{break;}n+=read;}
+        if n==0{break;}
+        size=size.checked_add(n).ok_or("Artifact size exceeds address space")?;
+        hash.update(&buf[..n]);chunk_hashes.push(digest(&buf[..n]));
+        if let Some(sample)=&mut sample{if size<=PREVIEW_BYTES{sample.extend_from_slice(&buf[..n]);}else{return Err("Artifact source changed since it was attached".into());}}
+        if valid_text{valid_text=valid_text_chunk(&mut carry,&buf[..n]);}
+    }
+    if size!=expected_size||file_stamp(&file)?!=initial{return Err("Artifact source changed since it was attached".into());}
+    let kind=name.map(|name|if let Some(sample)=sample{classify(name,&sample)}else if valid_text&&carry.is_empty(){text_name_kind(name).unwrap()}else{(ArtifactKind::Opaque,"application/octet-stream")});
+    Ok((hex_digest(hash.finish().as_ref()),chunk_hashes,size,kind))
+}
 impl ArtifactDraft {
     pub(crate) fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
         safe_filename(name)?;
         let (kind,mime)=classify(name,&bytes);
-        Ok(Self{name:name.into(),kind,mime,digest:digest(&bytes),size:bytes.len(),data:DraftData::Inline(bytes.into())})
+        Ok(Self{name:name.into(),kind,mime,digest:digest(&bytes),size:bytes.len(),data:DraftData::Owned(bytes.into())})
     }
     pub(crate) fn from_path(path: &Path) -> Result<Self> {
         let name=path.file_name().and_then(|v|v.to_str()).ok_or("Expected a UTF-8 file name")?;
         safe_filename(name)?;
-        let path=path.canonicalize().map_err(|e|e.to_string())?;
-        let file=std::fs::File::open(path).map_err(|e|e.to_string())?;
-        Self::from_file(name,file)
+        let path=crate::project_context::canonical_existing(path)?;
+        let file=crate::managed_path::checked_open(&path)?;
+        Self::from_file(name,file,path)
     }
-    fn from_file(name:&str,mut file:std::fs::File)->Result<Self>{
+    fn from_file(name:&str,file:std::fs::File,path:PathBuf)->Result<Self>{
         safe_filename(name)?;
-        if !file.metadata().map_err(|e|e.to_string())?.is_file(){return Err("Select a regular file".into());}
-        // Snapshot to a private per-draft file, not to RAM. It is removed when
-        // the final clone is committed/cancelled or the draft is replaced.
-        let stage_path=std::env::temp_dir().join(format!("agent-chat-artifact-{}.tmp",Uuid::new_v4()));
-        let mut opts=std::fs::OpenOptions::new();opts.write(true).create_new(true);
-        #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
-        let mut out=opts.open(&stage_path).map_err(|e|e.to_string())?;
-        let staged=StagedFile(stage_path);
-        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buf=vec![0;CHUNK_BYTES];let mut carry=Vec::new();
-        let mut valid_text=text_name_kind(name).is_some();
-        let mut size=0usize;
-        loop {
-            let n=file.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;}
-            size=size.checked_add(n).ok_or("Artifact size exceeds address space")?;
-            hash.update(&buf[..n]);out.write_all(&buf[..n]).map_err(|e|e.to_string())?;
-            if valid_text{valid_text=valid_text_chunk(&mut carry,&buf[..n]);}
-        }
-        out.sync_all().map_err(|e|e.to_string())?;drop(out);
-        let digest=hex_digest(hash.finish().as_ref());
-        if size<=INLINE_BYTES{
-            let bytes=std::fs::read(&staged.0).map_err(|e|e.to_string())?;return Self::new(name,bytes);
-        }
-        let (kind,mime)=if size<=PREVIEW_BYTES{
-            let bytes=std::fs::read(&staged.0).map_err(|e|e.to_string())?;classify(name,&bytes)
-        }else if valid_text&&carry.is_empty(){text_name_kind(name).unwrap()}else{(ArtifactKind::Opaque,"application/octet-stream")};
-        Ok(Self{name:name.into(),kind,mime,size,digest,data:DraftData::Staged(std::sync::Arc::new(staged))})
+        let stamp=file_stamp(&file)?;
+        let (digest,hashes,size,kind)=scan_file(file,Some(name))?;
+        let (kind,mime)=kind.unwrap();
+        Ok(Self{name:name.into(),kind,mime,size,digest,data:DraftData::Reference{path,stamp,hashes}})
     }
     pub(crate) fn size(&self)->usize {self.size}
     pub(crate) fn kind(&self)->ArtifactKind {self.kind}
+    pub(crate) fn is_reference(&self)->bool{matches!(self.data,DraftData::Reference{..})}
     pub(super) fn record(&self)->ChatArtifact {
         Artifact{id:Uuid::new_v4().to_string(),name:self.name.clone(),kind:self.kind,
             source:ArtifactSource::AttachedFile,mime:self.mime.into(),size:self.size(),
-            sha256:self.digest.clone(),message_id:None}
+            sha256:self.digest.clone(),message_id:None,storage:if self.is_reference(){"reference"}else{"owned"}}
     }
 }
 
-const FIELDS:&str="id,name,kind,source,mime,size,sha256,message_id";
+const FIELDS:&str="id,name,kind,source,mime,size,sha256,message_id,storage";
 const SNAPSHOT_SCHEMA:&str="CREATE TABLE chat_artifacts(
     id TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('image','markdown','text','opaque')),
@@ -189,7 +255,7 @@ const SNAPSHOT_SCHEMA:&str="CREATE TABLE chat_artifacts(
     publisher_run TEXT, publisher_assignment TEXT,
     CHECK((message_id IS NOT NULL AND publisher_run IS NULL AND publisher_assignment IS NULL)
         OR (message_id IS NULL AND publisher_run IS NOT NULL AND publisher_assignment IS NOT NULL)))";
-const CATALOG_SCHEMA:&str="CREATE VIEW IF NOT EXISTS artifact_catalog AS
+const V14_CATALOG_SCHEMA:&str="CREATE VIEW IF NOT EXISTS artifact_catalog AS
     SELECT id,chat,name,kind,
         CASE WHEN message_id IS NULL THEN 'assistant_publish' ELSE 'attached_file' END AS source,
         mime,size,sha256,message_id,bytes,publisher_run,publisher_assignment,
@@ -205,6 +271,31 @@ const CATALOG_SCHEMA:&str="CREATE VIEW IF NOT EXISTS artifact_catalog AS
         json_extract(i.info,'$.mime'),length(i.bytes),json_extract(i.info,'$.sha256'),m.id,i.bytes,
         o.run_id,o.assignment_id,m.role,m.id
         FROM message_images i JOIN messages m ON m.id=i.message_id
+        LEFT JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_mcp'
+        WHERE m.role IN ('user','agent') AND json_valid(i.info)";
+
+const REFERENCE_SCHEMA:&str="CREATE TABLE chat_artifacts(
+    id TEXT PRIMARY KEY, chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('image','markdown','text','opaque')),
+    mime TEXT NOT NULL, size INTEGER NOT NULL CHECK(size>=0), sha256 TEXT NOT NULL,
+    storage TEXT NOT NULL CHECK(storage IN ('reference','owned')), reference_path TEXT, reference_stamp TEXT,
+    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    publisher_run TEXT, publisher_assignment TEXT,
+    CHECK((storage='reference' AND reference_path IS NOT NULL AND reference_stamp IS NOT NULL)
+        OR (storage='owned' AND reference_path IS NULL AND reference_stamp IS NULL)),
+    CHECK((message_id IS NOT NULL AND publisher_run IS NULL AND publisher_assignment IS NULL)
+        OR (message_id IS NULL AND publisher_run IS NOT NULL AND publisher_assignment IS NOT NULL)))";
+const CATALOG_SCHEMA:&str="CREATE VIEW IF NOT EXISTS artifact_catalog AS
+    SELECT id,chat,name,kind,CASE WHEN message_id IS NULL THEN 'assistant_publish' ELSE 'attached_file' END AS source,
+        mime,size,sha256,message_id,storage,publisher_run,publisher_assignment,
+        CASE WHEN message_id IS NULL THEN 'agent' ELSE 'user' END AS author,rowid AS sort_key FROM chat_artifacts
+    UNION ALL SELECT 'reply-document:'||m.id,m.agent,json_extract(d.info,'$.name'),'markdown','assistant_document',
+        json_extract(d.info,'$.mime'),json_extract(d.info,'$.size_bytes'),json_extract(d.info,'$.sha256'),m.id,'owned',
+        o.run_id,o.assignment_id,m.role,m.id FROM pool_chat_documents d JOIN messages m ON m.id=d.message_id
+        JOIN pool_message_origin o ON o.message_id=m.id WHERE m.role='agent' AND o.source='managed_mcp' AND json_valid(d.info)
+    UNION ALL SELECT 'message-image:'||m.id,m.agent,json_extract(i.info,'$.name'),'image','message_image',
+        json_extract(i.info,'$.mime'),json_extract(i.info,'$.size_bytes'),json_extract(i.info,'$.sha256'),m.id,'owned',
+        o.run_id,o.assignment_id,m.role,m.id FROM message_images i JOIN messages m ON m.id=i.message_id
         LEFT JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_mcp'
         WHERE m.role IN ('user','agent') AND json_valid(i.info)";
 
@@ -236,36 +327,59 @@ fn row(r:&rusqlite::Row<'_>)->rusqlite::Result<ChatArtifact>{
         };
         format!("attachment-{}.{ext}",message_id.unwrap_or(0))
     });
-    Ok(Artifact{id,name,kind,source,mime,size:usize::try_from(r.get::<_,i64>(5)?).map_err(|_|rusqlite::Error::InvalidQuery)?,sha256:r.get(6)?,message_id})
+    Ok(Artifact{id,name,kind,source,mime,size:usize::try_from(r.get::<_,i64>(5)?).map_err(|_|rusqlite::Error::InvalidQuery)?,sha256:r.get(6)?,message_id,storage:if r.get::<_,String>(8)?=="reference"{"reference"}else{"owned"}})
 }
 fn integrity((a,bytes):(ChatArtifact,Vec<u8>))->Result<(ChatArtifact,Vec<u8>)>{
     if bytes.len()!=a.size || digest(&bytes)!=a.sha256{return Err("Stored artifact failed its integrity check".into());}
     Ok((a,bytes))
 }
 
+fn backing(db:&Connection,chat:&str,artifact:&ChatArtifact)->Result<(std::fs::File,PathBuf,bool)>{
+    if let Some((kind,reference,stamp))=db.query_row("SELECT storage,reference_path,reference_stamp FROM chat_artifacts WHERE chat=?1 AND id=?2",
+        params![chat,artifact.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional().map_err(err)?{
+        if kind=="reference"{
+            let path=PathBuf::from(reference.ok_or("Artifact source is missing or unavailable")?);
+            let f=checked_reference(&path,artifact.size,stamp.as_deref().ok_or("Artifact source stamp unavailable")?)?;
+            return Ok((f,path,true));
+        }
+        let path=object_path(db,&artifact.sha256)?;
+        let file=crate::managed_path::checked_open(&path).map_err(|_|"Owned artifact object unavailable")?;
+        if file.metadata().map_err(|e|e.to_string())?.len()!=artifact.size as u64{return Err("Stored artifact failed integrity check".into());}
+        return Ok((file,path,false));
+    }
+    // Historical document/image handles keep their exact IDs and metadata.
+    let (table,prefix)=if artifact.id.starts_with("reply-document:"){("pool_chat_documents","reply-document:")}else{("message_images","message-image:")};
+    let mid=artifact.id.strip_prefix(prefix).and_then(|v|v.parse::<i64>().ok()).ok_or("Artifact unavailable")?;
+    let hash:String=db.query_row(&format!("SELECT x.object_digest FROM {table} x JOIN messages m ON m.id=x.message_id WHERE m.agent=?1 AND m.id=?2"),params![chat,mid],|r|r.get(0)).map_err(err)?;
+    let path=object_path(db,&hash)?;let file=crate::managed_path::checked_open(&path).map_err(|_|"Owned artifact object unavailable")?;
+    Ok((file,path,false))
+}
 fn read_page_in(db:&Connection,chat:&str,artifact:&ChatArtifact,offset:usize,max:usize)->Result<Vec<u8>> {
     if offset>artifact.size{return Err("byte_offset is beyond the original artifact".into());}
     let end=offset.saturating_add(max).min(artifact.size);
+    let (mut file,_,reference)=backing(db,chat,artifact)?;
     if end==offset{return Ok(Vec::new());}
-    let inline=db.query_row("SELECT bytes IS NOT NULL FROM artifact_catalog WHERE chat=?1 AND id=?2",
-        params![chat,artifact.id],|r|r.get::<_,bool>(0)).map_err(err)?;
-    if inline{
-        // Historic inline values were bounded. Verify the immutable original
-        // before slicing; newly imported larger originals are chunk-backed.
-        let bytes:Vec<u8>=db.query_row("SELECT bytes FROM artifact_catalog WHERE chat=?1 AND id=?2",
-            params![chat,artifact.id],|r|r.get(0)).map_err(err)?;
+    let modern:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_artifacts WHERE chat=?1 AND id=?2)",params![chat,artifact.id],|r|r.get(0)).map_err(err)?;
+    if !modern{
+        // Historical image/document inputs retain their original bounded size.
+        if artifact.size>PREVIEW_BYTES{return Err("Historical artifact exceeds bounded preview".into());}
+        let mut bytes=Vec::new();file.take((PREVIEW_BYTES+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
         if bytes.len()!=artifact.size||digest(&bytes)!=artifact.sha256{return Err("Stored artifact failed its integrity check".into());}
         return Ok(bytes[offset..end].to_vec());
     }
+    let failure=if reference{"Artifact source changed since it was attached"}else{"Stored artifact chunk failed its integrity check"};
     let mut result=Vec::with_capacity(end-offset);
-    let mut q=db.prepare("SELECT bytes,sha256 FROM artifact_chunks WHERE artifact_id=?1 AND ordinal=?2").map_err(err)?;
+    let mut q=db.prepare("SELECT sha256 FROM artifact_chunk_hashes WHERE artifact_id=?1 AND ordinal=?2").map_err(err)?;
     for index in offset/CHUNK_BYTES..=(end-1)/CHUNK_BYTES{
-        let (bytes,hash):(Vec<u8>,String)=q.query_row(params![artifact.id,index as i64],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+        let hash:String=q.query_row(params![artifact.id,index as i64],|r|r.get(0)).map_err(err)?;
         let base=index*CHUNK_BYTES;
-        if bytes.len()!=CHUNK_BYTES.min(artifact.size-base)||digest(&bytes)!=hash{return Err("Stored artifact chunk failed its integrity check".into());}
+        let mut bytes=vec![0;CHUNK_BYTES.min(artifact.size-base)];
+        file.seek(SeekFrom::Start(base as u64)).map_err(|_|failure)?;
+        file.read_exact(&mut bytes).map_err(|_|failure)?;
+        if digest(&bytes)!=hash{return Err(failure.into());}
         result.extend_from_slice(&bytes[offset.saturating_sub(base)..(end-base).min(bytes.len())]);
     }
-    if result.len()!=end-offset{return Err("Stored artifact page is incomplete".into());}
+    if result.len()!=end-offset{return Err(failure.into());}
     Ok(result)
 }
 fn whole_preview(db:&Connection,chat:&str,artifact:ChatArtifact)->Result<(ChatArtifact,Vec<u8>)>{
@@ -275,17 +389,44 @@ fn whole_preview(db:&Connection,chat:&str,artifact:ChatArtifact)->Result<(ChatAr
 }
 
 impl Store {
+    pub(super) fn init_artifact_root(db:&Connection,path:&Path)->Result<ArtifactRoot>{
+        let ephemeral=path==Path::new(":memory:");
+        let root=if ephemeral{crate::project_context::canonical_directory(&std::env::temp_dir())?.join(format!("agent-chat-artifacts-{}",Uuid::new_v4()))}
+            else{root_for_database(path)?};
+        match std::fs::create_dir(&root){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists&&!ephemeral=>{},Err(e)=>return Err(e.to_string())}
+        db.execute_batch("CREATE TEMP TABLE agent_chat_artifact_root(path TEXT NOT NULL)").map_err(err)?;
+        db.execute("INSERT INTO temp.agent_chat_artifact_root VALUES(?1)",[root.to_str().ok_or("Artifact directory must be UTF-8")?]).map_err(err)?;
+        object_root(db)?;
+        Ok(ArtifactRoot{path:root,ephemeral})
+    }
+    pub(super) fn put_owned_artifact_object(db:&Connection,bytes:&[u8])->Result<String>{
+        let id=digest(bytes);
+        let existing=object_path(db,&id)?;
+        if existing.exists(){
+            let file=crate::managed_path::checked_open(&existing)?;let (actual,_,size,_)=scan_file(file,None)?;
+            if actual!=id||size!=bytes.len(){return Err("Existing owned artifact failed integrity check".into());}return Ok(id);
+        }
+        write_owned_stream(db,&id,|file,hash,parts|{
+            for chunk in bytes.chunks(CHUNK_BYTES){file.write_all(chunk).map_err(|e|e.to_string())?;hash.update(chunk);parts.push(digest(chunk));}Ok(())
+        })?;
+        Ok(id)
+    }
+    pub(super) fn read_owned_artifact_object(db:&Connection,id:&str,max:usize)->Result<Vec<u8>>{
+        let file=crate::managed_path::checked_open(&object_path(db,id)?).map_err(|_|"Owned artifact object unavailable")?;
+        if file.metadata().map_err(|e|e.to_string())?.len()>max as u64{return Err("Owned artifact exceeds bounded read".into());}
+        let mut bytes=Vec::new();file.take(max.saturating_add(1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+        if bytes.len()>max||digest(&bytes)!=id{return Err("Owned artifact failed integrity check".into());}Ok(bytes)
+    }
     pub(super) fn init_artifacts(db:&Connection)->Result<()> {
-        // The schema runner owns v14 for established databases. This path also
-        // initializes new standalone fixtures and earlier untyped imports.
-        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chat_artifacts' AND type='table')",[],|r|r.get(0)).map_err(err)?;
-        if !exists{db.execute_batch(SNAPSHOT_SCHEMA).map_err(err)?;}
         Self::upgrade_artifact_chunks(db)?;
+        Self::upgrade_artifact_references(db)?;
         Ok(())
     }
     pub(super) fn upgrade_artifact_chunks(db:&Connection)->Result<()> {
         let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chat_artifacts' AND type='table')",[],|r|r.get(0)).map_err(err)?;
         if !exists{return Ok(());}
+        let current:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_artifacts') WHERE name='storage')",[],|r|r.get(0)).map_err(err)?;
+        if current{return Ok(());}
         let old:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_artifacts') WHERE name='bytes' AND [notnull]=1)",[],|r|r.get(0)).map_err(err)?;
         let typed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_artifacts') WHERE name='kind')",[],|r|r.get(0)).map_err(err)?;
         if old||!typed{
@@ -325,37 +466,110 @@ impl Store {
                 ordinal INTEGER NOT NULL CHECK(ordinal>=0),
                 bytes BLOB NOT NULL CHECK(length(bytes)>0 AND length(bytes)<=1048576),sha256 TEXT NOT NULL,
                 PRIMARY KEY(artifact_id,ordinal));
-            {CATALOG_SCHEMA};")).map_err(err)
+            {V14_CATALOG_SCHEMA};")).map_err(err)
+    }
+    pub(super) fn upgrade_artifact_references(db:&Connection)->Result<()> {
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chat_artifacts' AND type='table')",[],|r|r.get(0)).map_err(err)?;
+        let modern:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_artifacts') WHERE name='storage')",[],|r|r.get(0)).map_err(err)?;
+        if modern {
+            let needs_legacy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_images') WHERE name='bytes')
+                OR EXISTS(SELECT 1 FROM pragma_table_info('pool_chat_documents') WHERE name='content')
+                OR NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_catalog' AND type='view')",[],|r|r.get(0)).map_err(err)?;
+            if !needs_legacy{return Ok(());}
+            db.execute_batch("SAVEPOINT legacy_reference_upgrade; DROP VIEW IF EXISTS artifact_catalog;").map_err(err)?;
+            let result=Self::upgrade_legacy_artifact_payloads(db).and_then(|()|db.execute_batch(CATALOG_SCHEMA).map_err(err));
+            if result.is_err(){let _=db.execute_batch("ROLLBACK TO legacy_reference_upgrade; RELEASE legacy_reference_upgrade;");}else{db.execute_batch("RELEASE legacy_reference_upgrade;").map_err(err)?;}
+            return result;
+        }
+        db.execute_batch("SAVEPOINT reference_artifact_upgrade; DROP VIEW IF EXISTS artifact_catalog;").map_err(err)?;
+        let result=(||->Result<()>{
+            Self::upgrade_legacy_artifact_payloads(db)?;
+            if exists{
+                db.execute_batch("CREATE TEMP TABLE artifact_v15_links AS SELECT * FROM artifact_reply_links; DROP TABLE artifact_reply_links;
+                    ALTER TABLE chat_artifacts RENAME TO artifact_v15_old;").map_err(err)?;
+            }
+            db.execute_batch(&format!("{REFERENCE_SCHEMA};
+                CREATE TABLE artifact_chunk_hashes(artifact_id TEXT NOT NULL REFERENCES chat_artifacts(id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL CHECK(ordinal>=0),sha256 TEXT NOT NULL,PRIMARY KEY(artifact_id,ordinal));
+                CREATE TABLE artifact_reply_links(message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    artifact_id TEXT NOT NULL REFERENCES chat_artifacts(id) ON DELETE CASCADE,ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+                    PRIMARY KEY(message_id,artifact_id),UNIQUE(message_id,ordinal));")).map_err(err)?;
+            if exists {
+                let mut ids=db.prepare("SELECT id,size,sha256,bytes IS NOT NULL FROM artifact_v15_old ORDER BY rowid").map_err(err)?;
+                let mut rows=ids.query([]).map_err(err)?;
+                while let Some(row)=rows.next().map_err(err)?{
+                    let id:String=row.get(0).map_err(err)?;let size:i64=row.get(1).map_err(err)?;let hash:String=row.get(2).map_err(err)?;let inline:bool=row.get(3).map_err(err)?;
+                    let hashes=write_owned_stream(db,&hash,|out,acc,parts|{
+                        let mut observed=0i64;
+                        if inline{
+                            let bytes:Vec<u8>=db.query_row("SELECT bytes FROM artifact_v15_old WHERE id=?1",[&id],|r|r.get(0)).map_err(err)?;
+                            for chunk in bytes.chunks(CHUNK_BYTES){out.write_all(chunk).map_err(|e|e.to_string())?;acc.update(chunk);parts.push(digest(chunk));observed+=chunk.len() as i64;}
+                        }else{
+                            let mut q=db.prepare("SELECT bytes,sha256 FROM artifact_chunks WHERE artifact_id=?1 ORDER BY ordinal").map_err(err)?;
+                            let mut chunks=q.query([&id]).map_err(err)?;
+                            while let Some(c)=chunks.next().map_err(err)?{
+                                let bytes:Vec<u8>=c.get(0).map_err(err)?;let prior:String=c.get(1).map_err(err)?;
+                                if digest(&bytes)!=prior{return Err("Pre-v15 stored artifact failed chunk integrity check".into());}
+                                out.write_all(&bytes).map_err(|e|e.to_string())?;acc.update(&bytes);parts.push(prior);observed+=bytes.len() as i64;
+                            }
+                        }
+                        if observed!=size{return Err("Pre-v15 stored artifact size mismatch".into());}Ok(())
+                    })?;
+                    db.execute("INSERT INTO chat_artifacts(id,chat,name,kind,mime,size,sha256,storage,message_id,publisher_run,publisher_assignment)
+                        SELECT id,chat,name,kind,mime,size,sha256,'owned',message_id,publisher_run,publisher_assignment FROM artifact_v15_old WHERE id=?1",[&id]).map_err(err)?;
+                    for (n,hash) in hashes.iter().enumerate(){db.execute("INSERT INTO artifact_chunk_hashes VALUES(?1,?2,?3)",params![id,n as i64,hash]).map_err(err)?;}
+                }
+                drop(rows);drop(ids);
+                db.execute_batch("INSERT INTO artifact_reply_links SELECT * FROM artifact_v15_links; DROP TABLE artifact_v15_links;
+                    DROP TABLE artifact_chunks; DROP TABLE artifact_v15_old;").map_err(err)?;
+            }
+            db.execute_batch(&format!("CREATE INDEX IF NOT EXISTS chat_artifacts_chat ON chat_artifacts(chat,message_id);
+                CREATE INDEX IF NOT EXISTS artifact_reply_by_artifact ON artifact_reply_links(artifact_id,message_id);
+                {CATALOG_SCHEMA};")).map_err(err)?;
+            Ok(())
+        })();
+        if result.is_err(){let _=db.execute_batch("ROLLBACK TO reference_artifact_upgrade; RELEASE reference_artifact_upgrade;");}else{db.execute_batch("RELEASE reference_artifact_upgrade;").map_err(err)?;}
+        result
+    }
+    pub(super) fn collect_artifact_objects_in(db:&Connection)->Result<()> {
+        let root=object_root(db)?;
+        for entry in std::fs::read_dir(root).map_err(|e|e.to_string())?{
+            let entry=entry.map_err(|e|e.to_string())?;let path=entry.path();
+            let Some(name)=path.file_name().and_then(|v|v.to_str())else{continue;};
+            if let Some(part)=name.strip_suffix(".part"){
+                if Uuid::parse_str(part).is_ok()&&entry.file_type().map_err(|e|e.to_string())?.is_file(){std::fs::remove_file(path).map_err(|e|e.to_string())?;}
+                continue;
+            }
+            let Some(hash)=name.strip_suffix(".blob")else{continue;};
+            if !object_id_valid(hash)||!entry.file_type().map_err(|e|e.to_string())?.is_file(){continue;}
+            let used:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_artifacts WHERE storage='owned' AND sha256=?1)
+                OR EXISTS(SELECT 1 FROM message_images WHERE object_digest=?1) OR EXISTS(SELECT 1 FROM pool_chat_documents WHERE object_digest=?1)",[hash],|r|r.get(0)).map_err(err)?;
+            if !used{std::fs::remove_file(path).map_err(|e|e.to_string())?;}
+        }Ok(())
     }
     pub(super) fn insert_chat_artifact(db:&Connection,chat:&str,artifact:&ChatArtifact,draft:&ArtifactDraft,
         publisher:Option<(&str,&str)>)->Result<()> {
-        let mut input=draft.data.reader()?;
-        let inline=if draft.size<=INLINE_BYTES{
-            let mut bytes=Vec::with_capacity(draft.size);input.read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-            if bytes.len()!=draft.size||digest(&bytes)!=draft.digest{return Err("Staged artifact changed".into());}
-            Some(bytes)
-        }else{None};
-        db.execute("INSERT INTO chat_artifacts(id,chat,name,kind,mime,size,sha256,bytes,message_id,publisher_run,publisher_assignment)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![artifact.id,chat,artifact.name,artifact.kind.as_str(),
-            artifact.mime,i64::try_from(artifact.size).map_err(|e|e.to_string())?,artifact.sha256,inline,artifact.message_id,
-            publisher.map(|v|v.0),publisher.map(|v|v.1)]).map_err(err)?;
-        if draft.size>INLINE_BYTES{
-            let mut buf=vec![0;CHUNK_BYTES];let mut size=0usize;let mut ordinal=0i64;
-            let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
-            let mut insert=db.prepare("INSERT INTO artifact_chunks(artifact_id,ordinal,bytes,sha256) VALUES(?1,?2,?3,?4)").map_err(err)?;
-            loop{
-                let mut n=0;while n<buf.len(){let read=input.read(&mut buf[n..]).map_err(|e|e.to_string())?;if read==0{break;}n+=read;}
-                if n==0{break;}
-                hash.update(&buf[..n]);size=size.checked_add(n).ok_or("Artifact size exceeds address space")?;
-                insert.execute(params![artifact.id,ordinal,&buf[..n],digest(&buf[..n])]).map_err(err)?;ordinal+=1;
+        let (storage,path,stamp,hashes)=match &draft.data{
+            DraftData::Reference{path,stamp,hashes}=>{
+                checked_reference(path,draft.size,stamp)?;
+                ("reference",Some(path.to_str().ok_or("Artifact source path must be UTF-8")?),Some(stamp.as_str()),hashes.clone())
             }
-            if size!=draft.size||hex_digest(hash.finish().as_ref())!=draft.digest{return Err("Staged artifact changed".into());}
-        }
+            DraftData::Owned(bytes)=>{
+                Self::put_owned_artifact_object(db,bytes)?;
+                ("owned",None,None,bytes.chunks(CHUNK_BYTES).map(digest).collect())
+            }
+        };
+        db.execute("INSERT INTO chat_artifacts(id,chat,name,kind,mime,size,sha256,storage,reference_path,reference_stamp,message_id,publisher_run,publisher_assignment)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![artifact.id,chat,artifact.name,artifact.kind.as_str(),
+            artifact.mime,i64::try_from(artifact.size).map_err(|e|e.to_string())?,artifact.sha256,storage,path,stamp,artifact.message_id,
+            publisher.map(|v|v.0),publisher.map(|v|v.1)]).map_err(err)?;
+        let mut q=db.prepare("INSERT INTO artifact_chunk_hashes VALUES(?1,?2,?3)").map_err(err)?;
+        for (i,digest) in hashes.iter().enumerate(){q.execute(params![artifact.id,i as i64,digest]).map_err(err)?;}
         Ok(())
     }
     pub(super) fn artifact_message_rows(db:&Connection,chat:&str,mid:i64)->Result<Vec<ChatArtifact>>{
         let mut q=db.prepare(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND message_id=?2
-            UNION ALL SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,r.message_id
+            UNION ALL SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,r.message_id,a.storage
               FROM artifact_reply_links r JOIN artifact_catalog a ON a.id=r.artifact_id
               WHERE a.chat=?1 AND r.message_id=?2")).map_err(err)?;
         q.query_map(params![chat,mid],row).map_err(err)?.collect::<rusqlite::Result<_>>().map_err(err)
@@ -370,7 +584,7 @@ impl Store {
     }
     pub(crate) fn list_chat_artifact_references(&self,chat:&str)->Result<Vec<ChatArtifact>>{
         let db=self.0.lock().unwrap();
-        let mut q=db.prepare("SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,coalesce(l.message_id,a.message_id)
+        let mut q=db.prepare("SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,coalesce(l.message_id,a.message_id),a.storage
             FROM artifact_catalog a LEFT JOIN artifact_reply_links l ON l.artifact_id=a.id
             WHERE a.chat=?1 ORDER BY CASE a.source WHEN 'attached_file' THEN 0 WHEN 'assistant_publish' THEN 0 ELSE 1 END,
                 a.sort_key DESC,l.message_id DESC").map_err(err)?;
@@ -396,6 +610,20 @@ impl Store {
         let meta=db.query_row(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND id=?2"),params![chat,id],row)
             .optional().map_err(err)?.ok_or("Artifact is not available in this chat")?;
         let bytes=read_page_in(&db,chat,&meta,offset,max)?;Ok((meta,bytes))
+    }
+    pub(super) fn artifact_search_bytes(db:&Connection,chat:&str,id:&str,max:usize)->Result<Vec<u8>>{
+        let meta=db.query_row(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND id=?2"),params![chat,id],row).optional().map_err(err)?.ok_or("Artifact unavailable")?;
+        if meta.size>max{return Err("Artifact exceeds search preview budget".into());}
+        read_page_in(db,chat,&meta,0,meta.size)
+    }
+    pub(crate) fn chat_artifact_local_path(&self,chat:&str,id:&str)->Result<PathBuf>{
+        let db=self.0.lock().unwrap();
+        let meta=db.query_row(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND id=?2"),params![chat,id],row).optional().map_err(err)?.ok_or("Artifact unavailable")?;
+        let (file,path,reference)=backing(&db,chat,&meta)?;
+        drop(db);
+        let (digest,_,size,_)=scan_file(file,None)?;
+        if digest!=meta.sha256||size!=meta.size{return Err(if reference{"Artifact source changed since it was attached"}else{"Owned artifact failed integrity check"}.into());}
+        Ok(path)
     }
     pub(crate) fn chat_artifact_blob(&self,chat:&str,id:&str)->Result<(ChatArtifact,Vec<u8>)>{
         let db=self.0.lock().unwrap();
@@ -427,7 +655,7 @@ impl Store {
         let db=self.0.lock().unwrap();
         let r=pool_store::check_runtime(&db,run,token)?;
         let bound=pool_store::check_assignment(&db,&r,assignment)?;
-        let mut q=db.prepare(&format!("SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,coalesce(a.message_id,?4)
+        let mut q=db.prepare(&format!("SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,coalesce(a.message_id,?4),a.storage
             FROM artifact_catalog a WHERE a.chat=?1 AND {MANAGED_VISIBLE} AND (?4 IS NULL OR a.message_id=?4 OR EXISTS
             (SELECT 1 FROM artifact_reply_links l WHERE l.artifact_id=a.id AND l.message_id=?4))
             ORDER BY a.sort_key DESC")).map_err(err)?;
@@ -524,8 +752,8 @@ impl Store {
         self.publish_artifact_draft(run,token,assignment,ArtifactDraft::new(name,bytes)?,None)
     }
     pub(crate) fn publish_managed_artifact_path(&self,run:&str,token:&str,assignment:&str,name:&str,path:&Path)->Result<ChatArtifact>{
-        let (file,scope)=self.open_managed_artifact_source(run,token,assignment,path)?;
-        let draft=ArtifactDraft::from_file(name,file)?;
+        let (file,scope,target)=self.open_managed_artifact_source(run,token,assignment,path)?;
+        let draft=ArtifactDraft::from_file(name,file,target)?;
         self.publish_artifact_draft(run,token,assignment,draft,Some(scope))
     }
     fn publish_artifact_draft(&self,run:&str,token:&str,assignment:&str,draft:ArtifactDraft,scope:Option<(i64,i64,String,bool)>)->Result<ChatArtifact>{
@@ -535,8 +763,11 @@ impl Store {
         let bound=pool_store::check_assignment(&tx,&r,assignment)?;
         if let Some(scope)=scope.as_ref(){self.revalidate_managed_artifact_source(&tx,run,token,assignment,scope)?;}
         let prior=tx.query_row(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND publisher_run=?2
-            AND publisher_assignment=?3 AND name=?4 AND sha256=?5 AND source='assistant_publish'"),
-            params![bound.chat_id,run,assignment,draft.name,draft.digest],row).optional().map_err(err)?;
+            AND publisher_assignment=?3 AND name=?4 AND sha256=?5 AND source='assistant_publish'
+            AND id IN (SELECT id FROM chat_artifacts WHERE storage=?6 AND reference_path IS ?7 AND reference_stamp IS ?8)"),
+            params![bound.chat_id,run,assignment,draft.name,draft.digest,if draft.is_reference(){"reference"}else{"owned"},
+                match &draft.data{DraftData::Reference{path,..}=>path.to_str(),_=>None},
+                match &draft.data{DraftData::Reference{stamp,..}=>Some(stamp.as_str()),_=>None}],row).optional().map_err(err)?;
         if let Some(prior)=prior{return Ok(prior);}
         let mut meta=draft.record();
         meta.source=ArtifactSource::AssistantPublish;
@@ -561,11 +792,16 @@ mod tests {
         let mut items=(0..12).map(|i|ArtifactDraft::new(&format!("small-{i}.txt"),vec![b'a'+i]).unwrap()).collect::<Vec<_>>();
         let bytes=(0..10*1024*1024).map(|i|(i%251) as u8).collect::<Vec<_>>();
         items.push(ArtifactDraft::new("big.bin",bytes.clone()).unwrap());
+        items.push(ArtifactDraft::new("same.txt",vec![b'a']).unwrap());
         let (_,worker)=s.connect_fresh_worker("gpt-6.2-sol",None,None,None).unwrap();
         let assigned=s.assign_pool_runtime(&worker.run_id,&chat).unwrap();
         let mid=s.send_user_composed_with_artifacts(&chat,Some(&assigned.id),"Synthetic many files",&[],None,&items).unwrap();
         let rows=s.list_message_artifacts(&chat,mid).unwrap();
-        assert_eq!(rows.len(),13);
+        assert_eq!(rows.len(),14);
+        let first=rows.iter().find(|r|r.name=="small-0.txt").unwrap();
+        let duplicate=rows.iter().find(|r|r.name=="same.txt").unwrap();
+        let object=s.chat_artifact_local_path(&chat,&first.id).unwrap();
+        assert_eq!(s.chat_artifact_local_path(&chat,&duplicate.id).unwrap(),object);
         let big=rows.iter().find(|r|r.name=="big.bin").unwrap();
         let (_meta,page)=s.chat_artifact_page(&chat,&big.id,CHUNK_BYTES-17,40).unwrap();
         assert_eq!(page,bytes[CHUNK_BYTES-17..CHUNK_BYTES+23]);
@@ -574,10 +810,12 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(),bytes);
         assert!(s.export_chat_artifact(&chat,&big.id,&out).is_err());std::fs::remove_file(out).unwrap();
         let db=s.0.lock().unwrap();
-        let n:i64=db.query_row("SELECT count(*) FROM artifact_chunks WHERE artifact_id=?1",[&big.id],|r|r.get(0)).unwrap();
+        let n:i64=db.query_row("SELECT count(*) FROM artifact_chunk_hashes WHERE artifact_id=?1",[&big.id],|r|r.get(0)).unwrap();
         assert_eq!(n,10);
         db.execute("DELETE FROM chat_artifacts WHERE id=?1",[&big.id]).unwrap();
-        assert_eq!(db.query_row("SELECT count(*) FROM artifact_chunks WHERE artifact_id=?1",[&big.id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM artifact_chunk_hashes WHERE artifact_id=?1",[&big.id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        db.execute("DELETE FROM chat_artifacts WHERE id=?1",[&first.id]).unwrap();Store::collect_artifact_objects_in(&db).unwrap();assert!(object.exists());
+        db.execute("DELETE FROM chat_artifacts WHERE id=?1",[&duplicate.id]).unwrap();Store::collect_artifact_objects_in(&db).unwrap();assert!(!object.exists());
     }
 
     #[test]
@@ -609,8 +847,7 @@ mod tests {
         let contents=b"\x00fixture\r\n\xffopaque\x91";
         std::fs::write(&source,contents).unwrap();
         let staged=ArtifactDraft::from_path(&source).unwrap();
-        // Changes to the file after the initial attachment cannot affect what is sent.
-        std::fs::write(&source,b"Changed source").unwrap();
+        // A link intentionally retains its original source, not a byte snapshot.
         let (chat,other,id,mid)={
             let s=Store::open_with_desktop(&path,true).unwrap();
             let chat=s.create_pool_chat("Artifact reopen",false).unwrap();
@@ -629,7 +866,6 @@ mod tests {
             assert!(stored.text.contains(&a.id) && stored.text.contains(&a.sha256));
             (chat,other,a.id,mid)
         };
-        std::fs::remove_file(source).unwrap();
         {
             let s=Store::open(&path).unwrap();
             let (artifact,original)=s.chat_artifact_blob(&chat,&id).unwrap();
@@ -639,6 +875,12 @@ mod tests {
             assert_eq!(artifact.mime,"application/octet-stream");
             assert_eq!(original,contents);
             assert_eq!(artifact.sha256,digest(contents));
+            assert_eq!(artifact.storage,"reference");
+            assert_eq!(s.chat_artifact_local_path(&chat,&id).unwrap(),crate::project_context::canonical_existing(&source).unwrap());
+            std::fs::write(&source,b"Changed source").unwrap();
+            assert!(s.chat_artifact_blob(&chat,&id).unwrap_err().contains("source changed"));
+            std::fs::remove_file(&source).unwrap();
+            assert!(s.chat_artifact_blob(&chat,&id).unwrap_err().contains("source is missing"));
             assert!(s.chat_artifact_blob(&other,&id).is_err());
             assert!(s.list_chat_artifacts(&other).unwrap().is_empty());
         }
@@ -662,44 +904,49 @@ mod tests {
     }
 
     #[test]
-    fn version14_upgrade_keeps_old_inline_original_and_reply_link(){
-        let path=std::env::current_dir().unwrap().join("target").join(format!("artifact-v14-{}.sqlite3",Uuid::new_v4()));
-        let (chat,mid,id)={
+    fn version15_upgrade_keeps_old_inline_original_and_reply_link(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("artifact-v15-{}.sqlite3",Uuid::new_v4()));
+        let large_bytes=vec![42u8;2*CHUNK_BYTES+17];
+        let (chat,mid,id,large_id)={
             let s=Store::open_with_desktop(&path,true).unwrap();
-            let chat=s.create_pool_chat("Artifact v13 fixture",false).unwrap();
+            let chat=s.create_pool_chat("Artifact v14 fixture",false).unwrap();
             let (_,worker)=s.connect_fresh_worker("gpt-6.2-sol",None,None,None).unwrap();
             let assignment=s.assign_pool_runtime(&worker.run_id,&chat).unwrap();
             let artifact=s.publish_managed_artifact(&worker.run_id,&worker.runtime_token,&assignment.id,"old.txt",b"old exact".to_vec()).unwrap();
-            let mid=s.send_pool_composed_bound(&worker.run_id,&worker.runtime_token,&assignment.id,"old reply","v13-artifact-fixture","intermediate",None,None).unwrap().0;
+            let large=s.publish_managed_artifact(&worker.run_id,&worker.runtime_token,&assignment.id,"chunked.bin",large_bytes.clone()).unwrap();
+            let mid=s.send_pool_composed_bound(&worker.run_id,&worker.runtime_token,&assignment.id,"old reply","v14-artifact-fixture","intermediate",None,None).unwrap().0;
             let db=s.0.lock().unwrap();
             db.execute("INSERT INTO artifact_reply_links VALUES(?1,?2,0)",params![mid,artifact.id]).unwrap();
-            // Re-create the actual v13 table constraints while preserving rows.
-            db.execute_batch("CREATE TEMP TABLE saved_artifacts AS SELECT * FROM chat_artifacts;
+            db.execute_batch("CREATE TEMP TABLE saved_artifacts AS SELECT id,chat,name,kind,mime,size,sha256,message_id,publisher_run,publisher_assignment FROM chat_artifacts;
                 CREATE TEMP TABLE saved_links AS SELECT * FROM artifact_reply_links;
-                DROP VIEW artifact_catalog; DROP TABLE artifact_reply_links; DROP TABLE artifact_chunks; DROP TABLE chat_artifacts;
-                CREATE TABLE chat_artifacts(id TEXT PRIMARY KEY,chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('image','markdown','text','opaque')),mime TEXT NOT NULL,
-                    size INTEGER NOT NULL CHECK(size>=0),sha256 TEXT NOT NULL,bytes BLOB NOT NULL CHECK(length(bytes)=size),
-                    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,publisher_run TEXT,publisher_assignment TEXT,
-                    CHECK((message_id IS NOT NULL AND publisher_run IS NULL AND publisher_assignment IS NULL)
-                    OR (message_id IS NULL AND publisher_run IS NOT NULL AND publisher_assignment IS NOT NULL)));
-                INSERT INTO chat_artifacts SELECT * FROM saved_artifacts;
-                CREATE TABLE artifact_reply_links(message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                DROP VIEW artifact_catalog; DROP TABLE artifact_reply_links; DROP TABLE artifact_chunk_hashes; DROP TABLE chat_artifacts;").unwrap();
+            db.execute_batch(SNAPSHOT_SCHEMA).unwrap();
+            db.execute("INSERT INTO chat_artifacts(id,chat,name,kind,mime,size,sha256,bytes,message_id,publisher_run,publisher_assignment)
+                SELECT id,chat,name,kind,mime,size,sha256,CASE WHEN id=?2 THEN ?1 ELSE NULL END,message_id,publisher_run,publisher_assignment FROM saved_artifacts",params![&b"old exact"[..],artifact.id]).unwrap();
+            db.execute_batch("CREATE TABLE artifact_reply_links(message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                     artifact_id TEXT NOT NULL REFERENCES chat_artifacts(id) ON DELETE CASCADE,
-                    ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<8), PRIMARY KEY(message_id,artifact_id),UNIQUE(message_id,ordinal));
+                    ordinal INTEGER NOT NULL CHECK(ordinal>=0), PRIMARY KEY(message_id,artifact_id),UNIQUE(message_id,ordinal));
                 INSERT INTO artifact_reply_links SELECT * FROM saved_links;
                 DROP TABLE saved_links; DROP TABLE saved_artifacts;
-                DELETE FROM schema_migrations WHERE version=14;").unwrap();
+                CREATE TABLE artifact_chunks(artifact_id TEXT NOT NULL REFERENCES chat_artifacts(id) ON DELETE CASCADE,ordinal INTEGER NOT NULL,bytes BLOB NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(artifact_id,ordinal));
+                DELETE FROM schema_migrations WHERE version=15;").unwrap();
+            for (i,chunk) in large_bytes.chunks(CHUNK_BYTES).enumerate(){
+                db.execute("INSERT INTO artifact_chunks VALUES(?1,?2,?3,?4)",params![large.id,i as i64,chunk,digest(chunk)]).unwrap();
+            }
+            std::fs::remove_file(object_path(&db,&artifact.sha256).unwrap()).unwrap();
+            std::fs::remove_file(object_path(&db,&large.sha256).unwrap()).unwrap();
             drop(db);
-            (chat,mid,artifact.id)
+            (chat,mid,artifact.id,large.id)
         };
         for _ in 0..2 {
             let s=Store::open_with_desktop(&path,true).unwrap();
             assert_eq!(s.chat_artifact_blob(&chat,&id).unwrap().1,b"old exact");
+            assert_eq!(s.chat_artifact_blob(&chat,&large_id).unwrap().1,large_bytes);
             assert!(s.list_chat_artifact_references(&chat).unwrap().iter().any(|a|a.id==id&&a.message_id==Some(mid)));
             let db=s.0.lock().unwrap();
-            assert_eq!(db.query_row("SELECT count(*) FROM schema_migrations WHERE version=14",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT count(*) FROM schema_migrations WHERE version=15",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('chat_artifacts') WHERE name='bytes'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         }
         let _=std::fs::remove_file(&path);
     }
@@ -710,7 +957,7 @@ mod tests {
         let chat=s.create_pool_chat("Artifact migration",false).unwrap();
         {
             let db=s.0.lock().unwrap();
-            db.execute_batch("DROP VIEW artifact_catalog; DROP TABLE artifact_reply_links; DROP TABLE chat_artifacts;
+            db.execute_batch("DROP VIEW artifact_catalog; DROP TABLE artifact_reply_links; DROP TABLE artifact_chunk_hashes; DROP TABLE chat_artifacts;
                 CREATE TABLE chat_artifacts(id TEXT PRIMARY KEY,chat TEXT NOT NULL,name TEXT NOT NULL,
                     mime TEXT NOT NULL CHECK(mime IN ('image/png','text/plain','text/markdown')),
                     size INTEGER NOT NULL CHECK(size>0),sha256 TEXT NOT NULL,bytes BLOB NOT NULL,

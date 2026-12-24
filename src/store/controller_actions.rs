@@ -325,6 +325,7 @@ impl Store{
         tx.execute("INSERT INTO pool_controller_action_requests(request_id,digest,receipt,created_at) VALUES(?1,?2,?3,unixepoch())",
             params![request,digest,json(&result)?]).map_err(err)?;
         tx.commit().map_err(err)?;
+        if action=="delete_chat"{let _=Self::collect_artifact_objects_in(&db);}
         #[cfg(feature="desktop")]
         if action=="update_app_settings"{
             if let Some(enabled)=pending_sound{self.set_desktop_sound(enabled);}else{self.notify_desktop_preferences();}

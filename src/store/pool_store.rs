@@ -2100,9 +2100,9 @@ impl Store {
         let db = self.0.lock().unwrap();
         let r = check_runtime(&db, run, token)?;
         let a = check_assignment(&db, &r, assignment)?;
-        let row: (String, Vec<u8>) = db
+        let row: (String, String) = db
             .query_row(
-                "SELECT i.info,i.bytes FROM message_images i JOIN messages m ON m.id=i.message_id
+                "SELECT i.info,i.object_digest FROM message_images i JOIN messages m ON m.id=i.message_id
              WHERE m.id=?1 AND m.agent=?2 AND m.id>?3 AND m.role='user'
                AND EXISTS(SELECT 1 FROM agent_receipts a WHERE a.message_id=m.id)",
                 params![mid, a.chat_id, a.after_id],
@@ -2111,10 +2111,7 @@ impl Store {
             .optional()
             .map_err(err)?
             .ok_or("Image was not delivered to this assignment")?;
-        Ok(crate::attachments::ImageAttachment {
-            info: from_json(&row.0)?,
-            bytes: row.1,
-        })
+        Store::read_legacy_image_object(&db,&row.0,&row.1)
     }
 }
 
@@ -2372,7 +2369,7 @@ impl Store {
     /// workspace and steering/epoch fence, and retain the checked file handle.
     pub(super) fn open_managed_artifact_source(
         &self,run:&str,token:&str,assignment:&str,path:&Path,
-    )->Result<(std::fs::File,(i64,i64,String,bool))>{
+    )->Result<(std::fs::File,(i64,i64,String,bool),std::path::PathBuf)>{
         let source=path.to_str().ok_or("Artifact source must be a UTF-8 local path")?;
         if source.is_empty()||source.len()>1024||source.chars().any(|c|c.is_control()){return Err("Invalid artifact source path".into());}
         let db=self.0.lock().unwrap();
@@ -2406,7 +2403,7 @@ impl Store {
             crate::managed_path::target_file(workspace,&relative)?
         };
         let file=crate::managed_path::checked_open(&target)?;
-        Ok((file,(scope.0,scope.1,scope.2,external)))
+        Ok((file,(scope.0,scope.1,scope.2,external),target))
     }
     fn check_full_artifact_source_db(&self,db:&Connection,run:&str,token:&str,assignment:&str)->Result<()> {
         let r=check_runtime(db,run,token)?;

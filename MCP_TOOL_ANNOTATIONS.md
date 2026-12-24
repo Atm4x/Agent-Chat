@@ -65,9 +65,9 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |
 | `managed_lsp` | false | true | false | true | Runs an installed language server in the authorized Full host profile; Rust analysis may invoke Cargo. |
 | `managed_search_files` | false | false | false | false | Searches a bounded authorized workspace and records the managed operation. |
-| `managed_list_artifacts` | false | false | false | false | Lists scoped immutable chat artifacts after live runtime validation. |
-| `managed_read_artifact` | false | false | false | false | Reads a scoped immutable chat artifact after live runtime validation. |
-| `managed_publish_artifact` | false | false | false | false | Adds immutable bytes to this chat; local paths use the exact authorized workspace or the existing Full host scope; protected locations remain denied. |
+| `managed_list_artifacts` | false | false | false | false | Lists scoped chat artifact metadata after live runtime validation; local references are not file copies. |
+| `managed_read_artifact` | false | false | false | false | Reads scoped reference or owned artifact bytes after live runtime validation. |
+| `managed_publish_artifact` | false | false | false | false | Registers local references or stores genuinely inline bytes; local paths use the exact authorized workspace or existing Full host scope, with protected paths denied. |
 | `managed_wait_leader` | false | false | false | false | Polls the dedicated Leader inbox and control feed, records delivery, heartbeat and wait presence; does not ACK, change authorization, or act on a control request. |
 | `managed_propose_allocation` | false | false | false | false | Adds an allocation proposal to the app control lane; does not launch a host. |
 | `managed_read_leader_advice` | true | false | true | false | Reads an advice page after paired token lookup without runtime heartbeat. |
