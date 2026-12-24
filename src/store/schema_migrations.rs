@@ -24,7 +24,14 @@ const STEPS:&[Step]=&[
     Step{version:14,name:"streaming-artifact-chunks",run:Store::upgrade_artifact_chunks},
     Step{version:15,name:"reference-and-owned-artifacts",run:Store::upgrade_artifact_references},
     Step{version:16,name:"persistent-project-catalog",run:persistent_projects},
+    Step{version:17,name:"global-command-timeout",run:global_command_timeout},
 ];
+
+fn global_command_timeout(db:&Connection)->Result<()> {
+    // The existing application preference is now authoritative for every chat.
+    // No particular old chat's override should silently change all other chats.
+    db.execute_batch("DROP TABLE IF EXISTS pool_chat_shell_timeout;").map_err(err)
+}
 
 fn persistent_projects(db:&Connection)->Result<()> {
     // One project per previously known directory; never canonicalize or drop
@@ -384,7 +391,7 @@ impl Store {
         let mut db=self.0.lock().unwrap();
         synthetic_fixture(&db)?;
         let tx=db.transaction().map_err(err)?;
-        tx.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'retired-fixture'; DROP TABLE local_mcp_tool_usage; DROP TABLE pool_chat_access_defaults; DROP TABLE pool_chat_shell_timeout; DROP TABLE pool_slot_last_identity; DROP TABLE pool_host_session_refs; DROP TABLE pool_historical_escrows; DROP TABLE pool_agent_pending_addresses; DROP TABLE schema_migrations;").map_err(err)?;
+        tx.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'retired-fixture'; DROP TABLE local_mcp_tool_usage; DROP TABLE pool_chat_access_defaults; DROP TABLE IF EXISTS pool_chat_shell_timeout; DROP TABLE pool_slot_last_identity; DROP TABLE pool_host_session_refs; DROP TABLE pool_historical_escrows; DROP TABLE pool_agent_pending_addresses; DROP TABLE schema_migrations;").map_err(err)?;
         tx.commit().map_err(err)
     }
     pub(crate) fn fixture_apply_offline_migration(&self)->Result<()> {
@@ -406,7 +413,7 @@ mod tests {
             s.connect("a","Synthetic old receipt",None).unwrap();
             let call=crate::local_tool::Call{operation:crate::local_tool::Operation::CodeMode{cell_id:"old".into(),code_bytes:42},root:"fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"old output".into(),stderr:String::new(),exit_code:None,elapsed_ms:Some(1),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
             let mid=s.fixture_history_tool_run("a",&json(&call).unwrap(),1)[0];
-            let db=s.0.lock().unwrap();db.execute_batch("DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=11;").unwrap();mid};
+            let db=s.0.lock().unwrap();owner_chat_shell_timeout(&db).unwrap();db.execute_batch("DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=11;").unwrap();mid};
         for _ in 0..2{let s=Store::open_with_desktop(&path,true).unwrap();
             assert_eq!(s.owner_code_mode_source("a",mid).unwrap(),None);
             assert_eq!(s.history("a").unwrap()[0].id,mid);
@@ -422,7 +429,7 @@ mod tests {
         let chat=s.create_pool_chat("Migration v10 queue fixture",true).unwrap();
         let id=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Migration queue",&[],None).unwrap();
-        {let db=s.0.lock().unwrap();db.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'synthetic-old-retired-hash'; DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=10").unwrap();}
+        {let db=s.0.lock().unwrap();owner_chat_shell_timeout(&db).unwrap();db.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'synthetic-old-retired-hash'; DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=10").unwrap();}
         drop(s);
         for _ in 0..2{
             let s=Store::open_with_desktop(&path,true).unwrap();
@@ -437,59 +444,47 @@ mod tests {
     }
 
     #[test]
-    fn v9_chat_timeout_defaults_and_persists_on_reopen(){
+    fn v9_upgrade_reaches_global_timeout_and_persists_on_reopen(){
         let path=std::env::current_dir().unwrap().join("target").join(format!("chat-timeout-v9-{}.sqlite3",Uuid::new_v4()));
         let store=Store::open_with_desktop(&path,true).unwrap();
         let chat=store.create_pool_chat("Timeout migration fixture",false).unwrap();
-        {
-            let db=store.0.lock().unwrap();
-            db.execute_batch("DROP TABLE pool_chat_shell_timeout; DELETE FROM schema_migrations WHERE version>=9").unwrap();
-        }
+        {let db=store.0.lock().unwrap();db.execute_batch("DROP TABLE IF EXISTS pool_chat_shell_timeout; DROP TABLE pool_chat_access_defaults; DELETE FROM schema_migrations WHERE version>=9").unwrap();}
         drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
         assert_eq!(store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,1800);
-        store.set_local_shell_timeout(&chat,3600).unwrap();
-        drop(store);
+        store.set_global_shell_timeout(3600).unwrap();drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
         assert_eq!(store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,3600);
         assert_eq!(store.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=9",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         drop(store);
         let server=Store::open_with_desktop(&path,false).unwrap();
-        assert!(server.set_local_shell_timeout(&chat,600).is_err());
-        drop(server);
+        assert!(server.set_global_shell_timeout(600).is_err());drop(server);
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn v12_preserves_explicit_old_timeouts_and_persists_defaults(){
-        let path=std::env::current_dir().unwrap().join("target").join(format!("chat-default-v12-{}.sqlite3",Uuid::new_v4()));
+    fn v17_retires_per_chat_overrides_and_uses_existing_global_value(){
+        let path=std::env::current_dir().unwrap().join("target").join(format!("chat-global-v17-{}.sqlite3",Uuid::new_v4()));
         let store=Store::open_with_desktop(&path,true).unwrap();
         let old=store.create_pool_chat("Old explicit ten",false).unwrap();
-        let implicit=store.create_pool_chat("Old implicit timeout",false).unwrap();
-        store.set_local_shell_timeout(&old,600).unwrap();
+        let other=store.create_pool_chat("Old unlimited",false).unwrap();
+        store.set_global_shell_timeout(7200).unwrap();
         {let db=store.0.lock().unwrap();
-            // Exactly reproduce the v11 timeout table and only its explicit row.
-            db.execute_batch("DROP TABLE pool_chat_access_defaults; ALTER TABLE pool_chat_shell_timeout RENAME TO fixture_v12_timeout;
-                CREATE TABLE pool_chat_shell_timeout(chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
-                    max_seconds INTEGER NOT NULL CHECK(max_seconds IN (600,1800,3600)));
-                DROP TABLE local_mcp_tool_usage; DELETE FROM schema_migrations WHERE version>=12;").unwrap();
-            db.execute("INSERT INTO pool_chat_shell_timeout SELECT chat,max_seconds FROM fixture_v12_timeout WHERE chat=?1",[&old]).unwrap();
-            db.execute_batch("DROP TABLE fixture_v12_timeout;").unwrap();
+            // Exactly reproduce the v16 per-chat rows with conflicting values.
+            db.execute_batch("CREATE TABLE pool_chat_shell_timeout(chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
+                    max_seconds INTEGER NOT NULL CHECK(max_seconds IN (0,600,1800,3600,7200,14400))); DELETE FROM schema_migrations WHERE version=17;").unwrap();
+            db.execute("INSERT INTO pool_chat_shell_timeout VALUES(?1,600)",[&old]).unwrap();
+            db.execute("INSERT INTO pool_chat_shell_timeout VALUES(?1,0)",[&other]).unwrap();
         }
         drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
-        assert_eq!(store.default_chat_access().unwrap(),("restricted".into(),1800));
-        assert_eq!(store.local_managed_host_access(&old).unwrap().max_shell_timeout_seconds,600);
-        assert_eq!(store.local_managed_host_access(&implicit).unwrap().max_shell_timeout_seconds,1800);
-        store.set_default_chat_timeout(0).unwrap();
-        let new=store.create_pool_chat("New unlimited",false).unwrap();
-        drop(store);
+        assert_eq!(store.default_chat_access().unwrap(),("restricted".into(),7200));
+        for chat in [&old,&other]{assert_eq!(store.local_managed_host_access(chat).unwrap().max_shell_timeout_seconds,7200);}
+        store.set_global_shell_timeout(0).unwrap();let new=store.create_pool_chat("New unlimited",false).unwrap();drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
-        assert_eq!(store.default_chat_access().unwrap().1,0);
-        assert_eq!(store.local_managed_host_access(&new).unwrap().max_shell_timeout_seconds,0);
-        assert_eq!(store.local_managed_host_access(&implicit).unwrap().max_shell_timeout_seconds,1800);
-        assert_eq!(store.local_managed_host_access(&old).unwrap().max_shell_timeout_seconds,600);
-        assert_eq!(store.0.lock().unwrap().query_row("SELECT count(*) FROM schema_migrations WHERE version=12",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        for chat in [&old,&other,&new]{assert_eq!(store.local_managed_host_access(chat).unwrap().max_shell_timeout_seconds,0);}
+        {let db=store.0.lock().unwrap();assert_eq!(db.query_row("SELECT count(*) FROM schema_migrations WHERE version=17",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pool_chat_shell_timeout')",[],|r|r.get::<_,bool>(0)).unwrap());}
         drop(store);std::fs::remove_file(path).unwrap();
     }
 
@@ -568,7 +563,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),16);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),17);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -733,7 +728,7 @@ mod tests {
         {
             let mut db=store.0.lock().unwrap();
             db.execute("DELETE FROM schema_migrations WHERE version>=8",[]).unwrap();
-            db.execute_batch("DROP TABLE pool_chat_shell_timeout").unwrap();
+            db.execute_batch("DROP TABLE IF EXISTS pool_chat_shell_timeout").unwrap();
             db.execute_batch(&format!(r#"
                 DROP TABLE pool_slot_last_identity;
                 DROP TABLE pool_host_session_refs;
@@ -913,7 +908,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),16);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),17);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

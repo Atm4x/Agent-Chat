@@ -1536,7 +1536,7 @@ impl Store {
             "tool_events_observed":false,
         });
         let mode=Self::managed_host_profile_kind(&db,&a.chat_id)?;
-        let timeout=Self::managed_shell_timeout_seconds(&db,&a.chat_id)?;
+        let timeout=Self::managed_shell_timeout_seconds(&db)?;
         let timeout_ms=(timeout!=0).then(||timeout*1000);
         if let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? {
             check_pool_read(&db,&a.id,&a.chat_id,&workspace.root)?;
@@ -2237,23 +2237,23 @@ impl Store {
     pub(crate) fn managed_shell_timeout_for_route(&self,run:&str,token:&str,assignment:&str)->Result<u64>{
         let db=self.0.lock().unwrap();
         let runtime=check_runtime(&db,run,token)?;
-        let assignment=check_assignment(&db,&runtime,assignment)?;
-        Self::managed_shell_timeout_seconds(&db,&assignment.chat_id)
+        check_assignment(&db,&runtime,assignment)?;
+        Self::managed_shell_timeout_seconds(&db)
     }
 
     fn check_coding_tool_admission(db:&Connection,chat:&str,assignment:&str,workspace:&ManagedWorkspace,tool:&crate::coding::Tool,pending_allowed:bool)->Result<()> {
         use crate::coding::Tool;
         if let Tool::ExecCommand{cmd,timeout_seconds,..}=tool {
             crate::terminal::validate_managed(cmd,*timeout_seconds)?;
-            let limit=Self::managed_shell_timeout_seconds(db,chat)?;
-            if limit!=0&&(*timeout_seconds==0||*timeout_seconds>limit){return Err(format!("Requested command timeout exceeds this chat's owner-set limit ({limit} seconds). Owner UI: Access > Command timeout."));}
+            let limit=Self::managed_shell_timeout_seconds(db)?;
+            if limit!=0&&(*timeout_seconds==0||*timeout_seconds>limit){return Err(format!("Requested command timeout exceeds the application owner-set limit ({limit} seconds). Owner UI: Settings > Access > Command timeout."));}
         }
         if let Tool::Lsp{server,project,queries,timeout_seconds}=tool {
             if project.is_none()&&workspace.source!="selected_project"{
                 return Err("LSP project required: supply an explicit project directory or select a chat project".into());
             }
             crate::coding::lsp::validate(*server,queries)?;
-            let limit=Self::managed_shell_timeout_seconds(db,chat)?;
+            let limit=Self::managed_shell_timeout_seconds(db)?;
             if *timeout_seconds==0||*timeout_seconds>120||(limit!=0&&*timeout_seconds>limit){return Err("LSP timeout exceeds allowed limit".into());}
             if !cfg!(all(windows,feature="desktop"))||Self::managed_host_profile_kind(db,chat)?!="full"{
                 // Language servers can launch build tools; Restricted is not

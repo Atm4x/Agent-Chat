@@ -25,6 +25,7 @@ transaction. Existing base schema initialization precedes the runner.
 | 14 | Streaming artifact chunks. |
 | 15 | Reference and owned artifacts; existing path sources are referenced and byte-only payloads stored once. |
 | 16 | Persistent project catalog. |
+| 17 | Make the existing application command timeout authoritative for every chat; drop obsolete per-chat timeout overrides. Preserve existing per-chat access profiles and the global configured value. |
 
 The final projection exposes only current occupied slots, including an
 offline Worker in reconciliation. Earlier backfill steps also created

@@ -411,18 +411,17 @@ mod tests {
 
 
     #[test]
-    fn native_owner_shell_timeout_choice_is_chat_scoped(){
+    fn native_owner_shell_timeout_choice_is_global(){
         let s=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
-        s.authorize_synthetic_owner_for_acceptance();
-        let chat=s.create_pool_chat("Synthetic timeout",false).unwrap();
-        let other=s.create_pool_chat("Other chat",false).unwrap();
+        let chat=s.create_pool_chat("Synthetic timeout",false).unwrap();let other=s.create_pool_chat("Other chat",false).unwrap();
         let mut rt=fixture_access_runtime(&s,&chat);
         assert_eq!(s.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,1800);
-        for seconds in [600,3600,7200,0,1800] {
-            click(&mut rt,"managed-timeout-picker");
-            click(&mut rt,&format!("managed-timeout-{seconds}"));
+        rt.update(|st,_|st.open_settings(super::super::settings_page::Section::Access));settle(&mut rt);
+        for seconds in [600,3600,7200,14400,0,1800] {
+            click(&mut rt,"settings-timeout-picker");
+            click(&mut rt,&format!("settings-timeout-{seconds}"));
             assert_eq!(s.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,seconds);
-            assert_eq!(s.local_managed_host_access(&other).unwrap().max_shell_timeout_seconds,1800);
+            assert_eq!(s.local_managed_host_access(&other).unwrap().max_shell_timeout_seconds,seconds);
         }
     }
 
@@ -441,7 +440,6 @@ mod tests {
         }))});
         assert_eq!(client.rpc("tools/call",rpc(unsigned),false).await["isError"],true);
         let mut ui=fixture_access_runtime(&s,&chat);
-        click(&mut ui,"managed-access-picker");
         click(&mut ui,"managed-host-enable-owner-full");
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"enabled","{:?}",ui.state.error);
         assert!(s.local_managed_host_access(&chat).unwrap().owner_full);
@@ -455,7 +453,7 @@ mod tests {
         let result=client.call("managed_exec_command",rpc(signed)["arguments"].clone()).await;
         assert_eq!(result["exit_code"],0,"{result}");
         assert_eq!(fs::read_to_string(&path).unwrap(),"updated");
-        click(&mut ui,"managed-access-picker");
+        click(&mut ui,"composer-access");
         click(&mut ui,"managed-host-enable-restricted");
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
         assert_eq!(client.rpc("tools/call",rpc(signed),false).await["isError"],true);
@@ -530,7 +528,6 @@ mod tests {
             s.revoke_managed_host_profile(&chat,&profile).unwrap();
             assert!(!s.local_managed_host_access(&chat).unwrap().restricted);
             let mut ui=fixture_access_runtime(&s,&chat);
-            click(&mut ui,"managed-access-picker");
             click(&mut ui,"managed-host-enable-owner-full");
             let view=s.local_managed_host_access(&chat).unwrap();
             assert!(view.owner_full&&view.state=="enabled","owner full selection failed: {:?}",ui.state.error);
@@ -540,7 +537,7 @@ mod tests {
             let full=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":next,"yield_time_ms":5000}))).await;
             assert_eq!(full["exit_code"],0,"{full}");
             assert_eq!(fs::read_to_string(&denied).unwrap(),"outside");
-            click(&mut ui,"managed-access-picker");
+            click(&mut ui,"composer-access");
             click(&mut ui,"managed-host-enable-restricted");
             assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
             let stale=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd,"owner_message_id":next}))}),false).await;
@@ -682,7 +679,7 @@ mod tests {
         };
         rt.update(|st,_|{st.refresh();});
         settle(&mut rt);
-        click(&mut rt,"managed-access-picker");
+        if rt.state.controls!=Some(super::super::conversation_controls::Tab::Access){click(&mut rt,"composer-access");}
         let hit=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some("managed-host-enable-restricted")).unwrap().rect;
         click(&mut rt,"managed-host-enable-restricted");
         assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending",
@@ -747,7 +744,6 @@ mod tests {
         let out=client.call("managed_exec_command",extras(&cold,json!({"cmd":command,"owner_message_id":signed}))).await;
         assert_eq!(out["exit_code"],7);
         let mut rt=fixture_access_runtime(&s,&chat);
-        click(&mut rt,"managed-access-picker");
         click(&mut rt,"managed-host-enable-restricted");
         drop(rt);
         s.drain_app_shutdown().await;

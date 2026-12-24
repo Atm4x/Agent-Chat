@@ -9,7 +9,6 @@ pub(super) struct DraftChat {
     pub project:Option<String>,
     pub recipient:Option<String>,
     pub profile:Option<String>,
-    pub timeout:Option<u64>,
 }
 pub(super) struct ProjectUi {
     pub draft:Option<DraftChat>,
@@ -159,9 +158,9 @@ mod tests{
         assert_eq!(store.agents().unwrap().len(),before_chats);assert!(!visible(&rt,&format!("agent-{chat}")));assert_ne!(chat,main);assert_ne!(chat,standalone);assert!(rt.state.pool_ui.modal.is_none());assert!(visible(&rt,"new-chat-centered-composer"));
         let frame=rect(&rt,"composer-frame");assert!(frame[1]>200.&&frame[1]+frame[3]<600.,"composer not centered: {frame:?}");
         capture(&mut rt,"project-new-chat-wide.png");
-        click(&mut rt,"composer-access");click(&mut rt,"draft-access-picker");click(&mut rt,"draft-access-restricted");
-        click(&mut rt,"managed-timeout-picker");click(&mut rt,"managed-timeout-7200");
-        assert_eq!(rt.state.active_draft().unwrap().timeout,Some(7200));capture(&mut rt,"project-draft-access.png");
+        click(&mut rt,"composer-access");capture(&mut rt,"project-draft-access.png");click(&mut rt,"draft-access-restricted");
+        assert_eq!(rt.state.active_draft().unwrap().profile.as_deref(),Some("restricted"));
+        store.set_global_shell_timeout(7200).unwrap();
         rt.key(rune::KeyEvent::from(rune::Key::Escape));settle(&mut rt);
         click(&mut rt,"composer-project");assert!(visible(&rt,"choose-no-project"));assert!(!visible(&rt,"project-path-input"));
         capture(&mut rt,"project-choose.png");click(&mut rt,&format!("choose-project-{}",p2.id));assert_eq!(rt.state.active_draft().unwrap().project.as_deref(),Some(p2.id.as_str()));

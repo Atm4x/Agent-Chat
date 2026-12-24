@@ -72,7 +72,7 @@ The normal installed Codex MCP connection to a loopback server does not carry an
 
 ### Managed execution diagnostics
 
-Use the actual current chat profile and timeout from `managed_get_project_context`; command wait duration is separate from the local process deadline. A terminal process can still have unread stdout/stderr pages. Drain with the same operation ID and cursor. Do not retry an uncertain accepted effect. Use independent typed reads where appropriate; an arbitrary shell command is never classified as read-only by its text alone. See the [tool reference](CODEX_TOOLS_SPEC.md).
+Use the actual current chat profile and global command timeout from `managed_get_project_context`; command wait duration is separate from the local process deadline. A terminal process can still have unread stdout/stderr pages. Drain with the same operation ID and cursor. Do not retry an uncertain accepted effect. Use independent typed reads where appropriate; an arbitrary shell command is never classified as read-only by its text alone. See the [tool reference](CODEX_TOOLS_SPEC.md).
 
 ### Correlate one live MCP round trip
 

@@ -240,13 +240,13 @@ impl Store {
         self.append_owner_composed(id,recipient,text,paths,image,artifacts,true,None)
     }
 
-    pub(crate) fn send_new_chat(&self,id:&str,title:&str,project:Option<&str>,profile:Option<&str>,timeout:Option<u64>,recipient:OutboundRecipient<'_>,text:&str,paths:&[String],artifacts:&[ArtifactDraft])->Result<i64>{
+    pub(crate) fn send_new_chat(&self,id:&str,title:&str,project:Option<&str>,profile:Option<&str>,recipient:OutboundRecipient<'_>,text:&str,paths:&[String],artifacts:&[ArtifactDraft])->Result<i64>{
         self.require_app_running()?;
         self.require_pool_owner()?;
-        self.append_owner_composed(id,Some(recipient),text,paths,None,artifacts,true,Some((title,project,profile,timeout)))
+        self.append_owner_composed(id,Some(recipient),text,paths,None,artifacts,true,Some((title,project,profile)))
     }
 
-    fn append_owner_composed(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,artifacts:&[ArtifactDraft],lease:bool,new_chat:Option<(&str,Option<&str>,Option<&str>,Option<u64>)>)->Result<i64>{
+    fn append_owner_composed(&self,id:&str,recipient:Option<OutboundRecipient<'_>>,text:&str,paths:&[String],image:Option<(&str,&crate::attachments::ImageAttachment)>,artifacts:&[ArtifactDraft],lease:bool,new_chat:Option<(&str,Option<&str>,Option<&str>)>)->Result<i64>{
         let paths = merge_paths(
             &[],
             &paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
@@ -269,14 +269,10 @@ impl Store {
         }
         let mut conn = self.0.lock().unwrap();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        if let Some((title,project,profile,timeout))=new_chat {
+        if let Some((title,project,profile))=new_chat {
             let root=project.map(|p|db.query_row("SELECT root FROM projects WHERE id=?1",[p],|r|r.get::<_,String>(0)).map_err(err)).transpose()?;
             Self::insert_pool_chat_in(&db,id,title,false,root.as_deref(),true)?;
             if let Some(profile)=profile{Self::set_admin_command_profile_in(&db,id,profile)?;}
-            if let Some(timeout)=timeout{
-                if !matches!(timeout,0|600|1800|3600|7200|14400){return Err("Choose a supported command timeout".into());}
-                db.execute("UPDATE pool_chat_shell_timeout SET max_seconds=?2 WHERE chat=?1",params![id,timeout as i64]).map_err(err)?;
-            }
             if let Some(OutboundRecipient::SelectedIdentity(agent_ref))=recipient {
                 db.execute("INSERT INTO chat_recipient_selection(chat_id,agent_ref) VALUES(?1,?2)",params![id,agent_ref]).map_err(err)?;
             }

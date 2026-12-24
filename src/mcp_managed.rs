@@ -473,7 +473,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "change_outcome" => json!({"enum":["accepted","refused","error"]}),
                             "change_reason" => json!({"enum":["not_authorized","old_host_unknown","host_route_unavailable","fresh_launch_failed"]}),
                             "wait_ms" => json!({"type":"integer","minimum":0,"maximum":60000}),
-                            "timeout_ms" if d.name=="managed_exec_command" => json!({"type":"integer","minimum":1,"description":"Optional finite command timeout in milliseconds. Omit to use the current chat owner setting (30 min by default; Unlimited means no local command timer). An explicit duration cannot exceed a finite owner limit."}),
+                            "timeout_ms" if d.name=="managed_exec_command" => json!({"type":"integer","minimum":1,"description":"Optional finite command timeout in milliseconds. Omit to use the application-wide owner setting (30 min by default; Unlimited means no local command timer). An explicit duration cannot exceed a finite owner limit."}),
                             "workdir" if d.name=="managed_exec_command" => json!({"type":"string","description":"Existing directory relative to the managed workspace root, even in Full. Omit or pass . for the root. Absolute, parent-traversing, or escaping paths are not accepted."}),
                             "session_id" | "offset" | "timeout_ms" | "max_output_tokens" => json!({"type":"integer","minimum":1}),
                             "trace_id" if matches!(d.name,"managed_status"|"managed_exec_command"|"managed_get_operation") => json!({"type":"string","format":"uuid","maxLength":36,"description":"Random canonical lowercase UUIDv4. Never pass a run ID, token, or task identifier."}),
@@ -2020,9 +2020,9 @@ pub(super) mod lifecycle_http_tests {
         let chat=format!("chat-{}",uuid::Uuid::new_v4().simple());
         let before=s.agents().unwrap().len();
         let recipient=crate::store::OutboundRecipient::SelectedIdentity(&identity);
-        assert!(s.send_new_chat(&chat,"New chat",Some("missing"),None,None,recipient,"not committed",&[],&[]).is_err());
+        assert!(s.send_new_chat(&chat,"New chat",Some("missing"),None,recipient,"not committed",&[],&[]).is_err());
         assert_eq!(s.agents().unwrap().len(),before);
-        let mid=s.send_new_chat(&chat,"New chat",None,None,None,recipient,"First real message",&[],&[]).unwrap();
+        let mid=s.send_new_chat(&chat,"New chat",None,None,recipient,"First real message",&[],&[]).unwrap();
         assert_eq!(s.agents().unwrap().len(),before+1);
         let page=worker.call("managed_read_inbox",json!({"wait_ms":0})).await;
         assert_eq!(page["messages"][0]["id"],mid);assert!(page["messages"][0]["chat_title_suggestion"].is_string());

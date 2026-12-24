@@ -1,43 +1,10 @@
-use crate::ui::action_style::{ChromeControl,HoverSkin};
+use crate::ui::action_style::{ChromeControl,ChoiceRole,HoverSkin};
 use super::*;
 use rune_kit::{Menu, MenuItem, Placement, headless::Popover, popover};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tab {
-    Project,
-    Access,
-    Activity,
-    Settings,
-}
-impl Tab {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Project => tr("Project"),
-            Self::Access => tr("Access"),
-            Self::Activity => tr("Activity"),
-            Self::Settings => tr("Settings"),
-        }
-    }
-}
-fn separator() -> El {
-    col().w_full().h(1.).fill(c(EDGE))
-}
-fn heading(title: &str) -> El {
-    l(title, 12., 600., INK)
-}
-fn note(text: impl Into<String>) -> El {
-    l(text, 11.5, 400., MUTED).wrap()
-}
-fn action(text: &str) -> El {
-    col()
-        .px(9.)
-        .py(6.)
-        .radius(6.)
-        .chrome_hover(HoverSkin::Edge)
-        .chrome_button()
-        .focusable(true)
-        .child(l(text, 12., 550., INK))
-}
+pub(super) enum Tab { Project, Access }
+fn note(text:impl Into<String>)->El {l(text,11.5,400.,MUTED).wrap()}
 pub(super) fn quiet_button(title: impl Into<String>) -> El {
     row()
         .min_h(30.)
@@ -398,6 +365,25 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
         let id=chat.clone();menu=menu.item(action_row(Icon::Folder,tr("Move chat to project"),"chat-move-project")
             .on_select(move|s:&mut State|s.move_project_dialog(&id)));
     }
+    if a.managed&&!a.archived&&!s.is_leader_chat(chat){
+        if let Some(root)=a.project_root.as_ref(){
+            if let Ok(blocked)=s.store.local_pool_project_write_forbidden(chat){
+                let id=chat.clone();let target=root.clone();
+                menu=menu.item(action_row(Icon::Shield,tr(if blocked{"Allow project writes"}else{"Forbid project writes"}),"pool-forbid-project-writes")
+                    .on_select(move|s:&mut State|{
+                        match s.store.set_pool_project_write_forbidden(&id,&target,!blocked){Ok(())=>s.error.clear(),Err(e)=>s.error=e}s.pool_ui.chat_menu=false;s.pool_ui.row_menu=None;s.refresh();
+                    }));
+            }
+        }
+        if let Ok(Some(expected))=s.store.local_shared_workspace(){
+            menu=menu.item(action_row(Icon::Folder,tr("Revoke shared working folder"),"managed-revoke-shared-workspace")
+                .on_select(move|s:&mut State|{match s.store.revoke_shared_workspace(Some(&expected)){Ok(())=>s.error.clear(),Err(e)=>s.error=e}s.pool_ui.chat_menu=false;s.pool_ui.row_menu=None;s.refresh();}));
+        }
+        if let Ok(Some(expected))=s.store.local_managed_workspace_root(chat){
+            let id=chat.clone();menu=menu.item(action_row(Icon::Folder,tr("Revoke working folder"),"managed-revoke-workspace")
+                .on_select(move|s:&mut State|{match s.store.revoke_managed_workspace_root(&id,Some(&expected)){Ok(())=>s.error.clear(),Err(e)=>s.error=e}s.pool_ui.chat_menu=false;s.pool_ui.row_menu=None;s.refresh();}));
+        }
+    }
     if let Some(slot) = slot
         && let Some(assignment) = slot.assignment_id.clone()
     {
@@ -665,19 +651,34 @@ pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
 pub(super) fn composer_access(s:&State,a:&Agent,compact:bool,k:&Kit,overlays:&mut Vec<El>)->El{
     let full=a.managed&&s.managed_access_full;
     let label=tr(if full{"Full Access"}else{"Restricted"});
-    let trigger=action_style::composer_surface(quiet_button(label)).key("composer-access").h(action_style::COMPOSER_SECONDARY).min_h(action_style::COMPOSER_SECONDARY).gap(4.).px(if compact{0.}else{3.}).shrink();
+    let trigger=action_style::composer_surface(quiet_button(label)).key("composer-access").chrome_choice(ChoiceRole::ComboBox).h(action_style::COMPOSER_SECONDARY).min_h(action_style::COMPOSER_SECONDARY).gap(4.).px(if compact{0.}else{3.}).shrink();
     let trigger=if compact{trigger.w(action_style::COMPOSER_SECONDARY).justify_center()}else{trigger};
     let trigger=trigger.shrink_by(0.);
     let trigger=trigger.child((if full{Icon::ShieldVerified}else{Icon::Shield}).composer_glyph(action_style::COMPOSER_GLYPH,if full{"#e8ae72"}else{MUTED}).key("composer-access-glyph"))
         .children((!compact).then(||composer_label(label,12.,550.,if full{"#e8ae72"}else{MUTED}).key("composer-access-label").truncate()))
         .cursor(rune::Cursor::Pointer).press_on_return().help(label).on_press(|s:&mut State|{
-            s.open_controls(Tab::Access);s.attachment_menu=false;s.pool_ui.pick_chat=None;
+            if s.controls==Some(Tab::Access){s.close_controls()}else{s.open_controls(Tab::Access)};s.attachment_menu=false;s.pool_ui.pick_chat=None;
         });
-    let mut children=Vec::new();
-    let trigger=Popover::new("chat-access-controls").trigger(trigger).open(s.controls.is_some_and(|t|t!=Tab::Project)).placement(Placement::TopStart).gap(7.)
-        .on_close(|s:&mut State|s.close_controls()).content_with(||panel(s,Some(a),k,&mut children)).build(overlays);
-    overlays.extend(children);trigger.shrink_by(0.)
+    Popover::new("chat-access-controls").trigger(trigger).open(s.controls==Some(Tab::Access))
+        .role("listbox").has_popup(Some(rune::HasPopup::Listbox)).label(tr("Access level"))
+        .placement(Placement::TopStart).gap(7.).on_close(|s:&mut State|s.close_controls())
+        .content_with(||{
+            let list=if s.active_draft().is_some(){
+                col().w_full().gap(3.).children([
+                    ("restricted","Restricted","Default. Commands stay in the app workspace.",Icon::Shield),
+                    ("full","Full Access","Windows account rights. No AppContainer.",Icon::ShieldVerified)
+                ].map(|(profile,label,description,icon)|super::settings_page::access_combo_option(label,description,icon,full==(profile=="full"))
+                    .key(format!("draft-access-{profile}")).disabled(profile=="full"&&!cfg!(windows))
+                    .on_press(move|s:&mut State|{
+                        if let Some(d)=s.projects.draft.as_mut(){d.profile=Some(profile.into());}
+                        s.managed_access_full=profile=="full";s.close_controls();
+                    })))
+            }else{agent_pool::managed_access_options(s,a)};
+            popover::raised(k,col().w(310.).padding(6.).gap(3.).child(list)
+                .children((!s.error.is_empty()).then(||l(&s.error,11.5,450.,"#e0ad98").wrap())),9.).fill(c(PANEL))
+        }).build(overlays).shrink_by(0.)
 }
+
 pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<El>) -> El {
     let label=a.project_root.as_deref().map(|root|s.projects.catalog.iter().find(|p|p.root==root).map(|p|p.title.clone()).unwrap_or_else(||project_name(root).to_owned())).unwrap_or_else(||tr("Choose project").to_owned());
     let trigger = action_style::composer_surface(quiet_button(format!("Project: {label}"))).fill(c(BG))
@@ -699,269 +700,10 @@ pub(super) fn project_trigger(s: &State, a: &Agent, k: &Kit, overlays: &mut Vec<
                 s.open_controls(Tab::Project);
             }
         });
-    let mut children=Vec::new();
-    let trigger=Popover::new("chat-controls")
-        .trigger(trigger)
-        .open(s.controls==Some(Tab::Project))
-        .placement(Placement::TopStart)
-        .gap(7.)
-        .label(tr("Project and access"))
-        .on_close(|s: &mut State| s.close_controls())
-        .content_with(||panel(s,Some(a),k,&mut children))
-        .build(overlays);
-    overlays.extend(children);
-    trigger
-}
-
-fn panel(s: &State, selected: Option<&Agent>, k: &Kit, overlays:&mut Vec<El>) -> El {
-    let current = s.controls.unwrap_or(Tab::Project);
-    let mut tabs = row()
-        .w_full()
-        .gap(3.)
-        .items_center()
-        .padding(3.)
-        .radius(9.)
-        .fill(c(BG));
-    for t in [Tab::Access, Tab::Activity, Tab::Settings].into_iter().filter(|_|s.active_draft().is_none()) {
-        let active = t == current;
-        tabs = tabs.child(
-            row()
-                .grow(1.)
-                .min_w(0.)
-                .h(30.)
-                .gap(4.)
-                .radius(6.)
-                .items_center()
-                .justify_center()
-                .fill(if active {
-                    c(SELECTED)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .chrome_hover(HoverSkin::Edge)
-                .chrome_button()
-                .focusable(true)
-                .label(t.label())
-                .key(match t{Tab::Project=>"controls-project",Tab::Access=>"controls-access",Tab::Activity=>"controls-activity",Tab::Settings=>"controls-settings"})
-                .child(l(
-                    t.label(),
-                    12.,
-                    if active { 600. } else { 450. },
-                    if active { INK } else { MUTED },
-                ))
-                .disabled(selected.is_none() && t != Tab::Settings)
-                .on_press(move |s: &mut State| s.open_controls(t)),
-        );
-    }
-    let content = match current {
-        Tab::Project => project(s, selected),
-        Tab::Access => access(s, selected,k,overlays),
-        Tab::Activity => activity(s, selected),
-        Tab::Settings => settings(s),
-    };
-    let body = col()
-        .w(420.)
-        .max_h(640.)
-        .min_h(0.)
-        .gap(12.)
-        .padding(12.)
-        .children(s.active_draft().is_none().then_some(tabs))
-        .child(popover::fit_scroll(col().w_full().gap(12.).child(content.key(match current {Tab::Project=>"controls-project-page",Tab::Access=>"controls-access-page",Tab::Activity=>"controls-activity-page",Tab::Settings=>"controls-settings-page"}))))
-        .children((!s.error.is_empty()).then(|| {
-            row()
-                .w_full()
-                .gap(5.)
-                .items_start()
-                .child(l(&s.error, 11.5, 450., "#e0ad98").grow(1.).min_w(0.))
-                .child(action(tr("Dismiss")).on_press(|s: &mut State| s.error.clear()))
-        }));
-    popover::raised(k, body, 12.).fill(c(PANEL))
-}
-fn project(s:&State,selected:Option<&Agent>)->El{
-    let Some(a)=selected else{return note(tr("No conversation selected."));};
-    let is_new=s.is_draft_chat(&a.id);
-    projects::choices(s,a,is_new&&!a.is_main&&a.managed&&!a.archived)
-}
-
-fn access(s: &State, selected: Option<&Agent>, k:&Kit, overlays:&mut Vec<El>) -> El {
-    let Some(a) = selected else {
-        return note(tr("No conversation selected."));
-    };
-    if let Some(draft)=s.active_draft(){
-        let seconds=draft.timeout.or_else(||s.store.default_chat_access().ok().map(|(_,seconds)|seconds)).unwrap_or(1800);
-        let full=s.managed_access_full;
-        let trigger=super::settings_page::access_combo_trigger(full,"draft-access-picker","Access level")
-            .on_press(|s:&mut State|{s.pool_ui.access_picker=!s.pool_ui.access_picker;s.pool_ui.timeout_picker=false;});
-        let picker=Popover::new("draft-profile-picker").trigger(trigger).open(s.pool_ui.access_picker)
-            .role("listbox").has_popup(Some(rune::HasPopup::Listbox)).placement(Placement::TopEnd).gap(6.).label(tr("Access level"))
-            .on_close(|s:&mut State|s.pool_ui.access_picker=false)
-            .content_with(||popover::raised(k,col().w(310.).padding(6.).gap(3.).children(
-                [("restricted","Restricted",Icon::Shield),("full","Full Access",Icon::ShieldVerified)].map(|(profile,label,icon)|{
-                    super::settings_page::access_combo_option(label,if profile=="full"{"Windows account rights. No AppContainer."}else{"Default. Commands stay in the app workspace."},icon,full==(profile=="full"))
-                        .key(format!("draft-access-{profile}")).disabled(profile=="full"&&!cfg!(windows))
-                        .on_press(move|s:&mut State|{if let Some(d)=s.projects.draft.as_mut(){d.profile=Some(profile.into());}s.managed_access_full=profile=="full";s.pool_ui.access_picker=false;})
-                })),9.).fill(c(PANEL))).build(overlays);
-        return col().w_full().gap(7.)
-            .child(row().w_full().items_center().gap(8.).child(l(tr("Access level"),12.,650.,INK).grow(1.)).child(picker))
-            .child(row().w_full().items_center().gap(8.).child(l(tr("Command timeout"),12.,650.,INK).grow(1.))
-                .child(super::settings_page::timeout_picker(s,seconds,Some(&a.id),k,overlays)));
-    }
-    agent_pool::managed_access(s,a,k,overlays)
-}
-
-fn info(label: &str, value: impl Into<String>) -> El {
-    row()
-        .w_full()
-        .gap(10.)
-        .items_start()
-        .child(note(label).w(125.).shrink())
-        .child(l(value, 12., 450., INK).grow(1.).min_w(0.).wrap())
-}
-fn activity(s: &State, selected: Option<&Agent>) -> El {
-    let Some(a) = selected else {
-        return note(tr("No conversation selected."));
-    };
-    if a.managed {
-        let slot = s.pool_slot_for_chat(&a.id);
-        let run = slot.map(|slot| slot.run_id.clone());
-        return col().gap(8.).child(heading(tr("Managed activity")))
-            .child(note(slot.map(|slot|slot.status()).unwrap_or("No assigned executor")))
-            .child(note(tr("Only managed MCP and proxy activity is observed. Host inference and other tools are not visible.")))
-            .child(action(tr("Open agent pool")).on_press(move|s:&mut State|{s.close_controls();s.pool_ui.panel=true;s.pool_ui.detail=run.clone();}));
-    }
-    let id = a.id.clone();
-    let next = if a.steering_mode == "inline" {
-        "notification"
-    } else {
-        "inline"
-    };
-    let id2 = a.id.clone();
-    let pause = !a.steering_paused;
-    col()
-        .w_full()
-        .gap(8.)
-        .child(heading(tr("Steering")))
-        .child(info(
-            "Inbox",
-            if a.pending_inbox == 0 {
-                "Clear".into()
-            } else {
-                format!("{} awaiting ACK", a.pending_inbox)
-            },
-        ))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.)
-                .child(note(tr("Delivery")))
-                .child(spacer())
-                .child(
-                    action(if next == "notification" {
-                        "Inline · Switch"
-                    } else {
-                        "Notification · Switch"
-                    })
-                    .on_press(move |s: &mut State| {
-                        if let Err(e) = s.store.set_inbox_mode(&id, next) {
-                            s.error = e;
-                        } else {
-                            s.error.clear();
-                        }
-                        s.refresh();
-                    }),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.)
-                .child(
-                    note(if pause && a.pending_inbox > 0 {
-                        "Writes blocked by inbox"
-                    } else if pause {
-                        "Writes follow access policy"
-                    } else {
-                        "Writes paused by owner"
-                    })
-                    .grow(1.)
-                    .min_w(0.),
-                )
-                .child(
-                    action(if pause {
-                        "Pause writes"
-                    } else {
-                        "Resume writes"
-                    })
-                    .help(tr(
-                        "Controls future writes only; does not terminate running processes",
-                    ))
-                    .on_press(move |s: &mut State| {
-                        if let Err(e) = s.store.set_mutations_paused(&id2, pause) {
-                            s.error = e;
-                        } else {
-                            s.error.clear();
-                        }
-                        s.refresh();
-                    }),
-                ),
-        )
-        .child(separator())
-        .child(heading(tr("Observed activity")))
-        .child(info(tr("Status"), wait_label(a)).help(format!(
-            "Local session: {}. Cloud inference state is unknown.",
-            if a.online { "registered" } else { "closed" }
-        )))
-        .child(info("Last contact", contact_label(a)).help(format!(
-            "Last authenticated tool: {}",
-            a.observation.last_tool.as_deref().unwrap_or(tr("Unknown"))
-        )))
-        .child(info(
-            "Operations",
-            format!(
-                "{} active · {} queued · {} RPC",
-                a.observation.active_local_operations,
-                a.observation.queued_local_operations,
-                a.observation.active_rpcs
-            ),
-        ))
-        .children(reported_activity(a).map(|r| info("Agent report", r)))
-        .child(note(tr("Cloud inference state is unknown.")))
-}
-fn settings(s: &State) -> El {
-    col()
-        .w_full()
-        .gap(10.)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(heading(tr("Notification sound")))
-                .child(spacer())
-                .child(
-                    action(if s.store.desktop_sound() { "On" } else { "Off" })
-                        .on_press(|s: &mut State| s.store.set_desktop_sound(!s.store.desktop_sound())),
-                ),
-        )
-        .child(separator())
-        .child(chat_identity_settings(s))
-        .child(
-            action(tr("Windows Hello in app settings"))
-                .key("chat-open-global-device-settings")
-                .on_press(|s: &mut State| s.open_settings(super::settings_page::Section::Signatures)),
-        )
-        .children(
-            s.active
-                .as_ref()
-                .and_then(|id| s.agents.iter().find(|a| &a.id == id && !a.archived))
-                .map(|a| {
-                    action(tr("Attach files"))
-                        .disabled(s.image_pick_open || s.artifacts.importing(&a.id))
-                        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                            s.close_controls();
-                            s.pick_artifact_files(tx);
-                        })
-                }),
-        )
+    Popover::new("chat-controls").trigger(trigger).open(s.controls==Some(Tab::Project))
+        .placement(Placement::TopStart).gap(7.).label(tr("Project"))
+        .on_close(|s:&mut State|s.close_controls())
+        .content_with(||popover::raised(k,col().w(340.).max_h(640.).min_h(0.).padding(7.)
+            .child(popover::fit_scroll(projects::choices(s,a,s.is_draft_chat(&a.id)&&!a.is_main&&a.managed&&!a.archived))),9.).fill(c(PANEL)))
+        .build(overlays)
 }

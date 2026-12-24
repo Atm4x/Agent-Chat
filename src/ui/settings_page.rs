@@ -13,7 +13,7 @@ impl Section {
     fn key(self)->&'static str {match self{Self::General=>"app-settings-general",Self::Access=>"app-settings-access",Self::Signatures=>"app-settings-signatures",Self::CodexMcp=>"app-settings-codex-mcp",Self::Speech=>"app-settings-speech"}}
     fn subtitle(self)->&'static str {match self{
         Self::General=>"Language and notification preferences.",
-        Self::Access=>"Defaults for new conversations. Existing conversations are unchanged.",
+        Self::Access=>"Default access for new chats and command timeout for all chats.",
         Self::Signatures=>"Manage your device authorization and message signing.",
         Self::CodexMcp=>"Manage the local Codex integration.",
         Self::Speech=>"Dictate text locally; it stays in your draft.",
@@ -102,24 +102,17 @@ pub(super) fn access_combo_option(name:&str,description:&str,icon:Icon,selected:
             .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()))
         .child(row().w(17.).children(selected.then(||Icon::Check.draw(15.,INK))))
 }
-pub(super) fn timeout_picker(s:&State,value:u64,chat:Option<&str>,k:&Kit,overlays:&mut Vec<El>)->El{
-    let prefix=if chat.is_some(){"managed"}else{"settings"};
-    let key=format!("{prefix}-timeout-picker");
-    let trigger=combo(timeout_label(value),&key,"Command timeout").on_press(|s:&mut State|{
+fn timeout_picker(s:&State,value:u64,k:&Kit,overlays:&mut Vec<El>)->El{
+    let trigger=combo(timeout_label(value),"settings-timeout-picker","Command timeout").on_press(|s:&mut State|{
         s.pool_ui.timeout_picker=!s.pool_ui.timeout_picker;s.pool_ui.access_picker=false;
     });
-    Popover::new(format!("{prefix}-timeout-menu")).trigger(trigger).open(s.pool_ui.timeout_picker)
+    Popover::new("settings-timeout-menu").trigger(trigger).open(s.pool_ui.timeout_picker)
         .role("listbox").has_popup(Some(rune::HasPopup::Listbox)).placement(Placement::BottomEnd).gap(5.)
         .label(tr("Command timeout")).on_close(|s:&mut State|s.pool_ui.timeout_picker=false)
         .content_with(||{
-            let list=col().key(format!("{prefix}-timeout-options")).w(145.).padding(5.).gap(3.).children(TIMEOUT_CHOICES.iter().copied().map(|(seconds,label)|{
-                let chat=chat.map(str::to_owned);
-                option(label,value==seconds).key(format!("{prefix}-timeout-{seconds}")).on_press(move|s:&mut State|{
-                    let result=if let Some(id)=&chat{
-                        if s.is_draft_chat(id){s.projects.draft.as_mut().unwrap().timeout=Some(seconds);Ok(())}
-                        else{s.store.set_local_shell_timeout(id,seconds)}
-                    }else{s.store.set_default_chat_timeout(seconds)};
-                    match result{Ok(())=>s.error.clear(),Err(e)=>s.error=e}
+            let list=col().key("settings-timeout-options").w(145.).padding(5.).gap(3.).children(TIMEOUT_CHOICES.iter().copied().map(|(seconds,label)|{
+                option(label,value==seconds).key(format!("settings-timeout-{seconds}")).on_press(move|s:&mut State|{
+                    match s.store.set_global_shell_timeout(seconds){Ok(())=>s.error.clear(),Err(e)=>s.error=e}
                     s.pool_ui.timeout_picker=false;s.refresh();
                 })
             }));popover::raised(k,list,8.).fill(c(PANEL))
@@ -146,7 +139,7 @@ fn default_access(s:&State,k:&Kit,overlays:&mut Vec<El>)->El{
         }).build(overlays);
     col().w_full().gap(10.)
         .child(surface(setting_row("Default access level",tr(if full{"Full uses the Windows account within the new chat's approved profile. If unavailable or write-blocked, the chat stays Restricted."}else{"Commands use the restricted workspace by default."}),picker)))
-        .child(surface(setting_row("Command timeout",tr("Maximum local command duration for new chats. Unlimited removes the timer, not cancellation or access checks."),timeout_picker(s,seconds,None,k,overlays))))
+        .child(surface(setting_row("Command timeout",tr("Maximum local command duration for all chats. Applies to new commands."),timeout_picker(s,seconds,k,overlays))))
 }
 /// Shared warning predicate for the sidebar and the real authorization
 /// control, including a lease that has elapsed between snapshot polls.

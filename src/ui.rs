@@ -917,7 +917,7 @@ impl State {
             let expected=self.outbound_recipient(id);
             let worker=expected.and_then(crate::store::OutboundRecipient::worker_run).map(str::to_owned);
             let result=if let Some(d)=self.active_draft(){
-                let _locale=i18n::enter(self.language);self.store.send_new_chat(id,tr("New chat"),d.project.as_deref(),d.profile.as_deref(),d.timeout,expected.unwrap(),&self.draft.text,&self.draft_attachments,self.artifacts.draft(id))
+                let _locale=i18n::enter(self.language);self.store.send_new_chat(id,tr("New chat"),d.project.as_deref(),d.profile.as_deref(),expected.unwrap(),&self.draft.text,&self.draft_attachments,self.artifacts.draft(id))
             }else{self.store.send_user_to_recipient_with_artifacts(id,expected,&self.draft.text,&self.draft_attachments,None,self.artifacts.draft(id))};
             match result {
                 Ok(_) => {
@@ -971,18 +971,6 @@ fn presence(a: &Agent) -> (&'static str, &'static str) {
     else if a.observation.active_rpcs>0 {(tr("MCP call active"),ACCENT)}
     else if !a.online { (tr("Session closed"), MUTED) }
     else { (tr("No observed activity"), MUTED) }
-}
-fn wait_label(a: &Agent) -> String {
-    if a.listening { let sec = a.wait_remaining_ms.div_ceil(1000); format!("Waiting · {:02}:{:02}", sec/60, sec%60) }
-    else { presence(a).0.into() }
-}
-fn contact_label(a:&Agent)->String {
-    match a.last_contact_age_minutes {None=>tr("Unknown").into(),Some(0)=>"Less than a minute ago".into(),Some(n) if n<60=>format!("{n}m ago"),Some(n) if n<1440=>format!("{}h ago",n/60),Some(n)=>format!("{}d ago",n/1440)}
-}
-fn reported_activity(a:&Agent)->Option<String> {
-    let report=a.activity.as_ref()?;
-    if report.source!="agent_report"{return None;}
-    Some(if report.detail.is_empty(){report.state.clone()}else{format!("{} · {}",report.state,report.detail)})
 }
 fn presence_dot(a: Option<&Agent>) -> El {
     col().size(6.,6.).radius(3.).fill(c(a.map(presence).map(|p| p.1).unwrap_or(MUTED)))
@@ -1290,32 +1278,17 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
             format!("{} {:02}:{:02}:{:02}",tr("Signing active. Time remaining:"),
                     remaining/3600,(remaining/60)%60,remaining%60)
         }else{
-            tr("Messages are unsigned. Open chat signing settings.").into()
+            tr("Messages are unsigned. Open app signing settings.").into()
         };
         ((if active{Icon::ShieldVerified}else{Icon::Shield}).composer_button(tr("Message signing")),tip)
     };
     button.key("composer-signing").help(tip).help_above().on_press(|s: &mut State| {
-            if s.active_draft().is_some()||s.active.as_ref().is_some_and(|chat|s.agents.iter().any(|a|a.id==*chat&&a.managed)){
-                s.open_settings(settings_page::Section::Signatures);
-            } else if s.controls == Some(ControlTab::Settings) {
-                s.close_controls();
-            } else {
-                s.open_controls(ControlTab::Settings);
-            }
+            s.open_settings(settings_page::Section::Signatures);
         })
 }
 
 
 
-fn chat_identity_settings(s:&State)->El {
-    let managed=s.active.as_ref().is_some_and(|id|s.agents.iter().any(|a|&a.id==id&&a.managed&&!a.archived));
-    if !managed {return l(tr("History only"),12.,500.,MUTED);}
-    let signing=s.owner_signing_remaining>0;
-    col().w_full().gap(7.)
-        .child(l(tr("Chat identity and signing"),13.,600.,INK))
-        .child(l(tr(if signing{"Owner messages are signed in the active device session."}
-            else{"Owner messages are unsigned without device authorization."}),12.,500.,if signing{ACCENT}else{MUTED}))
-}
 fn approval_panel(s:&State,agent:&str,a:&crate::approval::Approval)->El {
     let id=a.request.request_id.clone();let who=agent.to_owned();let deny_id=id.clone();let deny_who=who.clone();
     let mut panel=col().key(format!("local-approval-{id}")).w_full().max_w(620.).padding(12.).gap(6.).radius(12.).fill(c(PANEL)).border(1., c(EDGE))

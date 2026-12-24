@@ -227,12 +227,12 @@ pub(super) fn tr(text: &str) -> &str {
         "Projects" => "Проекты",
         "Archived chats" => "Архив",
         "Back to chats" => "Назад к чатам",
-        "Defaults for new conversations. Existing conversations are unchanged." => "Настройки новых чатов. Существующие чаты не изменятся.",
+        "Default access for new chats and command timeout for all chats." => "Доступ по умолчанию для новых чатов и лимит времени команд для всех чатов.",
         "Interface language." => "Язык интерфейса.",
         "Default access level" => "Уровень доступа по умолчанию",
         "Full uses the Windows account within the new chat's approved profile. If unavailable or write-blocked, the chat stays Restricted." => "Полный доступ в разрешённом профиле нового чата. Если рабочая папка недоступна или запись запрещена, чат останется ограниченным.",
         "Commands use the restricted workspace by default." => "Команды по умолчанию работают в ограниченной рабочей папке.",
-        "Maximum local command duration for new chats. Unlimited removes the timer, not cancellation or access checks." => "Лимит времени команд в новых чатах. Без лимита отключается таймер, но не отмена и не проверки доступа.",
+        "Maximum local command duration for all chats. Applies to new commands." => "Максимальное время новых команд во всех чатах.",
         "Choose a supported command timeout" => "Выберите допустимый лимит времени команды",
         "120 min" => "120 мин",
         "240 min" => "240 мин",
@@ -573,7 +573,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Windows Hello is not configured. Open app settings to connect it." => "Windows Hello не настроен. Подключите его в настройках приложения.",
         "Your Windows Hello authorization expired. Open app settings to renew it." => "Срок авторизации Windows Hello истёк. Подтвердите её снова в настройках приложения.",
         "Windows Hello is paired but not authorized for this app session." => "Windows Hello привязан, но не авторизован для текущего запуска приложения.",
-        "Messages are unsigned. Open chat signing settings." => {
+        "Messages are unsigned. Open app signing settings." => {
             "Сообщения не подписаны. Открыть настройки доверенного устройства."
         }
         "No messages yet" => "Сообщений пока нет",
@@ -749,6 +749,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Copy public fingerprint" => "Скопировать публичный отпечаток",
         "Patch diff" => "Изменения патча",
         "Forbid project writes" => "Запретить запись в проект",
+        "Allow project writes" => "Разрешить запись в проект",
         "Scoped reads are available to the active worker." => "Подключённый рабочий может читать файлы в рамках проекта.",
         "Connect a worker to read this project." => "Подключите рабочего, чтобы он мог читать этот проект.",
         "Writes are blocked for this project; reads are unaffected." => "Запись в этот проект заблокирована. Чтение по-прежнему доступно.",

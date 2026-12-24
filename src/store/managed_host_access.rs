@@ -25,24 +25,9 @@ pub(crate) struct ManagedHostView {
 }
 
 impl Store {
-    pub(super) fn managed_shell_timeout_seconds(db:&Connection,chat:&str)->Result<u64>{
-        Ok(db.query_row("SELECT max_seconds FROM pool_chat_shell_timeout WHERE chat=?1",[chat],|r|r.get::<_,i64>(0))
-            .optional().map_err(err)?.map(|value|value as u64).unwrap_or(crate::terminal::DEFAULT_SHELL_TIMEOUT_SECONDS))
-    }
-
-    #[cfg(any(feature="desktop",test))]
-    pub(crate) fn set_local_shell_timeout(&self,chat:&str,seconds:u64)->Result<()> {
-        self.require_pool_owner()?;
-        if !matches!(seconds,0|600|1800|3600|7200|14400){return Err("Choose a supported command timeout".into());}
-        let mut conn=self.0.lock().unwrap();
-        let db=conn.transaction().map_err(err)?;
-        Self::require_managed_host_chat(&db,chat)?;
-        db.execute("INSERT INTO pool_chat_shell_timeout(chat,max_seconds) VALUES(?1,?2)
-            ON CONFLICT(chat) DO UPDATE SET max_seconds=excluded.max_seconds",params![chat,seconds as i64]).map_err(err)?;
-        Self::audit(&db,chat,"managed_host.local_timeout_changed",None,None,&seconds.to_string())?;
-        db.commit().map_err(err)?;
-        self.2.notify_waiters();
-        Ok(())
+    pub(super) fn managed_shell_timeout_seconds(db:&Connection)->Result<u64>{
+        let seconds:i64=db.query_row("SELECT max_seconds FROM pool_chat_access_defaults WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
+        u64::try_from(seconds).map_err(|_|"Invalid stored global timeout".into())
     }
 
     fn default_chat_access_in(db:&Connection)->Result<(String,u64)> {
@@ -63,7 +48,7 @@ impl Store {
         self.2.notify_waiters();Ok(())
     }
     #[cfg(any(feature="desktop",test))]
-    pub(crate) fn set_default_chat_timeout(&self,seconds:u64)->Result<()> {
+    pub(crate) fn set_global_shell_timeout(&self,seconds:u64)->Result<()> {
         self.require_pool_owner()?;
         if !matches!(seconds,0|600|1800|3600|7200|14400){return Err("Choose a supported command timeout".into());}
         self.0.lock().unwrap().execute("UPDATE pool_chat_access_defaults SET max_seconds=?1 WHERE singleton=1",[i64::try_from(seconds).map_err(|_|"Timeout too large".to_owned())?]).map_err(err)?;
@@ -72,8 +57,7 @@ impl Store {
     // Called exactly once on creation of a new Worker conversation in the same
     // transaction. Existing chats never consult the global preference for access.
     pub(super) fn install_new_chat_access_defaults(db:&Connection,chat:&str)->Result<()> {
-        let (profile,seconds)=Self::default_chat_access_in(db)?;
-        db.execute("INSERT INTO pool_chat_shell_timeout(chat,max_seconds) VALUES(?1,?2)",params![chat,i64::try_from(seconds).map_err(|_|"Timeout too large".to_owned())?]).map_err(err)?;
+        let (profile,_)=Self::default_chat_access_in(db)?;
         if profile!="full"{return Ok(());}
         let Some(workspace)=Self::owner_host_workspace(db,chat)?else{
             return Self::audit(db,chat,"managed_host.default_profile_not_applied",None,None,"workspace_unavailable");
@@ -282,7 +266,7 @@ impl Store {
         let parallel=state=="enabled"&&profile.as_ref().is_some_and(|p|p.mode=="host_parallel");
         let restricted=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_host_appcontainer WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
         let owner_full=Self::full_host_profile_selected(&db,chat)?;
-        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel,restricted,owner_full,max_shell_timeout_seconds:Self::managed_shell_timeout_seconds(&db,chat)?})
+        Ok(ManagedHostView{root,source,profile_id:profile.map(|p|p.id),state,parallel,restricted,owner_full,max_shell_timeout_seconds:Self::managed_shell_timeout_seconds(&db)?})
     }
 
     /// Initial default binding happens only inside the authenticated command
