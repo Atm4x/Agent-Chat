@@ -965,6 +965,44 @@ impl Render<'_, '_> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native_markdown_diff_and_code_wrap_unbroken_tokens_with_original_copy(){
+        use crate::store::Store;
+        let diff_line=format!("+\tdiffneedle.path/{}","\u{0436}\u{754c}A".repeat(90));
+        let code_line=format!("\tcodeneedle.path/{}","\u{0416}\u{754c}B".repeat(90));
+        let doc=format!("\x60\x60\x60diff\n{diff_line}\n\x60\x60\x60\n\n\x60\x60\x60text\n{code_line}\n\x60\x60\x60");
+        for width in [400.,1120.] {
+            let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+            let state=(State::new(store,"markdown wrap".into()),doc.clone());
+            let mut rt=rune::Runtime::new(state,|(s,src):&(State,String),_|{
+                col().key("wrapped-markdown").w_full().h_full()
+                    .child(render_markdown(src,&prepare_markdown_style(&kit())))
+            },(width,1500.),rune::Env::new(true,1.));
+            for _ in 0..24{rt.frame(0.016);}
+            let board=rune::clipboard::memory();rt.use_clipboard(&board);
+            for (marker,original) in [("diffneedle",diff_line.as_str()),("codeneedle",code_line.as_str())]{
+                let el=rt.elements().into_iter().find(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.contains(marker)&&t.contains("\u{754c}"))).expect("native typed code line");
+                assert!(el.rect[3]>36.,"{marker}: unbroken token must wrap: {:?}",el.rect);
+                assert!(el.rect[0]+el.rect[2]<=width+0.5,"{marker}: overflow {:?}",el.rect);
+                let path=el.path.clone();let displayed=el.text.as_ref().unwrap();
+                // Whole-block Markdown selection is intentionally source
+                // copy (including its original fence), not raw line copy.
+                let fence=if marker=="diffneedle"{"diff"}else{"text"};
+                let expected=format!("\x60\x60\x60{fence}\n{original}\n\x60\x60\x60");
+                let display_len=displayed.len();
+                let cluster=if marker=="diffneedle"{"\u{0436}\u{754c}A"}else{"\u{0416}\u{754c}B"};
+                let partial_end=displayed.find(cluster).unwrap()+cluster.len();
+                let original_end=original.find(cluster).unwrap()+cluster.len();
+                rt.update(|_,tx|tx.select_text(path.clone(),0..partial_end));rt.frame(0.016);
+                rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});rt.frame(0.016);
+                assert_eq!(board.text().as_deref().map(String::as_str),Some(&original[..original_end]),"{marker}: partial line preserves tab and Unicode");
+                rt.update(|_,tx|tx.select_text(path,0..display_len));rt.frame(0.016);
+                rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});rt.frame(0.016);
+                assert_eq!(board.text().as_deref().map(String::as_str),Some(expected.as_str()),"{marker}: complete Markdown source is unchanged");
+            }
+        }
+    }
+
+    #[test]
     fn chat_artifact_references_paint_real_png_in_jsx_and_markdown_only_in_the_owning_chat(){
         use super::*;
         use image::ImageEncoder;

@@ -537,6 +537,12 @@ impl Store {
         else {db.execute("INSERT INTO visual_state(message_id,payload) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM messages WHERE id=?1) ON CONFLICT(message_id) DO UPDATE SET payload=excluded.payload",params![message,payload]).map_err(err)?;}
         Ok(())
     }
+    #[cfg(any(feature="desktop",test))]
+    pub(crate) fn unread_final_reply_count(&self)->Result<i64>{
+        self.0.lock().unwrap().query_row("SELECT count(*) FROM agents a JOIN messages m ON m.agent=a.id AND m.id>a.seen
+            JOIN message_kinds k ON k.message_id=m.id AND k.kind='final'
+            WHERE m.role='agent' AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=a.id)",[],|r|r.get(0)).map_err(err)
+    }
     pub fn incoming_head(&self)->Result<i64> {
         self.0.lock().unwrap().query_row("SELECT coalesce(max(id),0) FROM messages WHERE role='agent'",[],|r|r.get(0)).map_err(err)
     }
@@ -726,7 +732,9 @@ impl Store {
 mod composer_store;
 pub(crate) use pool_store::AgentIdentity;
 mod artifact_store;
+mod artifact_text_index;
 pub(crate) use artifact_store::{ArtifactDraft,ArtifactKind,ArtifactSource,ChatArtifact};
+pub(crate) use artifact_text_index::ChatArtifactTextIndex;
 mod history_projection;
 #[cfg(feature="desktop")]
 pub(crate) use composer_store::{merge_paths, OutboundRecipient, QuestionRequest};

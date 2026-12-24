@@ -599,7 +599,7 @@ impl View {
                 // Keep the vertical track below the 44 pt sticky file header unless the caller
                 // set a custom top offset, so the sticky overlay never covers the top of the thumb.
                 let v = if !st.embedded_hunks() && style.top_offset() == 0.0 { style.track_offset(HEADER_H, style.end_offset()) } else { style };
-                if wrap { scroll.scroll_bar_styled(v) } else { scroll.scroll_bars_xy_styled(v, style.horizontal()) }
+                if wrap { scroll.scroll_bar_styled(v.settle_virtual_end()) } else { scroll.scroll_bars_xy_styled(v, style.horizontal()) }
             }
         };
         // Code reads left to right in any window: gutters at the left, old before new.

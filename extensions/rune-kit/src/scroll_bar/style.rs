@@ -167,6 +167,8 @@ pub(super) struct Track {
     pub(super) pixels: f32,
     /// Uniform row pitch in points for quarter-row drag and page steering, or 0 for none.
     pub(super) row_pitch: f32,
+    /// A vertical virtual list whose exact tail must be measured after a thumb endpoint jump.
+    pub(super) settle_virtual_end: bool,
 }
 
 pub(super) const KIT_TRACK: Track = Track {
@@ -194,6 +196,7 @@ pub(super) const KIT_TRACK: Track = Track {
     tint: WIDEN,
     pixels: 0.0,
     row_pitch: 0.0,
+    settle_virtual_end: false,
 };
 
 /// `@opencode/ui` ScrollView (`scroll-view.css`, `scroll-view.tsx`): a 12 point strip with a 4
@@ -224,6 +227,7 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     tint: Spring::new(0.15, 0.0),
     pixels: 0.0,
     row_pitch: 0.0,
+    settle_virtual_end: false,
 };
 
 /// `@opencode/ui`'s `scrollbar.css`, which every plain `overflow: auto` container gets: an 8
@@ -256,6 +260,7 @@ pub(super) const NATIVE_TRACK: Track = Track {
     tint: Spring::NONE,
     pixels: 0.0,
     row_pitch: 0.0,
+    settle_virtual_end: false,
 };
 
 /// `@opencode/ui`'s MenuScroll (`menu-scroll.tsx`, `menu-scroll.css`), a menu's or dialog list's
@@ -300,6 +305,7 @@ pub(super) const WINDOWS_TRACK: Track = Track {
     tint: WIDEN,
     pixels: 0.0,
     row_pitch: 0.0,
+    settle_virtual_end: false,
 };
 
 impl Track {
@@ -767,6 +773,14 @@ impl ScrollBarStyle {
     /// ```
     pub fn row_pitch(mut self, points: f32) -> Self {
         self.track.row_pitch = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        self
+    }
+
+    /// A wrapped virtual document has estimated row heights until mounted.
+    /// Opt in to seeking its measured bottom when the user explicitly drags
+    /// the vertical thumb to the exact endpoint, rather than a stale number.
+    pub(crate) fn settle_virtual_end(mut self) -> Self {
+        self.track.settle_virtual_end = true;
         self
     }
 

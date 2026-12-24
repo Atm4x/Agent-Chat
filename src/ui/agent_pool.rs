@@ -23,6 +23,7 @@ pub(super) struct PoolUi {
     held_change_handoff:Option<(String,rune::SecretCopy)>,
     pub modal: Option<Form>,
     pub settings_page: Option<super::settings_page::Section>,
+    pub remove_hello_binding: Option<crate::approval::Pin>,
     launch_draft: Option<LaunchDraft>,
     inline_action: Option<Form>,
     recovery_confirmation: Option<String>,
@@ -132,6 +133,7 @@ impl Default for PoolUi {
             held_change_handoff:None,
             modal: None,
             settings_page: None,
+            remove_hello_binding: None,
             launch_draft: None,
             inline_action: None,
             recovery_confirmation: None,
@@ -1781,44 +1783,84 @@ fn details_card(s: &State, r: &Slot) -> El {
         .children(entries.map(|e| note(format!("{} · {}\n{}", e.event, e.source, e.detail))))
 }
 
+// All settings controls sit on PANEL, so their resting surface must not
+// be the same color. Keep the existing button semantics and key activation.
+fn signature_action(label:&str)->El{
+    btn(label,false).fill(c(ACTION_TILE)).hover(c("#424242")).press(c("#292929"))
+        .cursor(rune::Cursor::Pointer).press_on_return()
+}
+fn signature_danger(label:&str)->El{
+    super::action_style::danger_button(label).cursor(rune::Cursor::Pointer)
+}
+pub(super) fn hello_binding_confirmation(s:&State,k:&Kit,overlays:&mut Vec<El>){
+    let Some(pin)=s.pool_ui.remove_hello_binding.as_ref() else{return;};
+    let stale=s.pin.as_ref()!=Some(pin);
+    Dialog::new("hello-binding-confirmation",tr("Remove Windows Hello binding?"))
+        .open(true).width(390.).fit().body_padded(true)
+        .description(tr("Device authorization will end. Pair Windows Hello again to sign messages."))
+        .footer(row().items_center().gap(8.)
+            .child(signature_action("Cancel").key("hello-binding-cancel").on_press(|s:&mut State|s.pool_ui.remove_hello_binding=None))
+            .child(signature_danger("Remove").key("hello-binding-accept")
+                .disabled(stale||s.hello_job.busy()||!s.store.owner_available())
+                .on_press(|s:&mut State|{
+                    let Some(expected)=s.pool_ui.remove_hello_binding.take()else{return;};
+                    if s.pin.as_ref()!=Some(&expected)||s.store.pin().ok().flatten().as_ref()!=Some(&expected){
+                        s.error=tr("Owner binding changed").into();return;
+                    }
+                    s.revoke_owner();
+                })))
+        .on_close(|s:&mut State|s.pool_ui.remove_hello_binding=None).build(k,overlays);
+}
+
 pub(super) fn global_device_settings(s: &State) -> El {
-    use super::settings_page::setting_row;
+    use super::settings_page::{setting_row,setting_row_toned,signature_warning,signature_warning_badge};
     let device=&s.pool_ui.snapshot.device;
     let busy=s.hello_job.busy();
     let until=device.lease_expires_at;
-    let status=until.map(|until|{
-        let local=device.lease_expires_local.clone().unwrap_or_else(||format!("{} {}",min_sec((until-crate::approval::now() as i64).max(0)),tr("remaining")));
-        format!("{}: {local}",tr("Authorized until"))
-    }).unwrap_or_else(||tr("Device not authorized").to_owned());
-    let revoke=||btn(tr("Revoke"),false).key("global-device-revoke-lease").help(tr("Revoke device authorization"))
+    let warning=signature_warning(s);
+    let expired=device.authorization_expired||until.is_some_and(|t|t<=crate::approval::now() as i64);
+    let status=if warning.is_some(){tr(if expired{"Device authorization expired"}else{"Device not authorized"}).to_owned()}
+        else{until.map(|until|{
+            let local=device.lease_expires_local.clone().unwrap_or_else(||format!("{} {}",min_sec((until-crate::approval::now() as i64).max(0)),tr("remaining")));
+            format!("{}: {local}",tr("Authorized until"))
+        }).unwrap_or_else(||tr("Device not authorized").to_owned())};
+    let authorization_row=|title:&str,description:String,control:El,actionable:bool,status_warning:bool|{
+        let action=if let Some(hint)=warning.filter(|_|actionable){
+            row().key("global-device-action-required").min_w(0.).items_center().gap(5.)
+                .child(signature_warning_badge("global-device-authorization-warning",tr(hint)))
+                .child(control)
+        }else{control};
+        setting_row_toned(title,description,action,status_warning&&warning.is_some())
+    };
+    let revoke=||signature_action("Revoke").key("global-device-revoke-lease").help(tr("Revoke device authorization"))
         .press_on_return().on_press(|s:&mut State|match s.store.revoke_pool_device_access(){
             Ok(())=>{s.error.clear();s.refresh();},Err(e)=>s.error=e,
         });
     let mut section=col().key("global-device-settings").w_full().gap(14.);
     if device.fixture{
-        return section.child(setting_row("Windows Hello",status,if until.is_some(){revoke()}else{col()}));
+        return section.child(authorization_row("Windows Hello",status,if until.is_some(){revoke()}else{col()},false,true));
     }
     if let Some(pin)=&s.pin{
         let fingerprint=pin.fingerprint();let copy=fingerprint.clone();
-        section=section.child(setting_row("Windows Hello",status,
-            btn(tr(if until.is_some(){"Reauthorize device"}else{"Authorize device"}),true).key("global-device-authorize")
-                .disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.authorize_device())))
+        section=section.child(authorization_row("Windows Hello",status,
+            signature_action(if until.is_some(){"Reauthorize device"}else{"Authorize device"}).key("global-device-authorize")
+                .disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.authorize_device()),true,true))
             .children(until.is_some().then(||setting_row("Device authorization",tr("End this signing session."),revoke())))
             .child(row().w_full().min_w(0.).items_center().gap(12.)
                 .child(col().grow(1.).min_w(0.).gap(3.).child(l(tr("Public owner fingerprint"),14.,650.,INK).wrap())
                     .child(l(&fingerprint,12.,420.,MUTED).wrap_anywhere().selectable(true).min_w(0.)))
-                .children(until.is_some().then(||btn(tr("Copy"),false).key("global-device-copy-fingerprint").help(tr("Copy public fingerprint"))
+                .children(until.is_some().then(||signature_action("Copy").key("global-device-copy-fingerprint").help(tr("Copy public fingerprint"))
                     .press_on_return().on_press(move|_:&mut State,tx:&mut rune::Tx|tx.copy(copy.clone())))))
-            .child(setting_row("Windows Hello binding",tr("Remove this device's pairing."),btn(tr("Remove"),false)
+            .child(setting_row("Windows Hello binding",tr("Remove this device's pairing."),signature_danger("Remove")
                 .key("global-device-remove-binding").disabled(busy||!s.store.owner_available()).press_on_return()
-                .help(tr("Remove Windows Hello binding")).on_press(|s:&mut State|s.revoke_owner())));
+                .help(tr("Remove Windows Hello binding")).on_press(|s:&mut State|{s.pool_ui.remove_hello_binding=s.pin.clone();})));
     }else if let Some(pin)=&s.pending_pin{
-        section=section.child(setting_row("Confirm Windows Hello pairing",pin.fingerprint(),row().gap(5.).items_center()
-            .child(btn(tr("Cancel"),false).on_press(|s:&mut State|s.pending_pin=None))
-            .child(btn(tr("Confirm"),true).key("global-device-confirm-pairing").disabled(busy).press_on_return().on_press(|s:&mut State|s.commit_owner()))));
+        section=section.child(authorization_row("Confirm Windows Hello pairing",pin.fingerprint(),row().gap(5.).items_center()
+            .child(signature_action("Cancel").on_press(|s:&mut State|s.pending_pin=None))
+            .child(signature_action("Confirm").key("global-device-confirm-pairing").disabled(busy).press_on_return().on_press(|s:&mut State|s.commit_owner())),true,false));
     }else{
-        section=section.child(setting_row("Windows Hello",status,btn(tr("Set up"),true).key("global-device-enroll")
-            .help(tr("Set up Windows Hello")).disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.enroll_owner())));
+        section=section.child(authorization_row("Windows Hello",status,signature_action("Set up").key("global-device-enroll")
+            .help(tr("Set up Windows Hello")).disabled(busy||!s.store.owner_available()).press_on_return().on_press(|s:&mut State|s.enroll_owner()),true,true));
     }
     section
 }

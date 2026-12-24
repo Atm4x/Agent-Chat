@@ -176,6 +176,24 @@ mod tests {
         let proof=approval::tests::sign_fixture(&row.request,&pin,&key);(s,a,row.request,proof)
     }
     fn setup()->(Store,Credentials,Request,Proof){setup_at(Path::new(":memory:"))}
+    #[test]
+    #[cfg(windows)]
+    fn synthetic_owner_binding_revoke_requires_valid_exact_assertion(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let (pin,key)=approval::tests::test_key(store.device_id());
+        store.install_pin(&pin).unwrap();
+        let challenge=approval::nonce().unwrap();
+        let client=approval::client_data("webauthn.get",&challenge);
+        let mut data=approval::hash(approval::RP_ID.as_bytes()).to_vec();data.extend([5,0,0,0,0]);
+        let mut signed=data.clone();signed.extend(approval::hash(&client));
+        let sig=key.sign(&ring::rand::SystemRandom::new(),&signed).unwrap();
+        let proof=approval::Assertion{credential_id:pin.credential_id.clone(),authenticator_data:approval::b64(&data),client_data_json:approval::b64(&client),signature:approval::b64(sig.as_ref())};
+        assert!(store.revoke_pin(&pin,&approval::nonce().unwrap(),&proof).is_err());
+        assert_eq!(store.pin().unwrap(),Some(pin.clone()));
+        store.revoke_pin(&pin,&challenge,&proof).unwrap();
+        assert_eq!(store.pin().unwrap(),None);
+        assert!(store.revoke_pin(&pin,&challenge,&proof).is_err());
+    }
     #[test] fn concurrent_reservation_and_restart_fail_closed(){
         let dir=std::env::temp_dir().join(format!("agent-v5-test-{}",Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let path=dir.join("state.sqlite3");
         let(s,a,r,p)=setup_at(&path);s.approve_inner("test",&r.request_id,&p).unwrap();

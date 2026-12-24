@@ -142,12 +142,7 @@ impl DiffDocument {
                         self.no_diff = Some("Bytes unchanged; file metadata may differ.");
                         return;
                     }
-                    let mut diff = DiffState::from_prepared_embedded(PreparedEmbeddedDiff::new(
-                        model,
-                        self.mode(),
-                    ));
-                    diff.set_wrap(true);
-                    self.diff = Some(Rc::new(RefCell::new(diff)));
+                    self.diff = Some(wrapped_diff(model,self.mode()));
                 }
                 Err(reason) => self.no_diff = Some(reason),
             },
@@ -366,20 +361,31 @@ const DIVIDER: f32 = 7.;
 fn dock_contents(s:&State,width:f32,overlays:&mut Vec<El>)->El{
     use rune_kit::shell::{TabStrip,TabItem,TabOrientation,TabOverflow,TabWords};
     let selected=s.changes.selected.as_ref().map(DocumentKey::id);
+    let tab_viewport=(width-DIVIDER-12.-31.).max(40.);
+    let needs_reveal=s.changes.tabs.len()>1&&s.changes.tabs.len() as f32 *96.>tab_viewport;
     let tabs=s.changes.tabs.iter().map(|tab|{
         let icon=if tab.key.is_preview(){Icon::File}else{Icon::FileText};
-        TabItem::<State>::new(tab.key.id(),tab.title.as_str()).avatar(icon.draw(15.,MUTED))
+        let id=tab.key.id();
+        let active=selected.as_deref()==Some(id.as_str());
+        let target=format!("t-{id}");
+        let mut avatar=icon.draw(15.,MUTED).key(if active{"selected-tab-icon"}else{"tab-icon"});
+        if active&&needs_reveal{
+            avatar=avatar.on_mount(move|_:&mut State,tx|{
+                tx.scroll_into_view_in("workspace-documents-scroll",target.clone());
+                tx.live_only();
+            });
+        }
+        TabItem::<State>::new(id,tab.title.as_str()).avatar(avatar)
     });
     let close_dock=icon_control(Icon::Close,translate(s,"Hide panel","Скрыть панель"),"close-changes-panel")
         .on_press(|s:&mut State,tx:&mut rune::Tx|{s.changes.hide();tx.instant();});
     let kit=super::presentation::kit();
     let strip=TabStrip::new("workspace-documents",TabOrientation::Horizontal).tabs(tabs)
-        .active(selected.as_deref()).viewport_width(Some((width-DIVIDER-12.).max(40.)))
+        .active(selected.as_deref()).viewport_width(Some(tab_viewport))
         .overflow(TabOverflow::ShrinkThenScroll{min_width:92.,max_width:172.,pinned_width:36.,fade_width:12.})
-        .gap(4.).fill(c(BG)).close_tab_stop(true)
+        .gap(4.).row_height(30.).fill(c(BG)).close_tab_stop(true)
         .words(TabWords{close:translate(s,"Close tab","Закрыть вкладку"),..TabWords::default()})
         .drag_state(&s.changes.drag,|s:&mut State|&mut s.changes.drag)
-        .trailing_action(close_dock).trailing_width(28.)
         .on_select(|s:&mut State,id,tx|{
             if let Some(key)=s.changes.tabs.iter().find(|t|t.key.id()==id).map(|t|t.key.clone()){select_document(s,key);tx.instant();}
         })
@@ -389,7 +395,9 @@ fn dock_contents(s:&State,width:f32,overlays:&mut Vec<El>)->El{
             let t=s.changes.tabs.remove(from);let pos=r.to.min(s.changes.tabs.len());s.changes.tabs.insert(pos,t);tx.animated();
         }).build(&kit);
     col().key("chat-changes-panel").grow(1.).min_w(0.).h_full().min_h(0.).fill(c(PANEL))
-        .child(col().key("document-tabs-strip").w_full().min_w(0.).fill(c(BG)).px(6.).py(5.).child(strip))
+        .child(row().key("document-tabs-strip").w_full().h(40.).shrink_by(0.).min_w(0.).fill(c(BG)).px(6.).py(5.).gap(4.).items_center()
+            .child(strip.h(30.).min_w(0.).clip_x())
+            .child(close_dock.shrink_by(0.)))
         .child(match &s.changes.selected{
             Some(DocumentKey::Artifact(id))=>super::artifacts::preview_panel(s,id,width-DIVIDER,overlays),
             _=>panel(s,width),
@@ -657,19 +665,30 @@ fn panel(s: &State, width: f32) -> El {
             "Bytes unchanged; file metadata may differ." => {
                 "Байты не изменились; свойства файла могли измениться."
             }
-            "Too many lines for the diff preview." => "Слишком много строк для предпросмотра.",
             _ => "Файл нельзя сравнить в предпросмотре.",
         };
         panel = panel.child(l(translate(s, error, ru), 12., 500., MUTED).wrap());
     }
     if let Some(diff) = &changes.diff {
+        panel = panel.child(change_diff_view(s,diff));
+    }
+    panel
+}
+
+/// Keep the actual desktop diff preview and its replay fixtures on one
+/// wrapped, vertically virtualized state constructor.
+fn wrapped_diff(model:FileDiff,mode:DiffMode)->Rc<RefCell<DiffState>>{
+    let mut diff=DiffState::from_prepared_embedded(PreparedEmbeddedDiff::new(model,mode));
+    diff.set_wrap(true);
+    Rc::new(RefCell::new(diff))
+}
+fn change_diff_view(s:&State,diff:&Rc<RefCell<DiffState>>)->El{
         let mut kit = crate::presentation::kit();
         kit.c.bg_base = c(BG);
         kit.c.layer_01 = c(PANEL);
         kit.c.border_weak = c(EDGE);
         let russian=s.language.code()=="ru";
-        panel = panel.child(
-            col().w_full().grow(1.).min_h(0.).clip_rounded(6.).child(
+        col().w_full().grow(1.).min_h(0.).clip_rounded(6.).child(
                 DiffView::<State>::shared(diff.clone())
                     .compact_gutter(true)
                     .labels(move|label|if russian{match label{rune_kit::diff::DiffLabel::ShiftedContext{old,new,text}=>Some(if text.is_empty(){format!("Старая строка: {old} · Новая: {new}")}else{format!("Без изменений, старая строка {old}, новая {new}: {text}")}),_=>None}}else{None})
@@ -677,10 +696,7 @@ fn panel(s: &State, width: f32) -> El {
                     .code_font(TextStyle::new(12., 400.).mono().lh(20.))
                     .scroll_bar(true)
                     .build(s, &kit),
-            ),
-        );
-    }
-    panel
+            )
 }
 
 /// Compare at most 1M line pairs for exact shortest edits. Large edited
@@ -694,9 +710,8 @@ fn change_diff(f: FileChange) -> Result<FileDiff, &'static str> {
     let b = std::str::from_utf8(f.after.as_deref().unwrap_or_default()).map_err(|_| missing)?;
     let a = a.split_inclusive('\n').collect::<Vec<_>>();
     let b = b.split_inclusive('\n').collect::<Vec<_>>();
-    if a.len().saturating_add(b.len()) > 10_000 {
-        return Err("Too many lines for the diff preview.");
-    }
+    // Historical capture has an aggregate byte budget; no additional line
+    // cap here. The diff model is built once, then Rune mounts only its viewport.
     let mut edits = Vec::new();
     #[derive(PartialEq, Eq)]
     enum Kind {
@@ -1024,7 +1039,7 @@ mod tests {
             assert_eq!(rt.state.changes.mode(), DiffMode::Unified);
             capture(&mut rt, "chat-changes", "chat-changes-panel");
             let lines = |side: &str| {
-                (0..180)
+                (0..6000)
                     .map(|i| {
                         format!(
                             "{side} line {i:03}
@@ -1043,9 +1058,7 @@ mod tests {
             })
             .unwrap();
             rt.update(move |s, _| {
-                s.changes.diff = Some(Rc::new(RefCell::new(DiffState::from_prepared_embedded(
-                    PreparedEmbeddedDiff::new(model, DiffMode::Unified),
-                ))))
+                s.changes.diff = Some(wrapped_diff(model,DiffMode::Unified))
             });
             for _ in 0..24 {
                 rt.frame(0.016);
@@ -1069,8 +1082,35 @@ mod tests {
             }
             let scrolled = (rt.scroll_offset_f64(&scroll.path).unwrap().1 - before).abs();
             assert!(scrolled > 20., "long diff viewer did not scroll");
+            let elements=rt.elements();
+            let track=elements.iter().find(|e|e.path.contains("changes-native-diff/")&&e.key.as_deref()==Some("scroll-bar")).unwrap().rect;
+            let thumb=elements.iter().find(|e|e.path.contains("changes-native-diff/")&&e.path.ends_with("/scroll-bar/thumb-slot/thumb")).unwrap().rect;
+            let x=thumb[0]+thumb[2]/2.;let y=thumb[1]+thumb[3]/2.;
+            rt.pointer_move(x,y);rt.pointer_down(x,y);
+            rt.pointer_move(x,track[1]+track[3]);rt.frame(0.016);rt.pointer_up(x,track[1]+track[3]);
+            for _ in 0..30{rt.frame(0.016);}
+            let end=rt.scroll_offset_f64(&scroll.path).unwrap().1;
+            let landed_max=rt.scroll_max_f64(&scroll.path).unwrap().1;
+            // Unequal measured line heights can update the estimated extent
+            // during remount. The selected row must still be the real end.
+            assert!(landed_max>100_000.&&(landed_max-end).abs()<=4.,"large diff thumb jump {end}/{landed_max} (prior estimate {max})");
+            assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.contains("new line 5999"))),"final exact diff row not visible");
+            capture(&mut rt,"chat-changes-large-end","kit-root");
+            // An ordinary backward thumb move is still positional, not a
+            // sticky tail-following mode introduced by the endpoint seek.
+            let elements=rt.elements();
+            let track=elements.iter().find(|e|e.path.contains("changes-native-diff/")&&e.key.as_deref()==Some("scroll-bar")).unwrap().rect;
+            let thumb=elements.iter().find(|e|e.path.contains("changes-native-diff/")&&e.path.ends_with("/scroll-bar/thumb-slot/thumb")).unwrap().rect;
+            let x=thumb[0]+thumb[2]/2.;let y=thumb[1]+thumb[3]/2.;
+            rt.pointer_move(x,y);rt.pointer_down(x,y);
+            rt.pointer_move(x,track[1]+track[3]*0.5);rt.frame(0.016);rt.pointer_up(x,track[1]+track[3]*0.5);
+            for _ in 0..30{rt.frame(0.016);}
+            let middle=rt.scroll_offset_f64(&scroll.path).unwrap().1;
+            let measured=rt.scroll_max_f64(&scroll.path).unwrap().1;
+            assert!(middle>measured*0.3&&middle<measured*0.7,"intermediate thumb position must remain positional: {middle}/{measured}");
+            assert!(!rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.contains("new line 5999"))),"backward thumb drag must leave the tail");
             println!(
-                "long diff: {:.1}px panel, {:.1}px internal scroll",
+                "long diff: {:.1}px panel, {:.1}px wheel scroll, thumb {end}/{landed_max}",
                 tall, scrolled
             );
             click(&mut rt, "close-changes-panel");
@@ -1085,6 +1125,72 @@ mod tests {
 
         }
     }
+    #[test]
+    fn native_wrapped_diff_large_unbroken_unicode_preserves_source_and_virtualization(){
+        use rune_kit::diff::{LineRange,LineRef,Side};
+        fn fixture(s:&State,_:&mut rune::Cx<State>)->El{
+            col().key("wrapped-diff-fixture").w_full().h_full()
+                .child(change_diff_view(s,s.changes.diff.as_ref().unwrap()))
+        }
+        let new_head=format!("\tnew.path/{}","\u{0436}\u{0416}\u{754c}A".repeat(75));
+        let old_head=format!("\told.path/{}","\u{043e}\u{754c}B".repeat(75));
+        let lines=|side:&str,head:&str|{
+            let mut out=format!("{head}\n");
+            for i in 1..6000{out.push_str(&format!("{side} tail {i:04}\n"));}
+            out.into_bytes()
+        };
+        let settle=|rt:&mut rune::Runtime<State>|for _ in 0..28{rt.frame(0.016);};
+        for width in [400.,1120.] {
+            for mode in [DiffMode::Unified,DiffMode::Split]{
+                let model=change_diff(FileChange{path:"wrapped.rs".into(),before_present:true,after_present:true,
+                    before:Some(lines("old",&old_head)),after:Some(lines("new",&new_head))}).unwrap();
+                assert_eq!(model.hunks.iter().map(|h|h.lines.len()).sum::<usize>(),12000);
+                let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+                let mut s=State::new(store,"wrapped diff".into());
+                s.changes.diff=Some(wrapped_diff(model,mode));
+                let mut rt=rune::Runtime::new(s,fixture,(width,720.),rune::Env::new(true,1.));
+                let board=rune::clipboard::memory();rt.use_clipboard(&board);
+                settle(&mut rt);
+                rt.update(|s,tx|{
+                    let mut diff=s.changes.diff.as_ref().unwrap().borrow_mut();
+                    diff.scroll_to_line(0,LineRef::new(Side::New,1),tx);
+                    diff.set_selection(Some(LineRange::line(0,LineRef::new(Side::New,1))));
+                    assert_eq!(diff.selected_text().as_deref(),Some(new_head.as_str()));
+                });settle(&mut rt);
+                let elems=rt.elements();
+                let scroll=elems.iter().find(|e|e.path.contains("changes-native-diff/")&&e.key.as_deref()==Some("scroll")).unwrap();
+                let scroll_path=scroll.path.clone();
+                assert!(rt.scroll_max_f64(&scroll_path).unwrap().0<=0.01,"wrapped mode must not scroll horizontally");
+                let line=elems.iter().find(|e|!e.exiting&&e.key.as_deref()==Some("text")&&e.text.as_deref().is_some_and(|t|t.contains("new")&&t.contains("\u{754c}"))).expect("mounted long new line");
+                assert!(line.rect[3]>40.,"long unbroken line did not wrap: {:?}",line.rect);
+                assert!(line.rect[0]>=scroll.rect[0]-0.5&&line.rect[0]+line.rect[2]<=scroll.rect[0]+scroll.rect[2]+0.5,"code escaped viewport: {:?} vs {:?}",line.rect,scroll.rect);
+                let group=line.path.strip_suffix("/code/text").expect("native code row path");
+                let numbers=elems.iter().filter(|e|!e.exiting&&e.path.starts_with(&format!("{group}/"))&&matches!(e.key.as_deref(),Some("no"|"nn"|"n"))).count();
+                assert_eq!(numbers,1,"one source number per displayed wrapped side");
+                let mounted=elems.iter().filter(|e|!e.exiting&&e.key.as_deref()==Some("text")&&e.path.contains("changes-native-diff/")).count();
+                assert!(mounted>0&&mounted<200,"virtualized text cells: {mounted}/12000");
+                let path=line.path.clone();let rendered_bytes=line.text.as_ref().unwrap().len();
+                // Native text selection strips visual tab padding and inserted
+                // break opportunities, while keeping the original tab/Unicode.
+                rt.update(|_,tx|tx.select_text(path,0..rendered_bytes));settle(&mut rt);
+                rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});settle(&mut rt);
+                assert_eq!(board.text().as_deref().map(String::as_str),Some(new_head.as_str()),"visual wrapping must not modify copied bytes");
+                if let Some(dir)=std::env::var_os("AGENT_CHAT_CHANGES_CAPTURE_DIR"){
+                    let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                    painter.capture_subtree(&mut rt,"wrapped-diff-fixture").unwrap().with_rgba(|w,h,bytes|
+                        image::save_buffer(std::path::Path::new(&dir).join(format!("diff-wrap-{mode:?}-{width}.png")),bytes,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+                }
+                rt.update(|s,tx|s.changes.diff.as_ref().unwrap().borrow_mut().scroll_to_line(0,LineRef::new(Side::New,6000),tx));settle(&mut rt);
+                let elems=rt.elements();
+                assert!(elems.iter().any(|e|!e.exiting&&e.text.as_deref()==Some("new tail 5999")),"far source row must remain reachable");
+                let far=elems.iter().filter(|e|!e.exiting&&e.key.as_deref()==Some("text")&&e.path.contains("changes-native-diff/")).count();
+                assert!(far>0&&far<200);
+                assert!(rt.scroll_max_f64(&scroll_path).unwrap().0<=0.01);
+                println!("wrapped {mode:?} at {width}px: {mounted} then {far} mounted / 12000 source rows");
+            }
+        }
+    }
+
     #[test]
     fn native_pass_diff_documents_open_exact_reorder_and_close(){
         let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();

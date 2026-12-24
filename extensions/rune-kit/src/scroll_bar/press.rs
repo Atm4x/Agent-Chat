@@ -147,6 +147,11 @@ impl Bar {
         let scroll_to = |to: f32, tx: &mut rune::Tx| {
             if t.x {
                 tx.scroll_bar_to(target, to, at.offset[1]);
+            } else if t.settle_virtual_end && at.max[1]>0.0 && to>=at.max[1] {
+                // Rune's semantic end seek mounts and measures the virtual
+                // tail before landing. The numeric max observed before the
+                // drag can be many wrapped lines short after measurement.
+                tx.scroll_to_bottom_instant(target);
             } else {
                 tx.scroll_bar_to(target, at.offset[0], to);
             }
@@ -194,7 +199,15 @@ impl Bar {
                 }
             }
             Phase::Up => {
-                if self.step(Grip::release).is_some() {
+                if let Some(press)=self.step(Grip::release) {
+                    // The last physical move may have changed the estimated
+                    // extent before release. Honor only a thumb actually
+                    // released at the endpoint; no ordinary scrolling is
+                    // converted to bottom-following.
+                    if t.settle_virtual_end&&!t.x&&at.max[1]>0.0&&let BarPress::Thumb{grab,..}=press
+                        && offset_along(at,len,y-grab,t.min_thumb,a,t.pixels)>=at.max[1] {
+                        tx.scroll_to_bottom_instant(target);
+                    }
                     self.released();
                 }
             }

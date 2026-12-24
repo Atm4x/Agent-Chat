@@ -2,7 +2,7 @@
 use super::{MUTED, c, canvas};
 use rune::{El, Shape};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Icon {
     NewChat,
     Chat,
@@ -23,6 +23,7 @@ pub(super) enum Icon {
     Send,
     Shield,
     ShieldVerified,
+    Key,
     File,
     FileText,
     FileImage,
@@ -209,6 +210,13 @@ impl Icon {
             Send => &[
                 &[[6., 11.], [12., 5.], [18., 11.]],
                 &[[12., 5.], [12., 19.]],
+            ],
+            Key => &[
+                &[[8.2,5.],[11.3,5.9],[13.2,8.4],[13.2,10.4],[21.,10.4],
+                    [21.,13.4],[18.4,13.4],[18.4,16.],[15.4,16.],[15.4,13.4],
+                    [12.7,13.4],[10.9,15.2],[8.2,16.],[5.3,14.7],
+                    [3.6,12.1],[3.6,9.],[5.3,6.4],[8.2,5.]],
+                &[[7.,9.2],[8.6,9.2],[9.2,10.5],[8.6,11.8],[7.,11.8],[6.3,10.5],[7.,9.2]],
             ],
             Shield | ShieldVerified => &[&[
                 [12., 3.],

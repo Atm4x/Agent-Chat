@@ -30,6 +30,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "libsqlite3-sys", "hooks"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = "1.13.3"
+unicode-width = "=0.2.3"
 rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e", optional = true, features = ["tooling", "native-file-dialog"] }
 
 rune-kit = { path = "extensions/rune-kit", features = ["markdown", "math"], optional = true }
@@ -45,7 +46,7 @@ libc = "0.2"
 toml_edit = "=0.25.17"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_UI_Shell", "Win32_System_Com"] }
 
 
 [profile.dev]

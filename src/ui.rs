@@ -142,6 +142,7 @@ pub(crate) struct State {
     preferences_generation:u64,
     unread_total: i64,
     title_unread: Option<i64>,
+    unread_final_badge: Option<i64>,
 }
 const REPLY_REVEAL_MS:u128=240;
 struct ReplyReveal {
@@ -238,6 +239,7 @@ impl State {
             preferences_generation:store.desktop_preferences_generation(),
             unread_total: 0,
             title_unread:None,
+            unread_final_badge:None,
             language: UiLanguage::with_default(store.desktop_language().ok().flatten().as_deref(),store.desktop_locale_default()),
             store,
             endpoint,
@@ -1199,7 +1201,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         .child(row().key("message-identity-content-row").w_full().gap(10.).items_start()
         .child(if first_agent {transcript_agent_icon(name,m.origin.as_ref().is_some_and(|o|o.role==crate::pool::LEADER)).help(if m.kind=="intermediate"{format!("{name} · Progress report")}else{name.into()})}else{col().size(28.,1.).shrink()})
         .child(col().grow(1.).min_w(0.).gap(6.)
-            .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(format!("{} · {}",name,tr(crate::pool::role_label(&o.role))),11.5,650.,ACCENT).key(format!("message-author-{}",m.id))))
+            .children(m.origin.as_ref().filter(|_|first_agent).map(|o|l(pass_ui::transcript_author(name,&o.role),11.5,650.,ACCENT).key(format!("message-author-{}",m.id))))
             .child(body).children(response_chips)
             .children(changes::pass_diff_attachment(s,m.id))
             .children(legacy_image.map(|info|attachment_card(m.id,info,s)))
@@ -1533,11 +1535,11 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 /// Compact prefix sums map a single visual list onto the logical timeline.
 /// No per-call presentation descriptors are allocated here.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
-struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, empty_activity:Option<i64>, reference:Option<usize>, hoisted:bool }
+struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, reference:Option<usize>, hoisted:bool }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
 #[derive(Clone,Copy)]
-enum FlatPart { Reference(usize), Header(i64), Footer(i64), EmptyActivity(i64), Body(usize) }
+enum FlatPart { Reference(usize), Header(i64), Footer(i64), Body(usize) }
 impl FlatHistoryRows {
     fn new(s:&State)->Self {
         let grouped=!s.pass_by_row.is_empty()||!s.quiet_passes.is_empty();
@@ -1548,24 +1550,13 @@ impl FlatHistoryRows {
             let id=entry.id(&s.history.rows);
             let mut overlay=PassOverlay::default();
             if let Some(p)=s.pass_by_row.get(&id){
-                if seen.insert(p.id){
-                    overlay.head=Some(id);
-                    // A final-only durable pass may have no recorded tools or
-                    // progress at all. Open disclosure must show that fact,
-                    // not silently toggle an empty virtual segment. Never infer
-                    // emptiness from the currently mounted history window.
-                    if p.ended_ms.is_some() && p.first_row_id==p.final_message_id
-                        && p.last_row_id==p.final_message_id && !s.pass_is_closed(p){
-                        overlay.empty_activity=Some(id);
-                    }
-                }
+                if seen.insert(p.id){overlay.head=Some(id);}
                 let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
                 if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id.max(p.last_steering_id)==Some(last){overlay.tail=Some(id);}
                 overlay.hidden=s.pass_is_closed(p)&&p.final_message_id!=Some(id);
             }
             overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
-            if let Some(p)=s.quiet_passes.get(&id){if !s.pass_is_closed(p){overlay.empty_activity=Some(id);}}
-            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+usize::from(overlay.empty_activity.is_some())+2*usize::from(overlay.quiet.is_some());
+            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+2*usize::from(overlay.quiet.is_some());
             if !overlay.hidden{
                 end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.calls.len(),_=>0};
             }
@@ -1602,17 +1593,16 @@ impl FlatHistoryRows {
         if let Some(msg)=p.reference{if n==0{return FlatPart::Reference(msg);}n-=1;}
         if let Some(id)=p.head{
             if n==0{return FlatPart::Header(id);} n-=1;
-            if p.empty_activity.is_some(){if n==0{return FlatPart::EmptyActivity(id);}n-=1;}
         }
         let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())-usize::from(p.reference.is_some())
-            -usize::from(p.tail.is_some())-usize::from(p.empty_activity.is_some())-2*usize::from(p.quiet.is_some());
+            -usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some());
         if n<length{return FlatPart::Body(n);}
         n-=length;
         if let Some(id)=p.tail{
             if n==0{return FlatPart::Footer(id);} n-=1;
         }
         let id=p.quiet.expect("valid quiet-pass row");
-        if n==0{FlatPart::Header(id)}else if n==1&&p.empty_activity.is_some(){FlatPart::EmptyActivity(id)}else{FlatPart::Footer(id)}
+        if n==0{FlatPart::Header(id)}else{FlatPart::Footer(id)}
     }
     fn record<'a>(&self,s:&'a State,key:i64)->&'a crate::store::AgentPass {
         s.pass_by_row.get(&key).or_else(||s.quiet_passes.get(&key)).expect("pass row is scoped to the current view")
@@ -1625,12 +1615,12 @@ impl FlatHistoryRows {
         let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
         let p=self.overlay(i);
         if p.hidden{return None;}
-        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some())+usize::from(p.head.is_some()&&p.empty_activity.is_some());
+        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some());
         if surface.headline{return Some(base);}
         let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
         let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
         let row=base+1+call;
-        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())-usize::from(p.quiet.is_some()&&p.empty_activity.is_some())).then_some(row)
+        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())).then_some(row)
     }
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
@@ -1638,7 +1628,6 @@ impl FlatHistoryRows {
             FlatPart::Reference(msg)=>format!("pass-reply-row-{}",s.history.rows[msg].id),
             FlatPart::Header(id)=>pass_ui::header_key(self.record(s,id).id,self.overlay(i).reference.is_some()),
             FlatPart::Footer(id)=>format!("pass-footer-{}",self.record(s,id).id),
-            FlatPart::EmptyActivity(id)=>format!("pass-empty-activity-{}",self.record(s,id).id),
             FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
         }
     }
@@ -1648,7 +1637,6 @@ impl FlatHistoryRows {
             FlatPart::Reference(msg)=>row().w_full().min_w(0.).pl(37.)
                 .children(reply_reference::render(&s.history.rows[msg],s,s.active.as_deref().unwrap_or(""))),
             FlatPart::Header(id)=>pass_ui::header(s,self.record(s,id),self.overlay(i).reference.is_some()),
-            FlatPart::EmptyActivity(id)=>pass_ui::empty_activity(self.record(s,id)),
             FlatPart::Footer(id)=>{
                 let record=self.record(s,id);
                 col().w_full().min_w(0.).child(pass_ui::footer(record))
@@ -1683,7 +1671,7 @@ impl FlatHistoryRows {
     fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
         match self.part(i,sub){
-            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,FlatPart::EmptyActivity(_)=>32.,
+            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,
             FlatPart::Body(sub)=>{
                 let height=match &s.tool_timeline[i]{
                     crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
@@ -1861,6 +1849,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let visual_animate=s.visual.graphics.active(s.visible,&s.active_message_ids);
     let animate=visual_animate;
     let search_changed=s.poll_history_search(tx)|global_search::poll(s,tx);
+    let artifact_preview_changed=s.poll_artifact_preview(tx);
     let now=std::time::Instant::now();
     s.pass_clocks.tick(s.visible);
     const REPLY_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f52504c59);
@@ -1879,7 +1868,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let paint_in=if s.search_pending.is_some(){Duration::from_millis(16)}
         else if animate{Duration::from_millis(33)}else{cadence};
     tx.wake_after(if data_in.is_zero(){paint_in}else{paint_in.min(data_in)});
-    if !data_in.is_zero(){return animate||search_changed;}
+    if !data_in.is_zero(){return animate||search_changed||artifact_preview_changed;}
     s.last_tick=Some(now);
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.artifacts.unsaved();
@@ -1888,7 +1877,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let prior_chat=s.active.clone();
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
     s.last_incoming=incoming.0;
-    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let mut changed=artifact_preview_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if prior_chat.is_some() && prior_chat==s.active {
             let prior_reveals=s.reply_reveals.len();
@@ -1899,25 +1888,29 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     }
     // Coalesce turns arriving in the same poll, never replay historical alerts.
     if incoming.2>0 {
-        if s.store.desktop_sound() {crate::notifications::sound();}
-        if !s.focused || !s.visible {crate::notifications::attention(true);}
+        crate::notifications::sound_if_final(incoming.2,s.store.desktop_sound());
     }
+    // Badge is independently derived from durable unread final replies; progress
+    // and tool events do not increment it and no receipt is synthesized here.
+    if s.unread_final_badge.is_none()||s.title_unread!=Some(s.unread_total)||incoming.1>0 {
+        if let Ok(count)=s.store.unread_final_reply_count(){s.unread_final_badge=Some(count);}
+    }
+    if let Some(count)=s.unread_final_badge{crate::notifications::badge(count);}
     if s.title_unread!=Some(s.unread_total) {
         s.title_unread=Some(s.unread_total);
         tx.set_title(if s.unread_total>0{format!("Agent Chat ({})",s.unread_total)}else{"Agent Chat".into()});
-        if s.unread_total==0 {crate::notifications::attention(false);}
     }
     changed || animate || search_changed
 }
 pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     rune::orderly_exit();
+    #[cfg(windows)] rune::set_app_icon_resource(101);
     if let Err(e)=store.create_pool_chat("Main",true){eprintln!("Managed chat startup: {e}");}
     let mut spec=AppSpec::new("Agent Chat",(1200.,850.),||panic!("initialized by app"),view);
     spec.on_key=Some(global_search::key);
     spec.poll=Some(poll_ui);
     let mut app=App::new(spec).on_focus(|s,focused,tx|{
         s.focused=focused;s.last_tick=None;
-        if focused {crate::notifications::attention(false);}
         poll_ui(s,0.,tx);
     }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
     if std::env::var_os("AGENT_CHAT_CPU_ONLY").is_some(){app=app.cpu_first(rune::CpuFirst::Only);}

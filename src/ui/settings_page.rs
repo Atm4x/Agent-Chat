@@ -9,7 +9,7 @@ const NAV_HOVER:&str="#282828";
 pub(super) enum Section { General, Access, Signatures, CodexMcp }
 impl Section {
     fn title(self)->&'static str { match self {Self::General=>"General",Self::Access=>"Access",Self::Signatures=>"Signatures",Self::CodexMcp=>"Codex MCP"} }
-    fn icon(self)->Icon {match self{Self::General=>Icon::Gear,Self::Access=>Icon::Shield,Self::Signatures=>Icon::ShieldVerified,Self::CodexMcp=>Icon::Plug}}
+    fn icon(self,signature_warning:bool)->Icon {match self{Self::General=>Icon::Gear,Self::Access=>Icon::Key,Self::Signatures=>if signature_warning{Icon::Shield}else{Icon::ShieldVerified},Self::CodexMcp=>Icon::Plug}}
     fn key(self)->&'static str {match self{Self::General=>"app-settings-general",Self::Access=>"app-settings-access",Self::Signatures=>"app-settings-signatures",Self::CodexMcp=>"app-settings-codex-mcp"}}
     fn subtitle(self)->&'static str {match self{
         Self::General=>"Language and notification preferences.",
@@ -29,12 +29,14 @@ impl State {
         self.pool_ui.pick_chat=None;
         self.pool_ui.modal=None;
         self.visual.active_popup=None;
+        self.pool_ui.remove_hello_binding=None;
         self.pool_ui.settings_page=Some(section);
         self.pool_ui.timeout_picker=false;
         self.error.clear();
         if section==Section::CodexMcp{self.run_codex_mcp(crate::codex_mcp::Action::Inspect);}
     }
     pub(super) fn close_settings(&mut self){
+        self.pool_ui.remove_hello_binding=None;
         self.pool_ui.settings_page=None;
         self.pool_ui.access_picker=false;
         self.pool_ui.timeout_picker=false;
@@ -44,10 +46,13 @@ impl State {
 fn body_note(text:&str)->El{l(tr(text),13.,420.,MUTED).wrap().min_w(0.)}
 fn surface(body:El)->El{col().w_full().min_w(0.).padding(14.).gap(10.).fill(c(PANEL)).radius(9.).child(body)}
 pub(super) fn setting_row(title:&str,description:impl Into<String>,control:El)->El{
+    setting_row_toned(title,description,control,false)
+}
+pub(super) fn setting_row_toned(title:&str,description:impl Into<String>,control:El,warning:bool)->El{
     row().w_full().min_w(0.).items_center().gap(12.)
         .child(col().grow(1.).min_w(0.).gap(3.)
             .child(l(tr(title),14.,650.,INK).wrap())
-            .child(l(description.into(),12.,420.,MUTED).wrap().min_w(0.)))
+            .child(l(description.into(),12.,420.,if warning{"#ff858d"}else{MUTED}).wrap().min_w(0.)))
         .child(control.shrink_by(0.))
 }
 fn general(s:&State)->El{
@@ -137,24 +142,35 @@ fn default_access(s:&State,k:&Kit,overlays:&mut Vec<El>)->El{
         .child(surface(setting_row("Default access level",tr(if full{"Full uses the Windows account within the new chat's approved profile. If unavailable or write-blocked, the chat stays Restricted."}else{"Commands use the restricted workspace by default."}),picker)))
         .child(surface(setting_row("Command timeout",tr("Maximum local command duration for new chats. Unlimited removes the timer, not cancellation or access checks."),timeout_picker(s,seconds,None,k,overlays))))
 }
+/// Shared warning predicate for the sidebar and the real authorization
+/// control, including a lease that has elapsed between snapshot polls.
+pub(super) fn signature_warning(s:&State)->Option<&'static str>{
+    let device=&s.pool_ui.snapshot.device;
+    let now=crate::approval::now() as i64;
+    let expired=device.authorization_expired||device.lease_expires_at.is_some_and(|until|until<=now);
+    if s.pin.is_some()&&device.enrolled&&!expired&&device.lease_expires_at.is_some_and(|until|until>now){return None;}
+    Some(if !device.enrolled{"Windows Hello is not configured. Open app settings to connect it."}
+        else if expired{"Your Windows Hello authorization expired. Open app settings to renew it."}
+        else{"Windows Hello is paired but not authorized for this app session."})
+}
+pub(super) fn signature_warning_badge(key:&str,help:&str)->El{
+    col().key(key).size(14.,14.).shrink().radius(7.).fill(c("#d71935"))
+        .items_center().justify_center().label(help).help(help)
+        .child(l("!",10.,750.,"#ffffff").a11y_hidden())
+}
 fn selection_row(s:&State,section:Section,compact:bool)->El{
     let selected=s.pool_ui.settings_page==Some(section);
     let label=tr(section.title());
-    let device=&s.pool_ui.snapshot.device;
-    let warning=section==Section::Signatures&&!(s.pin.is_some()&&device.enrolled&&!device.authorization_expired&&
-        device.lease_expires_at.is_some_and(|until|until>crate::approval::now() as i64));
-    let warning_label=tr(if !device.enrolled{"Windows Hello is not configured. Open app settings to connect it."}
-        else if device.authorization_expired{"Your Windows Hello authorization expired. Open app settings to renew it."}
-        else{"Windows Hello is paired but not authorized for this app session."});
-    let badge=||col().key("settings-signatures-warning").size(14.,14.).shrink().radius(7.)
-        .fill(c("#d71935")).items_center().justify_center().label(warning_label).help(warning_label)
-        .child(l("!",10.,750.,"#ffffff").a11y_hidden());
+    let warning_label=(section==Section::Signatures).then(||signature_warning(s)).flatten().map(tr);
+    let warning=warning_label.is_some();
+    let warning_label=warning_label.unwrap_or(label);
+    let badge=||signature_warning_badge("settings-signatures-warning",warning_label);
     row().key(section.key()).w_full().min_w(0.).h(38.).radius(7.).px(if compact {7.}else{10.}).gap(9.)
         .items_center().justify_center().fill(c(if selected{action_style::ACTION_TILE}else{NAV_BACKGROUND}))
         .hover(c(if selected{"#414141"}else{NAV_HOVER})).press(c(action_style::ACTION_TILE))
         .chrome_choice(ChoiceRole::Option).checked(selected).focusable(true).press_on_return()
         .label(if warning{format!("{label}: {warning_label}")}else{label.to_owned()}).help(if warning{warning_label}else{label})
-        .child(section.icon().draw(18.,if selected{INK}else{MUTED}).key(if section==Section::Signatures{"settings-signatures-icon"}else{"settings-section-icon"}))
+        .child(section.icon(warning).draw(18.,if warning{"#ff565f"}else if selected{INK}else{MUTED}).key(match section{Section::Signatures=>"settings-signatures-icon",Section::Access=>"settings-access-icon",_=>"settings-section-icon"}))
         .children((!compact).then(||l(label,13.,if selected{650.}else{500.},if selected{INK}else{MUTED}).grow(1.).min_w(0.).truncate()))
         .children(warning.then(||if compact{badge().absolute(24.,1.)}else{badge()}))
         .on_press(move|s:&mut State|{if s.pool_ui.settings_page!=Some(section){s.open_settings(section);}})
@@ -174,6 +190,10 @@ mod tests{
         let mut rt=rune::Runtime::new(state,super::super::view,(900.,720.),rune::Env::new(true,1.));
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert!(rt.find("settings-signatures-icon").is_some());
+        assert!(rt.find("settings-access-icon").is_some());
+        assert!(Section::Access.icon(false)==Icon::Key);
+        assert!(Section::Signatures.icon(true)==Icon::Shield);
+        assert!(Section::Signatures.icon(false)==Icon::ShieldVerified);
         assert!(rt.find("settings-signatures-warning").is_some());
         assert!(rt.find("settings-access-picker-icon").is_some());
         let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
@@ -200,6 +220,120 @@ mod tests{
         assert!(rt.find("settings-profile-full").is_some());
         assert_eq!(rt.elements().iter().filter(|e|!e.exiting&&e.key.as_deref()==Some("access-profile-icon")).count(),2);
     }
+    #[test]
+    #[cfg(windows)]
+    fn native_signature_actions_are_buttons_and_binding_requires_confirmation(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let pin=store.pin().unwrap().unwrap();
+        let mut s=State::new(store.clone(),"signature fixture".into());
+        s.set_ui_language(UiLanguage::Russian);s.open_settings(Section::Signatures);
+        s.pool_ui.snapshot.device.fixture=false;
+        let mut rt=rune::Runtime::new(s,super::super::view,(900.,720.),rune::Env::new(true,1.));
+        let board=rune::clipboard::memory();rt.use_clipboard(&board);
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..24{rt.frame(0.016);}};
+        let point=|rt:&rune::Runtime<State>,key:&str|{let [x,y,w,h]=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).expect(key).rect;(x+w/2.,y+h/2.)};
+        let click=|rt:&mut rune::Runtime<State>,key:&str|{let (x,y)=point(rt,key);rt.pointer_move(x,y);rt.pointer_down(x,y);rt.pointer_up(x,y);settle(rt);};
+        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+        let mut sample=|rt:&mut rune::Runtime<State>,key:&str|painter.capture_subtree(rt,key).unwrap().with_rgba(|w,h,b|{let i=(h as usize/2*w as usize+4)*4;[b[i],b[i+1],b[i+2]]}).unwrap();
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|{
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                let mut p=rune::render::cpu_boot::CpuPainter::new(1);
+                p.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        };
+        settle(&mut rt);rt.pointer_move(0.,0.);settle(&mut rt);
+        capture(&mut rt,"signature-buttons-rest.png");
+        for key in ["global-device-authorize","global-device-revoke-lease","global-device-copy-fingerprint","global-device-remove-binding"]{
+            let rest=sample(&mut rt,key);
+            assert!(rest[0]>40,"button cannot blend with settings panel: {key}: {rest:?}");
+            if key.ends_with("remove-binding"){assert!(rest[0]>rest[1]+24&&rest[0]>rest[2]+20,"danger must be red at rest");}
+            let (x,y)=point(&rt,key);rt.pointer_move(x,y);settle(&mut rt);
+            assert_eq!(rt.cursor(),rune::Cursor::Pointer,"{key}");
+            let hover=sample(&mut rt,key);assert!(hover[0]>rest[0],"visible hover for {key}: {rest:?} -> {hover:?}");
+            if key.ends_with("remove-binding"){capture(&mut rt,"signature-buttons-hover.png");}
+            rt.pointer_down(x,y);settle(&mut rt);let pressed=sample(&mut rt,key);assert_ne!(pressed,hover,"pressed feedback for {key}");
+            // Release outside; verify press does not accidentally invoke actions.
+            rt.pointer_move(0.,0.);rt.pointer_up(0.,0.);settle(&mut rt);
+        }
+        click(&mut rt,"global-device-copy-fingerprint");assert_eq!(board.text().as_deref().map(String::as_str),Some(pin.fingerprint().as_str()));
+        click(&mut rt,"global-device-remove-binding");assert!(rt.state.pool_ui.remove_hello_binding.is_some());assert_eq!(store.pin().unwrap(),Some(pin.clone()));
+        assert!(!rt.state.hello_job.busy());capture(&mut rt,"signature-remove-confirmation.png");
+        click(&mut rt,"hello-binding-cancel");assert!(rt.state.pool_ui.remove_hello_binding.is_none());assert_eq!(store.pin().unwrap(),Some(pin.clone()));assert!(!rt.state.hello_job.busy());assert!(rt.state.error.is_empty());
+        click(&mut rt,"global-device-remove-binding");
+        // Offscreen runtime has no active process window; the exact existing
+        // platform gate is reached only after explicit acceptance and fails closed.
+        assert!(crate::owner_platform::capture_parent().is_err());
+        click(&mut rt,"hello-binding-accept");assert!(rt.state.pool_ui.remove_hello_binding.is_none());
+        assert_eq!(rt.state.error,"No active Agent Chat window");assert_eq!(store.pin().unwrap(),Some(pin.clone()));
+        rt.update(|s,_|s.error.clear());settle(&mut rt);
+        click(&mut rt,"global-device-revoke-lease");assert!(store.pool_snapshot().unwrap().device.lease_expires_at.is_none());assert_eq!(store.pin().unwrap(),Some(pin));
+    }
+
+    #[test]
+    fn native_signature_action_warning_tracks_device_authorization(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let mut state=State::new(store.clone(),"signature fixture".into());
+        state.set_ui_language(UiLanguage::Russian);
+        state.open_settings(Section::Signatures);
+        let mut rt=rune::Runtime::new(state,super::super::view,(900.,720.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>| {rt.frame(0.016);rt.settle_all();rt.frame(0.016);};
+        let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).map(|e|e.rect);
+        let marker=|rt:&rune::Runtime<State>,action:&str|{
+            let badge=rect(rt,"global-device-authorization-warning").expect("action-specific warning");
+            let button=rect(rt,action).expect("existing authorization action");
+            assert!(badge[0]+badge[2]<=button[0]+0.5&&button[0]-badge[0]-badge[2]<=10.,"warning belongs beside authorization action: {badge:?}, {button:?}");
+            assert!((badge[1]+badge[3]/2.-button[1]-button[3]/2.).abs()<=1.);
+            assert!(rect(rt,"settings-signatures-warning").is_some());
+        };
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|{
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
+                painter.capture_subtree(rt,"settings-shell").unwrap().with_rgba(|w,h,bytes|
+                    image::save_buffer(std::path::Path::new(&dir).join(name),bytes,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        };
+        let icon_pixels=|rt:&mut rune::Runtime<State>|{
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
+            painter.capture_subtree(rt,"settings-signatures-icon").unwrap().with_rgba(|_,_,bytes|bytes.to_vec()).unwrap()
+        };
+        settle(&mut rt);
+        assert!(signature_warning(&rt.state).unwrap().contains("not configured"));
+        marker(&rt,"global-device-enroll");
+        let warning_icon=icon_pixels(&mut rt);
+        capture(&mut rt,"settings-signatures-unpaired.png");
+        // Test the production state transitions against an actual synthetic
+        // lease. The fixture flag alone is cleared in the view to exercise
+        // the ordinary Windows Hello action row; never invoke OS enrollment.
+        store.authorize_synthetic_owner_for_acceptance();
+        rt.update(|s,_|{s.refresh();s.pool_ui.snapshot.device.fixture=false;});settle(&mut rt);
+        assert!(rt.state.pin.is_some()&&rt.state.pool_ui.snapshot.device.enrolled);
+        assert!(signature_warning(&rt.state).is_none());
+        assert!(rect(&rt,"global-device-authorize").is_some());
+        assert!(rect(&rt,"settings-signatures-warning").is_none());
+        assert!(rect(&rt,"global-device-authorization-warning").is_none());
+        let verified_icon=icon_pixels(&mut rt);
+        assert_ne!(warning_icon,verified_icon,"actual rendered shield changes with authorization");
+        capture(&mut rt,"settings-signatures-authorized.png");
+
+        store.expire_synthetic_device_for_acceptance();
+        rt.update(|s,_|{s.refresh();s.pool_ui.snapshot.device.fixture=false;});settle(&mut rt);
+        assert!(signature_warning(&rt.state).unwrap().contains("expired"));
+        marker(&rt,"global-device-authorize");
+        capture(&mut rt,"settings-signatures-expired.png");
+        rt.set_viewport((408.,760.),1.);settle(&mut rt);
+        marker(&rt,"global-device-authorize");
+        let button=rect(&rt,"global-device-authorize").unwrap();
+        assert!(button[0]+button[2]<=408.5,"narrow action stays in settings viewport: {button:?}");
+        capture(&mut rt,"settings-signatures-expired-narrow.png");
+
+        store.revoke_pool_device_access().unwrap();
+        rt.update(|s,_|{s.refresh();s.pool_ui.snapshot.device.fixture=false;});settle(&mut rt);
+        assert!(signature_warning(&rt.state).unwrap().contains("paired but not authorized"));
+        marker(&rt,"global-device-authorize");
+        capture(&mut rt,"settings-signatures-revoked-narrow.png");
+    }
+
 }
 pub(super) fn view(s:&State,section:Section,width:f32,k:&Kit,overlays:&mut Vec<El>)->El{
     let compact=width<570.;
@@ -212,6 +346,7 @@ pub(super) fn view(s:&State,section:Section,width:f32,k:&Kit,overlays:&mut Vec<E
         .child(col().key("settings-nav-divider").h(1.).w_full().fill(c(EDGE)))
         .children((!compact).then(||l(tr("App settings"),11.,650.,MUTED).key("settings-nav-heading").px(9.).pt(12.).pb(4.)))
         .children([Section::General,Section::Access,Section::Signatures,Section::CodexMcp].into_iter().map(|page|selection_row(s,page,compact)));
+    if section==Section::Signatures{agent_pool::hello_binding_confirmation(s,k,overlays);}
     let content=match section{
         Section::General=>general(s),
         Section::Access=>default_access(s,k,overlays),

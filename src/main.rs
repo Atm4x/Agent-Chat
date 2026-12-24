@@ -79,6 +79,8 @@ mod presentation;
 mod store;
 #[cfg(feature = "desktop")]
 mod notifications;
+#[cfg(feature = "desktop")]
+mod taskbar_badge;
 #[cfg(any(feature="desktop",test))]
 mod frame_profile;
 #[cfg(feature="desktop")]

@@ -3525,11 +3525,13 @@ pub(super) mod lifecycle_http_tests {
             "text":"Still working","kind":"intermediate","request_id":"progress"
         }))).await["message_id"].as_i64().unwrap();
         assert_eq!(s.incoming_since(before).unwrap(),(interm,1,0));
+        assert_eq!(s.unread_final_reply_count().unwrap(),0);
         let invalid=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,json!({
             "jsx":"<Document><Math tex='x'>y</Math></Document>","kind":"final","request_id":"invalid"
         }))}),false).await;
         assert_eq!(invalid["isError"],true);
         assert_eq!(s.incoming_since(interm).unwrap(),(interm,0,0));
+        assert_eq!(s.unread_final_reply_count().unwrap(),0);
         let tex=r"\begin{aligned}
 \frac{1}{n}\sum_{i=1}^{n} x_i &< 5 \\
 \mathrm{SE}(\bar{x}) &= \frac{s}{\sqrt{n}}
@@ -3550,9 +3552,13 @@ pub(super) mod lifecycle_http_tests {
         let mid=answer["message_id"].as_i64().unwrap();
         assert_eq!(answer["finished_through_message_id"],instruction);
         assert_eq!(s.incoming_since(interm).unwrap(),(mid,1,1));
+        assert_eq!(s.unread_final_reply_count().unwrap(),1);
         assert_eq!(client.call("managed_send_message",final_args).await["message_id"],mid);
         assert_eq!(s.incoming_since(mid).unwrap(),(mid,0,0));
         assert_eq!(s.incoming_since(s.incoming_head().unwrap()).unwrap(),(mid,0,0));
+        assert_eq!(s.unread_final_reply_count().unwrap(),1,"replaying final does not increment the badge");
+        s.mark_read(&chat,interm).unwrap();assert_eq!(s.unread_final_reply_count().unwrap(),1);
+        s.mark_read(&chat,mid).unwrap();assert_eq!(s.unread_final_reply_count().unwrap(),0);
         server.abort();
     }
 

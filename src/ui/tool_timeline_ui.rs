@@ -456,6 +456,31 @@ mod anchoring_tests {
     }
 
     #[test]
+    fn native_tool_code_wraps_unbroken_output_with_exact_copy(){
+        fn view(s:&String,_:&mut rune::Cx<String>)->El{
+            col().key("tool-wrap-fixture").w_full().h_full().child(code_block(s,158.).key("tool-wrap"))
+        }
+        let source=format!("\t{}\nend", "\u{0416}\u{754c}x".repeat(150));
+        for width in [400.,1120.] {
+            let mut rt=rune::Runtime::new(source.clone(),view,(width,320.),rune::Env::new(true,1.));
+            for _ in 0..24{rt.frame(0.016);}
+            let elems=rt.elements();
+            let scroll=elems.iter().find(|e|e.key.as_deref()==Some("tool-wrap")).unwrap();
+            let text=elems.iter().find(|e|e.text.as_deref()==Some(source.as_str())).unwrap();
+            assert!(rt.scroll_max_f64(&scroll.path).unwrap().0<=0.01);
+            assert!(text.rect[0]+text.rect[2]<=scroll.rect[0]+scroll.rect[2]+0.5);
+            assert!(text.rect[3]>34.,"long token must wrap: {:?}",text.rect);
+            let board=rune::clipboard::memory();rt.use_clipboard(&board);
+            let path=text.path.clone();
+            rt.update(|_,tx|tx.select_text(path,0..source.len()));
+            rt.frame(0.016);
+            rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});
+            rt.frame(0.016);
+            assert_eq!(board.text().as_deref().map(String::as_str),Some(source.as_str()));
+        }
+    }
+
+    #[test]
     fn native_tool_folds_hold_clicked_pixel_when_history_was_following_tail() {
         let settle=|rt:&mut rune::Runtime<State>| {for _ in 0..28 {rt.frame(0.016);}};
         let rect=|rt:&rune::Runtime<State>, key:&str| {

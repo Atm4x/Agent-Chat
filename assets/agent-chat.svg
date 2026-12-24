@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="88 66 506 506">
+  <defs>
+    <linearGradient id="graphite" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#26292d"/>
+      <stop offset="1" stop-color="#191c20"/>
+    </linearGradient>
+  </defs>
+  <rect x="98" y="76" width="486" height="486" rx="96" fill="url(#graphite)"/>
+  <path fill="#f7f8f9" d="M 211 336 L 286 193 Q 298 172 321 172 L 357 172 Q 380 172 394 198 L 460 324 L 401 324 Q 389 324 383 311 L 339 224 L 291 322 Q 284 336 270 336 Z"/>
+  <path fill="#f7f8f9" d="M 145 470 L 188 384 Q 197 367 215 367 L 272 367 L 247 418 L 225 460 Q 219 470 204 470 Z"/>
+  <path fill="#94f3d9" d="M 246 418 L 271 367 L 282 367 Q 292 367 298 355 L 312 328 Q 320 314 339 314 L 382 314 L 405 366 L 352 366 Q 341 366 335 380 L 321 405 Q 313 418 296 418 Z"/>
+  <path fill="#f7f8f9" d="M 404 361 L 461 361 Q 477 361 486 378 L 533 470 L 474 470 Q 456 470 447 450 Z"/>
+</svg>

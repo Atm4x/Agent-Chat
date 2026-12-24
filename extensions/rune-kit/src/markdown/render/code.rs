@@ -455,7 +455,7 @@ impl Renderer<'_> {
             let color = crate::legible(color, row_fill.unwrap_or(base_fill), s.text_floor);
             let shown = if line.is_empty() { " " } else { line };
             let mut line_text = tabbed(shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
-            if self.wrap_anywhere {
+            if self.wrap_anywhere || self.wrap_code_default() {
                 line_text = line_text.wrap_anywhere();
             }
             let mut r = row()

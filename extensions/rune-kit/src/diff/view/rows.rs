@@ -182,7 +182,7 @@ impl View {
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
         let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
-        t = if st.wraps() { t.w_full() } else { t.nowrap() };
+        t = if st.wraps() { t.w_full().min_w(0.).wrap_anywhere().wrap_greedy() } else { t.nowrap() };
         if split_unwrapped {
             t = t.live_offset(st.split_scroll_x());
         }

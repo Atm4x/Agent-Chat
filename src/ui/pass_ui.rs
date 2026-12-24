@@ -82,11 +82,22 @@ pub(super) fn header_key(id:i64,with_reference:bool)->String {
     if with_reference{format!("pass-header-{id}-reply")}else{format!("pass-header-{id}")}
 }
 
+pub(super) fn transcript_author(name:&str,role:&str)->String {
+    if role==crate::pool::LEADER {format!("{name} · {}",tr(crate::pool::role_label(role)))}else{name.to_owned()}
+}
+
+/// Determine disclosure from durable pass membership, not the mounted slice.
+fn has_activity(p:&AgentPass)->bool {
+    p.steering_count>0 || p.first_row_id.is_some_and(|id|Some(id)!=p.final_message_id)
+        || p.last_row_id.is_some_and(|id|Some(id)!=p.final_message_id)
+}
+
 pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
     let id=p.id;
     let closed=s.pass_is_closed(p);
     let running=p.ended_ms.is_none();
-    let ink=if s.pass_clocks.hovered==Some(id){INK}else{MUTED};
+    let expandable=has_activity(p);
+    let ink=if expandable&&s.pass_clocks.hovered==Some(id){INK}else{MUTED};
     let label=tr(if running{"Working for"}else{"Worked for"});
     let arrow=if closed{vec![[5.,4.],[9.,8.],[5.,12.]]}else{vec![[4.,6.],[8.,10.],[12.,6.]]};
     let arrow=canvas(Shape::new().stroke(arrow,1.4,c(ink)).view_box(16.,16.)).size(14.,14.).shrink();
@@ -103,18 +114,15 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
         l(elapsed(duration(p,0),s.language),12.,500.,ink).truncate().min_w(0.).key(format!("pass-clock-{id}"))
     };
     let name=crate::pool::model_label(&p.model);
-    let role=tr(crate::pool::role_label(&p.role));
-    let identity=format!("{name} \u{00b7} {role}");
-    row().key(header_key(id,with_reference)).w_full().min_w(0.).h(28.).items_center().gap(10.)
-        .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
-        .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
-        .child(row().key(format!("pass-toggle-{id}")).min_w(0.).h(26.).items_center().gap(4.)
+    let identity=transcript_author(name,&p.role);
+    let timing=row().min_w(0.).h(26.).items_center().gap(4.)
+        .child(l(label,12.,500.,ink).shrink()).child(clock)
+        .children((p.steering_count>0).then(||row().h(19.).min_w(0.).px(6.).radius(6.).fill(c(super::SURFACE)).items_center()
+            .key(format!("pass-steering-count-{id}"))
+            .child(l(steering_label(p.steering_count,s.language),10.5,550.,ink).truncate().min_w(0.))));
+    let timing=if expandable {timing.key(format!("pass-toggle-{id}"))
             .chrome_button().focusable(true).press_on_return()
             .label(if p.steering_count>0 {format!("{}, {}",tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}),steering_label(p.steering_count,s.language))}else{tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}).into()})
-            .child(l(label,12.,500.,ink).shrink()).child(clock)
-            .children((p.steering_count>0).then(||row().h(19.).min_w(0.).px(6.).radius(6.).fill(c(super::SURFACE)).items_center()
-                .key(format!("pass-steering-count-{id}"))
-                .child(l(steering_label(p.steering_count,s.language),10.5,550.,ink).truncate().min_w(0.))))
             .child(arrow)
             .on_hover_change(move|s:&mut State,on,_|{
                 if on{s.pass_clocks.hovered=Some(id);}
@@ -135,12 +143,11 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
                 s.visual.active_popup=None;
                 s.refresh();
                 tx.instant();
-            }))
-
-}
-pub(super) fn empty_activity(p:&AgentPass)->El {
-    col().key(format!("pass-empty-activity-{}",p.id)).w_full().min_w(0.).min_h(25.).pl(37.).pb(7.)
-        .child(l(tr("No tool calls or progress messages were recorded for this turn."),11.5,450.,MUTED).wrap())
+            })}else{timing.key(format!("pass-duration-{id}"))};
+    row().key(header_key(id,with_reference)).w_full().min_w(0.).h(28.).items_center().gap(10.)
+        .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
+        .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
+        .child(timing)
 }
 
 pub(super) fn footer(p:&AgentPass)->El {
@@ -218,7 +225,7 @@ mod tests{
         };
         settle(&mut rt);
         assert!(exists(&rt,&format!("entry-{p1}"))&&exists(&rt,&format!("entry-{p2}")));
-        assert_eq!(rt.elements().iter().filter(|e|!e.exiting&&e.text.as_deref()==Some("GPT-6.2 Sol \u{00b7} Worker")).count(),1);
+        assert_eq!(rt.elements().iter().filter(|e|!e.exiting&&e.key.as_deref().is_some_and(|k|k.starts_with("pass-author-")||k.starts_with("message-author-"))&&e.text.as_deref()==Some("GPT-6.2 Sol")).count(),1);
         assert!(exists(&rt,&format!("tool-group-{tool}")));
         let before=rect(&rt);
         click(&mut rt);
@@ -424,15 +431,11 @@ mod tests{
             let has=|rt:&rune::Runtime<State>,key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
             assert!(has(&rt,format!("pass-header-{}",pass.id)));
             assert!(has(&rt,format!("entry-{mid}")));
-            let empty=format!("pass-empty-activity-{}",pass.id);
-            assert!(!has(&rt,empty.clone()));
-            if terminal_text{capture_activity_fixture(&mut rt,"pass-final-only-closed.png");}
-            let click=|rt:&mut rune::Runtime<State>|{
-                let toggle=format!("pass-toggle-{}",pass.id);
-                let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
-                rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
-                for _ in 0..28{rt.frame(0.016);}
-            };
+            assert!(!has(&rt,format!("pass-toggle-{}",pass.id)),"no recorded activity means no disclosure");
+            assert!(has(&rt,format!("pass-duration-{}",pass.id)));
+            let author=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some(&format!("pass-author-{}",pass.id))).unwrap().text.clone();
+            assert_eq!(author.as_deref(),Some("GPT-6.2 Sol"));
+            if terminal_text{capture_activity_fixture(&mut rt,"pass-final-only-no-disclosure.png");}
             if let Some(answer)=answer{
                 assert!(has(&rt,format!("entry-{answer}")));
                 assert!(!has(&rt,format!("pass-footer-{}",pass.id)));
@@ -440,14 +443,7 @@ mod tests{
                 assert!(has(&rt,format!("pass-footer-{}",pass.id)));
                 assert_eq!(store.history(&chat).unwrap().len(),1,"a neutral receipt is not a fabricated message");
             }
-            click(&mut rt);
-            assert!(has(&rt,empty.clone()),"an expanded final-only/quiet pass should explain absent recorded activity");
-            if terminal_text{capture_activity_fixture(&mut rt,"pass-final-only-open.png");}
-            assert!(rt.state.expanded_completed_passes.contains(&pass.id));
-            if let Some(answer)=answer{assert!(has(&rt,format!("entry-{answer}")));}
-            click(&mut rt);
-            assert!(!has(&rt,empty));
-            assert!(!rt.state.expanded_completed_passes.contains(&pass.id));
+
         }
     }
 
