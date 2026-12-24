@@ -1968,11 +1968,9 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
     }else if managed.root.is_none(){
         profile=profile.child(note(tr("The app workspace is unavailable. Check the local Agent Chat setup.")));
     }
-    body.child(profile).child(col().w_full().gap(5.)
-        .child(row().w_full().items_center().gap(8.)
-            .child(l(tr("Command timeout"),12.,650.,INK).grow(1.).key("managed-timeout-title"))
-            .child(super::settings_page::timeout_picker(s,managed.max_shell_timeout_seconds,Some(&chat.id),k,overlays)))
-        .child(note(tr("Maximum duration for new commands in this chat."))))
+    body.child(profile).child(row().w_full().items_center().gap(8.)
+        .child(l(tr("Command timeout"),12.,650.,INK).grow(1.).key("managed-timeout-title"))
+        .child(super::settings_page::timeout_picker(s,managed.max_shell_timeout_seconds,Some(&chat.id),k,overlays)))
 }
 
 pub(super) fn overlays(
@@ -2939,6 +2937,10 @@ mod tests {
         let trigger=rect(&rt,"managed-access-picker").unwrap();
         let title=rect(&rt,"managed-access-title").unwrap();let timeout=rect(&rt,"managed-timeout-title").unwrap();
         assert!((title[3]-timeout[3]).abs()<0.5,"different title font heights: {title:?}, {timeout:?}");
+        let timeout_button=rect(&rt,"managed-timeout-picker").unwrap();
+        assert!((timeout[1]+timeout[3]/2.-timeout_button[1]-timeout_button[3]/2.).abs()<0.5);
+        assert!(!rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref().is_some_and(|text|text=="Maximum duration for new commands in this chat."||text=="Максимальное время новых команд этого чата.")));
+        assert!(parent[1]+parent[3]-timeout_button[1]-timeout_button[3]<24.,"unexpected empty gap after timeout control: {parent:?}, {timeout_button:?}");
         let capture=|rt:&mut rune::Runtime<State>,name:&str|{
             if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
                 let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
@@ -2982,6 +2984,12 @@ mod tests {
             assert!(!rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
             assert!(rect(&rt,"managed-profile-picker-content").is_none());
         }
+        click(&mut rt,"managed-timeout-picker");
+        let menu=rect(&rt,"managed-timeout-menu-content").expect("timeout options visible");
+        assert!(menu[0]>=0.&&menu[1]>=0.&&menu[0]+menu[2]<=430.5&&menu[1]+menu[3]<=490.5,"timeout menu outside viewport: {menu:?}");
+        click(&mut rt,"managed-timeout-7200");
+        assert_eq!(rt.state.store.local_managed_host_access(&chat).unwrap().max_shell_timeout_seconds,7200);
+        assert!(rect(&rt,"managed-timeout-menu-content").is_none());
     }
 
     #[test]

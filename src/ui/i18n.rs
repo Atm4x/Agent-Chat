@@ -190,7 +190,6 @@ pub(super) fn tr(text: &str) -> &str {
         "Full uses the Windows account within the new chat's approved profile. If unavailable or write-blocked, the chat stays Restricted." => "Полный доступ в разрешённом профиле нового чата. Если рабочая папка недоступна или запись запрещена, чат останется ограниченным.",
         "Commands use the restricted workspace by default." => "Команды по умолчанию работают в ограниченной рабочей папке.",
         "Maximum local command duration for new chats. Unlimited removes the timer, not cancellation or access checks." => "Лимит времени команд в новых чатах. Без лимита отключается таймер, но не отмена и не проверки доступа.",
-        "Maximum duration for new commands in this chat." => "Максимальное время новых команд этого чата.",
         "Choose a supported command timeout" => "Выберите допустимый лимит времени команды",
         "120 min" => "120 мин",
         "240 min" => "240 мин",
