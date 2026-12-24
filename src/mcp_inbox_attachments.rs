@@ -14,7 +14,7 @@ const MAX_BLOCK_WIRE: usize = 352 * 1024;
 const MAX_BINARY_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 24 * 1024;
 const MAX_VALIDATE_BYTES: usize = 768 * 1024;
-const MAX_ATTACHMENTS: usize = 72; // eight files plus possible historical image × eight messages
+const MAX_ATTACHMENTS: usize = 72; // typed content blocks per bounded inbox response, not a storage limit
 static INLINE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub(super) struct Auth {

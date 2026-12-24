@@ -1405,6 +1405,10 @@ impl Store {
         .map_err(err)?;
         tx.execute("DELETE FROM messages WHERE agent=?1", [chat])
             .map_err(err)?;
+        // A managed chat is tombstoned rather than physically deleting its
+        // agent row. Published originals have no message FK; explicitly purge
+        // this exact chat's now-unreachable payloads and cascading chunks.
+        tx.execute("DELETE FROM chat_artifacts WHERE chat=?1", [chat]).map_err(err)?;
         tx.execute("DELETE FROM diff_snapshots WHERE agent=?1", [chat])
             .map_err(err)?;
         tx.execute("DELETE FROM chat_projects WHERE agent=?1", [chat])

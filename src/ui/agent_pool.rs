@@ -753,14 +753,12 @@ fn slot_status(r: &Slot, word: bool) -> El {
     } else {
         caption.clone()
     };
-    row()
-        .items_center()
-        .gap(5.)
-        .min_w(0.)
-        .max_w(240.)
-        .label(&caption)
-        .help(hint)
-        .child(col().key("slot-status-dot").size(7., 7.).shrink().radius(3.5).fill(c(status_color(r))).motion(rune::Spring::new(0.18,0.)))
+    status_indicator(caption,hint,status_color(r),word)
+}
+fn status_indicator(caption:String,hint:String,color:&str,word:bool)->El {
+    row().key("slot-status").items_center().gap(5.).min_w(0.).max_w(240.)
+        .label(&caption).help(hint)
+        .child(col().key("slot-status-dot").size(7., 7.).shrink().radius(3.5).fill(c(color)).motion(rune::Spring::new(0.18,0.)))
         .children(word.then(|| l(caption, 11., 495., MUTED).truncate().min_w(0.)))
 }
 fn inactive(r: &Slot) -> bool {
@@ -920,6 +918,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         None=>assigned.or(pending).or_else(||s.preferred_worker_run(&chat)
             .and_then(|run|s.pool_ui.snapshot.slots.iter().find(|r|r.run_id==run))),
     }};
+    let saved_offline=shown.is_none()&&exact.is_some_and(|identity|identity.last_slot.is_some());
     let selected = chat.clone();
     let open = s.pool_ui.pick_chat.as_deref() == Some(&chat);
     let title = shown
@@ -935,14 +934,14 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         .help(
             shown
                 .map(|p| p.status())
-                .unwrap_or(tr("Select an available Worker or request a new one")),
+                .unwrap_or(if saved_offline {tr("Inactive")}else{tr("Select an available Worker or request a new one")}),
         )
         .child(
             l(
                 title,
                 12.5,
                 600.,
-                if shown.is_some_and(inactive) || (pinned.is_some() && s.outbound_recipient(&chat).is_none()) {
+                if saved_offline || shown.is_some_and(inactive) || (pinned.is_some() && s.outbound_recipient(&chat).is_none()) {
                     DIM
                 } else {
                     INK
@@ -953,7 +952,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
             .min_w(0.)
             .max_w(148.),
         )
-        .children(shown.map(|p| slot_status(p, false)))
+        .children(shown.map(|p| slot_status(p, false)).or_else(||saved_offline.then(||status_indicator(tr("Inactive").into(),tr("Worker disconnected").into(),OFFLINE,false))))
         .child(Icon::Down.draw(14., MUTED))
         .on_press(move |s: &mut State| {
             s.close_controls();
@@ -2693,6 +2692,61 @@ mod tests {
         rt.update(|s,_|s.send());settle(&mut rt);
         assert_eq!(store.history(&chat).unwrap().len(),1);
         assert_eq!(store.pool_snapshot().unwrap().slots.iter().find(|r|r.run_id==next.run_id).unwrap().chat_id.as_deref(),Some(chat.as_str()));
+    }
+
+    #[test]
+    fn native_selected_slot_status_survives_disconnect_and_idle_timeout(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Synthetic disconnect",true).unwrap();
+        let (old,route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
+        rt.update(|s,_|{s.set_ui_language(super::super::UiLanguage::Russian);s.select(chat.clone());});settle(&mut rt);
+        click(&mut rt,"pool-pick");click(&mut rt,"picker-slot-4");
+        native_type_draft(&mut rt,&chat,"Synthetic unsent draft");
+        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("slot-status-dot")).expect("one mounted status indicator");
+        let identity=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-label")).unwrap();
+        let capture=|rt:&mut rune::Runtime<State>,name:&str| {
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_DISCONNECT_PICKER_PNG_DIR"){
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
+                painter.capture_subtree(rt,"pool-pick").unwrap().with_rgba(|w,h,rgba|
+                    image::save_buffer(Path::new(&dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        };
+        let before=dot(&rt);let title=identity(&rt);
+        assert_eq!(before.fill,c(GOOD));capture(&mut rt,"slot-connected.png");
+        store.disconnect_managed_runtime(&route.run_id,&route.runtime_token,None,"host_ending").unwrap();
+        assert!(store.pool_snapshot().unwrap().slots.is_empty());
+        rt.update(|s,_|{s.refresh();});rt.frame(0.016);
+        let fading=dot(&rt);assert_eq!(fading.rect,before.rect);assert_ne!(fading.fill,before.fill);assert_ne!(fading.fill,c(OFFLINE));
+        capture(&mut rt,"slot-disconnecting.png");settle(&mut rt);
+        let offline=dot(&rt);assert_eq!(offline.fill,c(OFFLINE));assert_eq!(offline.rect,before.rect);
+        assert_eq!(identity(&rt).text,title.text);assert_eq!(identity(&rt).rect,title.rect);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],old);
+        assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
+        capture(&mut rt,"slot-disconnected.png");
+        let (fresh,next)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
+        rt.update(|s,_|{s.refresh();});rt.frame(0.016);
+        let rising=dot(&rt);assert_eq!(rising.rect,before.rect);assert_ne!(rising.fill,offline.fill);assert_ne!(rising.fill,c(GOOD));
+        settle(&mut rt);assert_eq!(dot(&rt).fill,c(GOOD));assert_eq!(dot(&rt).rect,before.rect);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
+        assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
+        capture(&mut rt,"slot-reconnected.png");
+        store.lifecycle_test_make_idle_due(&next.run_id).unwrap();
+        store.disconnect_managed_runtime(&next.run_id,&next.runtime_token,None,"idle_timeout").unwrap();
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
+        assert_eq!(dot(&rt).fill,c(OFFLINE));assert_eq!(dot(&rt).rect,before.rect);
+        capture(&mut rt,"slot-idle-timeout.png");
+        let (third,third_route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
+        store.lifecycle_test_age_contact(&third_route.run_id).unwrap();
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        assert_eq!(dot(&rt).fill,c(OFFLINE));assert_eq!(dot(&rt).rect,before.rect);
+        rt.update(|s,_|s.send());settle(&mut rt);
+        let history=store.history(&chat).unwrap();assert_eq!(history.len(),1);assert!(!history[0].delivered);
+        assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
     }
 
     #[test]

@@ -25,13 +25,29 @@ successful artifact read is scoped receipt data, not separate authorization.
   and follow `next_byte_offset`; each page is standard base64. This mode also
   works for images and text. Never execute, auto-open or infer a file's contents
   from its name or extension.
-- Publish supplied file bytes with
-  `managed_publish_artifact(filename, text OR content_base64)`.
-  The filename is not a path and does not authorize file reads. The application
-  retains the exact original for download; an image preview may be resized.
-  To attach a published file to the actual reply, pass its returned ID in
-  `managed_send_message(artifact_ids=[...])` in the same assignment. Pass at
-  most eight distinct IDs. This uses the same original without republishing it.
+- For a local file already generated in the authorized working folder, publish
+  directly with `managed_publish_artifact(filename, path)`. Supply a plain
+  display filename and the existing regular file path (workspace-relative with
+  forward slashes, or canonical absolute within that workspace). With an
+  already-authorized Windows Full host profile and no selected/enrolled
+  project, an ordinary absolute local path is also supported. Traversal, links,
+  system and protected files are denied in all cases.
+  The app opens the file through the same scoped read boundary, stores exact
+  original bytes and SHA-256 locally, and returns metadata with an artifact ID.
+  Do not base64-encode or send a large file through MCP. If an input is in a
+  Library or other host-only location, materialize it using the authorized
+  host transfer route. With Full and no project, use the actual absolute local
+  path directly; otherwise materialize inside the existing permitted workspace.
+  Do not enlarge or change the scope merely to publish a file.
+  For small genuinely inline generated material, provide `text` or
+  `content_base64` instead of `path`. Exactly one source. The entire HTTP JSON
+  request is bounded to 4 MiB; base64's usable decoded capacity is below 3 MiB
+  after the envelope. Local file size is not limited by this transport budget.
+  Previews are bounded, may be unavailable, and never replace the original.
+  To attach published files to the reply, pass distinct IDs returned by
+  `managed_publish_artifact` in the same assignment as
+  `managed_send_message(artifact_ids=[...])`. This attaches the exact original
+  without republishing it. There is no eight-file count limit.
   Use the returned PNG ID in the reply rather than pasting base64, e.g.
   `<ArtifactImage artifactId="…"/>` inside a JSX Document or
   `![Short description](artifact:…)` in an ordinary Markdown reply.

@@ -289,10 +289,10 @@ const DEFS: &[Definition] = &[
         optional: &["mode","byte_offset","max_bytes"],
     },
     Definition {
-        name: "managed_publish_artifact", effects: ToolEffects::A("Adds immutable supplied bytes to the current assignment's chat library; never reads any path."),
-        description: "Publish immutable file bytes in the active assignment. Filename only, never a path. Provide exactly one of UTF-8 text or standard base64-encoded bytes. The application classifies the original and uses an opaque type when no safe preview is available. Returns the stable artifact ID.",
+        name: "managed_publish_artifact", effects: ToolEffects::A("Adds immutable bytes to this chat; local paths use the exact authorized workspace or existing Full host scope, with protected paths denied."),
+        description: "Publish an immutable file in the active assignment. Use filename (plain display name) and path (checked local source inside the authorized workspace, or an ordinary absolute path under an existing Full host profile without a selected/enrolled project) for existing or generated files; data stays local. For genuinely inline material provide text or content_base64 instead of path. Exactly one source. The HTTP JSON body is bounded to 4 MiB; use path for larger files. The app preserves original bytes and SHA-256, with bounded previews. Returns the stable artifact ID.",
         required: &["run_id","runtime_token","assignment_id","filename"],
-        optional: &["text","content_base64"],
+        optional: &["path","text","content_base64"],
     },
     Definition {
         name: "managed_wait_leader", effects: ToolEffects::A("Polls the dedicated Leader inbox and control feed, records delivery, heartbeat and wait presence; does not ACK, change authorization, or act on a control request."),
@@ -424,14 +424,15 @@ pub(super) fn tools() -> Vec<Tool> {
                             "arguments" => json!({"type":"object","additionalProperties":true}),
                             "cursor" => json!({"type":"integer","minimum":0}),
                             "mode" if d.name=="managed_read_artifact" => json!({"type":"string","enum":["preview","original"],"default":"preview"}),
-                            "byte_offset" => json!({"type":"integer","minimum":0,"maximum":16777216,"description":"Start at zero or the prior next_byte_offset. Text preview offsets must be UTF-8 character boundaries. Other previews do not paginate."}),
+                            "byte_offset" => json!({"type":"integer","minimum":0,"maximum":9007199254740991u64,"description":"Start at zero or the prior next_byte_offset. Text preview offsets must be UTF-8 character boundaries. Other previews do not paginate."}),
                             "max_bytes" => json!({"type":"integer","minimum":1,"maximum":32768,"description":"Maximum bytes per original page or UTF-8 preview page (minimum 4 for UTF-8); default 8192."}),
                             "artifact_id" => json!({"type":"string","minLength":1,"maxLength":64,"description":"Stable ID returned by the scoped artifact catalog; not a path."}),
                             "filename" => json!({"type":"string","minLength":1,"maxLength":200,"description":"A plain filename, not a local path; up to 200 UTF-8 bytes."}),
-                            "content_base64" => json!({"type":"string","maxLength":5592408,"description":"Standard RFC 4648 base64 for up to 4 MiB of file bytes."}),
-                            "artifact_ids" => json!({"type":"array","maxItems":8,"uniqueItems":true,
+                            "content_base64" => json!({"type":"string","maxLength":4194304,"description":"Standard RFC 4648 base64. Entire HTTP JSON request is at most 4 MiB, including envelope; usable decoded payload is below 3 MiB. Prefer path for a local file."}),
+                            "artifact_ids" => json!({"type":"array","uniqueItems":true,
                                 "items":{"type":"string","format":"uuid"},"description":"IDs returned by managed_publish_artifact for this exact run and assignment. Attaches the original bytes to the reply, without republishing them."}),
-                            "text" if d.name=="managed_publish_artifact" => json!({"type":"string","maxLength":4194304,"description":"Literal file contents, up to 4 MiB UTF-8 bytes."}),
+                            "path" if d.name=="managed_publish_artifact" => json!({"type":"string","minLength":1,"maxLength":1024,"description":"Existing regular local file. Use workspace-relative path (/) or a canonical absolute path inside the authorized workspace. Outside paths require already-authorized Windows Full host access with no selected/enrolled project. No traversal, links, system or protected files."}),
+                            "text" if d.name=="managed_publish_artifact" => json!({"type":"string","maxLength":4194304,"description":"Literal inline UTF-8 bytes, at most 4 MiB; entire serialized HTTP JSON request including escaping and envelope must also fit 4 MiB. Prefer path for a local file."}),
                             "output_cursor" => json!({"type":"object","additionalProperties":false,
                                 "required":["stdout","stderr"],"properties":{
                                     "stdout":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR},
@@ -493,7 +494,6 @@ pub(super) fn tools() -> Vec<Tool> {
                 "managed_send_message"=>Some(("text","jsx")),
                 "managed_read_file"=>Some(("path","files")),
                 "managed_view_image"=>Some(("path","message_id")),
-                "managed_publish_artifact"=>Some(("text","content_base64")),
                 "managed_get_operation"=>Some(("operation_id","request_id")),
                 _=>None,
             };
@@ -503,6 +503,13 @@ pub(super) fn tools() -> Vec<Tool> {
                 // Full JSON Schema and dispatch still reject both and neither.
                 Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":[
                     {"required":[a,b]}, {"not":{"anyOf":[{"required":[a]},{"required":[b]}]}}
+                ]}));
+            }
+            if d.name=="managed_publish_artifact"{
+                // Flat object, exactly one of three source forms.
+                Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":[
+                    {"required":["path","text"]},{"required":["path","content_base64"]},{"required":["text","content_base64"]},
+                    {"not":{"anyOf":[{"required":["path"]},{"required":["text"]},{"required":["content_base64"]}]}}
                 ]}));
             }
             d.effects.tool(d.name,d.description,input)
@@ -537,14 +544,21 @@ pub(super) fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
     Ok(())
 }
 
-fn artifact_text_page(bytes:&[u8],start:usize,max:usize)->crate::store::Result<(&str,Option<usize>)>{
-    let text=std::str::from_utf8(bytes).map_err(|_|"Stored artifact is not UTF-8")?;
-    if start>text.len() || !text.is_char_boundary(start) {
-        return Err("byte_offset must point to a UTF-8 character boundary in the artifact".into());
-    }
-    let mut end=start.saturating_add(max).min(text.len());
-    while !text.is_char_boundary(end) {end-=1;}
-    Ok((&text[start..end],(end<text.len()).then_some(end)))
+fn artifact_text_page(bytes:&[u8],start:usize,size:usize)->crate::store::Result<(&str,Option<usize>)>{
+    if start>size{return Err("byte_offset is beyond the original artifact".into());}
+    let text=match std::str::from_utf8(bytes){
+        Ok(text)=>text,
+        Err(e) if e.error_len().is_none()&&start.saturating_add(bytes.len())<size=>{
+            // A bounded page may end midway through a UTF-8 scalar. Return
+            // only its complete prefix and resume exactly at that boundary.
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_|"Stored artifact text is not UTF-8")?
+        }
+        Err(e) if e.valid_up_to()==0=>return Err("byte_offset must point to a UTF-8 character boundary in the artifact".into()),
+        Err(_)=>return Err("Stored artifact text is not UTF-8".into()),
+    };
+    let end=start.saturating_add(text.len());
+    if end==start&&start<size{return Err("No complete UTF-8 scalar in bounded artifact page".into());}
+    Ok((text,(end<size).then_some(end)))
 }
 
 pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<RoleServer>)->crate::store::Result<Value>{
@@ -849,21 +863,22 @@ pub(super) async fn dispatch(
         "managed_read_artifact" => {
             use base64::Engine;
             let id=string(&v,"artifact_id")?;
-            let (artifact,bytes)=s.managed_artifact_blob(run,token,assignment,id)?;
+            let artifact=s.managed_artifact_metadata(run,token,assignment,id)?;
             let bounded=|key,default,min,max| match fields.get(key) {
                 None=>Ok(default),
                 Some(n)=>n.as_u64().filter(|n|(min..=max).contains(n))
-                    .map(|n|n as usize).ok_or_else(||format!("Invalid {key}")),
+                    .and_then(|n|usize::try_from(n).ok()).ok_or_else(||format!("Invalid {key}")),
             };
             let mode=fields.get("mode").map(|v|v.as_str().ok_or("Invalid artifact read mode")).transpose()?.unwrap_or("preview");
-            let max_offset=crate::attachments::MAX_BYTES as u64;
+            let max_offset=9007199254740991u64;
             if mode=="original" {
                 let start=bounded("byte_offset",0,0,max_offset)?;
                 let max=bounded("max_bytes",8192,1,32768)?;
-                if start>bytes.len(){return Err("byte_offset is beyond the original artifact".into());}
-                let end=start.saturating_add(max).min(bytes.len());
-                return Ok(json!({"artifact":artifact,"content_base64":base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]),
-                    "byte_offset":start,"next_byte_offset":(end<bytes.len()).then_some(end)}));
+                if start>artifact.size{return Err("byte_offset is beyond the original artifact".into());}
+                let (artifact,bytes)=s.managed_artifact_page(run,token,assignment,id,start,max)?;
+                let end=start.saturating_add(bytes.len());
+                return Ok(json!({"artifact":artifact,"content_base64":base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "byte_offset":start,"next_byte_offset":(end<artifact.size).then_some(end)}));
             }
             if mode!="preview"{return Err("Invalid artifact read mode".into());}
             use crate::store::ArtifactKind;
@@ -871,8 +886,12 @@ pub(super) async fn dispatch(
                 if fields.contains_key("byte_offset") || fields.contains_key("max_bytes") {
                     return Err("An image preview is not paginated; request mode=original to page the original".into());
                 }
+                const MAX_PREVIEW_SOURCE:usize=4*1024*1024;
+                if artifact.size>MAX_PREVIEW_SOURCE{return Ok(json!({"artifact":artifact,"preview":null,"preview_unavailable":"image preview exceeds bounded source budget; use mode=original"}));}
                 static PREVIEWS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
                 let permit=PREVIEWS.try_acquire().map_err(|_|"Both artifact preview workers are busy")?;
+                let (artifact,bytes)=s.managed_artifact_page(run,token,assignment,id,0,MAX_PREVIEW_SOURCE)?;
+                if bytes.len()!=artifact.size{return Err("Artifact image preview could not read complete bounded source".into());}
                 let filename=artifact.name.clone();
                 let (preview,mime,width,height,transcoded)=tokio::task::spawn_blocking(move||{
                     let _permit=permit;
@@ -886,7 +905,9 @@ pub(super) async fn dispatch(
             } else if matches!(artifact.kind,ArtifactKind::Markdown|ArtifactKind::Text) {
                 let start=bounded("byte_offset",0,0,max_offset)?;
                 let max=bounded("max_bytes",8192,4,32768)?;
-                let (text,next)=artifact_text_page(&bytes,start,max)?;
+                if start>artifact.size{return Err("byte_offset is beyond the original artifact".into());}
+                let (artifact,bytes)=s.managed_artifact_page(run,token,assignment,id,start,max)?;
+                let (text,next)=artifact_text_page(&bytes,start,artifact.size)?;
                 Ok(json!({"artifact":artifact,"text":text,"byte_offset":start,"next_byte_offset":next}))
             } else {
                 if fields.contains_key("byte_offset") || fields.contains_key("max_bytes"){
@@ -898,29 +919,39 @@ pub(super) async fn dispatch(
         "managed_publish_artifact" => {
             use base64::Engine;
             let filename=string(&v,"filename")?.to_owned();
-            let bytes=match (fields.contains_key("text"),fields.contains_key("content_base64")) {
-                (true,false)=>{
-                    let text=string(&v,"text")?;
-                    if text.len()>4*1024*1024 {return Err("Artifact text exceeds 4 MiB".into());}
-                    text.as_bytes().to_vec()
+            // The input forms are disjoint, and the large-file route sends
+            // only the checked local path through MCP, not serialized file bytes.
+            enum Source{Inline(Vec<u8>),Path(std::path::PathBuf)}
+            let source=match (fields.contains_key("path"),fields.contains_key("text"),fields.contains_key("content_base64")) {
+                (true,false,false)=>{
+                    let path=string(&v,"path")?;
+                    if !std::path::Path::new(path).is_absolute(){crate::managed_path::relative_source(path)?;}
+                    Source::Path(std::path::PathBuf::from(path))
                 }
-                (false,true)=>{
+                (false,true,false)=>{
+                    let text=string(&v,"text")?;
+                    if text.len()>4*1024*1024 {return Err("Inline artifact exceeds the HTTP byte budget; use path for a local file".into());}
+                    Source::Inline(text.as_bytes().to_vec())
+                }
+                (false,false,true)=>{
                     let encoded=string(&v,"content_base64")?;
-                    if encoded.len()>5592408 {return Err("Artifact base64 exceeds 4 MiB decoded".into());}
+                    if encoded.len()>4*1024*1024 {return Err("Inline base64 exceeds HTTP byte budget; use path for a local file".into());}
                     let bytes=base64::engine::general_purpose::STANDARD.decode(encoded)
                         .map_err(|_|"Invalid standard base64 artifact payload")?;
-                    if bytes.len()>4*1024*1024 {return Err("Original artifact exceeds 4 MiB".into());}
-                    bytes
+                    Source::Inline(bytes)
                 }
-                _=>return Err("Supply exactly one of text or content_base64".into()),
+                _=>return Err("Supply exactly one of path, text or content_base64".into()),
             };
-            // Validate the assignment again when committing after any decode.
+            // Validation occurs again on the checked source and storage commit.
             static PUBLISHERS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
             let permit=PUBLISHERS.try_acquire().map_err(|_|"Both artifact publishers are busy")?;
             let (s,run,token,assignment)=(s.clone(),run.to_owned(),token.to_owned(),assignment.to_owned());
             let artifact=tokio::task::spawn_blocking(move||{
                 let _permit=permit;
-                s.publish_managed_artifact(&run,&token,&assignment,&filename,bytes)
+                match source{
+                    Source::Inline(bytes)=>s.publish_managed_artifact(&run,&token,&assignment,&filename,bytes),
+                    Source::Path(path)=>s.publish_managed_artifact_path(&run,&token,&assignment,&filename,&path),
+                }
             }).await.map_err(|_|"Artifact publisher stopped")??;
             Ok(json!({"artifact":artifact}))
         }
@@ -1023,14 +1054,15 @@ pub(super) async fn dispatch(
                 Ok::<_,&str>((mid,revision))
             }).transpose()?;
             let artifact_ids=if let Some(ids)=fields.get("artifact_ids") {
-                let ids=ids.as_array().filter(|a|a.len()<=8).ok_or("artifact_ids must be an array of at most 8 published IDs")?;
+                let ids=ids.as_array().ok_or("artifact_ids must be an array of published IDs")?;
                 let mut parsed=Vec::<String>::with_capacity(ids.len());
+                let mut unique=std::collections::BTreeSet::new();
                 for id in ids {
                     let id=id.as_str().ok_or("Invalid published artifact ID")?;
                     let uid=uuid::Uuid::parse_str(id).map_err(|_|"Invalid published artifact ID")?;
                     let canonical=uid.to_string();
                     if id!=canonical {return Err("Use the exact published artifact ID".into());}
-                    if parsed.contains(&canonical) {return Err("Duplicate published artifact ID".into());}
+                    if !unique.insert(canonical.clone()) {return Err("Duplicate published artifact ID".into());}
                     parsed.push(canonical);
                 }
                 parsed
@@ -2863,6 +2895,7 @@ pub(super) mod lifecycle_http_tests {
             crate::store::ArtifactDraft::new("wrong-suffix.txt",b"%PDF-1.6\n".to_vec()).unwrap(),
             crate::store::ArtifactDraft::new("invalid.png",b"not an image".to_vec()).unwrap(),
             crate::store::ArtifactDraft::new("paper.docx",b"Not an inert text attachment".to_vec()).unwrap(),
+            crate::store::ArtifactDraft::new("large-original.bin",vec![231u8;10*1024*1024]).unwrap(),
         ];
         let mut other=Client::connect(url.clone()).await;
 
@@ -2903,7 +2936,7 @@ pub(super) mod lifecycle_http_tests {
         let (entry,sound)=get("voice.wav");
         assert_eq!(entry["type"],"audio");assert_eq!(sound["type"],"audio");assert_eq!(sound["mimeType"],"audio/wav");
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(sound["data"].as_str().unwrap()).unwrap(),pcm);
-        for name in ["oversize.txt","wrong-suffix.txt","invalid.png","paper.docx"]{
+        for name in ["oversize.txt","wrong-suffix.txt","invalid.png","paper.docx","large-original.bin"]{
             let (entry,block)=get(name);
             assert_eq!(entry["type"],"resource_link");assert_eq!(block["type"],"resource_link");
             assert_eq!(block["uri"],format!("agent-chat-artifact://{}",entry["artifact_id"].as_str().unwrap()));
@@ -3063,6 +3096,190 @@ pub(super) mod lifecycle_http_tests {
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn artifact_publish_http_local_path_and_byte_budget_contract() {
+        use base64::Engine;
+        use std::io::{Seek,SeekFrom,Write};
+        // Actual large synthetic source with only a tiny MCP request. The
+        // independent SHA-256 below was computed by streaming the same zero
+        // ranges and markers in Python hashlib, never by the artifact store.
+        const SIZE:usize=290*1024*1024+17;
+        const DIGEST:&str="ded15af36afcaa6ca724dfdd39995ccf1e18f5f06599fba0b00483fb3be7fa22";
+        const CROSS:usize=1024*1024-4;
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let root=target.join(format!("artifact-path-fixture-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Source(std::path::PathBuf,std::path::PathBuf);
+        impl Drop for Source {fn drop(&mut self){
+            let _=std::fs::remove_file(self.0.join("fixture.bin"));
+            let _=std::fs::remove_file(self.0.join("export.bin"));
+            let _=std::fs::remove_dir(&self.0);
+            for suffix in ["","-wal","-shm",".agent-chat.lock"]{
+                let mut name=self.1.as_os_str().to_owned();name.push(suffix);let _=std::fs::remove_file(std::path::PathBuf::from(name));
+            }
+        }}
+        let source=Source(root.clone(),target.join(format!("artifact-path-store-{}.sqlite3",uuid::Uuid::new_v4())));
+        let file_path=source.0.join("fixture.bin");
+        let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&file_path).unwrap();
+        file.set_len(SIZE as u64).unwrap();
+        file.write_all(b"AGENT_CHAT_FIXTURE\0").unwrap();
+        file.seek(SeekFrom::Start(CROSS as u64)).unwrap();file.write_all(b"CROSS-BOUNDARY!").unwrap();
+        file.seek(SeekFrom::Start((SIZE-17) as u64)).unwrap();file.write_all(b"TAIL-ARTIFACT-123").unwrap();
+        file.sync_all().unwrap();drop(file);
+        assert_eq!(std::fs::metadata(&file_path).unwrap().len(),SIZE as u64);
+        let s=Store::open_with_desktop(&source.1,true).unwrap();
+        let chat=s.create_pool_chat("Synthetic artifact path contract",false).unwrap();
+        let other_chat=s.create_pool_chat("Synthetic artifact forbidden scope",false).unwrap();
+        s.set_project_root(&chat,Some(&root)).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url.clone()).await;
+        let catalog=client.rpc("tools/list",json!({}),false).await;
+        let tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_publish_artifact").unwrap();
+        let properties=&tool["inputSchema"]["properties"];
+        assert!(properties.get("path").is_some()&&properties.get("local_path").is_none());
+        assert_eq!(properties["content_base64"]["maxLength"],4194304);
+        let send_tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_send_message").unwrap();
+        assert!(send_tool["inputSchema"]["properties"]["artifact_ids"].get("maxItems").is_none());
+        let credential=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
+        let run=credential["run_id"].as_str().unwrap();
+        let assignment=s.assign_pool_runtime(run,&chat).unwrap();
+        let args=json!({"filename":"report.bin","path":"fixture.bin"});
+        assert!(serde_json::to_string(&args).unwrap().len()<100);
+        assert_eq!(client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":args.clone()}),false).await["isError"],true,"path needs delivered and accepted instruction");
+        let mid=s.send_user_composed_to(&chat,Some(&assignment.id),"Synthetic publish fixture",&[],None).unwrap();
+        let inbox=client.call("managed_read_inbox",json!({"wait_ms":0})).await;
+        let revision=inbox["messages"].as_array().unwrap().iter().find(|m|m["id"]==mid).unwrap()["revision"].as_i64().unwrap();
+        assert_eq!(client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":args.clone()}),false).await["isError"],true,"unaccepted inbox cannot publish local bytes");
+        client.accept_fixture(json!({"message_id":mid})).await;
+        for args in [json!({"filename":"fixture.bin","path":source.1}),json!({"filename":"fixture.bin","path":"../outside.bin"}),
+            json!({"filename":"fixture.bin","path":"fixture.bin","text":"not a file read"}),json!({"filename":"fixture.bin","path":".env"}),
+            json!({"filename":"fixture.bin","local_path":file_path}),json!({"filename":"fixture.bin"})]{
+            let rejected=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":args}),false).await;
+            assert_eq!(rejected["isError"],true,"outside, invalid or ambiguous source must be rejected");
+        }
+        assert!(s.list_chat_artifacts(&chat).unwrap().is_empty());
+        let began=std::time::Instant::now();
+        let result=client.call("managed_publish_artifact",args.clone()).await;
+        eprintln!("disk-backed import wall: {:.3}s",began.elapsed().as_secs_f64());
+        let artifact=&result["artifact"];
+        assert_eq!(artifact["size"],SIZE);assert_eq!(artifact["sha256"],DIGEST);assert_eq!(artifact["kind"],"opaque");
+        let id=artifact["id"].as_str().unwrap();
+        // Re-import same immutable name/content is idempotent.
+        assert_eq!(client.call("managed_publish_artifact",args).await["artifact"]["id"],id);
+        assert_eq!(client.call("managed_publish_artifact",json!({"filename":"report.bin","path":file_path})).await["artifact"]["id"],id);
+        // Original survives the source deletion; never materialize it all in
+        // the HTTP result, only exact bounded original pages.
+        std::fs::remove_file(&file_path).unwrap();
+        let list=client.call("managed_list_artifacts",json!({})).await;
+        assert_eq!(list["artifacts"].as_array().unwrap().len(),1);assert!(list.to_string().len()<2048);
+        let preview=client.call("managed_read_artifact",json!({"artifact_id":id})).await;
+        assert!(preview["preview"].is_null());assert_eq!(preview["artifact"]["size"],SIZE);
+        assert!(preview.get("content_base64").is_none());
+        let first=client.call("managed_read_artifact",json!({"artifact_id":id,"mode":"original","max_bytes":19})).await;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(first["content_base64"].as_str().unwrap()).unwrap(),b"AGENT_CHAT_FIXTURE\0");
+        assert_eq!(first["next_byte_offset"],19);
+        let crossing=client.call("managed_read_artifact",json!({"artifact_id":id,"mode":"original","byte_offset":CROSS,"max_bytes":15})).await;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(crossing["content_base64"].as_str().unwrap()).unwrap(),b"CROSS-BOUNDARY!");
+        assert_eq!(crossing["next_byte_offset"],CROSS+15);
+        let tail=client.call("managed_read_artifact",json!({"artifact_id":id,"mode":"original","byte_offset":SIZE-17,"max_bytes":32})).await;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(tail["content_base64"].as_str().unwrap()).unwrap(),b"TAIL-ARTIFACT-123");
+        assert!(tail["next_byte_offset"].is_null());
+        let eof=client.call("managed_read_artifact",json!({"artifact_id":id,"mode":"original","byte_offset":SIZE})).await;
+        assert_eq!(eof["content_base64"],"");assert!(eof["next_byte_offset"].is_null());
+        assert_eq!(client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":id,"mode":"original","byte_offset":SIZE+1}}),false).await["isError"],true);
+        let mut other=Client::connect(url).await;
+        let foreign=other.call("managed_connect",json!({"model":"foreign-fixture","wait_ms":0})).await;
+        let foreign_assignment=s.assign_pool_runtime(foreign["run_id"].as_str().unwrap(),&other_chat).unwrap();
+        let foreign_mid=s.send_user_composed_to(&other_chat,Some(&foreign_assignment.id),"Synthetic unrelated task",&[],None).unwrap();
+        other.call("managed_read_inbox",json!({"wait_ms":0})).await;other.accept_fixture(json!({"message_id":foreign_mid})).await;
+        assert_eq!(other.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":{"artifact_id":id,"mode":"original","byte_offset":CROSS}}),false).await["isError"],true);
+        let mut ids=vec![id.to_owned()];
+        for i in 0..10{
+            let small=client.call("managed_publish_artifact",json!({"filename":format!("item-{i}.txt"),"text":format!("inline {i}")})).await;
+            ids.push(small["artifact"]["id"].as_str().unwrap().to_owned());
+        }
+        let reply=client.call("managed_send_message",json!({"text":"Synthetic exact files","request_id":"artifact-boundary-reply","kind":"final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid,"artifact_ids":ids})).await;
+        let reply_id=reply["message_id"].as_i64().unwrap();
+        let attached=s.list_chat_artifact_references(&chat).unwrap();
+        assert!(attached.iter().any(|a|a.id==id&&a.message_id==Some(reply_id)&&a.size==SIZE&&a.sha256==DIGEST));
+        assert_eq!(attached.iter().filter(|a|a.message_id==Some(reply_id)).count(),11);
+        eprintln!("exact original verified: {SIZE} bytes SHA-256={DIGEST}; original pages head/chunk boundary/tail/EOF and 11 attachments; path request <100 bytes");
+        other.close().await;client.close().await;server.abort();let _=server.await;
+        drop(s);
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        let reopened=loop{match Store::open_with_desktop(&source.1,true){Ok(store)=>break store,Err(e)=>{
+            assert!(std::time::Instant::now()<deadline,"isolated database did not reopen: {e}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }}};
+        let destination=source.0.join("export.bin");
+        let began=std::time::Instant::now();reopened.export_chat_artifact(&chat,id,&destination).unwrap();
+        let exported=std::fs::File::open(&destination).unwrap();assert_eq!(exported.metadata().unwrap().len(),SIZE as u64);
+        let mut reader=std::io::BufReader::new(exported);
+        let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf=vec![0u8;1024*1024];
+        use std::io::Read;
+        loop{let n=reader.read(&mut buf).unwrap();if n==0{break;}hash.update(&buf[..n]);}
+        let actual=hash.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        assert_eq!(actual,DIGEST);drop(reader);
+        eprintln!("export after reopen exact full digest, wall: {:.3}s",began.elapsed().as_secs_f64());
+        assert!(reopened.export_chat_artifact(&chat,id,&destination).is_err());
+        assert!(reopened.export_chat_artifact(&other_chat,id,&source.0.join("foreign.bin")).is_err());
+        reopened.delete_pool_chat(&chat).unwrap();
+        assert!(reopened.chat_artifact_metadata(&chat,id).is_err());
+        drop(reopened);
+    }
+
+    #[cfg(all(windows,feature="desktop"))]
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn artifact_local_absolute_path_uses_existing_full_default_scope_only(){
+        let checkout=crate::project_context::canonical_directory(&std::env::current_dir().unwrap()).unwrap();
+        let root=checkout.join(format!("artifact-full-fixture-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){
+            for file in ["Downloads/library-report.bin","Downloads/.env"]{let _=std::fs::remove_file(self.0.join(file));}
+            for dir in ["home/.chatagent/workspace","home/.chatagent","home","Downloads"]{let _=std::fs::remove_dir(self.0.join(dir));}
+            let _=std::fs::remove_dir(&self.0);
+        }}
+        let _cleanup=Cleanup(root.clone());
+        let home=root.join("home");let downloads=root.join("Downloads");
+        std::fs::create_dir(&home).unwrap();std::fs::create_dir(&downloads).unwrap();
+        let default=crate::managed_path::prepare_default_workspace(&home).unwrap();
+        let source=downloads.join("library-report.bin");std::fs::write(&source,b"Library materialization fixture").unwrap();
+        std::fs::write(downloads.join(".env"),b"synthetic protected location").unwrap();
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.install_default_pool_workspace(&default).unwrap();
+        let full=s.create_pool_chat("Synthetic Full without project",false).unwrap();
+        let limited=s.create_pool_chat("Synthetic Restricted",false).unwrap();
+        let selected=s.create_pool_chat("Synthetic selected project",false).unwrap();
+        s.set_project_root(&selected,Some(&default)).unwrap();
+        s.enable_owner_full_default_commands(&full,default.to_str().unwrap(),None).unwrap();
+        s.enable_owner_full_project_commands(&selected,default.to_str().unwrap(),None).unwrap();
+        s.authorize_synthetic_owner_for_acceptance();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        for (chat,allowed) in [(&full,true),(&limited,false),(&selected,false)] {
+            let mut client=Client::connect(url.clone()).await;
+            let connected=client.call("managed_connect",json!({"model":"fixture","wait_ms":0})).await;
+            let assignment=s.assign_pool_runtime(connected["run_id"].as_str().unwrap(),chat).unwrap();
+            let mid=s.send_user_composed_to(chat,Some(&assignment.id),"Synthetic Library attachment",&[],None).unwrap();
+            client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":mid})).await;
+            let result=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":{"filename":"report.bin","path":source}}),false).await;
+            assert_eq!(result["isError"]!=true,allowed,"Full default is the only authorized external path route: {}",result["structuredContent"]["error"]);
+            if allowed {
+                let id=result["structuredContent"]["artifact"]["id"].as_str().unwrap();
+                assert_eq!(s.chat_artifact_blob(chat,id).unwrap().1,b"Library materialization fixture");
+                let blocked=client.rpc("tools/call",json!({"name":"managed_publish_artifact","arguments":{"filename":"env.txt","path":downloads.join(".env")}}),false).await;
+                assert_eq!(blocked["isError"],true,"protected local source remains denied even with Full");
+            }
+            client.close().await;
+        }
+        server.abort();let _=server.await;
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn artifact_library_http_respects_delivery_paging_and_exact_chat_scope() {
         use base64::Engine;
         use image::ImageEncoder;
@@ -3083,7 +3300,7 @@ pub(super) mod lifecycle_http_tests {
         let reply_tool=tools.iter().find(|t|t["name"]=="managed_send_message").unwrap();
         let ids_schema=&reply_tool["inputSchema"]["properties"]["artifact_ids"];
         assert_eq!(ids_schema["type"],"array");
-        assert_eq!(ids_schema["maxItems"],8);
+        assert!(ids_schema.get("maxItems").is_none());
         assert_eq!(ids_schema["uniqueItems"],true);
         assert_eq!(ids_schema["items"]["format"],"uuid");
 

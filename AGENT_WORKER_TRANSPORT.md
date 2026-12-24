@@ -246,3 +246,13 @@ To search a settled log without replay, `get_operation(operation_id, output_find
 The `lsp` pipe command forwards the typed `managed_lsp` batch with required `server` (rust-analyzer or clangd), current verified `owner_message_id`, and `queries`; optional `project` selects a checked local directory; omit it only if the chat has a selected project. An already authorized Full host with no selected project can use an explicit absolute project directory without changing the chat; an existing selected/enrolled workspace still bounds that target. Position queries require `path`, `line`, `column_utf16` (zero-based UTF-16; never `column`); workspace_symbols requires `query` without position, diagnostics `path` without position. References support optional `path_prefix`, `limit` 1–64 and returned `next_cursor` as `cursor` on a new request_id with identical arguments; inspect `page_complete` and `complete` separately and restart on stale_cursor. Inspect unfinished operations with `get_operation`. Requires Full and never applies rename edits or accepts arbitrary executable paths. Backend readiness is established by actual requests, not a preflight promise.
 
 A confirmed MCP session DELETE fences that exact local transport without claiming the external host is stopped. An abrupt transport loss without DELETE cannot be distinguished from transient TCP reconnection until its heartbeat is stale. If the first connect response is lost but the same MCP session survives, query `managed_status` there before taking another action.
+
+
+The private pipe `publish_artifact` command accepts a plain `filename` and
+exactly one of `path`, `text`, `content_base64`. Prefer the existing authorized
+workspace-relative `path` for generated files; canonical absolute paths within that workspace, or outside it only under existing Windows Full access without a selected/enrolled project, also work. The tool reads and stores the
+file locally with exact hash, not via a serialized payload. The private pipe
+and MCP HTTP request are bounded independently; do not upload large file
+bytes through either. The returned artifact ID can be attached through
+`send` with `artifact_ids`. Original reads use bounded pages and
+`next_byte_offset`; metadata-only preview does not load an opaque original.

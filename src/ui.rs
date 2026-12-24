@@ -1874,7 +1874,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let prior_chat=s.active.clone();
     let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
     s.last_incoming=incoming.0;
-    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    let mut changed=s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
         if prior_chat.is_some() && prior_chat==s.active {
             let prior_reveals=s.reply_reveals.len();
@@ -2407,7 +2407,14 @@ mod owner_card_tests {
         capture(&mut rt,"artifact-list.png");
         click(&mut rt,&format!("artifact-actions-row-{opaque_id}-trigger"));
         click(&mut rt,&format!("artifact-actions-row-{opaque_id}-open"));
-        let requests=rt.take_path_requests();
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        let requests=loop{
+            rt.update(|s,tx|{s.poll_artifact_io(tx);});rt.frame(0.016);
+            let requests=rt.take_path_requests();
+            if !requests.is_empty(){break requests;}
+            assert!(std::time::Instant::now()<deadline,"Artifact reveal worker did not finish: {}",rt.state.error);
+            std::thread::sleep(Duration::from_millis(6));
+        };
         assert_eq!(requests.len(),1,"Open file must queue exactly one Explorer reveal");
         assert_eq!(requests[0].action,rune::PathAction::Reveal);
         assert_eq!(std::fs::read(&requests[0].path).unwrap(),opaque_bytes);

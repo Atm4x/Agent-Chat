@@ -54,7 +54,7 @@ See [local administration and host handoffs](DOT_LIFECYCLE.md) for the unsigned 
 ## Chat artifacts
 
 Use **Attach files**, drop files, or paste files/a raster image into the
-composer to take immutable snapshots. Files up to 4 MiB can be attached,
+composer to take immutable snapshots. Local files can be attached as immutable originals with bounded previews,
 including formats without an in-app preview. Send the message to put the originals in the chat's
 **Artifacts** menu. Preview or save it from that menu even after removing the
 source file. **Attach path** is a separate reference to a working file and does

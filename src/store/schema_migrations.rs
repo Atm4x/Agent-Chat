@@ -21,6 +21,7 @@ const STEPS:&[Step]=&[
     Step{version:11,name:"retain-code-mode-input",run:retain_code_mode_input},
     Step{version:12,name:"new-chat-access-defaults",run:new_chat_access_defaults},
     Step{version:13,name:"local-mcp-tool-usage",run:local_mcp_tool_usage},
+    Step{version:14,name:"streaming-artifact-chunks",run:Store::upgrade_artifact_chunks},
 ];
 
 fn local_mcp_tool_usage(db:&Connection)->Result<()> {
@@ -544,7 +545,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),13);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),14);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -889,7 +890,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),13);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),14);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

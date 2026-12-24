@@ -30,7 +30,7 @@ pub(super) fn navigate(s:&mut State,url:&str,tx:&mut rune::Tx) {
             Some(Target::Artifact(id))=>{
                 let chat=s.active.clone().ok_or("No conversation selected")?;
                 // Check exact same-chat immutable bytes, not a path or a guessed filename.
-                s.store.chat_artifact_blob(&chat,&id)?;
+                s.store.chat_artifact_metadata(&chat,&id)?;
                 artifacts::reveal_searched_artifact(s,&chat,&id);
                 Ok(())
             }

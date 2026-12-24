@@ -2367,6 +2367,81 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         self.code_scope_db(&db,&a)
     }
+    /// Publishing a local file is a scoped read followed by a chat write, not
+    /// a grant to read arbitrary Full-host paths. Reuse the exact managed
+    /// workspace and steering/epoch fence, and retain the checked file handle.
+    pub(super) fn open_managed_artifact_source(
+        &self,run:&str,token:&str,assignment:&str,path:&Path,
+    )->Result<(std::fs::File,(i64,i64,String,bool))>{
+        let source=path.to_str().ok_or("Artifact source must be a UTF-8 local path")?;
+        if source.is_empty()||source.len()>1024||source.chars().any(|c|c.is_control()){return Err("Invalid artifact source path".into());}
+        let db=self.0.lock().unwrap();
+        let scope=self.managed_artifact_source_scope_db(&db,run,token,assignment)?;
+        let workspace=Path::new(&scope.2);
+        let external=path.is_absolute()&&!crate::managed_path::path_contains(workspace,path);
+        let target=if external{
+            self.check_full_artifact_source_db(&db,run,token,assignment)?;
+            // Full without a bound project already admits local host paths.
+            // Still protect file-only reads: no devices, links, system roots,
+            // account/credential locations, traversal or noncanonical aliases.
+            #[cfg(windows)]
+            if !matches!(path.components().next(),Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(),std::path::Prefix::Disk(_))){
+                return Err("Artifact source must use an ordinary absolute local drive path".into());
+            }
+            if path.components().any(|c|matches!(c,std::path::Component::ParentDir|std::path::Component::CurDir)){
+                return Err("Artifact path may not contain traversal".into());
+            }
+            let normals=path.components().filter_map(|c|match c{std::path::Component::Normal(v)=>v.to_str(),_=>None})
+                .collect::<Vec<_>>().join("/");
+            crate::managed_path::relative_source(&normals)?;
+            let parent=path.parent().ok_or("A regular local file is required")?;
+            Self::validate_enrolled_workspace(parent)?;
+            let filename=path.file_name().and_then(|v|v.to_str()).ok_or("Invalid artifact source filename")?;
+            crate::managed_path::target_file(parent,filename)?
+        }else{
+            let relative=if path.is_absolute(){
+                path.strip_prefix(workspace).map_err(|_|"Artifact path must be a canonical workspace descendant")?.to_string_lossy().replace('\\',"/")
+            }else{source.to_owned()};
+            crate::managed_path::target_file(workspace,&relative)?
+        };
+        let file=crate::managed_path::checked_open(&target)?;
+        Ok((file,(scope.0,scope.1,scope.2,external)))
+    }
+    fn check_full_artifact_source_db(&self,db:&Connection,run:&str,token:&str,assignment:&str)->Result<()> {
+        let r=check_runtime(db,run,token)?;
+        let a=check_assignment(db,&r,assignment)?;
+        let workspace=coding_workspace(db,&a.id,&a.chat_id,false)?;
+        if workspace.source!="default_workspace"||!cfg!(all(windows,feature="desktop"))
+            ||Self::managed_host_profile_kind(db,&a.chat_id)?!="full"
+            ||!Self::has_managed_host_access(db,&a.chat_id,&a.id,&workspace)? {
+            return Err("ACCESS_DENIED: an outside local artifact path requires an already-authorized Full host profile without a selected or enrolled project".into());
+        }
+        Ok(())
+    }
+    fn managed_artifact_source_scope_db(
+        &self,db:&Connection,run:&str,token:&str,assignment:&str,
+    )->Result<(i64,i64,String)>{
+        self.require_app_running()?;
+        let r=check_runtime(db,run,token)?;
+        let a=check_assignment(db,&r,assignment)?;
+        if !Self::managed_owner_message_delivered(db,&a.chat_id,&a.id)?{
+            return Err("Read and acknowledge the owner instruction before publishing a local file".into());
+        }
+        // code_scope_db calls coding_workspace/check_pool_read and checks
+        // the acknowledged inbox revision, current access epoch and root.
+        self.code_scope_db(db,&a)
+    }
+    pub(super) fn revalidate_managed_artifact_source(
+        &self,db:&Connection,run:&str,token:&str,assignment:&str,scope:&(i64,i64,String,bool),
+    )->Result<()>{
+        let current=self.managed_artifact_source_scope_db(db,run,token,assignment)?;
+        if (current.0,current.1,current.2.as_str())!=(scope.0,scope.1,scope.2.as_str()){
+            return Err("STEERING_REQUIRED: artifact source scope changed; read the current inbox and do not replay stale publication".into());
+        }
+        if scope.3{self.check_full_artifact_source_db(db,run,token,assignment)?;}
+        Ok(())
+    }
     pub(crate) fn coding_steering(&self,run:&str,token:&str,assignment:&str)->Result<Option<serde_json::Value>>{
         let db=self.0.lock().unwrap();
         let r=check_runtime(&db,run,token)?;

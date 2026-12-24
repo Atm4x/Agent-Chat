@@ -301,6 +301,7 @@ SPECS = {
     "context": ("managed_get_project_context", set(), set()),
     "get_operation": ("managed_get_operation", set(), {"operation_id","request_id","output_cursor","output_window_bytes","yield_time_ms","max_output_tokens","wait_until","trace_id","output_find","output_find_mode","output_find_context"}),
     "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
+    "publish_artifact": ("managed_publish_artifact", {"filename"}, {"path", "text", "content_base64"}),
     "disconnect": ("managed_disconnect", {"disconnect_reason"}, set()),
 }
 NEW_REQUEST = {op for op, (_, _, optional) in SPECS.items() if "request_id" in optional and op!="get_operation"}
@@ -696,6 +697,8 @@ def serve_commands(link, auth, aid, verifier=None):
                 method,required,optional = SPECS[op]
                 if not required<=command.keys() or not command.keys()<=required|optional:
                     raise ValueError("Unexpected command parameters")
+                if op=="publish_artifact" and len({"path","text","content_base64"} & command.keys())!=1:
+                    raise ValueError("Supply exactly one artifact source")
                 if op=="send" and (("text" in command)==("jsx" in command)):
                     raise ValueError("Supply exactly one reply body")
                 if op=="get_operation" and (("operation_id" in command)==("request_id" in command)):

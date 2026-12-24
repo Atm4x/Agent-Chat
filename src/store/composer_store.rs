@@ -249,10 +249,6 @@ impl Store {
             if recipient.is_none() { return self.send_user(id,text); }
             if text.trim().is_empty() { return Err("Message cannot be empty".into()); }
         }
-        if artifacts.len()>super::artifact_store::MESSAGE_COUNT ||
-            artifacts.iter().map(ArtifactDraft::size).sum::<usize>()>super::artifact_store::MESSAGE_BYTES {
-            return Err("Attach at most 8 snapshots / 8 MiB per message".into());
-        }
         let mut records:Vec<_>=artifacts.iter().map(ArtifactDraft::record).collect();
         // Existing signing protocol covers the complete text, including this canonical
         // immutable ID/content digest manifest. No new unsigned authority field.
