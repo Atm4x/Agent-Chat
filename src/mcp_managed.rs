@@ -1474,7 +1474,7 @@ pub(super) mod lifecycle_http_tests {
         for def in super::DEFS{
             assert!(definitions.insert(def.name,def.effects).is_none(),"duplicate definition {}",def.name);
         }
-        let doc=include_str!("../MCP_TOOL_ANNOTATIONS.md");
+        let doc=include_str!("../docs/integration/MCP_TOOL_ANNOTATIONS.md");
         let doc_rows=doc.lines().filter(|line|line.starts_with("| `")).collect::<std::collections::BTreeSet<_>>();
         let mut expected_rows=std::collections::BTreeSet::new();
         for tool in tools {
@@ -3625,6 +3625,71 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(s.unread_final_reply_count().unwrap(),1,"replaying final does not increment the badge");
         s.mark_read(&chat,interm).unwrap();assert_eq!(s.unread_final_reply_count().unwrap(),1);
         s.mark_read(&chat,mid).unwrap();assert_eq!(s.unread_final_reply_count().unwrap(),0);
+        server.abort();
+    }
+
+    #[cfg(feature="desktop")]
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn native_wasmi_math_preview_geometry_and_pixels(){
+        use base64::Engine;
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Synthetic math rendering",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(store.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let worker=client.call("managed_connect",json!({"model":"math fixture","wait_ms":0})).await;
+        let bound=store.assign_pool_runtime(worker["run_id"].as_str().unwrap(),&chat).unwrap();
+        let instruction=store.send_user_composed_to(&chat,Some(&bound.id),"Synthetic preview request",&[],None).unwrap();
+        client.call("managed_read_inbox",json!({})).await;
+        client.accept_fixture(json!({"message_id":instruction})).await;
+        let screenshots=std::env::var_os("AGENT_CHAT_MATH_PREVIEW_DIR").map(std::path::PathBuf::from);
+        let formulas=[
+            ("short",r"\frac{\sin^2 \theta+\cos^2\theta}{1+\sqrt{n}}=y"),
+            ("long",r"\int_{-\infty}^{\infty}\frac{e^{-x^2/2}}{\sqrt{2\pi}}\,dx=\frac{\sum_{k=1}^n (x_k-\bar{x})^2}{n-1}+\prod_{j=1}^m (1+\alpha_j)"),
+            ("rows",r"\frac{\sin^2\theta+\cos^2\theta}{1+\sqrt{n}}=y \\ E=mc^2"),
+            ("aligned",r"\begin{aligned}\alpha+\beta+\gamma+\delta &= {\frac{1}{n}\sum_{k=1}^{n} x_k} \\ q &= \sqrt{\frac{a}{b}}\end{aligned}"),
+        ];
+        let mut fixtures:Vec<(&str,String)>=formulas.into_iter().map(|(n,t)|(n,format!("<Document><Text>Equation typography</Text><Math>{t}</Math><Text>Text reference Aa 123</Text></Document>"))).collect();
+        fixtures.push(("spacing-single",r"<Document><Text>Start with the polynomial.</Text><Math>f(x)=x^2+2x+1</Math><Text>Now compare the forms.</Text></Document>".into()));
+        fixtures.push(("spacing-adjacent",r"<Document><Text>Start with the polynomial.</Text><Math>f(x)=x^2+2x+1</Math><Math>g(x)=(x+1)^2</Math><Text>Now compare the forms.</Text></Document>".into()));
+        fixtures.push(("inline",format!("<Document><Markdown text={}/></Document>",serde_json::to_string(r"Inline formula $\theta^2 + \sqrt{x}$ between words.").unwrap())));
+        for (name,jsx) in fixtures {
+            for width in [720,240] {
+                let begin=std::time::Instant::now();
+                let reply=client.rpc("tools/call",json!({"name":"managed_preview_ui","arguments":{"jsx":jsx,"width":width,"height":240}}),false).await;
+                assert_ne!(reply["isError"],true,"{name}: {reply}");
+                let data=reply["content"].as_array().unwrap().iter().find(|c|c["type"]=="image").unwrap()["data"].as_str().unwrap();
+                let png=base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                let image=image::load_from_memory(&png).unwrap().to_rgba8();
+                assert_eq!(image.dimensions(),(width,240));
+                let mut bands:Vec<(u32,u32,u32,u32,u8)>=Vec::new();
+                for y in 0..240{let mut left=width;let mut right=0;let mut peak=0;
+                    for x in 0..width{let v=image.get_pixel(x,y)[0];if v>75{left=left.min(x);right=right.max(x);peak=peak.max(v);}}
+                    if left<width{if let Some(row)=bands.last_mut().filter(|row|y-row.3<=5){row.0=row.0.min(left);row.1=row.1.max(right);row.3=y;row.4=row.4.max(peak)}else{bands.push((left,right,y,y,peak));}}
+                }
+                if ["short","long","rows","aligned"].contains(&name){
+                    assert!(bands.len()>=3,"{name}/{width}: {bands:?}");
+                    let math=&bands[1..bands.len()-1];let left=math.iter().map(|b|b.0).min().unwrap();let right=math.iter().map(|b|b.1).max().unwrap();
+                    assert!(((left+right+1) as f32/2.-width as f32/2.).abs()<4.,"{name}/{width}: {bands:?}");
+                    assert!(left>0&&right<width-1&&math.iter().map(|b|b.4).max().unwrap()>=231,"{name}/{width}: {bands:?}");
+                    assert!(math.last().unwrap().3-math.first().unwrap().2>28,"{name}/{width}: source fallback {bands:?}");
+                    if name=="rows"{
+                        let bottom=math.last().unwrap().3;let mut low=width;let mut high=0;
+                        for y in bottom.saturating_sub(14)..=bottom{for x in 0..width{if image.get_pixel(x,y)[0]>90{low=low.min(x);high=high.max(x);}}}
+                        assert!(((low+high+1) as f32/2.-width as f32/2.).abs()<4.,"{name}/{width}: independent row is not centered: {low}..{high}");
+                    }
+                }
+                if name.starts_with("spacing") {
+                    assert_eq!(bands.len(),if name=="spacing-single"{3}else{4},"{name}/{width}: {bands:?}");
+                    let gaps:Vec<_>=bands.windows(2).map(|p|p[1].2-p[0].3-1).collect();
+                    assert!((28..=38).contains(&gaps[0])&&(28..=38).contains(gaps.last().unwrap()),"{name}/{width}: {gaps:?}");
+                    if name=="spacing-adjacent"{assert!((26..=35).contains(&gaps[1]),"{gaps:?}");}
+                }
+                if let Some(dir)=&screenshots{std::fs::write(dir.join(format!("{name}-{width}.png")),png).unwrap()}
+                eprintln!("WASMI_PREVIEW {name} {width} {:?} bands={bands:?}",begin.elapsed());
+            }
+        }
         server.abort();
     }
 

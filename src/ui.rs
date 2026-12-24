@@ -121,7 +121,7 @@ pub(crate) struct State {
     pub(crate) visual: VisualState,
     #[cfg(test)]
     pub(crate) visual_submission_attempts: Vec<String>,
-    math: math::Client,
+    pub(crate) math: math::Client,
     controls: Option<ControlTab>,
     drop_over: bool,
     permission_requests: Vec<crate::store::PermissionRequest>,

@@ -13,6 +13,16 @@ function Assert-Native($label) {
     if ($LASTEXITCODE -ne 0) { throw "$label failed (exit $LASTEXITCODE)." }
 }
 $tools = Join-Path $root 'tools/native_owner_verifier'
+# Embed only the reviewed pinned Rune math guest and its matching font pack.
+$mathAssets = Join-Path $root 'extensions/rune-kit/assets/math'
+foreach ($entry in @(
+    @('ratex-math.wasm.deflate','8167e4645ef3dd936699b69bed0cb9d3765a9e3dd8cc0c59e6700c02ff6eea4d'),
+    @('katex-fonts.pack.deflate','b6b5322233648fdfc75db5ba09ce653db71a6cc2bcaf00928eb1bcee4ec84d29')
+)) {
+    if ((Get-FileHash -LiteralPath (Join-Path $mathAssets $entry[0]) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry[1]) {
+        throw "Pinned Rune math asset digest mismatch: $($entry[0])"
+    }
+}
 $build = [IO.Path]::GetFullPath((Join-Path $root $CargoTargetDir))
 $target = [IO.Path]::GetFullPath((Join-Path $root 'target'))
 if (-not $build.StartsWith($target + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or
@@ -90,17 +100,19 @@ if ($Test) {
     cargo test @argsEngineTest --test rune_vertical_wheel_exhaustion
     Assert-Native 'Rune routed wheel ownership, nested scroll and exhausted edge'
     foreach ($case in @(
-        'enrolled_identity_connect_delivers_exact_signed_offline_message',
+        'historical_offline_address_unsigned_adoption_preserves_undelivered_queue',
         'new_worker_without_dot_signer_only_receives_its_new_owner_route_and_can_reenter',
-        'live_reentry_connect_wait_delivers_first_inbox_and_fences_old_session',
+        'fresh_stale_seat_connect_wait_delivers_only_new_inbox_and_fences_old_session',
         'fresh_named_worker_prefers_last_vacant_slot_without_inheriting_offline_mail',
-        'owner_restore_ticket_settles_without_reservation_and_confirms_matching_identity',
+        'owner_restore_ticket_settles_without_reservation_and_does_not_authenticate_fresh_identity',
         'managed_send_unknown_receipt_is_idempotent_and_does_not_consume_new_steering',
         'lifecycle_http_cold_client_reenters_poll_receives_followup_and_disconnects',
         'native_composer_lists_only_current_slots_and_keeps_selected_owner',
         'native_composer_keeps_exact_worker_during_steering_and_across_normal_completion',
         'native_launch_request_copies_metadata_only_without_claiming_a_slot',
-        'signature_receipt_replaces_the_read_state_in_one_native_ru_en_row'
+        'signature_receipt_replaces_the_read_state_in_one_native_ru_en_row',
+        'native_wasmi_math_preview_geometry_and_pixels',
+        'literal_math_and_end_of_turn_alert_on_the_managed_http_route'
     )) {
         cargo test @argsCargo $case
         Assert-Native $case
@@ -136,10 +148,14 @@ Copy-Item -LiteralPath (Join-Path $build 'debug/agent-chat.exe') -Destination $s
 Copy-Item -LiteralPath (Join-Path $tools 'live-probe.js') -Destination $proof
 Copy-Item -LiteralPath (Join-Path $tools 'host-stdin.mjs') -Destination $worker
 Copy-Item -LiteralPath (Join-Path $root 'tools/agent_chat_worker.py') -Destination (Join-Path $stage 'tools')
-Copy-Item -LiteralPath (Join-Path $root 'MANAGED_VERIFIER.md') -Destination $stage
+Copy-Item -LiteralPath (Join-Path $root 'docs/integration/MANAGED_VERIFIER.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $tools 'node_modules/@noble/curves/LICENSE') -Destination (Join-Path $licenses 'noble-curves.txt')
 Copy-Item -LiteralPath (Join-Path $tools 'node_modules/@noble/hashes/LICENSE') -Destination (Join-Path $licenses 'noble-hashes.txt')
 Copy-Item -LiteralPath (Join-Path $tools 'node_modules/node-forge/LICENSE') -Destination (Join-Path $licenses 'node-forge.txt')
+Copy-Item -LiteralPath (Join-Path $root 'extensions/rune-kit/LICENSE') -Destination (Join-Path $licenses 'rune-kit.txt')
+Copy-Item -LiteralPath (Join-Path $mathAssets 'RATEX_LICENSE.txt') -Destination (Join-Path $licenses 'ratex.txt')
+Copy-Item -LiteralPath (Join-Path $mathAssets 'OFL.txt') -Destination (Join-Path $licenses 'katex-fonts-OFL.txt')
+Copy-Item -LiteralPath (Join-Path $mathAssets 'FONT_NOTICE.txt') -Destination (Join-Path $licenses 'katex-fonts-notice.txt')
 $manifest = Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
     $rel=$_.FullName.Substring($stage.Length+1).Replace('\','/')
     '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(),$rel

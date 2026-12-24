@@ -1,65 +1,235 @@
-//! Rune Kit math rendering adapted for Agent Chat: upstream inline/display layout and caching,
-//! with a bounded native RaTeX child process instead of the upstream WASM guest on desktop.
-//! The native host retains the RM01 decoder, geometry validation, rasterization, and cache.
-//! The process deadline and Linux address-space cap are not a full OS sandbox.
+//! Native desktop Rune Kit LaTeX rendering (pinned upstream Wasmi guest), adapted only for Agent Chat ink and scene/flow views.
+//! Sandboxed, off-UI-thread LaTeX math rendering for closed ```` ```latex ```` and
+//! ```` ```math ```` Markdown fences (`anomalyco/opencode#64380`), `$$` / `\[` display
+//! paragraphs, and inline `$…$`, `\(…\)`, `$$…$$`, and `\[…\]` in text, which stand on the
+//! line's baseline (in text style but for `$$` and `\[`) and show their source until rendered
+//! or when they fail.
+//!
+//! - **Lazy startup:** Wasmi, the embedded math guest and KaTeX fonts are initialized
+//!   only on the first math render. The worker hibernates after inactivity.
+//! - **Host-enforced isolation:** every limit (16 KiB input, 40M fuel, 16 MiB linear memory,
+//!   250 ms wall-clock deadline, 4096×4096 max texture dim, 4 MiB max single bitmap, 2048 dash cap,
+//!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
+//!   syntax-highlighted code and is negatively cached so it is never retried on scroll or hover.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
+mod layout;
 mod raster;
-#[cfg(not(target_arch = "wasm32"))]
 mod sandbox;
-#[cfg(target_arch = "wasm32")]
-mod web_worker;
 mod wire;
-#[cfg(any(target_arch = "wasm32", test))]
-mod worker_machine;
-
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
 mod inline_tests;
-
 use cache::{CacheEntry, MathCache, Rows, Waiting};
-
-#[cfg(not(target_arch = "wasm32"))]
 use sandbox::MAX_INPUT_BYTES;
-#[cfg(target_arch = "wasm32")]
-use web_worker::MAX_INPUT_BYTES;
 
 /// Sources a full worker queue refused, sent as it drains (each at most 16 KiB of TeX).
 const MAX_WAITING: usize = 1024;
 /// Tight vertical padding around display math (on top of Markdown's block margins).
 const DISPLAY_PAD_Y: f32 = 2.0;
 
-/// Exact cache key (no keyless `u64` hash collisions).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Prefix prepended when sending non-display inline TeX to RaTeX (only allocated on cache miss).
+const TEXTSTYLE_PREFIX: &str = "\\textstyle ";
+
+/// Style-aware math source key separating inline text-style (`display = false`) and display-style
+/// (`display = true`) equations without allocating a `"\\textstyle "` prefix string.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MathSrcKey {
+    pub(super) src: Arc<str>,
+    pub(super) display: bool,
+}
+
+impl Hash for MathSrcKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.src.as_ref().hash(state);
+        self.display.hash(state);
+    }
+}
+
+impl MathSrcKey {
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn new(src: impl Into<Arc<str>>, display: bool) -> Self {
+        Self { src: src.into(), display }
+    }
+}
+
+/// Zero-allocation lookup view over [`MathSrcKey`] for `HashMap<MathSrcKey, _>` probes.
+pub(super) trait MathSrcRef {
+    fn as_parts(&self) -> (&str, bool);
+}
+
+impl MathSrcRef for MathSrcKey {
+    #[inline]
+    fn as_parts(&self) -> (&str, bool) {
+        (&self.src, self.display)
+    }
+}
+
+impl MathSrcRef for (&str, bool) {
+    #[inline]
+    fn as_parts(&self) -> (&str, bool) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn MathSrcRef + 'a> for MathSrcKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn MathSrcRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn MathSrcRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn MathSrcRef + '_ {}
+
+impl Hash for dyn MathSrcRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (src, display) = self.as_parts();
+        src.hash(state);
+        display.hash(state);
+    }
+}
+
+/// Exact cache key (no keyless `u64` hash collisions). Keyed by `(raw_tex, display)` so inline
+/// `$...$` / `\(...\)` cache hits never allocate a `"\\textstyle "` prefix `String`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MathKey {
     src: Arc<str>,
+    display: bool,
+    inline_ink: bool,
     em_bits: u32,
     ink: [u8; 4],
     scale_bits: u32,
-    inline_ink: bool,
+}
+
+impl Hash for MathKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.src.as_ref().hash(state);
+        self.display.hash(state);
+        self.inline_ink.hash(state);
+        self.em_bits.hash(state);
+        self.ink.hash(state);
+        self.scale_bits.hash(state);
+    }
 }
 
 impl MathKey {
+    #[cfg(test)]
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
-        let ink_rgba = [
-            raster::theme_channel(ink.r),
-            raster::theme_channel(ink.g),
-            raster::theme_channel(ink.b),
-            (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        Self {
-            src: Arc::from(src),
-            em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
-            ink: ink_rgba,
-            scale_bits: scale.clamp(0.5, 3.0).to_bits(),
-            inline_ink: false,
+        BorrowedMathKey::new(src, true, body_pt, ink, scale).expect("valid math key").to_owned_key()
+    }
+
+    #[inline]
+    pub(super) fn src_key(&self) -> MathSrcKey {
+        MathSrcKey { src: self.src.clone(), display: self.display }
+    }
+
+    /// Returns the TeX input fed to RaTeX, prepending `"\\textstyle "` only on cache-miss renders
+    /// for inline text-style equations.
+    pub(super) fn ratex_tex(&self) -> Cow<'_, str> {
+        if self.display {
+            Cow::Borrowed(self.src.as_ref())
+        } else {
+            let mut out = String::with_capacity(TEXTSTYLE_PREFIX.len() + self.src.len());
+            out.push_str(TEXTSTYLE_PREFIX);
+            out.push_str(&self.src);
+            Cow::Owned(out)
         }
+    }
+}
+
+/// Zero-allocation lookup key for probing `MathCache::entries` without allocating an `Arc<str>`.
+struct BorrowedMathKey<'a> {
+    src: &'a str,
+    display: bool,
+    inline_ink: bool,
+    em_bits: u32,
+    ink: [u8; 4],
+    scale_bits: u32,
+}
+
+impl<'a> BorrowedMathKey<'a> {
+    #[inline]
+    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Option<Self> {
+        let (em_pt, ink, scale) = raster::resolve_params(body_pt, ink, scale)?;
+        Some(Self { src, display, inline_ink: !display, em_bits: em_pt.to_bits(), ink, scale_bits: scale.to_bits() })
+    }
+
+    #[inline]
+    fn to_owned_key(&self) -> MathKey {
+        MathKey {
+            src: Arc::from(self.src),
+            display: self.display,
+            inline_ink: self.inline_ink,
+            em_bits: self.em_bits,
+            ink: self.ink,
+            scale_bits: self.scale_bits,
+        }
+    }
+}
+
+trait MathKeyRef {
+    fn key_parts(&self) -> (&str, bool, bool, u32, [u8; 4], u32);
+}
+
+impl MathKeyRef for MathKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool, bool, u32, [u8; 4], u32) {
+        (self.src.as_ref(), self.display, self.inline_ink, self.em_bits, self.ink, self.scale_bits)
+    }
+}
+
+impl MathKeyRef for BorrowedMathKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool, bool, u32, [u8; 4], u32) {
+        (self.src, self.display, self.inline_ink, self.em_bits, self.ink, self.scale_bits)
+    }
+}
+
+impl PartialEq for dyn MathKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn MathKeyRef + '_ {}
+
+impl Hash for dyn MathKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (src, display, inline_ink, em_bits, ink, scale_bits) = self.key_parts();
+        src.hash(state);
+        display.hash(state);
+        inline_ink.hash(state);
+        em_bits.hash(state);
+        ink.hash(state);
+        scale_bits.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn MathKeyRef + 'a> for MathKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn MathKeyRef + 'a) {
+        self
     }
 }
 
@@ -87,10 +257,13 @@ static CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
 static CLIENTS: Mutex<Vec<std::sync::Weak<ClientState>>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static RESTING_ALL: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::default()))
 }
+
+fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } notify_clients(); }
 
 #[derive(Default)]
 struct ClientState {
@@ -108,10 +281,11 @@ impl Default for Client {
     fn default() -> Self {
         let state = Arc::new(ClientState::default());
         state.seen.store(GENERATION.load(Ordering::Acquire), Ordering::Relaxed);
-        if let Ok(mut list) = CLIENTS.lock() {
+        if CLIENTS.lock().is_ok_and(|mut list| {
             list.retain(|c| c.strong_count() > 0);
             list.push(Arc::downgrade(&state));
-        }
+            RESTING_ALL.swap(false, Ordering::AcqRel)
+        }) { resume_from_rest(); }
         Self(state)
     }
 }
@@ -135,61 +309,133 @@ impl Client {
 
     /// This window shows math again (after [`Client::rest`]).
     pub fn hold(&self) {
-        self.0.resting.store(false, Ordering::Relaxed);
+        self.0.resting.store(false, Ordering::Release);
+        if CLIENTS.lock().is_ok_and(|_guard| RESTING_ALL.swap(false, Ordering::AcqRel)) { resume_from_rest(); }
     }
 
     /// This window shows no math now. Cached bitmaps go only once every window rests: another
     /// window's rows still draw them.
     pub fn rest(&self) {
-        self.0.resting.store(true, Ordering::Relaxed);
-        let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
-        if all_rest
-            && let Some(c) = CACHE.get()
-            && let Ok(mut guard) = c.lock()
-        {
-            guard.clear_bitmaps();
-            let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
-            guard.finished.retain(|src| kept.contains(src));
+        self.0.resting.store(true, Ordering::Release);
+        let all_rest = CLIENTS.lock().is_ok_and(|mut list| {
+            let mut all = true;
+            list.retain(|weak| {
+                let Some(client) = weak.upgrade() else { return false };
+                all &= client.resting.load(Ordering::Acquire);
+                true
+            });
+            RESTING_ALL.store(all, Ordering::Release);
+            all
+        });
+        if all_rest {
+            let (mut dropped_bitmaps, mut still_resting) = (Vec::new(), false);
+            if let Ok(mut guard) = cache().lock() && RESTING_ALL.load(Ordering::Acquire) {
+                dropped_bitmaps = guard.take_bitmaps();
+                let MathCache { entries, finished, .. } = &mut *guard;
+                let kept: std::collections::HashSet<(&str, bool)> =
+                    entries.keys().map(|k| (k.src.as_ref(), k.display)).collect();
+                finished.retain(|sk| kept.contains(&(sk.src.as_ref(), sk.display)));
+                still_resting = true;
+            }
+            drop(dropped_bitmaps);
+            if still_resting {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                sandbox::request_rest();
+                raster::clear_font_store();
+            }
         }
     }
 }
 
-type PendingMath = Vec<(Arc<str>, u64)>;
+impl Drop for Client {
+    fn drop(&mut self) {
+        // `Client` is `!Clone`, so dropping it always ends this window's lease even if
+        // `notify_clients` momentarily holds an upgraded `Arc<ClientState>`.
+        let waker = self.0.waker.lock().ok().and_then(|mut w| w.take());
+        drop(waker);
+        self.rest();
+    }
+}
 
-thread_local! {
-    /// Sources still rendering that the builds now running drew, each with its finish count as it was
-    /// drawn, innermost build last (`collect`).
+type PendingMath = Vec<(MathSrcKey, u64)>;
+
+rune_core::tls::thread_local! {
+    // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
     static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
-    static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
+}
+
+fn rows_slot() -> std::rc::Rc<std::cell::RefCell<Rows>> {
+    rune::runtime_slot(Rows::default, None)
+}
+
+struct CollectGuard {
+    active: bool,
+}
+
+impl CollectGuard {
+    fn push() -> Self {
+        COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> PendingMath {
+        self.active = false;
+        COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default()
+    }
+}
+
+impl Drop for CollectGuard {
+    fn drop(&mut self) {
+        if self.active {
+            COLLECTING
+                .try_with(|cell| {
+                    if let Ok(mut stack) = cell.try_borrow_mut() {
+                        stack.pop();
+                    }
+                })
+                .ok();
+        }
+    }
 }
 
 /// Builds `f` (a row of a host's own memo, under its `key`), noting which display math it drew
 /// that is still rendering, for [`version`].
-pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
-    COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+/// Tracks only math drawn by this build (not unrelated windows or documents).
+/// Used by bounded static previews to settle their own pending equations.
+pub fn collect_pending<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let (out, waiting) = collect_sources(f);
+    (out, !waiting.is_empty())
+}
+
+fn collect_sources<R>(f: impl FnOnce() -> R) -> (R, PendingMath) {
+    let guard = CollectGuard::push();
     let out = f();
-    let mut waiting = COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default();
-    waiting.sort();
+    let mut waiting = guard.finish();
+    rune_core::sort::small_sort_unstable_by(&mut waiting, |a, b| a < b);
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
         if let Some(outer) = stack.last_mut() {
-            outer.extend(waiting.iter().cloned());
+            outer.extend_from_slice(&waiting);
         }
     });
-    ROWS.with_borrow_mut(|rows| rows.set_waiting(key, waiting));
+    (out, waiting)
+}
+
+pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
+    let runtime_id = rune::current_runtime_id();
+    let (out, waiting) = collect_sources(f);
+    rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
     out
 }
 
-/// The display-math version of the row [`collect`] built under `key`, for the host memo's key: it
-/// moves only when a source that row drew while it was still rendering finishes. A bitmap leaving
-/// the cache never moves it.
+#[inline]
 pub fn version(key: &str) -> u64 {
-    ROWS.with_borrow_mut(|rows| {
-        rows.version(key, |waiting| {
-            let Some(c) = CACHE.get() else { return false };
-            c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
-        })
-    })
+    let runtime_id = rune::current_runtime_id();
+    let row_ver = rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
+        let Some(c) = CACHE.get() else { return false };
+        c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
+    });
+    row_ver
 }
 
 fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
@@ -205,25 +451,37 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
         }),
         None => CacheEntry::Failed,
     };
-    if let Ok(mut guard) = cache().lock() {
-        let src = key.src.clone();
-        guard.insert(key, entry);
-        guard.finished.record(src);
-    }
+    let (evicted, discarded) = if let Ok(mut guard) = cache().lock() {
+        let src_key = key.src_key();
+        let out = if matches!(entry, CacheEntry::Ready(_)) && RESTING_ALL.load(Ordering::Acquire) {
+            guard.remove_entry(&key);
+            (Vec::new(), Some(entry))
+        } else {
+            (guard.insert_returning_evicted(key, entry), None)
+        };
+        guard.finished.record(src_key);
+        out
+    } else { (Vec::new(), Some(entry)) };
+    drop(evicted);
+    drop(discarded);
+    notify_clients();
+}
+
+fn notify_clients() {
     GENERATION.fetch_add(1, Ordering::Release);
-    let wakers: Vec<Waker> = CLIENTS
-        .lock()
-        .map(|list| list.iter().filter_map(std::sync::Weak::upgrade).filter_map(|c| c.waker.lock().ok().and_then(|w| w.clone())).collect())
-        .unwrap_or_default();
-    for w in wakers {
-        w();
+    let clients: Vec<Arc<ClientState>> =
+        CLIENTS.lock().map(|list| list.iter().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default();
+    for client in clients {
+        let waker = client.waker.lock().ok().and_then(|w| w.clone());
+        if let Some(w) = waker {
+            w();
+        }
     }
 }
 
-/// Sends what a full queue held back while it has room (on the UI thread: the web worker's queue
-/// lives there).
+/// Sends what a full worker queue held back while it has room.
 fn pump_waiting() {
-    loop {
+    while !RESTING_ALL.load(Ordering::Acquire) {
         let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { return };
         if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
             if let Ok(mut guard) = cache().lock() {
@@ -235,10 +493,7 @@ fn pump_waiting() {
 }
 
 fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    return sandbox::enqueue(key, em_pt, ink, scale);
-    #[cfg(target_arch = "wasm32")]
-    return web_worker::enqueue(key, em_pt, ink, scale);
+    sandbox::enqueue(key, em_pt, ink, scale)
 }
 
 /// Whether a fenced code block's info-string language names display math (`latex` or `math`),
@@ -269,10 +524,13 @@ pub(crate) fn may_have_inline_math(src: &str) -> bool {
     src.contains('$') || src.contains("\\(") || src.contains("\\[")
 }
 
-/// The TeX of inline math as written (`$…$`, `\(…\)`, `$$…$$`): `$$` keeps display style, the
-/// others set text style, as KaTeX's inline mode does.
-fn inline_tex(raw: &str) -> Option<String> {
+/// Extracts `(trimmed_tex, display)` from inline math as written (`$…$`, `\(…\)`, `$$…$$`,
+/// `\[…\]`) with zero allocation: `$$` and `\[` keep display style, the others set text style
+/// (`display = false`), as KaTeX's inline mode does.
+fn inline_tex(raw: &str) -> Option<(&str, bool)> {
     let (tex, display) = if let Some(t) = raw.strip_prefix("$$").and_then(|t| t.strip_suffix("$$")) {
+        (t, true)
+    } else if let Some(t) = raw.strip_prefix("\\[").and_then(|t| t.strip_suffix("\\]")) {
         (t, true)
     } else if let Some(t) = raw.strip_prefix("\\(").and_then(|t| t.strip_suffix("\\)")) {
         (t, false)
@@ -280,23 +538,30 @@ fn inline_tex(raw: &str) -> Option<String> {
         (raw.strip_prefix('$').and_then(|t| t.strip_suffix('$'))?, false)
     };
     let tex = tex.trim();
-    (!tex.is_empty()).then(|| if display { tex.to_owned() } else { format!("\\textstyle {tex}") })
+    (!tex.is_empty()).then_some((tex, display))
 }
 
 /// [`poll_or_enqueue`] for inline math as written (`raw`, delimiters and all) at `body_pt`.
 pub(crate) fn poll_inline(raw: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
     match inline_tex(raw) {
-        // Inline math shares a baseline with native glyphs. Rasterize at the
-        // host's device scale so thin strokes do not first become a larger
-        // bitmap and get filtered down again beside ordinary text.
-        Some(tex) => poll_math(&tex, body_pt, ink, FLOW_SCALE.get().unwrap_or(scale), true),
+        Some((tex, display)) => poll_or_enqueue_styled(tex, display, body_pt, ink, FLOW_SCALE.get().unwrap_or(scale), true),
         None => MathStatus::Failed,
     }
 }
 
-/// Whether `source` currently has a ready rendered math bitmap in the cache (used by
-/// `Markdown::find` so conversation search skips rendered math without skipping fallback code).
+/// Whether `source` currently has a ready rendered display-style math bitmap in the cache (used by
+/// `Markdown::find` so conversation search skips rendered fenced math without skipping fallback
+/// code or conflating an inline `$x$` render with a display `$$x$$` fence).
 pub(crate) fn is_rendered(source: &str) -> bool {
+    is_rendered_styled(source, true)
+}
+
+#[cfg(test)]
+pub(super) fn is_rendered_inline(source: &str) -> bool {
+    is_rendered_styled(source, false)
+}
+
+fn is_rendered_styled(source: &str, display: bool) -> bool {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return false;
@@ -306,69 +571,73 @@ pub(crate) fn is_rendered(source: &str) -> bool {
     };
     c.lock()
         .ok()
-        .is_some_and(|guard| guard.rendered_srcs.contains_key(trimmed))
+        .is_some_and(|guard| guard.is_rendered_styled(trimmed, display))
 }
 
 /// Looks up `(source, body_pt, ink, scale)` without blocking the UI thread, enqueueing a
 /// background render on the first miss. A source still rendering is noted for the row being
 /// built ([`collect`]).
 pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
-    poll_math(source,body_pt,ink,scale,false)
+    poll_or_enqueue_styled(source, true, body_pt, ink, scale, false)
 }
 
-fn poll_math(source: &str, body_pt: f32, ink: Color, scale: f32, inline_ink:bool) -> MathStatus {
+fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color, scale: f32, inline_ink: bool) -> MathStatus {
     let trimmed = source.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_INPUT_BYTES {
+    let wire_len = trimmed.len().saturating_add(if display { 0 } else { TEXTSTYLE_PREFIX.len() });
+    if trimmed.is_empty() || wire_len > MAX_INPUT_BYTES {
         return MathStatus::Failed;
     }
+    let Some(mut lookup) = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale) else {
+        return MathStatus::Failed;
+    };
+    lookup.inline_ink = inline_ink;
     pump_waiting();
-    let mut key = MathKey::new(trimmed, body_pt, ink, scale);
-    key.inline_ink=inline_ink;
     let commit = rune::commit_generation();
-    let (status, seen) = {
-        let Ok(mut guard) = cache().lock() else {
-            return MathStatus::Failed;
-        };
+    enum Outcome {
+        Hit(MathStatus),
+        Miss(MathKey),
+    }
+    let (outcome, seen, evicted) = {
+        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
-        let seen = guard.finished.get(&key.src);
-        match guard.entries.get_mut(&key) {
-            Some(c) => {
-                c.used = commit;
-                let status = match &c.entry {
-                    CacheEntry::Ready(r) => MathStatus::Ready(r.clone()),
-                    CacheEntry::Pending => MathStatus::Pending,
-                    CacheEntry::Failed => MathStatus::Failed,
-                };
-                if matches!(status, MathStatus::Ready(_)) {
-                    guard.touch(&key);
-                }
-                (Some(status), seen)
-            }
-            None => {
-                guard.insert(key.clone(), CacheEntry::Pending);
-                (None, seen)
-            }
+        let seen = guard.finished.get(trimmed, display);
+        if let Some(status) = guard.hit_borrowed(&lookup, commit) {
+            (Outcome::Hit(status), seen, Vec::new())
+        } else if RESTING_ALL.load(Ordering::Acquire) {
+            (Outcome::Hit(MathStatus::Pending), seen, Vec::new())
+        } else {
+            let key = lookup.to_owned_key();
+            let evicted = guard.insert_returning_evicted(key.clone(), CacheEntry::Pending);
+            (Outcome::Miss(key), seen, evicted)
         }
     };
-    let status = status.unwrap_or_else(|| {
-        if send(key.clone(), body_pt, ink, scale) {
-            return MathStatus::Pending;
+    drop(evicted);
+    let (status, pending_src) = match outcome {
+        Outcome::Hit(status) => (status, None),
+        Outcome::Miss(key) => {
+            let status = if send(key.clone(), body_pt, ink, scale) {
+                MathStatus::Pending
+            } else {
+                // The queue is full: the render waits its turn (still Pending), or, past that, this build
+                // shows the code and the next build of the row asks again.
+                let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
+                if !RESTING_ALL.load(Ordering::Acquire) && guard.waiting.len() < MAX_WAITING {
+                    guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
+                    MathStatus::Pending
+                } else {
+                    guard.remove_entry(&key);
+                    MathStatus::Failed
+                }
+            };
+            (status, Some(key.src))
         }
-        // The queue is full: the render waits its turn (still Pending), or, past that, this build
-        // shows the code and the next build of the row asks again.
-        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
-        if guard.waiting.len() < MAX_WAITING {
-            guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
-            return MathStatus::Pending;
-        }
-        guard.remove_entry(&key);
-        MathStatus::Failed
-    });
+    };
     if matches!(status, MathStatus::Pending) {
         COLLECTING.with_borrow_mut(|stack| {
             if let Some(top) = stack.last_mut() {
-                top.push((key.src.clone(), seen));
+                let src = pending_src.unwrap_or_else(|| Arc::from(trimmed));
+                top.push((MathSrcKey { src, display }, seen));
             }
         });
     }
@@ -390,7 +659,7 @@ pub(crate) fn view(
         .label(source.trim().to_owned())
         .size(rendered.width_pt, rendered.height_pt)
         .pixels(&rendered.pixels);
-    let needs_scroll = match avail_width {
+    let needs_scroll = match avail_width.filter(|w| w.is_finite() && *w >= 0.0) {
         Some(avail) => rendered.width_pt > avail,
         None => scroll_wide,
     };
@@ -403,7 +672,7 @@ pub(crate) fn view(
             .child(img);
     }
     let mut scroller = col().key("scroll").w_full().scroll_x();
-    if wide_fade > 0.0 {
+    if wide_fade.is_finite() && wide_fade > 0.0 {
         scroller = scroller.scroll_edge_fade(wide_fade);
     }
     col()
@@ -413,11 +682,49 @@ pub(crate) fn view(
         .child(scroller.child(img))
 }
 
+/// Serializes tests that inspect process-wide math `FONTS` / `WORKER` state.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn font_test_lock() -> &'static Mutex<()> {
+    &raster::FONT_TEST_LOCK
+}
+
+/// Drains and hibernates the global math worker and clears `FONTS` before releasing `font_test_lock`.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn hibernate_worker_for_test() {
+    sandbox::hibernate_for_test();
+    raster::clear_font_store();
+}
+
+/// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
+    let Some((tex, display)) = inline_tex(raw) else { return };
+    let Some(mut key) = BorrowedMathKey::new(tex, display, body_pt, ink, scale).map(|k| k.to_owned_key()) else { return };
+    key.inline_ink = true;
+    let ratex_input = key.ratex_tex();
+    let rendered = eval_wire_for_proof(&ratex_input).and_then(|bytes| {
+        let dl = wire::decode(&bytes)?;
+        raster::rasterize_with_ink(&dl, body_pt, ink, scale, true)
+    });
+    RESTING_ALL.store(false, Ordering::Release);
+    finish_job(key, rendered);
+}
+
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
-    sandbox::eval_wire(source.trim())
+    rune_core::tls::thread_local! {
+        // Reusable Wasmi sandbox for external proof/fuzz harnesses; never called from UI views.
+        static PROOF_SB: std::cell::RefCell<Option<sandbox::Sandbox>> = const { std::cell::RefCell::new(None) };
+    }
+    PROOF_SB.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = sandbox::Sandbox::new();
+        }
+        slot.as_mut()?.eval_wire(source.trim())
+    })
 }
 
 /// A bounded math label for a coordinate scene. The host owns the label rectangle.

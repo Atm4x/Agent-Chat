@@ -9,7 +9,7 @@ default = ["desktop"]
 # Requires tools/prepare_rune_wheel_preview.py on a fresh pinned Cargo vendor export.
 rune-native-history = ["desktop"]
 ui-turn-diagnostic-snapshot = ["desktop", "rusqlite/backup"]
-desktop = ["agent-chat-presentation/desktop", "dep:rune", "dep:rune-kit", "dep:ratex-parser", "dep:ratex-layout", "dep:ratex-types", "dep:cpal", "dep:zip"]
+desktop = ["agent-chat-presentation/desktop", "dep:rune", "dep:rune-kit", "dep:cpal", "dep:zip"]
 
 [dependencies]
 agent-chat-presentation = { path = "crates/agent-chat-presentation", default-features = false }
@@ -34,9 +34,6 @@ unicode-width = "=0.2.3"
 rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e", optional = true, features = ["tooling", "native-file-dialog"] }
 
 rune-kit = { path = "extensions/rune-kit", features = ["markdown", "math"], optional = true }
-ratex-parser = { path = "extensions/ratex/crates/ratex-parser", default-features = false, optional = true }
-ratex-layout = { path = "extensions/ratex/crates/ratex-layout", default-features = false, optional = true }
-ratex-types = { path = "extensions/ratex/crates/ratex-types", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
 ring = "0.17.14"
@@ -55,10 +52,22 @@ windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Networki
 debug = 0
 incremental = false
 
+# Wasmi is hot-path execution; match the measured optimized interpreter even in local debug packages.
+[profile.dev.package.wasmi]
+opt-level = 2
+[profile.dev.package.wasmi_core]
+opt-level = 2
+[profile.dev.package.wasmi_ir]
+opt-level = 2
+[profile.dev.package.wasmi_collections]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2
+
 [workspace]
 members = ["crates/agent-chat-presentation"]
 default-members = ["."]
-exclude = ["extensions/rune-kit", "extensions/ratex"]
+exclude = ["extensions/rune-kit"]
 resolver = "3"
 
 [dev-dependencies]

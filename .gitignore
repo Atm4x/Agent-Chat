@@ -26,6 +26,7 @@
 *.sqlite-*
 *.sqlite3
 *.sqlite3-*
+*.sqlite3.agent-chat.lock
 .DS_Store
 Thumbs.db
 .env
@@ -51,3 +52,6 @@ Thumbs.db
 *.patch
 *.diff
 *.wasm.deflate
+
+# Exact pinned Rune desktop math guest is a required build asset.
+!/extensions/rune-kit/assets/math/ratex-math.wasm.deflate

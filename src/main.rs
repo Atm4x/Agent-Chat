@@ -54,8 +54,6 @@ use agent_chat_presentation::data_ui;
 use agent_chat_presentation::choice_ui;
 #[cfg(feature = "desktop")]
 use agent_chat_presentation::inline_image;
-#[cfg(feature = "desktop")]
-mod math_worker;
 mod mcp;
 mod pool;
 #[cfg(all(debug_assertions,feature="desktop"))]
@@ -109,10 +107,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Never start the live MCP server, shared preferences or workspace in this mode.
         ui::run(store, String::new(), false);
         return Ok(());
-    }
-    #[cfg(feature = "desktop")]
-    if args.iter().any(|a| a == "--math-worker") {
-        return math_worker::run();
     }
     #[cfg(all(feature="desktop",debug_assertions))]
     if let Some(mode)=args.iter().find(|a|matches!(a.as_str(),"--inline-math-smoke-plain"|"--inline-math-smoke-jsx")) {

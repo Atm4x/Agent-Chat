@@ -144,9 +144,9 @@ fn rebuilding_a_view_runs_the_highlighter_once_per_block() {
 #[cfg(feature = "syntax")]
 #[test]
 fn highlighting_never_moves_a_glyph() {
-    const INTER: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/InterVariable.ttf");
-    const PLEX: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
-    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    // Use Rune's own bundled/default font system; the original OpenCode gallery
+    // assets are not part of this desktop extension. Check nonempty real glyphs below.
+    let mut ts = TextSystem::default();
     let style = MarkdownStyle::neutral(true);
     let font = style.code_block;
     let mut quads = |code: &str, spans: &[Span], width: Option<f32>| {
@@ -170,6 +170,7 @@ fn highlighting_never_moves_a_glyph() {
         let (_, streaming) = spans(&format!("```{lang}\n{}", &code[..cut]), &style).remove(0);
         for width in [None, Some(900.0), Some(420.0), Some(260.0)] {
             let plain = quads(code, &[], width);
+            assert!(!plain.is_empty(), "{lang} needs actual rendered glyphs");
             assert_eq!(plain, quads(code, &full, width), "{lang} at {width:?}");
             assert_eq!(plain, quads(code, &streaming, width), "{lang} mid-stream at {width:?}");
         }

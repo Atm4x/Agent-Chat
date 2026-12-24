@@ -2662,14 +2662,24 @@ fn capture_native_message(source:&str,width:u32,height:u32)->Result<(Vec<u8>,usi
     use image::ImageEncoder;
     let document=Presentation::parse(source);
     let state=State::new(crate::store::Store::open(std::path::Path::new(":memory:"))?,String::new());
-    let mut runtime=rune::Runtime::new((state,document),|(s,document):&(State,Presentation),cx|{
+    let pending=std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut runtime=rune::Runtime::new((state,document,pending.clone()),|(s,document,pending_view):&(State,Presentation,std::rc::Rc<std::cell::Cell<bool>>),cx|{
         rune_kit::math::set_flow_scale(cx.env().scale);
-        col().w_full().h_full().fill(c(BG)).clip_rounded(0.).key("mcp-preview")
-            .child(document.render_chat(1,s,&kit(),"preview"))
+        let (body,waiting)=rune_kit::math::collect_pending(||document.render_chat(1,s,&kit(),"preview"));
+        pending_view.set(waiting);
+        col().w_full().h_full().fill(c(BG)).clip_rounded(0.).key("mcp-preview").child(body)
     },
         (width as f32,height as f32),rune::Env::new(true,1.));
     for _ in 0..8{runtime.frame(0.016);}
     runtime.settle_all();runtime.frame(0.016);
+    // Static previews are executed on a bounded blocking worker, not the live UI thread.
+    // Keep this preview's Client alive and settle only its equations before taking the pixels.
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(750);
+    while pending.get() && std::time::Instant::now()<deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        runtime.update(|(s,_,_),_|{s.math.changed();});
+        runtime.frame(0.016);runtime.settle_all();runtime.frame(0.016);
+    }
     let cut_labels=runtime.elements().iter().filter(|e|e.text_cut&&!e.exiting).count();
     let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
     let shot=painter.capture_subtree(&mut runtime,"mcp-preview").map_err(|_|"Rune preview capture failed")?;
@@ -2682,7 +2692,7 @@ fn capture_native_message(source:&str,width:u32,height:u32)->Result<(Vec<u8>,usi
 }
 
 /// Debug-only regression witness. Fixed synthetic source, no user DB,
-/// MCP, window, or input path. The second capture uses the real math worker.
+/// MCP, window, or input path. Capture waits for the real math worker.
 #[cfg(debug_assertions)]
 pub(crate) fn inline_math_smoke(jsx:bool)->Result<Vec<u8>,String> {
     let text=r"Inline formula $n \le p,\; p \mid m,\; \rho_i,\; a/e,\; \theta^2 + \sqrt{x}$ between words.";
@@ -2692,9 +2702,5 @@ pub(crate) fn inline_math_smoke(jsx:bool)->Result<Vec<u8>,String> {
             serde_json::to_string(text).unwrap()))?;
         framed.as_str()
     }else{text};
-    let _=capture_native_message(source,500,86)?;
-    // The local worker has a 750ms upper bound. Give separate attempts
-    // to both fallback and settled math, with no delay in production.
-    std::thread::sleep(std::time::Duration::from_millis(800));
     capture_native_message(source,500,86).map(|p|p.0)
 }
