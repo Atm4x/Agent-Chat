@@ -1846,7 +1846,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         let restricted=s.managed_write_forbidden.unwrap_or(false);
         let id=chat.id.clone();
         let target=root.clone();
-        body=body.child(conversation_controls::quiet_button(tr("Forbid project writes"))
+        body=body.child(conversation_controls::quiet_button(tr("Forbid project writes")).fill(c(ACTION_TILE)).hover(c("#424242"))
              .key("pool-forbid-project-writes").chrome_choice(ChoiceRole::Checkbox).checked(restricted).w_full().gap(8.)
              .disabled(s.managed_write_forbidden.is_none())
              .child(col().size(15.,15.).shrink().radius(4.).items_center().justify_center()
@@ -1859,7 +1859,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
             .children(restricted.then(||note(tr("Commands and patches are blocked. Reads remain available.")).key("managed-project-no-write")));
     }
     if let Some(expected)=shared {
-        body=body.child(btn(tr("Revoke shared working folder"),false).key("managed-revoke-shared-workspace")
+        body=body.child(btn(tr("Revoke shared working folder"),false).fill(c(ACTION_TILE)).hover(c("#424242")).key("managed-revoke-shared-workspace")
             .help(expected.clone()).on_press(move|s:&mut State|{
                 match s.store.revoke_shared_workspace(Some(&expected)){
                     Ok(())=>s.error.clear(),Err(e)=>s.error=e,
@@ -1869,7 +1869,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
     }
     if let Some(expected)=enrolled {
         let id=chat.id.clone();
-        body=body.child(btn(tr("Revoke working folder"),false).key("managed-revoke-workspace")
+        body=body.child(btn(tr("Revoke working folder"),false).fill(c(ACTION_TILE)).hover(c("#424242")).key("managed-revoke-workspace")
             .help(expected.clone()).on_press(move|s:&mut State|{
                 match s.store.revoke_managed_workspace_root(&id,Some(&expected)){
                     Ok(())=>s.error.clear(),Err(e)=>s.error=e,
@@ -1878,11 +1878,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
             }));
     }
     let full=managed.owner_full;
-    let (label,icon)=if full{("Full Access",Icon::ShieldVerified)}else{("Restricted",Icon::Shield)};
-    let picker=row().items_center().gap(6.).px(10.).py(7.).radius(7.).fill(c(ACTION_TILE))
-        .chrome_hover(HoverSkin::Pressable).chrome_choice(ChoiceRole::ComboBox).label(tr("Access level"))
-        .focusable(true).press_on_return().key("managed-access-picker")
-        .child(icon.draw(15.,INK)).child(l(tr(label),12.,650.,INK)).child(Icon::Down.draw(13.,MUTED))
+    let picker=super::settings_page::access_combo_trigger(full,"managed-access-picker","Access level")
         .on_press(|s:&mut State|{s.pool_ui.access_picker=!s.pool_ui.access_picker;s.pool_ui.timeout_picker=false;});
     let picker=Popover::new("managed-profile-picker").trigger(picker).open(s.pool_ui.access_picker)
         .role("listbox").has_popup(Some(rune::HasPopup::Listbox))
@@ -1890,13 +1886,7 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         .on_close(|s:&mut State|s.pool_ui.access_picker=false)
         .content_with(|| {
         let mut list=col().w(310.).padding(6.).gap(3.);
-        let option=|name:&str,description:&str,icon:Icon,selected:bool|row().w_full().gap(9.).items_center()
-            .padding(8.).radius(6.).fill(c(if selected{ACTION_TILE}else{PANEL})).chrome_hover(HoverSkin::Row).press(c(ACTION_TILE))
-            .chrome_choice(ChoiceRole::Option).checked(selected).focusable(true).press_on_return().label(tr(name))
-            .child(icon.draw(16.,INK))
-            .child(col().grow(1.).min_w(0.).gap(2.)
-                .child(l(tr(name),12.5,700.,INK)).child(l(tr(description),11.,400.,MUTED).wrap()))
-            .child(row().w(17.).children(selected.then(||Icon::Check.draw(15.,INK))));
+        let option=super::settings_page::access_combo_option;
         let id=chat.id.clone();
         let previous=managed.profile_id.clone();
         list=list.child(option("Restricted","Default. Commands stay in the app workspace.",Icon::Shield,!full)
@@ -1930,14 +1920,17 @@ pub(super) fn managed_access(s: &State, chat: &Agent,k:&Kit,overlays:&mut Vec<El
         }).build(overlays);
     let mut profile=col().key("managed-host-section").w_full().gap(5.)
         .child(row().w_full().items_center().gap(8.)
-            .child(l(tr("Access level"),12.,650.,INK).grow(1.)).child(picker));
+            .child(l(tr("Access level"),12.,650.,INK).grow(1.).key("managed-access-title")).child(picker));
     if from_project||from_enrollment{
         profile=profile.child(note(tr("Scoped file tools are available here. Restricted commands run only in the app workspace.")));
     }else if managed.root.is_none(){
         profile=profile.child(note(tr("The app workspace is unavailable. Check the local Agent Chat setup.")));
     }
-    body.child(profile).child(super::settings_page::setting_row("Command timeout",tr("Maximum duration for new commands in this chat."),
-        super::settings_page::timeout_picker(s,managed.max_shell_timeout_seconds,Some(&chat.id),k,overlays)))
+    body.child(profile).child(col().w_full().gap(5.)
+        .child(row().w_full().items_center().gap(8.)
+            .child(l(tr("Command timeout"),12.,650.,INK).grow(1.).key("managed-timeout-title"))
+            .child(super::settings_page::timeout_picker(s,managed.max_shell_timeout_seconds,Some(&chat.id),k,overlays)))
+        .child(note(tr("Maximum duration for new commands in this chat."))))
 }
 
 pub(super) fn overlays(
@@ -2312,6 +2305,9 @@ mod tests {
                 }
             };
             screenshot(&mut rt,"general");
+            let hover=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some("app-settings-access")).unwrap().rect;
+            rt.pointer_move(hover[0]+hover[2]/2.,hover[1]+hover[3]/2.);settle(&mut rt);screenshot(&mut rt,"general-hover");
+
             let original_sound=store.desktop_sound();
             click(&mut rt,"settings-sound");
             assert_ne!(store.desktop_sound(),original_sound);
@@ -2321,6 +2317,12 @@ mod tests {
             screenshot(&mut rt,"access");
             click(&mut rt,"settings-access-picker");
             assert!(visible(&rt,"settings-profile-restricted"));
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,rgba|
+                    image::save_buffer(std::path::PathBuf::from(dir).join(format!("settings-{width}-access-menu.png")),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+
             click(&mut rt,"settings-profile-restricted");
             click(&mut rt,"settings-timeout-picker");
             assert!(visible(&rt,"settings-timeout-0"));
@@ -2893,8 +2895,25 @@ mod tests {
         let parent=rect(&rt,"chat-controls-content").unwrap();
         let tab=rect(&rt,"controls-access").unwrap();
         let trigger=rect(&rt,"managed-access-picker").unwrap();
+        let title=rect(&rt,"managed-access-title").unwrap();let timeout=rect(&rt,"managed-timeout-title").unwrap();
+        assert!((title[3]-timeout[3]).abs()<0.5,"different title font heights: {title:?}, {timeout:?}");
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|{
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,rgba|
+                    image::save_buffer(std::path::PathBuf::from(dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        };
+        capture(&mut rt,"project-access-popup.png");
+        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+        let sample=|rt:&mut rune::Runtime<State>,painter:&mut rune::render::cpu_boot::CpuPainter| painter.capture_subtree(rt,"managed-access-picker").unwrap().with_rgba(|w,h,rgba|rgba[((h as usize/2)*w as usize+4)*4]).unwrap();
+        let resting=sample(&mut rt,&mut painter);
+        rt.pointer_move(trigger[0]+trigger[2]/2.,trigger[1]+trigger[3]/2.);settle(&mut rt);
+        assert!(sample(&mut rt,&mut painter)>resting,"combo hover not distinct from resting tile");
+        capture(&mut rt,"project-access-popup-hover.png");
         click(&mut rt,"managed-access-picker");
         let menu=rect(&rt,"managed-profile-picker-content").unwrap();
+        capture(&mut rt,"project-access-popup-menu.png");
         assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
         assert_eq!(rect(&rt,"controls-access"),Some(tab));
         assert_eq!(rect(&rt,"managed-access-picker"),Some(trigger));
@@ -2913,6 +2932,7 @@ mod tests {
             click(&mut rt,"managed-access-picker");
             click(&mut rt,"managed-host-enable-owner-full");
             assert!(rt.state.store.local_managed_host_access(&chat).unwrap().owner_full);
+            capture(&mut rt,"project-access-popup-full.png");
             assert!(rect(&rt,"managed-profile-picker-content").is_none());
             assert_eq!(rect(&rt,"chat-controls-content"),Some(parent));
             click(&mut rt,"managed-access-picker");

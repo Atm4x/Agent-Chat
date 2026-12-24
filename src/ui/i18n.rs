@@ -92,6 +92,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Working for" => "\u{0420}\u{0430}\u{0431}\u{043e}\u{0442}\u{0430}\u{0435}\u{0442}",
         "Worked for" => "\u{0420}\u{0430}\u{0431}\u{043e}\u{0442}\u{0430}\u{043b}",
         "Expand agent activity" => "Показать ход работы",
+        "No tool calls or progress messages were recorded for this turn." => "Для этого хода не записано вызовов инструментов или промежуточных сообщений.",
         "Collapse agent activity" => "Скрыть ход работы",
         "Agent activity failed" => "Работа прервана ошибкой",
         "Agent activity cancelled" => "Работа отменена",

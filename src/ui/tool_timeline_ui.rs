@@ -1,7 +1,7 @@
 use crate::ui::action_style::{ChromeControl,HoverSkin};
 use super::tr;
 use super::{State, history_button};
-use crate::{local_tool::{Call,Operation}, coding::Tool, presentation::{c,label as l,ACCENT,BG,EDGE,INK,MUTED},tool_timeline::{ToolEntry,ToolGroup,ToolKind}};
+use crate::{local_tool::{Call,Operation}, coding::Tool, presentation::{c,label as l,ACCENT,BG,INK,MUTED},tool_timeline::{ToolEntry,ToolGroup,ToolKind}};
 use rune::{El,Shape,LineCap,TextStyle,ScrollSpec,canvas,col,row};
 
 fn glyph(kind: ToolKind, ink: &str) -> El {
@@ -20,7 +20,7 @@ fn glyph(kind: ToolKind, ink: &str) -> El {
         ToolKind::Code=>Shape::new().stroke(vec![[6.,4.],[2.,10.],[6.,16.]],1.5,color).stroke(vec![[14.,4.],[18.,10.],[14.,16.]],1.5,color).line([8.,17.],[12.,3.],1.5,LineCap::Round,color),
         ToolKind::Terminal=>Shape::new().stroke(vec![[3.,5.],[8.,10.],[3.,15.]],1.6,color).line([11.,15.],[18.,15.],1.6,LineCap::Round,color),
     };
-    canvas(shape.view_box(21.,21.)).size(16.,16.).shrink()
+    canvas(shape.view_box(21.,21.)).size(TOOL_GLYPH_SIZE,TOOL_GLYPH_SIZE).shrink()
 }
 fn chevron(expanded:bool)->El {
     let points=if expanded{vec![[4.,6.],[9.,11.],[14.,6.]]}else{vec![[6.,4.],[11.,9.],[6.,14.]]};
@@ -55,11 +55,24 @@ fn compact_title(entry:&ToolEntry)->String {
         format!("{title}  {kinds}")
     }else{title}
 }
-fn compact_line(entry:&ToolEntry,expanded:bool,meta:El)->El {
-    let mut line=row().w_full().min_w(0.).h(28.).min_h(28.).max_h(28.).px(6.).gap(7.).items_center().radius(5.)
+const TOOL_GLYPH_SIZE:f32=16.;
+const TOOL_HEAD_PAD:f32=6.;
+const TOOL_GLYPH_CENTER:f32=TOOL_HEAD_PAD+TOOL_GLYPH_SIZE/2.;
+const TOOL_RAIL_INK:&str="#45484c";
+
+/// A single, non-interactive vertical guide centered under the actual
+/// header glyph. Absolutely positioned so it adds neither inset nor height.
+fn nested_rail(child:El,key:String)->El {
+    col().w_full().min_w(0.)
+        .child(child)
+        .child(col().key(key).w(1.).pin(Some(TOOL_GLYPH_CENTER-0.5),Some(0.),None,Some(0.))
+            .fill(c(TOOL_RAIL_INK)).a11y_hidden())
+}
+fn compact_line(entry:&ToolEntry,expanded:bool,meta:El,glyph_key:String)->El {
+    let mut line=row().w_full().min_w(0.).h(28.).min_h(28.).max_h(28.).px(TOOL_HEAD_PAD).gap(7.).items_center().radius(5.)
         .chrome_hover(HoverSkin::Soft).chrome_button().focusable(true);
     if entry.running() {line=line.fill(c("#1c2734"));}
-    line.child(glyph(entry.kind(),status_ink(entry.status())))
+    line.child(glyph(entry.kind(),status_ink(entry.status())).key(glyph_key))
         .child(l(compact_title(entry),12.5,450.,if entry.running(){INK}else{"#b9c3cf"}).truncate().grow(1.).min_w(0.))
         .child(meta)
         .child(chevron(expanded))
@@ -109,7 +122,7 @@ fn group_header(group:&ToolGroup,s:&State)->El {
     let meta=row().items_center().gap(4.).min_w(0.).max_w(188.)
         .child(l(caption,11.,450.,status_ink(headline.status())).truncate().grow(1.).min_w(0.).w(117.).help(aggregate))
         .child(clock(headline,gid,true,s));
-    let line=compact_line(headline,expanded,meta)
+    let line=compact_line(headline,expanded,meta,format!("tool-group-glyph-{gid}"))
         .key(format!("tool-group-header-{gid}"))
         .label(tr(match (expanded,singleton){(true,true)=>"Collapse output",(false,true)=>"Expand output",
             (true,false)=>"Collapse tool calls",(false,false)=>"Expand tool calls"}))
@@ -136,8 +149,14 @@ pub(super) fn flat_header(group:&ToolGroup,s:&State)->El {
 }
 pub(super) fn flat_call(group:&ToolGroup,index:usize,s:&State)->El {
     let entry=&group.calls[index];
-    let body=if group.calls.len()==1 {expanded_details(entry,s)}else{call_body(entry,group.id(),s)};
-    row().key(entry.row_key().to_owned()).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).pl(12.).border_sides([0.,0.,0.,1.],c(EDGE)).child(super::global_search::emphasize(s,entry.id,body).key("call-body")))
+    let singleton=group.calls.len()==1;
+    let body=if singleton {expanded_details(entry,s)}else{call_body(entry,group.id(),s)};
+    let body=col().w_full().min_w(0.).pl(12.)
+        .child(super::global_search::emphasize(s,entry.id,body).key("call-body"));
+    let key=if singleton{format!("tool-detail-rail-{}",entry.id)}else{format!("tool-group-rail-{}-{}",group.id(),entry.id)};
+    row().key(entry.row_key().to_owned()).w_full().gap(9.).items_start()
+        .child(col().size(28.,1.).shrink())
+        .child(col().grow(1.).min_w(0.).max_w(840.).child(nested_rail(body,key)))
 }
 fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     let mid=entry.id;let expanded=s.expanded_tools.get(&mid)==Some(&gid);
@@ -145,7 +164,7 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
     let meta=row().items_center().gap(4.).min_w(0.).max_w(167.)
         .child(l(status.clone(),11.,450.,status_ink(entry.status())).truncate().grow(1.).min_w(0.).w(102.).help(status))
         .child(clock(entry,gid,false,s));
-    let line=compact_line(entry,expanded,meta)
+    let line=compact_line(entry,expanded,meta,format!("tool-line-glyph-{mid}"))
         .key(format!("tool-line-{mid}"))
         .label(tr(if expanded{"Collapse output"}else{"Expand output"}))
         .on_press(move|s:&mut State,tx:&mut rune::Tx|{
@@ -156,8 +175,8 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
             s.refresh();
         });
     let body=col().w_full().min_w(0.).gap(2.).child(line);
-    let body=if entry.parent().is_some(){body.pl(9.).border_sides([0.,0.,0.,1.],c(EDGE))}else{body};
-    if expanded{body.child(expanded_details(entry,s))}else{body}
+    let body=if entry.parent().is_some(){body.pl(9.)}else{body};
+    if expanded{body.child(nested_rail(expanded_details(entry,s),format!("tool-detail-rail-{mid}")))}else{body}
 }
 
 fn code_block(value:&str,cap:f32)->El {
@@ -366,28 +385,63 @@ mod anchoring_tests {
         }
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..24{rt.frame(0.016);}}
         fn click(rt:&mut rune::Runtime<State>,key:&str){let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);}
+        fn rect(rt:&rune::Runtime<State>,key:&str)->[f32;4]{
+            rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect
+        }
+        fn assert_rail(rt:&rune::Runtime<State>,icon:&str,rail:&str){
+            let icon=rect(rt,icon);let rail=rect(rt,rail);
+            assert!((icon[0]+icon[2]/2.-rail[0]-rail[2]/2.).abs()<=0.6,"rail must be centered under glyph: icon={icon:?}, rail={rail:?}");
+            assert!(rail[2]<=1.1&&rail[3]>8.,"one-pixel vertical guide: {rail:?}");
+            assert!(rail[1]>=icon[1]+icon[3]-0.5,"guide must never cover icon: {icon:?}, {rail:?}");
+        }
         fn capture(rt:&mut rune::Runtime<State>,name:&str){if let Some(dir)=std::env::var_os("AGENT_CHAT_TOOL_UI_PNG_DIR"){
             let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
             painter.capture_subtree(rt,"tool-card-fixture").unwrap().with_rgba(|w,h,rgba|image::save_buffer(std::path::PathBuf::from(dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
         }}
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
-        store.connect("a","Synthetic tool visual",None).unwrap();store.connect("b","Synthetic failed tool",None).unwrap();store.connect("c","Synthetic LSP",None).unwrap();
+        store.connect("a","Synthetic tool visual",None).unwrap();store.connect("b","Synthetic failed tool",None).unwrap();store.connect("c","Synthetic LSP",None).unwrap();store.connect("d","Synthetic nested tools",None).unwrap();
         let shell=|err:&str|Call{operation:Operation::Terminal{backend:crate::terminal::Backend::PowerShell,command:"Write-Output 'Hello from fixture'".into(),timeout_seconds:60},root:"fixture".into(),status:if err.is_empty(){"succeeded"}else{"failed"}.into(),expires_at:0,stdout:"Hello from fixture".into(),stderr:err.into(),exit_code:Some(if err.is_empty(){0}else{1}),elapsed_ms:Some(48),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
         let ok=store.fixture_history_tool_run("a",&serde_json::to_string(&shell("")).unwrap(),1)[0];
         let bad=store.fixture_history_tool_run("b",&serde_json::to_string(&shell("Fixture compilation error")).unwrap(),1)[0];
+        let group=store.fixture_history_tool_run("d",&serde_json::to_string(&shell("")).unwrap(),2);
         let lsp=Call{operation:Operation::Coding{tool:Tool::Lsp{server:crate::coding::lsp::Server::RustAnalyzer,project:Some("C:/fixture/project".into()),queries:vec![crate::coding::lsp::Query{kind:"definition".into(),path:Some("src/lib.rs".into()),line:Some(1),column_utf16:Some(8),query:None,path_prefix:None,limit:None,cursor:None}],timeout_seconds:60}},root:"fixture".into(),status:"succeeded".into(),expires_at:0,stdout:"{\"items\":[{\"path\":\"src/lib.rs\"}]}".into(),stderr:String::new(),exit_code:None,elapsed_ms:Some(35),output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
         let nav=store.fixture_history_tool_run("c",&serde_json::to_string(&lsp).unwrap(),1)[0];
         let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),fixture,(540.,620.),rune::Env::new(true,1.));settle(&mut rt);
         let clip=rune::clipboard::memory();rt.use_clipboard(&clip);
         // Real singleton group expansion through its production header.
         rt.update(|s,_|{s.select("a".into());s.refresh();});settle(&mut rt);
+        assert!(rt.find(&format!("tool-detail-rail-{ok}")).is_none());
         click(&mut rt,&format!("tool-group-header-{ok}"));
+        assert_rail(&rt,&format!("tool-group-glyph-{ok}"),&format!("tool-detail-rail-{ok}"));
         assert!(rt.find(&format!("tool-command-{ok}")).is_some());assert!(rt.find(&format!("tool-stdout-{ok}")).is_some());assert!(rt.find(&format!("tool-stderr-{ok}")).is_none());
         let output_key=format!("tool-stdout-{ok}");let h=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(output_key.as_str())).unwrap().rect[3];assert!(h<60.,"short output should not reserve 158px: {h}");
         click(&mut rt,&format!("tool-copy-command-{ok}"));assert_eq!(clip.text().as_ref().map(|t|t.as_str()),Some("Write-Output 'Hello from fixture'"));capture(&mut rt,"tool-success.png");
         rt.update(|s,_|{s.select("b".into());s.refresh();});settle(&mut rt);click(&mut rt,&format!("tool-group-header-{bad}"));assert!(rt.find(&format!("tool-stderr-{bad}")).is_some());capture(&mut rt,"tool-error.png");
         rt.update(|s,_|{s.select("c".into());s.refresh();});settle(&mut rt);click(&mut rt,&format!("tool-group-header-{nav}"));assert!(rt.find(&format!("tool-input-{nav}")).is_some());
         assert!(rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("LSP")&&t.contains("rust-analyzer"))));capture(&mut rt,"tool-lsp.png");
+        rt.update(|s,_|{s.select("d".into());s.refresh();});settle(&mut rt);
+        let gid=group[0];let other=group[1];
+        assert!(rt.find(&format!("tool-group-rail-{gid}-{gid}")).is_none());
+        click(&mut rt,&format!("tool-group-header-{gid}"));
+        assert_rail(&rt,&format!("tool-group-glyph-{gid}"),&format!("tool-group-rail-{gid}-{gid}"));
+        assert_rail(&rt,&format!("tool-group-glyph-{gid}"),&format!("tool-group-rail-{gid}-{other}"));
+        assert!(rt.find(&format!("tool-detail-rail-{gid}")).is_none());
+        assert!(rt.find(&format!("tool-detail-rail-{other}")).is_none());
+        let before=rect(&rt,&format!("tool-line-{gid}"));
+        click(&mut rt,&format!("tool-line-{gid}"));
+        assert_rail(&rt,&format!("tool-line-glyph-{gid}"),&format!("tool-detail-rail-{gid}"));
+        assert!(rt.find(&format!("tool-detail-rail-{other}")).is_none());
+        let after=rect(&rt,&format!("tool-line-{gid}"));
+        assert_eq!(before,after,"expanding details adds no header inset or height");
+        capture(&mut rt,"tool-nested.png");
+        rt.set_viewport((365.,620.),1.);settle(&mut rt);
+        assert_rail(&rt,&format!("tool-line-glyph-{gid}"),&format!("tool-detail-rail-{gid}"));
+        capture(&mut rt,"tool-nested-narrow.png");
+        click(&mut rt,&format!("tool-line-{gid}"));
+        assert!(rt.find(&format!("tool-detail-rail-{gid}")).is_none());
+        click(&mut rt,&format!("tool-group-header-{gid}"));
+        assert!(rt.find(&format!("tool-group-rail-{gid}-{gid}")).is_none());
+        rt.set_viewport((540.,620.),1.);settle(&mut rt);
         // A real managed Code Mode observation retains only the original caller code.
         let chat=store.create_pool_chat("Synthetic Code Mode input",false).unwrap();store.authorize_synthetic_owner_for_acceptance();
         let (_,runtime)=store.connect_fresh_worker("fixture",Some(1),None,None).unwrap();let assignment=store.assign_pool_runtime(&runtime.run_id,&chat).unwrap();

@@ -1533,11 +1533,11 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 /// Compact prefix sums map a single visual list onto the logical timeline.
 /// No per-call presentation descriptors are allocated here.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
-struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, reference:Option<usize>, hoisted:bool }
+struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, empty_activity:Option<i64>, reference:Option<usize>, hoisted:bool }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
 #[derive(Clone,Copy)]
-enum FlatPart { Reference(usize), Header(i64), Footer(i64), Body(usize) }
+enum FlatPart { Reference(usize), Header(i64), Footer(i64), EmptyActivity(i64), Body(usize) }
 impl FlatHistoryRows {
     fn new(s:&State)->Self {
         let grouped=!s.pass_by_row.is_empty()||!s.quiet_passes.is_empty();
@@ -1548,13 +1548,24 @@ impl FlatHistoryRows {
             let id=entry.id(&s.history.rows);
             let mut overlay=PassOverlay::default();
             if let Some(p)=s.pass_by_row.get(&id){
-                if seen.insert(p.id){overlay.head=Some(id);}
+                if seen.insert(p.id){
+                    overlay.head=Some(id);
+                    // A final-only durable pass may have no recorded tools or
+                    // progress at all. Open disclosure must show that fact,
+                    // not silently toggle an empty virtual segment. Never infer
+                    // emptiness from the currently mounted history window.
+                    if p.ended_ms.is_some() && p.first_row_id==p.final_message_id
+                        && p.last_row_id==p.final_message_id && !s.pass_is_closed(p){
+                        overlay.empty_activity=Some(id);
+                    }
+                }
                 let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
                 if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id.max(p.last_steering_id)==Some(last){overlay.tail=Some(id);}
                 overlay.hidden=s.pass_is_closed(p)&&p.final_message_id!=Some(id);
             }
             overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
-            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+2*usize::from(overlay.quiet.is_some());
+            if let Some(p)=s.quiet_passes.get(&id){if !s.pass_is_closed(p){overlay.empty_activity=Some(id);}}
+            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+usize::from(overlay.empty_activity.is_some())+2*usize::from(overlay.quiet.is_some());
             if !overlay.hidden{
                 end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.calls.len(),_=>0};
             }
@@ -1591,16 +1602,17 @@ impl FlatHistoryRows {
         if let Some(msg)=p.reference{if n==0{return FlatPart::Reference(msg);}n-=1;}
         if let Some(id)=p.head{
             if n==0{return FlatPart::Header(id);} n-=1;
+            if p.empty_activity.is_some(){if n==0{return FlatPart::EmptyActivity(id);}n-=1;}
         }
         let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())-usize::from(p.reference.is_some())
-            -usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some());
+            -usize::from(p.tail.is_some())-usize::from(p.empty_activity.is_some())-2*usize::from(p.quiet.is_some());
         if n<length{return FlatPart::Body(n);}
         n-=length;
         if let Some(id)=p.tail{
             if n==0{return FlatPart::Footer(id);} n-=1;
         }
         let id=p.quiet.expect("valid quiet-pass row");
-        if n==0{FlatPart::Header(id)}else{FlatPart::Footer(id)}
+        if n==0{FlatPart::Header(id)}else if n==1&&p.empty_activity.is_some(){FlatPart::EmptyActivity(id)}else{FlatPart::Footer(id)}
     }
     fn record<'a>(&self,s:&'a State,key:i64)->&'a crate::store::AgentPass {
         s.pass_by_row.get(&key).or_else(||s.quiet_passes.get(&key)).expect("pass row is scoped to the current view")
@@ -1613,12 +1625,12 @@ impl FlatHistoryRows {
         let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
         let p=self.overlay(i);
         if p.hidden{return None;}
-        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some());
+        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some())+usize::from(p.head.is_some()&&p.empty_activity.is_some());
         if surface.headline{return Some(base);}
         let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
         let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
         let row=base+1+call;
-        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())).then_some(row)
+        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())-usize::from(p.quiet.is_some()&&p.empty_activity.is_some())).then_some(row)
     }
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
@@ -1626,6 +1638,7 @@ impl FlatHistoryRows {
             FlatPart::Reference(msg)=>format!("pass-reply-row-{}",s.history.rows[msg].id),
             FlatPart::Header(id)=>pass_ui::header_key(self.record(s,id).id,self.overlay(i).reference.is_some()),
             FlatPart::Footer(id)=>format!("pass-footer-{}",self.record(s,id).id),
+            FlatPart::EmptyActivity(id)=>format!("pass-empty-activity-{}",self.record(s,id).id),
             FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
         }
     }
@@ -1635,6 +1648,7 @@ impl FlatHistoryRows {
             FlatPart::Reference(msg)=>row().w_full().min_w(0.).pl(37.)
                 .children(reply_reference::render(&s.history.rows[msg],s,s.active.as_deref().unwrap_or(""))),
             FlatPart::Header(id)=>pass_ui::header(s,self.record(s,id),self.overlay(i).reference.is_some()),
+            FlatPart::EmptyActivity(id)=>pass_ui::empty_activity(self.record(s,id)),
             FlatPart::Footer(id)=>{
                 let record=self.record(s,id);
                 col().w_full().min_w(0.).child(pass_ui::footer(record))
@@ -1669,7 +1683,7 @@ impl FlatHistoryRows {
     fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
         match self.part(i,sub){
-            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,
+            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,FlatPart::EmptyActivity(_)=>32.,
             FlatPart::Body(sub)=>{
                 let height=match &s.tool_timeline[i]{
                     crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,

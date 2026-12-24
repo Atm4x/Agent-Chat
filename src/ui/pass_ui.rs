@@ -138,6 +138,11 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
             }))
 
 }
+pub(super) fn empty_activity(p:&AgentPass)->El {
+    col().key(format!("pass-empty-activity-{}",p.id)).w_full().min_w(0.).min_h(25.).pl(37.).pb(7.)
+        .child(l(tr("No tool calls or progress messages were recorded for this turn."),11.5,450.,MUTED).wrap())
+}
+
 pub(super) fn footer(p:&AgentPass)->El {
     let text=match p.outcome {
         "failed"=>"Agent activity failed",
@@ -331,6 +336,61 @@ mod tests{
         assert!(!has(&rt,format!("entry-{progress}"))&&!has(&rt,format!("tool-group-{tool}"))&&has(&rt,format!("entry-{answer}")));
     }
 
+    fn capture_activity_fixture(rt:&mut rune::Runtime<State>,name:&str){
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(std::path::PathBuf::from(dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn native_pass_tool_only_uses_real_managed_http_proxy_receipt(){
+        use crate::store::Store;
+        use serde_json::json;
+        let root=std::env::current_dir().unwrap().join("target").join(format!("pass-http-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path=root.join("fixture.txt");std::fs::write(&path,"actual read receipt").unwrap();
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Tool only fixture",false).unwrap();
+        let canonical=crate::project_context::canonical_directory(&root).unwrap();
+        store.set_project_root(&chat,Some(&canonical)).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(crate::mcp::serve(store.clone(),listener));
+        let mut client=crate::mcp::TestMcpClient::connect_strict(url).await;
+        let conn=client.call("managed_connect",json!({"model":"gpt-6.2-sol","wait_ms":0})).await;
+        let run=conn["run_id"].as_str().unwrap();
+        let assignment=store.assign_pool_runtime(run,&chat).unwrap();
+        let mid=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),"Read fixture once",&[],None).unwrap();
+        let inbox=client.call("managed_read_inbox",json!({"wait_ms":0})).await;
+        let revision=inbox["messages"].as_array().unwrap().iter().find(|m|m["id"]==mid).unwrap()["revision"].as_i64().unwrap();
+        client.accept_fixture(json!({"message_id":mid})).await;
+        let read=client.call("managed_read_file",json!({"path":"fixture.txt"})).await;
+        assert_eq!(read["output"],"actual read receipt");assert_eq!(read["finished"],true);
+        let tool=read["operation_id"].as_i64().unwrap();
+        let final_receipt=client.call("managed_send_message",json!({"text":"Actual final response","kind":"final","request_id":"fixture-final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid})).await;
+        let history=store.history(&chat).unwrap();
+        let answer=history.iter().find(|m|m.role=="agent"&&m.kind=="final").unwrap().id;
+        assert!(final_receipt.is_object());
+        assert_eq!(history.iter().filter(|m|m.role=="agent"&&m.kind=="intermediate").count(),0);
+        let passes=store.agent_passes_for_rows(&chat,&[tool,answer]).unwrap();
+        let pass=&passes[&answer];assert_eq!(passes[&tool].id,pass.id);assert_eq!(pass.first_row_id,Some(tool));assert_eq!(pass.final_message_id,Some(answer));
+        client.close().await;server.abort();let _=server.await;
+        let mut state=State::new(store.clone(),"isolated http".into());state.language=UiLanguage::Russian;state.active=Some(chat);state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(900.,720.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        let has=|rt:&rune::Runtime<State>,key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
+        let group=format!("tool-group-{tool}");let marker=format!("pass-empty-activity-{}",pass.id);let toggle=format!("pass-toggle-{}",pass.id);
+        settle(&mut rt);assert!(!has(&rt,group.clone())&&has(&rt,format!("entry-{answer}")));
+        capture_activity_fixture(&mut rt,"pass-tool-only-closed.png");
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
+        assert!(has(&rt,group)&&!has(&rt,marker)&&has(&rt,format!("entry-{answer}")));
+        capture_activity_fixture(&mut rt,"pass-tool-only-open.png");
+        std::fs::remove_file(path).unwrap();std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn native_pass_terminal_only_uses_real_final_or_neutral_receipt(){
         use crate::store::Store;
@@ -356,20 +416,38 @@ mod tests{
                 (store.agent_passes_without_members(&chat,&[mid]).unwrap()[&mid].clone(),None)
             };
             let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());
+            state.language=UiLanguage::Russian;
             state.active=Some(chat.clone());
             state.refresh();
             let mut rt=rune::Runtime::new(state,super::super::view,(600.,780.),rune::Env::new(true,1.));
             for _ in 0..28{rt.frame(0.016);}
-            let has=|key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
-            assert!(has(format!("pass-header-{}",pass.id)));
-            assert!(has(format!("entry-{mid}")));
+            let has=|rt:&rune::Runtime<State>,key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
+            assert!(has(&rt,format!("pass-header-{}",pass.id)));
+            assert!(has(&rt,format!("entry-{mid}")));
+            let empty=format!("pass-empty-activity-{}",pass.id);
+            assert!(!has(&rt,empty.clone()));
+            if terminal_text{capture_activity_fixture(&mut rt,"pass-final-only-closed.png");}
+            let click=|rt:&mut rune::Runtime<State>|{
+                let toggle=format!("pass-toggle-{}",pass.id);
+                let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;
+                rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);
+                for _ in 0..28{rt.frame(0.016);}
+            };
             if let Some(answer)=answer{
-                assert!(has(format!("entry-{answer}")));
-                assert!(!has(format!("pass-footer-{}",pass.id)));
+                assert!(has(&rt,format!("entry-{answer}")));
+                assert!(!has(&rt,format!("pass-footer-{}",pass.id)));
             }else{
-                assert!(has(format!("pass-footer-{}",pass.id)));
+                assert!(has(&rt,format!("pass-footer-{}",pass.id)));
                 assert_eq!(store.history(&chat).unwrap().len(),1,"a neutral receipt is not a fabricated message");
             }
+            click(&mut rt);
+            assert!(has(&rt,empty.clone()),"an expanded final-only/quiet pass should explain absent recorded activity");
+            if terminal_text{capture_activity_fixture(&mut rt,"pass-final-only-open.png");}
+            assert!(rt.state.expanded_completed_passes.contains(&pass.id));
+            if let Some(answer)=answer{assert!(has(&rt,format!("entry-{answer}")));}
+            click(&mut rt);
+            assert!(!has(&rt,empty));
+            assert!(!rt.state.expanded_completed_passes.contains(&pass.id));
         }
     }
 

@@ -98,6 +98,12 @@ impl State {
 }
 fn note(source: &str) -> El { l(tr(source),11.5,450.,MUTED).wrap().min_w(0.) }
 
+/// These controls rest on an already-raised settings card, unlike ordinary
+/// text actions elsewhere. Use a visibly distinct tile at rest and on hover.
+fn settings_action(label:&str,primary:bool)->El{
+    btn(label,primary).fill(c(super::action_style::ACTION_TILE)).hover(c("#414141")).press(c("#292929")).press_on_return()
+}
+
 fn status_text(status: Status) -> (&'static str,&'static str) {
     match status {
         Status::Unknown => ("Codex settings not checked", MUTED),
@@ -305,20 +311,20 @@ pub(super) fn body(s: &State) -> El {
     let busy=p.job.is_some();
     let mut actions=row().gap(7.).min_w(0.);
     if s.endpoint==codex_mcp::ENDPOINT&&matches!(p.report.status,Status::NotConnected|Status::UpgradeAvailable|Status::CheckFailed) {
-        actions=actions.child(btn("Configure",true).key("codex-mcp-connect").press_on_return()
+        actions=actions.child(settings_action("Configure",true).key("codex-mcp-connect")
             .disabled(busy).on_press(|s:&mut State|s.configure_codex_mcp()));
     }
     if p.report.status==Status::Configured {
-        actions=actions.child(btn("Disconnect",false).key("codex-mcp-disconnect").disabled(busy)
+        actions=actions.child(settings_action("Disconnect",false).key("codex-mcp-disconnect").disabled(busy)
             .on_press(|s:&mut State|{
                 s.codex_mcp.retry_sync=None;
                 s.run_codex_mcp(Action::Disconnect);
             }));
     }
-    body=body.child(actions.child(btn("Verify",false).key("codex-mcp-verify").disabled(busy)
+    body=body.child(actions.child(settings_action("Verify",false).key("codex-mcp-verify").disabled(busy)
         .on_press(|s:&mut State|s.run_codex_mcp(Action::Verify))));
     let footer=row().gap(7.).min_w(0.)
-        .child(btn("Codex setup guide",false).key("codex-mcp-docs")
+        .child(settings_action("Codex setup guide",false).key("codex-mcp-docs")
             .on_press(|_:&mut State,tx:&mut rune::Tx|{let _=tx.open_url(codex_mcp::DOCS);}));
     body=body.child(footer);
     if let Some(list)=&p.configured_tools{body=body.child(configured_tool_list(s,list));}
@@ -330,6 +336,30 @@ pub(super) fn body(s: &State) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_actions_are_visible_at_rest_on_settings_card(){
+        let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let mut state=State::new(store,codex_mcp::ENDPOINT.into());
+        state.language=UiLanguage::Russian;
+        state.open_settings(super::super::settings_page::Section::CodexMcp);
+        state.codex_mcp.enabled=true;
+        state.codex_mcp.report=Report::new(Status::Configured,Detail::None);
+        let mut rt=rune::Runtime::new(state,super::super::view,(900.,720.),rune::Env::new(true,1.));
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_SETTINGS_PNG_DIR"){
+            painter.capture_subtree(&mut rt,"settings-shell").unwrap().with_rgba(|w,h,rgba|
+                image::save_buffer(std::path::PathBuf::from(dir).join("settings-codex-configured.png"),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        for key in ["codex-mcp-disconnect","codex-mcp-verify","codex-mcp-docs"]{
+            let pixel=painter.capture_subtree(&mut rt,key).unwrap().with_rgba(|w,h,bytes|{
+                let i=((h as usize/2)*w as usize+4)*4;
+                [bytes[i],bytes[i+1],bytes[i+2]]
+            }).unwrap();
+            assert!(pixel[0]>=45&&pixel[0]==pixel[1]&&pixel[1]==pixel[2],"{key} must have a distinct dark tile at rest: {pixel:?}");
+        }
+    }
 
     #[test]
     fn configure_starts_unsigned_codex_sync_and_stops_on_conflict() {
