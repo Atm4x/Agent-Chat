@@ -3,6 +3,7 @@ mod parser;
 mod seek_sequence;
 mod search;
 pub(crate) mod lsp;
+pub(crate) mod dap;
 pub(crate) use search::Options as SearchOptions;
 mod streaming_parser;
 mod text_file;
@@ -37,6 +38,7 @@ pub enum Tool {
     ReadFiles { files: Vec<crate::file_read::ReadSpec> },
     #[serde(alias="rust_navigation")]
     Lsp { #[serde(default)] server:lsp::Server, #[serde(default)] project:Option<String>, queries:Vec<lsp::Query>, timeout_seconds:u64 },
+    Dap { project:Option<String>, action:dap::Action, timeout_seconds:u64, wait_ms:u64, max_session_seconds:u64 },
     Search { path:String, query:String, scope:String, limit:usize, #[serde(default)] options:SearchOptions, #[serde(default)] assignment_key:String },
     ListDir {
         path: String,
@@ -52,7 +54,7 @@ pub enum Tool {
 }
 impl Tool {
     pub fn requires_signed_owner_task(&self)->bool {
-        matches!(self,Self::ExecCommand{..}|Self::Lsp{..})||matches!(self,Self::Mcp{request} if !request.read_only())
+        matches!(self,Self::ExecCommand{..}|Self::Lsp{..}|Self::Dap{..})||matches!(self,Self::Mcp{request} if !request.read_only())
     }
     pub fn read_only(&self) -> bool {
         if let Self::Mcp{request}=self{return request.read_only()}
@@ -74,6 +76,7 @@ impl Tool {
                     .collect::<String>()
             ),
             Self::Lsp { server,queries,.. }=>format!("lsp: {} · {} queries",server.name(),queries.len()),
+            Self::Dap{action,..}=>format!("DAP: {}",action.label()),
             Self::Search { path,.. }=>format!("search_files · {path}"),
             Self::ReadFiles { files }=>format!("read_file · {} files",files.len()),
             Self::ReadFile { path, .. } => format!("read_file · {path}"),
@@ -89,7 +92,7 @@ impl Tool {
     ) -> Result<String, String> {
         admit()?;
         match self {
-            Self::Mcp{..}|Self::ExecCommand { .. }|Self::Lsp{..} => Err("Use process runner".into()),
+            Self::Mcp{..}|Self::ExecCommand { .. }|Self::Lsp{..}|Self::Dap{..} => Err("Use process runner".into()),
             Self::ReadFiles { files }=>crate::file_read::execute_scoped(root,files,admit),
             Self::Search {path,query,scope,limit,options,assignment_key}=>search::run(root,path,query,scope,*limit,options,assignment_key,admit),
             Self::ReadFile {

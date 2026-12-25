@@ -747,6 +747,12 @@ mod tests {
         );
         click(&mut rt, "history-search-toggle");
         assert!(!rt.state.history_search);
+        settle(&mut rt);
+        // Sample the identical transcript pixels before the modal scrim is mounted.
+        // Nearby pixels are not interchangeable: a glyph can lie a few pixels away.
+        let mut background_painter=rune::render::cpu_boot::CpuPainter::new(1);
+        let background=background_painter.capture_subtree(&mut rt,"kit-root").unwrap()
+            .with_rgba(|w,h,b|(w,h,b.to_vec())).unwrap();
         click(&mut rt, "global-search-toggle");
         assert!(rt.state.global_search.open);
         settle(&mut rt);
@@ -790,17 +796,22 @@ mod tests {
             .unwrap()
             .with_rgba(|w, h, bytes| {
                 let (x, y) = (rect[0].round() as usize, rect[1].round() as usize);
-                let value = |x: usize, y: usize| bytes[(y * w as usize + x) * 4];
-                // Compare each corner with its nearby composited background,
-                // not with a different side of the transcript. A message
-                // behind the scrim can be lighter than empty space.
+                assert_eq!((w,h),(background.0,background.1));
+                let scrim=frame.iter().find(|e|!e.exiting&&e.key.as_deref()==Some("all-chat-search-scrim")).expect("modal scrim").fill;
+                let tint=[scrim.r,scrim.g,scrim.b].map(|v|rune::color::srgb_encode(v)*255.);
+                // Compare exact coordinates, applying the actual scrim colour and opacity.
+                // The outside control also validates the compositor's expected blend.
                 for corner in [x + 1, x + rect[2].round() as usize - 2] {
-                    let actual = value(corner, y + 1);
-                    let outside = value(corner, y.saturating_sub(2));
-                    assert!(
-                        actual.abs_diff(outside) <= 6,
-                        "dialog corner did not reveal the background: {actual} vs {outside}"
-                    );
+                    for row in [y+1,y.saturating_sub(2)] {
+                        let offset=(row*w as usize+corner)*4;
+                        let before=&background.2[offset..offset+3];
+                        let actual=&bytes[offset..offset+3];
+                        for channel in 0..3 {
+                            let expected=(before[channel] as f32*(1.-scrim.a)+tint[channel]*scrim.a).round() as u8;
+                            assert!(actual[channel].abs_diff(expected)<=6,
+                                "dialog corner did not reveal the same composited background at ({corner},{row}): before {before:?}, actual {actual:?}, expected {expected}");
+                        }
+                    }
                 }
                 if std::env::var_os("AGENT_CHAT_GLOBAL_SEARCH_CAPTURE").is_some() {
                     image::save_buffer(

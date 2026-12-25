@@ -101,13 +101,19 @@ try:
     page = ready if ready.get("messages") else invoke("inbox",wait_ms=5000)
     exact=page["messages"][0]
     assert exact["text"].endswith(chr(10))
-    assert not invoke("verify_owner",message_id=exact["id"]+1)["origin_verified"]
+    assert not invoke("verify_owner",message_id=exact["id"]+1000000)["origin_verified"]
     verdict=invoke("verify_owner",message_id=exact["id"])
     assert verdict["origin_verified"],(verdict.get("reason","no_verdict"),verdict.get("dependency"))
+    received=verdict["steering_inbox"]["messages"]
+    assert len(received)==1 and received[0]["text"]=="Signed sidecar followup."
+    next_item=received[0]
+    # No extra inbox call: host received this exact signed item from the verifier response.
+    assert invoke("verify_owner",message_id=next_item["id"])["origin_verified"]
     assert not invoke("verify_owner",message_id=exact["id"])["origin_verified"]
     status=invoke("status")
-    posted=invoke("send",text='Готово: "λ".'+chr(10)+'Две строки.',kind="final",
-                  reply_to={"message_id":exact["id"],"revision":exact["revision"]},finish_through_message_id=exact["id"],request_id=str(uuid.uuid4()))
+    assert "steering_inbox" not in status
+    posted=invoke("send",jsx="<Document><Text text="+json.dumps('Готово: "λ".'+chr(10)+'Две строки.',ensure_ascii=False)+"/></Document>",kind="final",
+                  reply_to={"message_id":exact["id"],"revision":exact["revision"]},finish_through_message_id=next_item["id"],request_id=str(uuid.uuid4()))
     assert posted["assignment_released"] and posted["next_action"]=="poll_application"
     second=invoke("inbox",wait_ms=5000)
     assert second["assignment_id"]!=status["assignment"]["id"]
@@ -122,7 +128,7 @@ try:
     close=invoke("inbox",wait_ms=5000)
     assert close["server_event"]["kind"]=="app_closing" and not close["server_event"]["retry_same_instance"]
     assert client.wait(timeout=7)==0 and fixture.wait(timeout=7)==0
-    print("CLI PASS private UTF-8 framing, five recovered invalid records, independent private signature and acceptance, final frees slot, different chat, typed shutdown")
+    print("CLI PASS private UTF-8 framing, five recovered invalid records, independent private signatures and piggybacked followup acceptance, final frees slot, different chat, typed shutdown")
 finally:
     for child in (client,fixture):
         if child and child.poll() is None:

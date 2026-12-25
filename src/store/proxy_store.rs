@@ -109,11 +109,13 @@ impl Store {
             None
         };
         if managed_origin.is_none() && matches!(operation,Operation::Coding{..}){return Err("Coding requires managed worker".into())}
-        if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::Lsp{project,..}})=(&managed_origin,&mut operation){
+        if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::Lsp{project,..}|crate::coding::Tool::Dap{project,..}})=(&managed_origin,&mut operation){
             let target=Self::resolve_lsp_project(work,project.as_deref())?;
             Self::lsp_target_epoch(&db,&target)?;
             *project=Some(target.to_str().ok_or("LSP project is not UTF-8")?.to_owned());
         }
+        let link=scope.and_then(|scope|scope.patch_link);
+        if let (Some(scope),Some(link))=(scope,link){Self::verify_patch_link_db(&db,scope.run,scope.token,scope.assignment,link)?;}
         let managed_patch=managed_origin.is_some() && matches!(operation,Operation::ApplyPatch{..});
         // Read admission is independent of signing (older clients may still
         // supply an owner_message_id for a read). Every write must bind one.
@@ -128,7 +130,7 @@ impl Store {
             let previous_task:Option<i64>=db.query_row("SELECT owner_message_id FROM pool_proxy_owner_tasks WHERE operation_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
             let requested_root=managed_origin.as_ref().map(|(_,_,w)|&w.root).or(root.as_ref());
             if call.trace!=crate::code_mode::invocation_trace()||call.operation!=operation||requested_root.is_some_and(|r|r!=&call.root)
-                || previous_task!=owner_message {
+                || previous_task!=owner_message || Self::stored_patch_link(&db,mid)?.as_ref()!=link {
                 return Err("Local tool request_id collision".into());
             }
             db.commit().map_err(err)?;
@@ -140,7 +142,7 @@ impl Store {
             match root {Some(r)=>r,None=>Self::effective_execution_root(&db,id)?.to_str().ok_or("Invalid project path")?.to_owned()}
         };
         #[cfg(all(debug_assertions,feature="desktop"))]
-        if managed_origin.is_some() && self.3.harness.get().is_some_and(|(workspace,writer,_)|matches!(operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}|crate::coding::Tool::Mcp{..}|crate::coding::Tool::ApplyPatch{..}|crate::coding::Tool::Lsp{..}})||Path::new(&root)!=workspace||managed_patch&&writer!=id) {
+        if managed_origin.is_some() && self.3.harness.get().is_some_and(|(workspace,writer,_)|matches!(operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}|crate::coding::Tool::Mcp{..}|crate::coding::Tool::ApplyPatch{..}|crate::coding::Tool::Lsp{..}|crate::coding::Tool::Dap{..}})||Path::new(&root)!=workspace||managed_patch&&writer!=id) {
             return Err("Debug harness access is limited to its fixture and writer assignment".into());
         }
         if managed_patch {
@@ -185,6 +187,7 @@ impl Store {
         if chat>=proxy_admission::MAX_QUEUED_CHAT{return Err("LOCAL_QUEUE_FULL: this chat's backlog full; wait for an existing operation".into());}
         let call=Call{operation,root,status:if fixture{"pending"}else{"queued"}.into(),expires_at:approval::now()+600,stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:None,output:None,cancel_requested:false,trace:crate::code_mode::invocation_trace(),diagnostics:vec![]};
         let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;
+        if let Some(link)=link{Self::record_patch_link(&db,mid,link)?;}
         if matches!(call.operation,Operation::Coding{..}|Operation::ApplyPatch{..}){Self::record_process_request(&db,mid)?;}
         db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
             db.execute("INSERT INTO pool_proxy_owner_tasks(operation_id,owner_message_id) VALUES(?1,?2)",params![mid,task]).map_err(err)?;
@@ -217,7 +220,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             // An epoch prevents reusing admitted work after a project switch;
             // it is not itself a capability or a read opt-in.
             let base=Self::execution_access_db(db,chat)?.epoch;
-            if let Operation::Coding{tool:crate::coding::Tool::Lsp{project,..}}=op{
+            if let Operation::Coding{tool:crate::coding::Tool::Lsp{project,..}|crate::coding::Tool::Dap{project,..}}=op{
                 let target=project.as_deref().ok_or("Missing admitted LSP project")?;
                 let target=Path::new(target);
                 if !target.is_absolute(){return Err("Missing canonical LSP project".into());}
@@ -296,7 +299,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                     Some((call.root.clone(),workdir.as_deref().unwrap_or(".").to_owned())),
                 _=>None,
             };
-            if !call.operation.read_only()&&!matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::Lsp{..}}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}){
+            if !call.operation.read_only()&&!matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::Lsp{..}|crate::coding::Tool::Dap{..}}|Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..}){
                 store.3.lsp.evict_idle();
             }
             let mut observed_before=None;
@@ -330,6 +333,25 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                                 if !watch.3.lsp.lease_alive(&lease)||!watch.lsp_lease_key(mid).is_ok_and(|current|current==key){
                                     watch.3.lsp.expire(&lease);break;
                                 }
+                            }
+                        });
+                    }
+                    Ok(result)
+                }
+                Operation::Coding{tool:crate::coding::Tool::Dap{project,action,timeout_seconds,wait_ms,max_session_seconds}}=>{
+                    let key=store.dap_lease_key(mid)?;
+                    let target=Path::new(project.as_deref().ok_or("Missing admitted DAP project")?);
+                    let (result,lease)=store.3.dap.run(&key,mid,target,action,*timeout_seconds,*wait_ms,*max_session_seconds,&token.cancel,&mut ||{
+                        store.admit_proxy_worker(mid)?;
+                        if store.dap_lease_key(mid)?!=key{return Err("STEERING_REQUIRED: DAP runtime or signed task changed".into());}
+                        Ok(())
+                    },|prior,expected|store.dap_lease_key(prior).is_ok_and(|current|current==expected))?;
+                    if let Some((lease,key,mid))=lease{
+                        let watch=store.clone();
+                        std::thread::spawn(move||loop{
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            if !watch.3.dap.lease_alive(&lease)||!watch.dap_lease_key(mid).is_ok_and(|current|current==key){
+                                watch.3.dap.expire(&lease);break;
                             }
                         });
                     }
@@ -491,7 +513,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         let (agent,session,token,raw,status):(String,String,Option<String>,String,String)=db.query_row("SELECT m.agent,p.session_id,a.session,m.text,p.status FROM proxy_calls p JOIN messages m ON m.id=p.message_id JOIN agents a ON a.id=m.agent WHERE p.message_id=?1",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(err)?.ok_or("Local tool no longer running")?;
         let call:Call=from_json(&raw)?;
         if analyzer_idle {
-            if !matches!(status.as_str(),"running"|"succeeded")||!matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::Lsp{..}}){return Err("Analyzer lease receipt no longer eligible".into());}
+            if !matches!(status.as_str(),"running"|"succeeded")||!matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::Lsp{..}|crate::coding::Tool::Dap{..}}){return Err("Resident host tool lease receipt no longer eligible".into());}
         }else if status!="running"{return Err("Local tool no longer running".into());}
         if call.cancel_requested{return Err("CANCELLED_BEFORE_START".into());}
         if token.as_ref().is_none_or(|t|approval::session_id(t)!=session)||((!call.operation.read_only()||call.trace.is_some())&&!Self::proxy_revision_valid(&db,mid,&agent)?) {
@@ -524,6 +546,32 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         let material=json(&("agent-chat/lsp-lease/v2",chat,session,call.root,project,server,run,assignment,task,runtime,revision,epoch,profile))?;
         Ok(approval::b64(&approval::hash(material.as_bytes())))
     }
+    pub(super) fn dap_lease_key(&self,mid:i64)->Result<String>{
+        let db=self.0.lock().unwrap();
+        let (chat,session,call)=self.check_proxy_worker_fence(&db,mid,true,false)?;
+        let (run,assignment,task,runtime,revision,epoch,profile):(String,String,i64,String,i64,i64,String)=db.query_row(
+            "SELECT o.run_id,o.assignment_id,t.owner_message_id,r.runtime_hash,s.revision,e.epoch,h.profile_id
+             FROM pool_message_origin o JOIN pool_proxy_owner_tasks t ON t.operation_id=o.message_id
+             JOIN pool_runs r ON r.id=o.run_id JOIN proxy_steering s ON s.message_id=o.message_id
+             JOIN proxy_access_epoch e ON e.message_id=o.message_id JOIN pool_host_profiles h ON h.chat=?2
+             WHERE o.message_id=?1 AND o.source='managed_proxy' AND r.phase='connected' AND r.runtime_hash IS NOT NULL",
+            params![mid,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(err)?.ok_or("DAP lease provenance unavailable")?;
+        let Operation::Coding{tool:crate::coding::Tool::Dap{project:Some(project),..}}=&call.operation else {
+            return Err("DAP lease lacks its exact admitted project".into());
+        };
+        // An explicitly assigned worker may remain connected/assigned after
+        // final settlement. A paused debugger belongs to the task, not that
+        // lingering seat. Do not retain or spawn it for an already finished
+        // owner instruction, even when assignment_released=false.
+        let finished:Option<i64>=db.query_row("SELECT finished_through FROM pool_worker_idle WHERE run_id=?1",[&run],|r|r.get(0)).optional().map_err(err)?.flatten();
+        if finished.is_some_and(|through|through>=task){return Err("STEERING_REQUIRED: DAP owner task is already finished".into());}
+        let material=json(&("agent-chat/dap-lease/v1",chat,session,call.root,project,run,assignment,task,runtime,revision,epoch,profile))?;
+        Ok(approval::b64(&approval::hash(material.as_bytes())))
+    }
+    #[cfg(all(test,windows))]
+    pub(crate) fn fixture_dap_active_count(&self)->usize{self.3.dap.active_count()}
+    #[cfg(all(test,windows))]
+    pub(crate) fn fixture_dap_confirmed_stops(&self)->usize{self.3.dap.confirmed_stops()}
     fn publish_local_tool(&self,mid:i64,progress:crate::local_tool::Progress)->Result<()> {
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
         let raw:Option<String>=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.id=?1 AND p.status='running'",[mid],|r|r.get(0)).optional().map_err(err)?;
@@ -565,7 +613,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             // may reorder predicates before the tool-ledger join. An invalid
             // legacy record must not stop the owner revoking server authority.
             let Ok(mut call)=from_json::<Call>(&raw) else {continue};
-            if !matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}|crate::coding::Tool::Mcp{..}|crate::coding::Tool::Lsp{..}}) {continue}
+            if !matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}|crate::coding::Tool::Mcp{..}|crate::coding::Tool::Lsp{..}|crate::coding::Tool::Dap{..}}) {continue}
             call.status="expired".into();
             call.stderr=reason.into();
             Self::set_proxy(db,mid,&call)?;

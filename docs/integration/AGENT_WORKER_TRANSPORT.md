@@ -52,24 +52,26 @@ evidence that a Dot subagent sees a second MCP server.
 ## Start one client per MCP transport
 
 A new Worker calls **managed_connect()** with optional model (default unknown),
-slot_id, agent_name or agent_ref preference. A fresh connect always creates a
+slot_id, agent_name or agent_ref. An explicit slot_id or known historical target is exact: a blocked target returns a reason, never another slot. A fresh connect always creates a
 new identity and never inherits an earlier inbox. The exact addressed first
 inbox may be returned when an owner message arrives.
 
 After actual transport loss, a fresh Worker can connect using the same optional
-metadata preferences. A stale completed idle seat can be reclaimed, but neither an old
+metadata targets. Only an unspecified/unknown target selects a free slot automatically. Admin snapshot slot_directory distinguishes physical availability from Worker admission (worker_connect_ready and worker_connect_blocker). A stale completed idle seat can be reclaimed, but neither an old
 assignment, queue, proof nor operation is transferred. The host can keep the
 same model context; Agent Chat does not restore model inference.
 
 An in-flight inbox can outlive the assignment that admitted it, for example
 when a final reply releases that assignment. The server returns an empty
 `assignment_changed` event, not a transport failure. Resume polling on the
-same MCP connection; only the next inbox may bind and deliver a new assignment.
+same MCP connection; the next explicit inbox or a status response with an exact delivered sidecar may bind and deliver a new assignment.
 The adapter exposes piggybacked `steering_inbox` under a successful result or
 alongside the original error, including validated typed attachments. These
 messages enter the same private verifier cache as ordinary inbox delivery.
 They still require the independent proof check and exact verdict. A notice
 without a sidecar still needs an inbox read.
+Status, activity, and successful signature reports deliver pending inbox items immediately under the same sidecar. Status can admit a newly assigned delivery on a previously available session. The private verifier merges sidecars from checking and the terminal report, returns their public messages and typed attachment blocks without leaking proofs, and keeps checking the exact requested item. Repeated unacknowledged deliveries are normal; merge by message ID and revision. No separate inbox call is necessary when a sidecar contains the item.
+
 
 - The trusted host launches this script with **--private-stdin** and a
   redirected anonymous **pipe**, not a file or an interactive terminal. Through
@@ -189,7 +191,7 @@ Examples, no credentials:
     {"op":"report_signature_check","message_id":123,"expected_revision":1,"signature_state":"unsigned"}
     {"op":"request_owner","message_id":123,"request_id":"b2b75988-7259-4e55-b248-ef8cfcfd372e"}
     {"op":"verify_owner","message_id":124}
-    {"op":"send","kind":"final","text":"Done.","reply_to":{"message_id":124,"revision":2},"finish_through_message_id":124,"request_id":"reply-124"}
+    {"op":"send","kind":"final","jsx":"<Document><Text>Done.</Text></Document>","reply_to":{"message_id":124,"revision":2},"finish_through_message_id":124,"request_id":"reply-124"}
     {"op":"inbox","wait_ms":60000}
 
 Other typed commands: status, history, report, context, read, patch,
@@ -242,6 +244,8 @@ Browsing a diff does not modify files.
   observed. The panel does not revert commands or any past chat message.
 
 To search a settled log without replay, `get_operation(operation_id, output_find="FAILED|error", output_find_mode="regex", output_find_context=5)` returns byte offsets and bounded context. Match completeness is independent of context/capture limits.
+
+The experimental `dap` pipe command forwards `managed_dap`: required typed action and current verified owner_message_id, optional project/timeout_ms/wait_ms/yield_time_ms/request_id. Same signed Full profile and exact assignment as the direct route. See [experiment setup](MANAGED_DAP_EXPERIMENT.md).
 
 The `lsp` pipe command forwards the typed `managed_lsp` batch with required `server` (rust-analyzer or clangd), current verified `owner_message_id`, and `queries`; optional `project` selects a checked local directory; omit it only if the chat has a selected project. An already authorized Full host with no selected project can use an explicit absolute project directory without changing the chat; an existing selected/enrolled workspace still bounds that target. Position queries require `path`, `line`, `column_utf16` (zero-based UTF-16; never `column`); workspace_symbols requires `query` without position, diagnostics `path` without position. References support optional `path_prefix`, `limit` 1–64 and returned `next_cursor` as `cursor` on a new request_id with identical arguments; inspect `page_complete` and `complete` separately and restart on stale_cursor. Inspect unfinished operations with `get_operation`. Requires Full and never applies rename edits or accepts arbitrary executable paths. Backend readiness is established by actual requests, not a preflight promise.
 

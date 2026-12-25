@@ -7,7 +7,7 @@ import sys as client_sys
 
 client_sys.path.insert(0, str(ClientPath(__file__).resolve().parents[1] / "tools"))
 from agent_chat_worker import (
-    ConnectOutcomeUnknown, OwnerVerifier, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox, public_fields, steering_inbox,
+    ConnectOutcomeUnknown, ConnectTargetBlocked, OwnerVerifier, RouteContractError, assignment_id, connect_runtime, poll_worker_inbox, public_fields, steering_inbox, status_delivery,
 )
 
 
@@ -25,6 +25,39 @@ class SteeringSidecar(unittest.TestCase):
         self.assertEqual(response["structuredContent"]["error"]["code"],"steering_required")
         response["structuredContent"]["steering_inbox"]["messages"][0]["revision"]=None
         self.assertIsNone(steering_inbox(response,"task"))
+
+
+    def test_idle_status_admits_only_exact_sidecar_and_keeps_verifier_route(self):
+        verifier=OwnerVerifier("fixture","digest","pin")
+        response=result(assignment={"id":"a","chat_id":"chat"},
+                        steering_inbox={"assignment_id":"a","messages":[{"id":7,"revision":3}]})
+        aid,page=status_delivery(response,None,verifier)
+        self.assertEqual(aid,"a")
+        self.assertEqual(verifier.route["chat_id"],"chat")
+        self.assertEqual(page["steering_inbox"]["messages"],[{"id":7,"revision":3}])
+        bad=result(assignment={"id":"b","chat_id":"foreign"},
+                   steering_inbox={"assignment_id":"b","messages":[{"id":8,"revision":4}]})
+        aid,page=status_delivery(bad,"a",verifier)
+        self.assertEqual(aid,"a"); self.assertNotIn("steering_inbox",page)
+        self.assertEqual(list(verifier.messages),[7])
+
+    def test_verifier_combines_checking_and_terminal_sidecars_without_replacing_current(self):
+        verifier=OwnerVerifier("fixture","digest","pin")
+        first={"id":7,"revision":3,"signature_present":True,"owner_receipt_available":True}
+        verifier.delivered({"messages":[first]},"a")
+        verifier.prepare=Mock(return_value=ClientPath("fixture"))
+        verifier._verify_prepared=Mock(return_value=({"origin_verified":True},"verified"))
+        link=Mock()
+        link.call.side_effect=[
+            result(reported=True,proof={"kind":"owner","proof":{}},steering_inbox={"assignment_id":"a","messages":[{"id":8,"revision":4}]}),
+            result(reported=True,acknowledged=True,steering_inbox={"assignment_id":"a","messages":[{"id":9,"revision":5}]})]
+        receipt=verifier.verify(link,{"run_id":"run"},"a",7)
+        self.assertTrue(receipt["origin_verified"])
+        self.assertEqual([x["id"] for x in receipt["steering_inbox"]["messages"]],[8,9])
+        self.assertEqual(sorted(verifier.messages),[7,8,9])
+        self.assertNotIn("proof",receipt)
+        self.assertEqual(verifier.frontiers["a"],{"message_id":7,"revision":3})
+        self.assertEqual([c.kwargs["signature_state"] for c in link.call.call_args_list],["checking","verified"])
 
 
 class SignaturePreparationOrder(unittest.TestCase):
@@ -279,14 +312,14 @@ class BootstrapContract(unittest.TestCase):
         link.ready=False;link.session="old-transport";link.connect_unknown=False
         link.connect_hints={"agent_ref":"old-ref","slot_id":2,"agent_name":"/root/example","model":"test"}
         link.rpc.side_effect=[result(run_id="old-run"),LocalTransportError("http_error",404)]
-        link.call.return_value=result(run_id="new-run",agent_ref="fresh",role="worker",slot=3,
+        link.call.return_value=result(run_id="new-run",agent_ref="fresh",role="worker",slot=2,
             agent_name="/root/example",assignment=None,assignment_id=None,messages=[])
         with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
             serve_commands(link,{"run_id":"old-run"},"old-assignment")
         self.assertEqual(link.rpc.call_count,2)
         link.initialize.assert_called_once()
         link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old-ref",slot_id=2,agent_name="/root/example",model="test")
-        self.assertEqual(link.connect_hints["slot_id"],3)
+        self.assertEqual(link.connect_hints["slot_id"],2)
         self.assertEqual(link.connect_hints["agent_ref"],"fresh")
         self.assertEqual(emit.call_args_list[1].args[0]["result"]["run_id"],"new-run")
 
@@ -298,17 +331,36 @@ class BootstrapContract(unittest.TestCase):
             link=Mock();link.ready=True;link.session="same";link.connect_unknown=False
             link.connect_hints={"agent_ref":"old","slot_id":2}
             link.rpc.return_value={"isError":True,**result(error={"code":"request_refused","message":message})}
-            link.call.return_value=result(run_id="new",agent_ref="fresh",role="worker",slot=3,
+            link.call.return_value=result(run_id="new",agent_ref="fresh",role="worker",slot=2,
                 assignment=None,assignment_id=None,messages=[])
             verifier=Mock()
             with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
                 serve_commands(link,{"run_id":"old"},"old-assignment",verifier)
             link.initialize.assert_not_called()
             link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old",slot_id=2)
-            self.assertEqual(link.connect_hints["slot_id"],3)
+            self.assertEqual(link.connect_hints["slot_id"],2)
             verifier.frontiers.clear.assert_called_once()
             verifier.checking.clear.assert_called_once()
             self.assertEqual(emit.call_args_list[0].args[0]["result"]["run_id"],"new")
+
+    def test_exact_connect_refusal_preserves_reason_without_unknown_or_fallback(self):
+        from unittest.mock import patch
+        from agent_chat_worker import serve_commands
+        blocked="Cannot connect to slot 02: Previous assignment has unfinished owner messages. No other slot was selected."
+        refusal={"isError":True,**result(error={"code":"request_refused","message":blocked})}
+        with self.assertRaisesRegex(ConnectTargetBlocked,"unfinished owner messages"):
+            connect_runtime(Mock(return_value=refusal),slot_id=2)
+        with self.assertRaisesRegex(ConnectOutcomeUnknown,"Returned slot differs"):
+            connect_runtime(Mock(return_value=result(run_id="wrong",agent_ref="fresh",role="worker",slot=3,assignment=None,assignment_id=None,messages=[])),slot_id=2)
+        link=Mock();link.ready=True;link.session="same";link.connect_unknown=False
+        link.connect_hints={"agent_ref":"old","slot_id":2}
+        link.rpc.return_value={"isError":True,**result(error={"code":"request_refused","message":"This MCP session is not connected; call managed_connect"})}
+        link.call.return_value=refusal
+        with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
+            serve_commands(link,{"run_id":"old"},None)
+        link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old",slot_id=2)
+        self.assertFalse(link.connect_unknown)
+        self.assertEqual(emit.call_args_list[0].args[0]["error"],{"code":"connect_target_blocked","message":blocked})
 
     def test_worker_reenter_rejects_other_errors_and_unknown_connect(self):
         from unittest.mock import patch

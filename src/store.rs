@@ -15,6 +15,7 @@ pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, A
 struct OwnerRuntime {
     bridge: crate::codex_mcp::bridge::Pool,
     lsp: crate::coding::lsp::Pool,
+    dap: crate::coding::dap::Pool,
     plan_generation:std::sync::atomic::AtomicU64,
     codex_initialized_at:std::sync::atomic::AtomicU64,
     agent_pass_generation:std::sync::atomic::AtomicU64,
@@ -216,7 +217,7 @@ impl Store {
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
-        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),lsp:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
+        Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),lsp:Default::default(),dap:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
             harness:std::sync::OnceLock::new(),
             #[cfg(feature="desktop")]
@@ -378,7 +379,7 @@ impl Store {
     pub fn check_session(&self,id:&str,t:&str)->Result<()> {Self::auth(&self.0.lock().unwrap(),id,t)}
     /// Local lifecycle signal; never appended to the owner's conversation.
     pub(crate) fn begin_app_shutdown(&self) {
-        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); self.3.bridge.shutdown(); self.3.lsp.shutdown(); }
+        if self.3.closing_at.set(Instant::now()).is_ok() { self.2.notify_waiters(); self.3.bridge.shutdown(); self.3.lsp.shutdown(); self.3.dap.shutdown(); }
     }
     #[cfg(all(test,windows))]
     pub(crate) fn fixture_lsp_idle_count(&self)->usize{self.3.lsp.idle_count()}

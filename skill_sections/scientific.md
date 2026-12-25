@@ -1,5 +1,8 @@
 # Agent Chat — scientific
 
+
+For managed replies, use `managed_send_message.jsx` with a raw `Document` root. Underlying JSON DSL examples below are reference shapes, not a sendable body; for spec-based components use JSX such as `<Document><Graphics spec={...}/></Document>` with the actual spec object. Wrap standalone JSX view snippets in a Document, keeping state declarations before it.
+
 ## v0.15 — composable report layout and scientific labels
 
 Prefer general layout primitives for compact reports instead of nesting many metric cards. These are native nodes of this project's independent JSON DSL; the managed_send_message compiler validates when sending. Existing node types still work.

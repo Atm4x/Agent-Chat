@@ -89,6 +89,7 @@ pub struct Slot {
     pub worker_state: Option<String>,
     pub idle_deadline: Option<i64>,
     pub pending_owner_work: bool,
+    pub worker_connect_blocker: Option<String>,
     pub replacement_in_progress: bool,
     pub replacement_request_id:Option<String>,
     pub replacement_state:Option<String>,
@@ -121,6 +122,9 @@ impl Slot {
         }
         if self.stop_phase.as_deref() == Some("accepted") {
             return "Stop accepted · awaiting host";
+        }
+        if self.role==WORKER && (self.stale || self.phase=="reconcile") && self.worker_connect_blocker.is_some() {
+            return "Reconnect blocked";
         }
         match self.phase.as_str() {
             "pending" => "Launch pending",

@@ -169,7 +169,7 @@ async fn lsp_http_rust_analyzer_full_profile_semantic_batch(){
     // A completed task releases its assignment. A stale idle Worker seat
     // can be reused by an independent fresh runtime, never old task authority.
     client.call("managed_send_message",json!({"request_id":"rust-nav-finished",
-        "kind":"final","text":"Synthetic navigation completed.","finish_through_message_id":task})).await;
+        "kind":"final","jsx":"<Document><Text>Synthetic navigation completed.</Text></Document>","finish_through_message_id":task})).await;
     s.lifecycle_test_age_contact(conn["run_id"].as_str().unwrap()).unwrap();
     let mut resumed=Client::connect_strict(url.clone()).await;
     let re=resumed.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":conn["agent_ref"],"slot_id":conn["slot"],"wait_ms":0})).await;

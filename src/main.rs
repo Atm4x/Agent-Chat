@@ -55,6 +55,7 @@ use agent_chat_presentation::choice_ui;
 #[cfg(feature = "desktop")]
 use agent_chat_presentation::inline_image;
 mod mcp;
+mod patchable;
 mod pool;
 #[cfg(all(debug_assertions,feature="desktop"))]
 mod pool_demo;

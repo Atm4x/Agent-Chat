@@ -37,6 +37,16 @@ pub fn label(s: impl Into<String>, size: f32, weight: f32, ink: &str) -> El {
         .color(c(ink))
         .wrap()
 }
+/// Message prose has deliberate breathing room, independent of application chrome.
+/// Keep its vertical advance at 26 points, independent of chrome, headings and code.
+pub const MESSAGE_PROSE_SIZE:f32=16.;
+pub const MESSAGE_PROSE_LINE_HEIGHT:f32=26.;
+pub fn message_prose_font(weight:f32)->TextStyle {
+    TextStyle::new(MESSAGE_PROSE_SIZE,weight).family(rune::Family::Named("Segoe UI, sans-serif")).lh(MESSAGE_PROSE_LINE_HEIGHT)
+}
+pub fn message_prose(s:impl Into<String>,weight:f32,ink:&str)->El {
+    text(s.into()).font(message_prose_font(weight)).color(c(ink)).wrap()
+}
 /// Render logical source lines with independent gutters; copy actions preserve the original bytes.
 fn numbered_rows(source:&str,lang:&str)->El{
     use rune_kit::syntax::{self,Syntax,SyntaxTheme};
@@ -90,7 +100,10 @@ fn markdown_typography(k: &Kit) -> MarkdownStyle {
         .text(c(INK))
         .muted(c(MUTED))
         .link(c(ACCENT))
-        .body_font(TextStyle::new(14., 400.).lh(21.))
+        .body_font(message_prose_font(400.))
+        .table_font(TextStyle::new(14.,400.).lh(23.))
+        .inline_code_font(12.6 / 15.,400.)
+        .body_inline_code_scale(12.6 / MESSAGE_PROSE_SIZE)
         .heading_font(1, TextStyle::new(20., 650.).lh(27.))
         .heading_font(2, TextStyle::new(18., 650.).lh(24.))
         .heading_font(3, TextStyle::new(16., 600.).lh(23.))

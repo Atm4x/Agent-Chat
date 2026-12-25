@@ -420,10 +420,10 @@ mod tests{
         let folder=Fixture::new();fs::create_dir(&folder.0).unwrap();
         let other="[mcp_servers.other] # untouched\nurl = 'https://example.test/mcp'\n";
         let tail="\n# neighboring comment\n[mcp_servers.next]\ncommand = 'fixture'\n";
-        let mut names=TOOLS.iter().copied().filter(|n|!matches!(*n,"managed_admin_action"|"managed_lsp"|"managed_set_chat_title")).collect::<Vec<_>>();
+        let mut names=TOOLS.iter().copied().filter(|n|!matches!(*n,"managed_admin_action"|"managed_lsp"|"managed_set_chat_title"|"managed_dap")).collect::<Vec<_>>();
         names.extend(["managed_host_bind_sender","managed_host_send_signed","managed_dot_access_challenge","managed_dot_access_submit","managed_dot_access_status","managed_dot_access_action","managed_dot_chat_action","managed_dot_slot_action"]);
         assert_eq!(names.len(),50);
-        let prior=TOOLS.iter().copied().filter(|n|*n!="managed_set_chat_title").collect::<Vec<_>>();assert_eq!(prior.len(),44);
+        let prior=TOOLS.iter().copied().filter(|n|!matches!(*n,"managed_set_chat_title"|"managed_dap")).collect::<Vec<_>>();assert_eq!(prior.len(),44);
         for names in [names,prior,vec!["arbitrary_old_tool","managed_status"]]{
             let base=format!("{other}\n[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = false\nenabled_tools = {}\nstartup_timeout_sec = 10\n{tail}",serde_json::to_string(&names).unwrap());
             fs::write(folder.config(),&base).unwrap();

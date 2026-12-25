@@ -175,14 +175,37 @@ impl Store {
     // previous local Worker route is demonstrably inactive and settled. Never
     // infer that the external provider stopped, reuse old runtime credentials,
     // or move an outstanding assignment or operation to the new identity.
-    fn reclaim_settled_worker_seat(db:&Connection,seat:i64)->Result<bool>{
-        let old=db.query_row("SELECT id,phase,last_seen,lease_expires_at FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(err)?;
-        let Some((run,phase,seen,lease))=old else{return Ok(false)};
-        if phase=="connected"&&seen.is_some_and(|s|s>=now()-pool::HEARTBEAT_SECONDS)&&lease.is_some_and(|t|t>now()){return Ok(false);}
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=?1 AND t.phase IN ('pending','accepted')) OR EXISTS(SELECT 1 FROM pool_controls x WHERE (x.run_id=?1 OR x.replacement=?1) AND x.kind IN ('restore','reset') AND (x.state IN ('pending','accepted') OR x.replacement IS NOT NULL AND x.state<>'confirmed'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.run_id=?1 AND pc.status IN ('pending','queued','running'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+    /// One read-only eligibility decision shared by the snapshot, UI and admission.
+    /// A disconnected/expired route is not proof of completion of pending work.
+    pub(in crate::store) fn worker_connect_blocker(db:&Connection,seat:i64)->Result<Option<&'static str>>{
+        if !(1..=pool::SLOT_COUNT).contains(&seat){return Ok(Some("Invalid slot preference"));}
+        let old=db.query_row("SELECT id,role,phase,last_seen,lease_expires_at FROM pool_runs WHERE slot=?1 AND phase IN ('pending','accepted','connected','reconcile')",[seat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?))).optional().map_err(err)?;
+        let Some((run,role,phase,seen,lease))=old else{
+            return Ok((!free_worker_slots(db)?[(seat-1) as usize]).then_some("Slot is reserved or occupied"));
+        };
+        if role!=pool::WORKER{return Ok(Some("Slot belongs to the Leader"));}
+        if matches!(phase.as_str(),"pending"|"accepted"){return Ok(Some("Slot has an outstanding launch"));}
+        if phase=="connected"&&seen.is_some_and(|s|s>=now()-pool::HEARTBEAT_SECONDS)&&lease.is_some_and(|t|t>now()){return Ok(Some("Slot has a live Worker"));}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=?1 AND t.phase IN ('pending','accepted')) OR EXISTS(SELECT 1 FROM pool_controls x WHERE (x.run_id=?1 OR x.replacement=?1) AND x.kind IN ('restore','reset') AND (x.state IN ('pending','accepted') OR x.replacement IS NOT NULL AND x.state<>'confirmed'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous session change or stop is unresolved"));}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.run_id=?1 AND pc.status IN ('pending','queued','running'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous operation is still pending or running"));}
         if let Some(a)=pool_assignment(db,&run)?{
-            if control::operations_pending(db,&a.id)? || db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending') OR EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)))",params![a.chat_id,a.after_id,run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+            if control::operations_pending(db,&a.id)?{return Ok(Some("Previous operation is still pending or running"));}
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending')",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment has an unanswered question"));}
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)))",params![a.chat_id,a.after_id,run],|r|r.get::<_,bool>(0)).map_err(err)?{
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status='unknown')",[&a.id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment is unfinished and an operation outcome is unknown"));}
+                return Ok(Some("Previous assignment has unfinished owner messages"));
+            }
+        }
+        // Releasing this seat must still preserve the existing Leader reservation.
+        if control::orchestrator_preference(db)?==Some(true) && !has_active_leader(db)? && !free_slots(db)?.iter().enumerate().any(|(i,free)|*free && (i as i64+1)>seat){return Ok(Some("Slot is reserved or occupied"));}
+        Ok(None)
+    }
+
+    fn reclaim_settled_worker_seat(db:&Connection,seat:i64)->Result<bool>{
+        if let Some(reason)=Self::worker_connect_blocker(db,seat)?{return Err(format!("Cannot connect to slot {seat:02}: {reason}. No other slot was selected."));}
+        let old=db.query_row("SELECT id FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        let Some(run)=old else{return Ok(false)};
+        if let Some(a)=pool_assignment(db,&run)?{
             Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;
         }
         if db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1 AND phase IN ('connected','reconcile')",[&run]).map_err(err)?!=1{return Err("Inactive slot changed during connection".into());}
@@ -208,8 +231,13 @@ impl Store {
         }else{None}}else{None};
         let preferred=slot_hint.or(ref_slot).or(named_slot);
         let reclaimed=if let Some(seat)=preferred{Self::reclaim_settled_worker_seat(&tx,seat)?}else{false};
-        let slot_preference=if slot_hint.is_none()&&ref_slot.is_none()&&!reclaimed{None}else{preferred};
-        let runtime=Self::connect_identity_in(&tx,&id,slot_preference,host_session_ref,None)?;
+        // An explicit or resolved historical seat is an exact target. Never fall
+        // through to another chat, even if capacity changes after retiring the old row.
+        if let Some(seat)=preferred{
+            if !free_worker_slots(&tx)?[(seat-1) as usize]{return Err(format!("Cannot connect to slot {seat:02}: Slot is reserved or occupied. No other slot was selected."));}
+        }
+        let runtime=Self::connect_identity_in(&tx,&id,preferred,None,None)?;
+        if preferred.is_some_and(|seat|seat!=runtime.slot){return Err("Selected slot changed; no other slot was selected".into());}
         // Existing explicit Reset/Stop lifecycle may already have settled an old
         // host. A matching local seat connection can close that local observation,
         // never authenticate the new host as the previous identity.

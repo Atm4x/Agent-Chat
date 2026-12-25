@@ -279,19 +279,19 @@ pub(super) async fn respond(
 /// Preserve the original operation result/error. Successful assigned tools
 /// and errors that already observed steering can carry an exact inbox page.
 pub(super) async fn attach_steering(
-    store:&Store,auth:Auth,assignment:&str,result:&mut CallToolResult,
+    store:&Store,auth:Auth,assignment:&str,exclude_message:Option<i64>,result:&mut CallToolResult,
 ){
     let Some(data)=result.structured_content.as_mut() else{return;};
-    if !data.is_object(){return;}
+    if !data.is_object()||data["next_action"]=="stop_local_wait"||data["server_event"]["kind"]=="app_closing"{return;}
     if data["steering"].is_null() && result.is_error!=Some(true)
-        && let Ok(Some(notice))=store.coding_steering(&auth.run,&auth.token,assignment) {
+        && let Ok(Some(notice))=store.coding_steering_excluding(&auth.run,&auth.token,assignment,exclude_message) {
         data["steering"]=notice;
     }
     // Reserve room for both structured+text envelopes and the soft attachment
     // budget before marking any sidecar item delivered.
     if data["steering"]["pending_message_id"].as_i64().is_none()
         || wire(result)>MAX_REPLY_WIRE-2*1024*1024 {return;}
-    let Ok(items)=store.managed_inbox_bounded(&auth.run,&auth.token,assignment,Some(96*1024)) else{return;};
+    let Ok(items)=store.managed_inbox_bounded(&auth.run,&auth.token,assignment,Some(96*1024),exclude_message) else{return;};
     if items.is_empty(){return;}
     let page=json!({"assignment_id":assignment,"messages":items});
     let Ok(packed)=respond(store,Some(auth),page).await else{return;};

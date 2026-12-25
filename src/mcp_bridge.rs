@@ -96,6 +96,12 @@ impl Request {
             )?,
         })
     }
+    pub(crate) fn patchable_arguments(&self)->Result<Value>{
+        if self.kind!="call_mcp_tool"{return Err("Source is not an external MCP tool call".into());}
+        let mut args=json!({"server":self.server,"tool":self.tool,"arguments":self.arguments.clone().unwrap_or_else(||json!({}))});
+        if let Some(id)=&self.environment{args["environment_id"]=json!(id);}
+        Ok(args)
+    }
     pub fn read_only(&self) -> bool {
         self.kind != "call_mcp_tool"
     }
@@ -133,7 +139,7 @@ impl Request {
                     }
                 }
                 "tool_search"|"list_mcp_tools"=>{
-                    if !row["toolsError"].is_null()&&self.server.is_some(){return Err("MCP tool discovery failed".into())}
+                    if !row["toolsError"].is_null()&&self.server.is_some(){#[cfg(test)] if row["name"]=="fixture"{eprintln!("Synthetic fixture discovery error: {}",row["toolsError"]);}return Err("MCP tool discovery failed".into())}
                     for (name,t) in tools.into_iter().flatten(){
                         let title=format!("{server} {name}").to_lowercase();
                         let desc=t["description"].as_str().unwrap_or_default();

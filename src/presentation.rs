@@ -971,6 +971,70 @@ impl Render<'_, '_> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native_message_prose_line_pitch_and_selection(){
+        use crate::store::Store;
+        let plain=["Readable line Aa";4].join("\n");
+        let markdown=["Readable line Aa";4].join("  \n");
+        let framed=crate::message_format::frame_jsx_flow(&format!("<Document><Text text={}/></Document>",serde_json::to_string(&plain).unwrap())).unwrap();
+        let mut pitches=Vec::new();
+        let mut ink_sizes=Vec::new();
+        for (case,source) in [("markdown-before",markdown.clone()),("markdown-15px",markdown.clone()),("markdown-after",markdown.clone()),("jsx-before",plain.clone()),("jsx-15px",plain.clone()),("jsx-after",framed)] {
+            let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+            let parsed=Presentation::parse(&source);
+            let mut rt=rune::Runtime::new((State::new(store,"prose fixture".into()),case,source,parsed),|(s,case,source,parsed):&(State,&str,String,Presentation),_|{
+                let content=match *case {
+                    "markdown-before"=>render_markdown(source,&prepare_markdown_style(&kit()).body_font(TextStyle::new(14.,400.).lh(21.))),
+                    "markdown-15px"=>render_markdown(source,&prepare_markdown_style(&kit()).body_font(TextStyle::new(15.,400.).lh(23.))),
+                    "jsx-before"=>label(source,14.,400.,INK).selectable(true),
+                    "jsx-15px"=>text(source).font(TextStyle::new(15.,400.).lh(23.)).color(c(INK)).wrap().selectable(true),
+                    _=>parsed.render_chat(1,s,&kit(),"prose-fixture"),
+                };
+                col().key("prose-pitch").w_full().padding(12.).fill(c(BG)).child(content)
+            },(420.,240.),rune::Env::new(true,1.));
+            rt.settle_all();rt.frame(0.016);
+            let rendered=rt.elements().into_iter().find(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.starts_with("Readable line Aa"))).expect("prose text");
+            assert_eq!(rendered.text_style.as_ref().unwrap().size,if case.ends_with("after"){16.}else if case.ends_with("15px"){15.}else{14.});
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            let raster=painter.capture_subtree(&mut rt,"prose-pitch").unwrap();
+            let (pitch,ink_width,ink_height)=raster.with_rgba(|w,h,bytes|{
+                let mut starts=Vec::new();let mut previous=false;
+                for (y,line) in bytes.chunks_exact(w as usize*4).enumerate(){
+                    let ink=line.chunks_exact(4).filter(|p|p[0]>125&&p[1]>125&&p[2]>125&&p[3]>200).count()>3;
+                    if ink&&!previous{starts.push(y as f32);}previous=ink;
+                }
+                assert_eq!(starts.len(),4,"{case}: raster line starts {starts:?}");
+                if let Some(dir)=std::env::var_os("AGENT_CHAT_PROSE_PNG_DIR"){
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("{case}.png")),bytes,w,h,image::ColorType::Rgba8).unwrap();
+                }
+                let mut min_x=w;let mut max_x=0;let mut min_y=h;let mut max_y=0;
+                for (i,p) in bytes.chunks_exact(4).enumerate(){
+                    if p[0]>125&&p[1]>125&&p[2]>125&&p[3]>200 {
+                        let x=i as u32%w;let y=i as u32/w;
+                        min_x=min_x.min(x);max_x=max_x.max(x);min_y=min_y.min(y);max_y=max_y.max(y);
+                    }
+                }
+                ((starts[3]-starts[0])/3.,max_x-min_x+1,max_y-min_y+1)
+            }).unwrap();
+            eprintln!("{case}: measured raster pitch {pitch:.2}px, ink {ink_width}x{ink_height}, text rect {:?}, line_height {}",rendered.rect,rendered.text_style.as_ref().unwrap().line_height);
+            if case.ends_with("after"){
+                assert!((pitch-26.).abs()<1.1,"{case}: {pitch}");
+                assert_eq!(rendered.text_style.as_ref().unwrap().family.as_deref(),Some("Segoe UI"));
+                let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+                let len=rendered.text.as_ref().unwrap().len();let path=rendered.path;
+                rt.update(|_,tx|tx.select_text(path.clone(),0..len));rt.frame(0.016);
+                rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});rt.frame(0.016);
+                let copied=clipboard.text().expect("copied prose");
+                assert_eq!(copied.replace("  \n","\n").trim(),plain);
+            }
+            pitches.push(pitch);ink_sizes.push((ink_width,ink_height));
+        }
+        assert!(pitches[1]>pitches[0]+1.0,"Markdown spacing improvement preserved: {pitches:?}");
+        assert!(pitches[4]>pitches[3]+1.0,"JSX spacing improvement preserved: {pitches:?}");
+        assert!((pitches[2]-26.).abs()<0.5 && (pitches[5]-26.).abs()<0.5,"new font uses 26-point baseline: {pitches:?}");
+        assert_ne!(ink_sizes[2],ink_sizes[1],"new resolved font must change raster metrics");
+    }
+
+    #[test]
     fn native_markdown_diff_and_code_wrap_unbroken_tokens_with_original_copy(){
         use crate::store::Store;
         let diff_line=format!("+\tdiffneedle.path/{}","\u{0436}\u{754c}A".repeat(90));

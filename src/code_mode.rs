@@ -23,6 +23,7 @@ pub(crate) const NESTED: &[&str] = &[
     "managed_read_file",
     "managed_search_files",
     "managed_lsp",
+    "managed_dap",
     "managed_list_dir",
     "managed_view_image",
     "managed_apply_patch",
@@ -76,6 +77,12 @@ pub(crate) struct Cells {
 impl Cells {
     #[cfg(test)]
     pub(crate) fn fixture_expiry(&self,ms:u64){self.fixture_expiry_ms.store(ms,Ordering::Release);}
+    #[cfg(test)]
+    pub(crate) fn fixture_evict_settled(&self,id:&str){
+        let mut entries=self.entries.lock().unwrap();
+        assert!(entries.get(id).unwrap().state.lock().unwrap().end.is_some());
+        entries.remove(id);
+    }
     fn lifetime(&self)->Duration{
         #[cfg(test)] {let ms=self.fixture_expiry_ms.load(Ordering::Acquire);if ms>0{return Duration::from_millis(ms);}}
         Duration::from_secs(300)
@@ -97,6 +104,7 @@ struct Cell {
     started: Instant,
     key: Option<String>,
     hash: [u8; 32],
+    patch_link: Option<crate::patchable::Link>,
     state: Mutex<State>,
     stop: AtomicBool,
     changed: Notify,
@@ -104,6 +112,8 @@ struct Cell {
 }
 #[derive(Default)]
 struct State {
+    replay_terminal:bool,
+    replay_uncertain:bool,
     lines: Vec<String>,
     bytes: usize,
     cursor: usize,
@@ -185,6 +195,7 @@ impl Cell {
             "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations,
             "cell_elapsed_seconds":elapsed.as_secs_f64(),
             "wait_reason":if s.end.is_some(){"finished"}else if voluntarily_yielded{"yield"}else if end>start{"output"}else{"deadline"}});
+        if let Some(link)=&self.patch_link{result["patched_from_operation_id"]=json!(link.source);}
         if let Some((_, _, Some(e))) = &s.end {
             result["error"] = json!(e)
         }
@@ -240,6 +251,10 @@ impl Worker {
             }
             obj.insert(k.to_owned(), json!(v));
         }
+        if obj.contains_key("patch_from") && !obj.get("request_id").and_then(Value::as_str).is_some_and(|id|!id.trim().is_empty()){
+            return Err("Nested patch_from requires an explicit fresh request_id".into());
+        }
+        if matches!(name,"managed_write_stdin"|"managed_dap") {cell.state.lock().unwrap().replay_uncertain=true;}
         if !matches!(name,"managed_write_stdin"|"managed_get_operation") {
             obj.entry("request_id")
                 .or_insert_with(|| json!(format!("cell-{id}-{seq}")));
@@ -249,9 +264,8 @@ impl Worker {
             scope: self.scope.clone(),
             invocation: seq,
         };
-        let mut result = PARENT
-            .scope(link, crate::mcp::nested_call(&self.store, name, &args, ctx))
-            .await?;
+        let result = PARENT.scope(link, crate::mcp::nested_call(&self.store, name, &args, ctx)).await;
+        let mut result=match result{Ok(v)=>v,Err(e)=>{cell.state.lock().unwrap().replay_uncertain=true;return Err(e);}};
         self.check()?;
         if let Some(data) = result.as_object_mut().and_then(|o| o.remove("_image_data")) {
             result["image_base64"] = data;
@@ -324,7 +338,9 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
             return Err(json!({"error":"STEERING_REQUIRED","steering":notice}).to_string());
         }
         let scope = s.code_scope(run, token, a)?;
-        let code = field("code")?;
+        let rebuilt=crate::patchable::rebuild(s,run,token,a,name,v)?;
+        let (input,patch_link)=rebuilt.as_ref().map_or((v,None),|(args,link)|(args,Some(link)));
+        let code=input["code"].as_str().ok_or("Missing code")?;
         if code.len() > 256 * 1024 {
             return Err("JavaScript exceeds 256 KiB".into());
         }
@@ -332,7 +348,7 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
             .get("request_id")
             .map(|_| field("request_id").map(str::to_owned))
             .transpose()?;
-        if key.as_ref().is_some_and(|k| k.len() > 128) {
+        if key.as_ref().is_some_and(|k| k.is_empty()||k.len() > 128) {
             return Err("Invalid request_id".into());
         }
         let hash = crate::approval::hash(code.as_bytes());
@@ -349,11 +365,22 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
             .iter()
             .find(|(_, c)| key.is_some() && c.key == key && c.assignment == a)
         {
-            if c.hash != hash {
+            if c.hash != hash || c.patch_link.as_ref()!=patch_link {
                 return Err("Cell request_id collision".into());
             }
             (id.clone(), c.clone())
         } else {
+            // Durable fence beyond the live-cell cache: never launch a second
+            // cell merely because the previous transient cursor has expired.
+            if let Some(key)=key.as_deref() && let Some((mid,call))=s.code_receipt_by_request(run,token,a,key,code,patch_link)? {
+                let crate::local_tool::Operation::CodeMode{cell_id,..}=call.operation else{return Err("Recorded cell identity changed".into());};
+                let status=match call.status.as_str(){"succeeded"=>"completed","failed"=>"failed","cancelled"=>"terminated","interrupted"=>"interrupted",_=>"unknown"};
+                let mut page=json!({"cell_id":cell_id,"operation_id":mid,"status":status,"cursor":0,"next_cursor":0,"has_more":false,
+                    "output":[],"retained_preview":call.stdout,"live_cursor_expired":true,"wait_reason":"retained_receipt","next_action":"inspect_retained_receipt_do_not_reexecute"});
+                if !call.stderr.is_empty(){page["error"]=json!(call.stderr);}
+                if let Some(link)=patch_link{page["patched_from_operation_id"]=json!(link.source);}
+                return Ok(page);
+            }
             if entries.len() >= 256
                 || entries
                     .values()
@@ -364,13 +391,14 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
                 return Err("Code Mode capacity reached".into());
             }
             let id = uuid::Uuid::new_v4().to_string();
-            let message_id=s.begin_code_observation(run,token,a,&id,code,&scope)?;
+            let message_id=s.begin_code_observation_patched(run,token,a,&id,code,&scope,key.as_deref(),patch_link)?;
             let cell = Arc::new(Cell {
                 assignment: a.into(),
                 message_id,
                 started: Instant::now(),
                 key,
                 hash,
+                patch_link:patch_link.cloned(),
                 state: Mutex::default(),
                 stop: false.into(),
                 changed: Notify::new(),
@@ -461,8 +489,10 @@ async fn supervise(worker: Worker, cell: Arc<Cell>, ctx: Context, code: String, 
     ctx.ct.cancel();
     let preview=cell.preview(true).unwrap_or_default();
     let elapsed=cell.started.elapsed().as_millis() as u64;
-    let (status,error)=match worker.store.publish_code_observation(
-        cell.message_id,&id,preview,elapsed,Some((status,error.clone())),
+    let eligible={let state=cell.state.lock().unwrap();
+        (state.replay_terminal&&!state.replay_uncertain&&matches!(status,"completed"|"failed")).then(||state.operations.clone())};
+    let (status,error)=match worker.store.publish_code_observation_with_eligibility(
+        cell.message_id,&id,preview,elapsed,Some((status,error.clone())),eligible.as_deref(),
     ){
         Ok(())=>(status,error),
         Err(_)=>("failed",Some("Could not save Code Mode outcome. Already dispatched operations may still settle.".into())),
@@ -637,9 +667,13 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
                     }
                     Some("done")=>{
                         if !jobs.is_empty(){return Err("Await all tool promises. Already dispatched operations may continue.".into())}
+                        cell.state.lock().unwrap().replay_terminal=true;
                         return Ok(())
                     }
-                    Some("error")=>return Err(msg["message"].as_str().unwrap_or("JavaScript error").into()),
+                    Some("error")=>{
+                        if jobs.is_empty(){cell.state.lock().unwrap().replay_terminal=true;}
+                        return Err(msg["message"].as_str().unwrap_or("JavaScript error").into());
+                    },
                     _=>return Err("Invalid cell event".into())
                 }
             }

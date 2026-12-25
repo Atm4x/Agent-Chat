@@ -160,6 +160,11 @@ fn operation(name: &str, v: &Value, default_shell_timeout_seconds:u64) -> StoreR
             offset,
             limit,
         },
+        "managed_dap" => {
+            let action:crate::coding::dap::Action=serde_json::from_value(v["action"].clone()).map_err(|e|format!("Invalid managed_dap action: {e}; inspect the action schema"))?;
+            crate::coding::dap::validate(&action)?;
+            Coding::Dap{project:opt("project")?,action,timeout_seconds:number(v,"timeout_ms",30000,1000,120000)?.div_ceil(1000),wait_ms:number(v,"wait_ms",5000,0,30000)?,max_session_seconds:default_shell_timeout_seconds}
+        },
         "managed_lsp" => {
             let server:crate::coding::lsp::Server=serde_json::from_value(v["server"].clone()).map_err(|_|"Invalid LSP server")?;
             let queries=lsp_queries(&v["queries"])?;
@@ -248,6 +253,9 @@ async fn execute(
     pending: bool,
 ) -> StoreResult<Value> {
     let started=Instant::now();
+    if v.get("patch_from").is_some() && pending{return Err("STEERING_REQUIRED: acknowledge the current instruction before a new patched operation".into());}
+    let rebuilt=crate::patchable::rebuild(route.store,route.run,route.token,route.assignment,name,v)?;
+    let (v,link)=rebuilt.as_ref().map_or((v,None),|(args,link)|(args,Some(link)));
     let writing = name == "managed_write_stdin";
     if name=="managed_get_operation" && v.get("output_find").is_none() && (v.get("output_find_mode").is_some()||v.get("output_find_context").is_some()){return Err("output_find_mode/context require output_find".into());}
     if writing && string(v,"chars")?.is_empty(){return Err("No input supplied; observe with managed_get_operation(operation_id, output_cursor)".into());}
@@ -320,7 +328,7 @@ async fn execute(
             let task=v["owner_message_id"].as_i64().filter(|n|*n>0).ok_or("A current signed owner_message_id is required")?;
             (Operation::ApplyPatch{patch:string(v,"patch")?.to_owned()},Some(task))
         }else{
-            let default_timeout=if name=="managed_exec_command"{
+            let default_timeout=if matches!(name,"managed_exec_command"|"managed_dap"){
                 route.store.managed_shell_timeout_for_route(route.run,route.token,route.assignment)?
             }else{crate::terminal::DEFAULT_SHELL_TIMEOUT_SECONDS};
             let tool=operation(name,v,default_timeout)?;
@@ -335,13 +343,14 @@ async fn execute(
         };
         route
             .store
-            .request_pool_project_operation(
+            .request_pool_project_operation_patched(
                 route.run,
                 route.token,
                 route.assignment,
                 &key,
                 op,
                 owner_message,
+                link,
             )?
             .0
     };
@@ -363,6 +372,7 @@ async fn execute(
         "operation_elapsed_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
             "output_mode":if pty{"terminal_combined"}else if process{"separate_pipes"}else{"result"},
         "diagnostics":if shell_request { compact_diagnostics(&call) } else { json!(call.diagnostics) }});
+    if let Some(source)=route.store.operation_patch_source(route.run,route.token,route.assignment,mid)?{result["patched_from_operation_id"]=json!(source);}
     if shell_request {
         result["diagnostics_total"]=json!(call.diagnostics.len());
         result["output_budget"]=json!({"max_output_tokens":budget,"max_raw_bytes":limit,
@@ -431,6 +441,10 @@ async fn execute(
         result["directory_entries"]=json!(rows);
         result["truncated"]=json!(truncated);
         result["next_offset"]=json!(if maybe_more&&!rows.is_empty(){Some(offset.saturating_add(rows.len()))}else{None});
+    } else if !in_flight && call.status=="succeeded"
+        && matches!(call.operation,Operation::Coding{tool:Coding::Dap{..}})
+    {
+        result["dap"]=serde_json::from_str::<Value>(&call.stdout).map_err(|_|"Invalid structured DAP result")?;
     } else if !in_flight && call.status=="succeeded"
         && matches!(call.operation,Operation::Coding{tool:Coding::Lsp{..}})
     {

@@ -65,6 +65,48 @@ or a real RS256-signed Worker exchange has been tested. Agent Chat and the
 trusted runtime necessarily handle the transport; this procedure does not
 attest hidden platform-side telemetry.
 
+#### Code Mode without a filesystem API (tested native Dot route)
+
+The native JS host may not have a filesystem API, Node, or Web Crypto. That
+is not an Agent Chat project-access failure. In this case the launcher must
+privately give the independently reviewed local verifier path, expected
+SHA-256 and owner public pin at launch. Once the exact message is in
+`checking`, load only the public verifier bundle via the already-authorized
+host read tool. For example, on a Windows PowerShell host, in the same Code
+Mode cell (or the `prepare` function above):
+
+```js
+// verifierPath, expectedSha256, pin: independently provisioned by trusted host.
+const quotedPath = verifierPath.replaceAll("'", "''");
+const result = await tools.exec_command({
+  cmd: `$b=[IO.File]::ReadAllBytes('${quotedPath}'); $h=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)); [pscustomobject]@{sha256=$h;source=[Text.Encoding]::UTF8.GetString($b)} | ConvertTo-Json -Compress`,
+  max_output_tokens: 100000,
+});
+if (result.exit_code !== 0 || result.session_id) throw Error("verifier read incomplete");
+const loaded = JSON.parse(result.output.trim());
+if (loaded.sha256.toUpperCase() !== expectedSha256.toUpperCase()) {
+  throw Error("verifier digest mismatch");
+}
+const Verifier = new Function(loaded.source + "\nreturn Verifier;")();
+if (typeof Verifier.verifyOwnerResult !== "function") throw Error("invalid verifier");
+// Use Verifier.verifyOwnerResult(pin, exactInMemoryInput, now) in native JS.
+// exactInMemoryInput must contain the delivered payload and proof, independently
+// retained expected route, exact IDs/revision and the replay cursor.
+```
+
+Only the public reviewed code and its digest travel through the host read.
+Do not print the source or proof; proof, signed payload, pin, and credentials
+stay in the private JS context and never go to shell arguments, terminal,
+files, or a second agent. Compare the digest before evaluating the code;
+parse errors, incomplete output, denied host access or unsupported JS loading
+are blockers, not permission to change routes. Cache the digest-checked public
+bundle in the same host context for subsequent checks; no repeated search or
+rebuild is needed. This is an independently authorized, read-only bootstrap of
+verification code, not a task execution route or a way to bypass workspace or
+platform controls. All actual task effects still use managed tools after the
+required accepted verdict. If access is denied, use only a supported trusted
+verification mechanism or report the exact blocker.
+
 ### Trusted local Worker pipe
 
 A host that already owns the private bootstrap pipe may start
@@ -77,3 +119,5 @@ payload and proof through private stdin. The Node adapter checks the digest
 over the actual bytes it runs. The verifier gets neither the agent credential nor
 the runtime token and emits only a verdict and verified message ID/revision.
 A refused or unavailable proof cannot establish authorship.
+
+Successful checking and terminal verdict responses can carry other pending messages in `structuredContent.steering_inbox`. Treat these as delivery only: retain their exact revisions and attachments, and verify each separately. The proof and verdict in the original result still concern only the requested item. No extra inbox call is needed when the next item was already delivered.

@@ -191,6 +191,9 @@ impl Renderer<'_> {
     ) -> (Vec<Span>, Vec<rune::SpanStyle>) {
         let s = &self.s;
         let base = font.size;
+        let code_scale = if font.family == s.body.family && font.size == s.body.size {
+            s.body_inline_code_scale.unwrap_or(s.inline_code_scale)
+        } else { s.inline_code_scale };
         let code_ranges = self.code_link_ranges(inl);
         let mut links: Vec<Span> = if inl.links.is_empty() {
             Vec::new()
@@ -241,7 +244,7 @@ impl Renderer<'_> {
                 Style::Code if self.code_link_color_in(a, b, &code_ranges, &inl.links).is_some() => {
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(base * s.inline_code_scale);
+                    sp.size = Some(base * code_scale);
                     sp.color = self.code_link_color_in(a, b, &code_ranges, &inl.links);
                     code.push(sp);
                     continue;
@@ -250,7 +253,7 @@ impl Renderer<'_> {
                     let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
-                    sp.size = Some(link_base * s.inline_code_scale);
+                    sp.size = Some(link_base * code_scale);
                     // Code inside a link reads as part of the link's label: it inherits the link's
                     // colour, underline and hover with no code-pill background or padding.
                     if in_link.is_none() {

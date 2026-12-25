@@ -48,6 +48,7 @@ impl ToolEntry {
                 Tool::ExecCommand{..}=>"exec_command".into(),
                 Tool::ReadFile{..}=>"read_file".into(),
                 Tool::ReadFiles{..}=>"read_file".into(),
+                Tool::Dap{action,..}=>format!("DAP · {}",action.label()),
                 Tool::Lsp{server,..}=>format!("LSP \u{00b7} {}",server.name()),
                 Tool::Search{..}=>"search_files".into(),
                 Tool::ListDir{..}=>"list_dir".into(),

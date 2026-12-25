@@ -1,5 +1,8 @@
 # Agent Chat — graphics
 
+
+For managed replies, use `managed_send_message.jsx` with a raw `Document` root. Underlying JSON DSL examples below are reference shapes, not a sendable body; for spec-based components use JSX such as `<Document><Graphics spec={...}/></Document>` with the actual spec object. Wrap standalone JSX view snippets in a Document, keeping state declarations before it.
+
 ### Continuous visualization and images (v3)
 - `plot`: `title`, `domain:[x_min,x_max]`, `series` (1–5 entries), optional `x_label`, `y_label`, `height` (120–360). Each series has `name`, `value` expression, optional `band:[lower_expr,upper_expr]`, `color` hex, `points` boolean (sampled dots instead of a line). The variable `x` is bound locally to 121 evenly spaced samples; state variables remain accessible. Nonfinite/invalid samples create gaps. Axes auto-scale from the visible data, and hover reads the nearest sample. Bands are descriptive, not automatically statistical confidence intervals.
 - `heatmap`: `title`, `x_domain`, `y_domain`, `value` expression evaluated at cell centers with local `x`,`y`, optional `x_label`, `y_label`, `resolution` (8–40, default 32), `height` (120–360). A numeric color ramp shows relative values; invalid cells are blank. The color range is automatically recomputed.

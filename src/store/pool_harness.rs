@@ -197,6 +197,15 @@ impl Store {
               PRIMARY KEY(assignment_id,request_id)
            );
            CREATE INDEX IF NOT EXISTS pool_hello_request_chat ON pool_hello_requests(chat,created_at DESC);
+           CREATE TABLE IF NOT EXISTS pool_operation_patches (
+              operation_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE,
+              source_operation_id INTEGER NOT NULL CHECK(source_operation_id>0),
+              patch_digest BLOB NOT NULL CHECK(length(patch_digest)=32),
+              source_digest BLOB NOT NULL CHECK(length(source_digest)=32)
+           );
+           CREATE TABLE IF NOT EXISTS pool_code_replay_safe (
+              operation_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE
+           );
            CREATE TABLE IF NOT EXISTS pool_proxy_owner_tasks (
               operation_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE,
               owner_message_id INTEGER NOT NULL CHECK(owner_message_id>0)
@@ -306,7 +315,7 @@ impl Store {
               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_proxy'
               WHERE p.status IN ('pending','queued','running')
                 AND (?1 IS NULL OR CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.root')=?1
-                    OR json_extract(m.text,'$.operation.tool.name')='lsp' ELSE 0 END)").map_err(err)?;
+                    OR json_extract(m.text,'$.operation.tool.name') IN ('lsp','dap') ELSE 0 END)").map_err(err)?;
             q.query_map([root],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))
                 .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
@@ -318,7 +327,7 @@ impl Store {
                 // A detached LSP host effect has a signed *base* directory
                 // and a distinct admitted target. Only that LSP target's
                 // exact overlap broadens this cancellation, not generic ops.
-                let crate::local_tool::Operation::Coding{tool:crate::coding::Tool::Lsp{project:Some(project),..}}=&call.operation else{continue};
+                let crate::local_tool::Operation::Coding{tool:crate::coding::Tool::Lsp{project:Some(project),..}|crate::coding::Tool::Dap{project:Some(project),..}}=&call.operation else{continue};
                 let target=Path::new(project);
                 let blocked=Path::new(blocked);
                 if !crate::managed_path::path_contains(target,blocked)&&!crate::managed_path::path_contains(blocked,target){continue;}

@@ -50,12 +50,12 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_admin_action` | false | true | false | false | Local application administration can alter or delete chat state, manage enrolled agents and slots, and record host lifecycle reports. No host command is executed here. |
 | `managed_host_launch_handoff` | false | false | false | false | Reads, claims, or reports an exact owner-exported reservation; never changes sender trust, stops a host, or changes an existing host binding. |
 | `managed_host_read` | true | false | true | false | Scoped snapshot/history reads use SQL queries only; the transaction does not consume the read token. |
-| `managed_report_signature_check` | false | false | false | false | Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. No authorization effect. |
+| `managed_report_signature_check` | false | false | false | false | Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. No authorization effect. |
 | `managed_decline_launch` | false | true | false | false | Refuses one exact pending invitation and updates its scoped control state. |
 | `managed_update_stop` | false | true | false | false | Changes local stop-request state; does not establish that the external host stopped. |
 | `managed_connect` | false | false | false | false | Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy. |
 | `managed_set_chat_title` | false | false | false | false | Renames only the current Worker chat after acceptance of its active task; no message history or permissions change. |
-| `managed_status` | false | false | false | false | Runtime validation can update local last_seen; does not perform external I/O. |
+| `managed_status` | false | false | false | false | Runtime validation can update local last_seen and deliver pending inbox items; does not perform external I/O. |
 | `managed_read_inbox` | false | false | false | false | Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect. |
 | `managed_disconnect` | false | false | false | false | Voluntarily ends only its own idle local session and releases its own assignment; pending work blocks disconnect and no host termination is claimed. |
 | `managed_get_project_context` | false | false | false | false | Reads current project context after delivery; runtime validation may update heartbeat. |
@@ -64,6 +64,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
 | `managed_read_history` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
 | `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |
+| `managed_dap` | false | true | false | true | Launches and controls an owned diagnostic process in the current signed Full host assignment; can execute the target program. |
 | `managed_lsp` | false | true | false | true | Runs an installed language server in the authorized Full host profile; Rust analysis may invoke Cargo. |
 | `managed_search_files` | false | false | false | false | Searches a bounded authorized workspace and records the managed operation. |
 | `managed_list_artifacts` | false | false | false | false | Lists scoped chat artifact metadata after live runtime validation; local references are not file copies. |
@@ -72,7 +73,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_wait_leader` | false | false | false | false | Polls the dedicated Leader inbox and control feed, records delivery, heartbeat and wait presence; does not ACK, change authorization, or act on a control request. |
 | `managed_propose_allocation` | false | false | false | false | Adds an allocation proposal to the app control lane; does not launch a host. |
 | `managed_read_leader_advice` | true | false | true | false | Reads an advice page after paired token lookup without runtime heartbeat. |
-| `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls. |
+| `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls; may deliver pending inbox items. |
 | `managed_get_operation` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
 
 Operation polling and cursor replay are read observations of an existing authorized operation; they never execute a retry. The existing truthful annotations remain unchanged.

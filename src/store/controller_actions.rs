@@ -93,10 +93,14 @@ impl Store{
                     "run_id":r.get::<_,String>(1)?,"agent_ref":r.get::<_,String>(2)?,
                     "agent_name":r.get::<_,Option<String>>(3)?
                 })))).map_err(err)?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>().map_err(err)?;
-                view["slot_directory"]=json_macro!(free.iter().enumerate().map(|(index,free)|
-                    json_macro!({"slot_id":index+1,"available":free,"runtime":routes.get(&((index+1) as i64)),
-                        "last_binding":previous.get(&((index+1) as i64))})
-                ).collect::<Vec<_>>());
+                let mut directory=Vec::with_capacity(free.len());
+                for (index,free) in free.iter().enumerate(){
+                    let seat=(index+1) as i64;
+                    let blocker=Self::worker_connect_blocker(&tx,seat)?;
+                    directory.push(json_macro!({"slot_id":seat,"available":free,"worker_connect_ready":blocker.is_none(),
+                        "worker_connect_blocker":blocker,"runtime":routes.get(&seat),"last_binding":previous.get(&seat)}));
+                }
+                view["slot_directory"]=json_macro!(directory);
                 let mut local=tx.prepare("SELECT r.slot,r.id,a.id,a.chat_id FROM pool_runs r
                     LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
                     WHERE r.phase IN ('pending','accepted','connected','reconcile') ORDER BY r.slot LIMIT ?1").map_err(err)?;

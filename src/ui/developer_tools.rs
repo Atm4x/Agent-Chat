@@ -395,7 +395,7 @@ mod tests {
         mid
     }
     async fn fixture_finish(s:&mut crate::mcp::TestMcpClient,auth:&serde_json::Value,mid:i64) {
-        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","finish_through_message_id":mid}))).await;
+        let out=s.call("managed_send_message",extras(auth,serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","jsx":"<Document><Text>Fixture completed.</Text></Document>","finish_through_message_id":mid}))).await;
         assert_eq!(out["assignment_released"],true,"{out}");
     }
     fn fixture_access_runtime(s:&Store,chat:&str)->rune::Runtime<State> {

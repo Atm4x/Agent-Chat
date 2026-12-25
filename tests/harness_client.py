@@ -18,7 +18,7 @@ from pathlib import Path as ClientPath
 import sys as client_sys
 
 client_sys.path.insert(0, str(ClientPath(__file__).resolve().parents[1] / "tools"))
-from agent_chat_worker import assignment_id, connect_runtime, poll_worker_inbox, handoff_connect_args, ConnectOutcomeUnknown, status_confirms_no_binding
+from agent_chat_worker import assignment_id, connect_runtime, poll_worker_inbox, handoff_connect_args, ConnectOutcomeUnknown, status_confirms_no_binding, steering_inbox, status_delivery
 
 
 TOOLS = {
@@ -128,6 +128,23 @@ def main():
     managed_verifier = None
     delivered={m["id"]:m for m in initial.get("messages",[])}
     emit({("ready" if auth is not None else "recovery_pending"):handoff["route"],**scrub(initial)})
+    def receive_sidecar(response, method):
+        nonlocal aid,managed_verifier,delivered
+        if method=="managed_status" and not response.get("isError"):
+            old=aid
+            aid,payload=status_delivery(response,aid)
+            if old!=aid:
+                managed_verifier=None
+                delivered={}
+            page=payload.get("steering_inbox")
+        else:
+            payload=invoke(response)
+            page=steering_inbox(response,aid)
+        if page:
+            delivered.update({m["id"]:m for m in page["messages"]})
+            payload["steering_inbox"]=page
+        return scrub(payload)
+
     for line in sys.stdin:
         try:
             cmd = json.loads(line)
@@ -159,7 +176,7 @@ def main():
                         client=mcp.Client()
                     else:
                         if not client.session or not status_confirms_no_binding(status):
-                            emit(invoke(status));continue
+                            emit(receive_sidecar(status,"managed_status"));continue
                     auth=aid=None
                     managed_verifier=None
                     delivered={}
@@ -195,7 +212,7 @@ def main():
                     pin = ready["fixture_owner_fingerprint"] if synthetic else cmd.get("trusted_fingerprint")
                     if not pin:
                         raise ValueError("Obtain the public owner fingerprint from the owner via the controlling Dot, not this MCP")
-                    route = invoke(client.call("managed_status"))
+                    route = receive_sidecar(client.call("managed_status"),"managed_status")
                     managed_verifier = VerifiedManagedOwner(
                         pinned_fingerprint=pin,
                         device_id=route["device_id"], app_instance_id=route["app_instance_id"],
@@ -204,13 +221,14 @@ def main():
                     )
                 item=delivered[cmd["message_id"]]
                 scope=dict(message_id=cmd["message_id"],expected_revision=item["revision"] or 0)
-                begin=invoke(client.call("managed_report_signature_check",**scope,signature_state="checking"))
+                begin=receive_sidecar(client.call("managed_report_signature_check",**scope,signature_state="checking"),"managed_report_signature_check")
                 bundle=begin["proof"]["proof"]
                 verified = managed_verifier.verify_message(cmd["message_id"],cmd["text"].encode(),bundle)
-                verdict=invoke(client.call("managed_report_signature_check",**scope,signature_state="verified"))
+                verdict=receive_sidecar(client.call("managed_report_signature_check",**scope,signature_state="verified"),"managed_report_signature_check")
                 assert verdict["acknowledged"]
                 emit({"verified":True, "current_owner_message":bundle["current_owner_message"],
                       "message_id":verified["message_id"], "revision":verified["revision"],
+                      **({"steering_inbox":verdict.get("steering_inbox",begin.get("steering_inbox"))} if verdict.get("steering_inbox") or begin.get("steering_inbox") else {}),
                       "fixture_owner":bool(managed_verifier.fingerprint==json.loads(file.with_name("ready.json").read_text(encoding="utf-8")).get("fixture_owner_fingerprint"))})
                 continue
             if set(cmd) & {"runtime_token", "invitation", "controller_token", "run_id", "assignment_id"}:
@@ -222,7 +240,7 @@ def main():
                 delivered.update({m["id"]:m for m in payload.get("messages",[])})
                 payload = scrub(payload)
             else:
-                payload = invoke(client.call(TOOLS[op], **cmd))
+                payload = receive_sidecar(client.call(TOOLS[op], **cmd),TOOLS[op])
                 if op=="report_signature_check":
                     payload.pop("proof",None)
                 if payload.get("assignment_released") is True:

@@ -1244,7 +1244,7 @@ impl Store {
             .transpose()?
             .flatten();
 
-        let slots = query
+        let mut slots = query
             .query_map([], |r| {
                 let hash: Option<String> = r.get(13)?;
                 let assignment_id: Option<String> = r.get(8)?;
@@ -1312,6 +1312,7 @@ impl Store {
                     idle_deadline: r.get(18)?,
                     replacement_in_progress: r.get(19)?,
                     pending_owner_work:r.get(20)?,
+                    worker_connect_blocker:None,
                     replacement_request_id:r.get(21)?,
                     replacement_state:r.get(22)?,
                     replacement_revision:r.get(25)?,
@@ -1324,6 +1325,11 @@ impl Store {
             .map_err(err)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
+        for slot in &mut slots {
+            if slot.role==pool::WORKER && (slot.stale||slot.phase=="reconcile") {
+                slot.worker_connect_blocker=Self::worker_connect_blocker(&db,slot.slot)?.map(str::to_owned);
+            }
+        }
         #[cfg(test)]
         let slots = {
             let mut legacy = db.prepare("SELECT l.slot,a.id,a.name,a.session,c.at_ms FROM pool_legacy_slots l
@@ -1364,6 +1370,7 @@ impl Store {
                         worker_state: None,
                         idle_deadline: None,
                         pending_owner_work:false,
+                        worker_connect_blocker:None,
                         replacement_in_progress: false,
                         replacement_request_id:None,
                         replacement_state:None,
@@ -1561,7 +1568,7 @@ impl Store {
                     "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"},
                     "full_mode_scope":"host executor permissions; not a claim of machine-wide access"},
                 "code_mode_runtime":crate::code_mode::runtime_availability(),
-                "lsp":crate::coding::lsp::capabilities(),
+                "lsp":crate::coding::lsp::capabilities(),"dap":crate::coding::dap::capabilities(),
                 "write_forbidden":write_forbidden,
                 "initial_managed_cwd":".","workspace_display":display,
                 "requires_signed_task_for_writes":true,"managed_shell":shell,
@@ -1578,7 +1585,7 @@ impl Store {
                 "profile":"workspace_unavailable","mode":mode,"profile_ready":false,"max_timeout_ms":timeout_ms,"timeout_unlimited":timeout==0,"bootstrap_pending":false,"process_isolation":"unavailable_or_unconfirmed",
                 "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"}},
             "code_mode_runtime":crate::code_mode::runtime_availability(),
-            "lsp":crate::coding::lsp::capabilities(),
+            "lsp":crate::coding::lsp::capabilities(),"dap":crate::coding::dap::capabilities(),
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
             "managed_shell_profile":"workspace_unavailable","managed_shell_mode":mode,"managed_shell_schedule":null,
             "managed_shell_grant_scope":"current_chat",
@@ -1650,11 +1657,11 @@ impl Store {
         token: &str,
         assignment: &str,
     ) -> Result<Vec<InboxEntry>> {
-        self.managed_inbox_bounded(run,token,assignment,None)
+        self.managed_inbox_bounded(run,token,assignment,None,None)
     }
 
     pub(crate) fn managed_inbox_bounded(
-        &self,run:&str,token:&str,assignment:&str,sidecar_limit:Option<usize>,
+        &self,run:&str,token:&str,assignment:&str,sidecar_limit:Option<usize>,exclude_message:Option<i64>,
     ) -> Result<Vec<InboxEntry>> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
@@ -1668,11 +1675,11 @@ impl Store {
                  LEFT JOIN message_images i ON i.message_id=m.id
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
-                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
+                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND (?3 IS NULL OR m.id<>?3)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
-            rows.query_map(params![a.chat_id, a.after_id], |row| {
+            rows.query_map(params![a.chat_id, a.after_id,exclude_message], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -2127,6 +2134,7 @@ pub(super) struct ManagedProxyScope<'a> {
     pub token: &'a str,
     pub assignment: &'a str,
     pub owner_message: Option<i64>,
+    pub patch_link: Option<&'a crate::patchable::Link>,
 }
 
 pub(super) fn current_device_lease(db: &Connection) -> Result<Option<(String, i64)>> {
@@ -2269,6 +2277,20 @@ impl Store {
             }
             Self::lsp_target_epoch(db,&target)?;
         }
+        if let Tool::Dap{project,action,timeout_seconds,wait_ms,max_session_seconds}=tool {
+            crate::coding::dap::validate(action)?;
+            let limit=Self::managed_shell_timeout_seconds(db)?;
+            if (pending_allowed&&*max_session_seconds!=limit)||*timeout_seconds==0||*timeout_seconds>120||*wait_ms>30000||*wait_ms>=timeout_seconds*1000||(limit!=0&&*timeout_seconds>limit){
+                return Err("DAP timeout/wait exceeds allowed limit".into());
+            }
+            if !cfg!(all(windows,feature="desktop"))||Self::managed_host_profile_kind(db,chat)?!="full"||
+                !Self::has_managed_host_access(db,chat,assignment,workspace)?{
+                return Err("ACCESS_DENIED: DAP requires the owner-selected Windows Full profile".into());
+            }
+            let target=Self::resolve_lsp_project(workspace,project.as_deref())?;
+            if !pending_allowed && project.as_deref()!=target.to_str(){return Err("ACCESS_DENIED: admitted DAP project changed".into());}
+            Self::lsp_target_epoch(db,&target)?;
+        }
         match tool {
             Tool::ExecCommand{..} if pending_allowed && Self::managed_host_profile_status(db,chat,Some(workspace))?=="isolation_pending"=>Ok(()),
             Tool::ExecCommand{..} if !Self::has_managed_host_access(db,chat,assignment,workspace)?=>
@@ -2291,6 +2313,18 @@ impl Store {
         &self, run:&str, token:&str, assignment:&str, cell_id:&str, code:&str,
         scope:&(i64,i64,String),
     )->Result<i64>{
+        self.begin_code_observation_patched(run,token,assignment,cell_id,code,scope,None,None)
+    }
+    fn code_request_key(assignment:&str,key:&str)->String{format!("code-request:{}",hashed(&format!("{assignment}\0{key}")))}
+    pub(crate) fn code_receipt_by_request(&self,run:&str,token:&str,assignment:&str,key:&str,code:&str,link:Option<&crate::patchable::Link>)->Result<Option<(i64,crate::local_tool::Call)>>{
+        let db=self.0.lock().unwrap();let r=check_runtime(&db,run,token)?;let a=check_assignment(&db,&r,assignment)?;
+        let key=Self::code_request_key(assignment,key);
+        let row:Option<(i64,String,String)>=db.query_row("SELECT m.id,m.text,c.source FROM messages m JOIN proxy_code_sources c ON c.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.agent=?1 AND m.request_id=?2 AND m.role='tool' AND o.run_id=?3 AND o.assignment_id=?4 AND o.source='managed_proxy'",params![a.chat_id,key,run,a.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+        let Some((mid,_raw,source))=row else{return Ok(None)};
+        if source!=code||Self::stored_patch_link(&db,mid)?.as_ref()!=link{return Err("Cell request_id collision".into());}
+        Ok(Some((mid,Self::pool_read_result_db(&db,run,token,assignment,mid)?)))
+    }
+    pub(crate) fn begin_code_observation_patched(&self,run:&str,token:&str,assignment:&str,cell_id:&str,code:&str,scope:&(i64,i64,String),request_id:Option<&str>,link:Option<&crate::patchable::Link>)->Result<i64>{
         use crate::local_tool::{Call,Operation};
         let mut conn=self.0.lock().unwrap();
         let db=conn.transaction().map_err(err)?;
@@ -2301,16 +2335,19 @@ impl Store {
             return Err("STEERING_REQUIRED: Code Mode scope changed before start".into());
         }
         if code.len()>262144{return Err("Code Mode source exceeds retained input limit".into());}
+        if let Some(link)=link{Self::verify_patch_link_db(&db,run,token,assignment,link)?;}
+        let key=request_id.map(|k|Self::code_request_key(assignment,k)).unwrap_or_else(||format!("code-cell:{cell_id}"));
         let call=Call{operation:Operation::CodeMode{cell_id:cell_id.to_owned(),code_bytes:code.len()},
             root:scope.2.clone(),status:"running".into(),expires_at:(now()+300) as u64,
             stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:Some(0),
             output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
-        let mid=Self::append(&db,&a.chat_id,"tool",&json(&call)?,&format!("code-cell:{cell_id}"))?;
+        let mid=Self::append(&db,&a.chat_id,"tool",&json(&call)?,&key)?;
         db.execute("INSERT INTO proxy_code_sources(message_id,source) VALUES(?1,?2)",params![mid,code]).map_err(err)?;
         let route:String=db.query_row("SELECT session FROM agents WHERE id=?1",[&a.chat_id],|row|row.get(0)).map_err(err)?;
         db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,'running',?3)",
             params![mid,approval::session_id(&route),call.expires_at as i64]).map_err(err)?;
         Self::pool_message_origin(&db,mid,&r,&a,"managed_proxy")?;
+        if let Some(link)=link{Self::record_patch_link(&db,mid,link)?;}
         audit(&db,run,PoolActivity{event:"coding.cell_started",source:"managed_proxy",
             assignment:Some(assignment),chat:Some(&a.chat_id),detail:cell_id})?;
         db.commit().map_err(err)?;
@@ -2323,6 +2360,9 @@ impl Store {
     pub(crate) fn publish_code_observation(
         &self, mid:i64, cell_id:&str, stdout:String, elapsed_ms:u64, outcome:Option<(&str,Option<String>)>,
     )->Result<()>{
+        self.publish_code_observation_with_eligibility(mid,cell_id,stdout,elapsed_ms,outcome,None)
+    }
+    pub(crate) fn publish_code_observation_with_eligibility(&self,mid:i64,cell_id:&str,stdout:String,elapsed_ms:u64,outcome:Option<(&str,Option<String>)>,eligible_operations:Option<&[i64]>)->Result<()>{
         use crate::local_tool::{Call,Operation};
         let mut conn=self.0.lock().unwrap();
         let db=conn.transaction().map_err(err)?;
@@ -2345,6 +2385,17 @@ impl Store {
                 "terminated"=>"cancelled",_=>"failed",
             }.into();
             call.stderr=error.unwrap_or_default();
+            if matches!(call.status.as_str(),"succeeded"|"failed") && let Some(operations)=eligible_operations {
+                // The runtime saw a normal terminal event, no unawaited jobs
+                // and no uncertain tool result. Verify every observed operation
+                // still has a known terminal outcome in the same assignment.
+                let mut known=true;
+                for child in operations {
+                    let raw:Option<String>=db.query_row("SELECT m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id=?1 AND o.run_id=?2 AND o.assignment_id=?3 AND o.source='managed_proxy'",params![child,run,assignment],|r|r.get(0)).optional().map_err(err)?;
+                    if raw.as_deref().map(from_json::<Call>).transpose()?.is_none_or(|c|!Self::known_patch_effect(&c)){known=false;break;}
+                }
+                if known{db.execute("INSERT INTO pool_code_replay_safe(operation_id) VALUES(?1)",[mid]).map_err(err)?;}
+            }
             audit(&db,&run,PoolActivity{event:"coding.cell_settled",source:"managed_proxy",
                 assignment:Some(&assignment),chat:Some(&chat),detail:&call.status})?;
         }
@@ -2447,14 +2498,17 @@ impl Store {
         Ok(())
     }
     pub(crate) fn coding_steering(&self,run:&str,token:&str,assignment:&str)->Result<Option<serde_json::Value>>{
+        self.coding_steering_excluding(run,token,assignment,None)
+    }
+    pub(crate) fn coding_steering_excluding(&self,run:&str,token:&str,assignment:&str,exclude_message:Option<i64>)->Result<Option<serde_json::Value>>{
         let db=self.0.lock().unwrap();
         let r=check_runtime(&db,run,token)?;
         let a=check_assignment(&db,&r,assignment)?;
         let state=Self::inbox_state(&db,&a.chat_id)?;
         let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0
+            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND (?3 IS NULL OR m.id<>?3)
                  ",
-            params![a.chat_id,a.after_id],|row|row.get(0)).map_err(err)?;
+            params![a.chat_id,a.after_id,exclude_message],|row|row.get(0)).map_err(err)?;
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
             "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
     }
@@ -2764,9 +2818,10 @@ impl Store {
             return Err("Managed proxy route changed".into());
         }
         let workspace=if let crate::local_tool::Operation::Coding{tool}=op {
-            if let crate::coding::Tool::Lsp{project:None,..}=tool
+            if let crate::coding::Tool::Lsp{project:None,..}|crate::coding::Tool::Dap{project:None,..}=tool
                 && Self::project_binding(db,chat)?.is_none() {
-                return Err("LSP project required: supply an explicit project directory or select a chat project".into());
+                let name=if matches!(tool,crate::coding::Tool::Dap{..}){"DAP"}else{"LSP"};
+                return Err(format!("{name} project required: supply an explicit project directory or select a chat project"));
             }
             let workspace=coding_workspace(db,&a.id,chat,!op.read_only())?;
             Self::check_coding_tool_admission(db,chat,&a.id,&workspace,tool,true)?;
@@ -2892,6 +2947,12 @@ impl Store {
         operation: crate::local_tool::Operation,
         owner_message: Option<i64>,
     ) -> Result<(i64, crate::local_tool::Call)> {
+        self.request_pool_project_operation_patched(run,token,assignment,request_id,operation,owner_message,None)
+    }
+    pub(crate) fn request_pool_project_operation_patched(
+        &self,run:&str,token:&str,assignment:&str,request_id:&str,
+        operation:crate::local_tool::Operation,owner_message:Option<i64>,patch_link:Option<&crate::patchable::Link>,
+    )->Result<(i64,crate::local_tool::Call)>{
         if request_id.is_empty()
             || request_id.len() > 128
             || (!operation.read_only()
@@ -2926,6 +2987,7 @@ impl Store {
             token,
             assignment,
             owner_message,
+            patch_link,
         };
         let (mid, _) =
             self.request_managed_proxy(&chat, &proxy_token, &request_key, operation, &scope)?;
@@ -2961,6 +3023,54 @@ impl Store {
             if coding_workspace(db,&a.id,&a.chat_id,false)?.root!=call.root{return Err("Working directory changed".into())}
         }else{check_pool_read(db, &a.id, &a.chat_id, &call.root)?;}
         Ok(call)
+    }
+
+    fn known_patch_effect(call:&crate::local_tool::Call)->bool{
+        use crate::{local_tool::Operation,coding::Tool};
+        if call.cancel_requested||!matches!(call.status.as_str(),"succeeded"|"failed"){return false;}
+        match &call.operation {
+            Operation::Coding{tool:Tool::ExecCommand{..}}=>call.process_exit_code().is_some(),
+            Operation::Coding{tool:Tool::Mcp{request}} if !request.read_only()=>call.status=="succeeded"||
+                serde_json::from_str::<Value>(&call.stdout).is_ok_and(|v|v["isError"]==true),
+            // Read-only child results cannot have mutated workspace state.
+            _=>call.status=="succeeded"||call.operation.read_only(),
+        }
+    }
+    pub(crate) fn patch_source(&self,run:&str,token:&str,assignment:&str,mid:i64)->Result<(crate::local_tool::Call,Option<String>,[u8;32])>{
+        Self::patch_source_db(&self.0.lock().unwrap(),run,token,assignment,mid)
+    }
+    pub(super) fn patch_source_db(db:&Connection,run:&str,token:&str,assignment:&str,mid:i64)->Result<(crate::local_tool::Call,Option<String>,[u8;32])>{
+        use crate::{local_tool::Operation,coding::Tool};
+        let call=Self::pool_read_result_db(db,run,token,assignment,mid)?;
+        if call.cancel_requested||!matches!(call.status.as_str(),"succeeded"|"failed"){
+            return Err("Patch source is not a known terminal result; reconcile it first (denied, unknown, cancelled and in-flight operations cannot be patched)".into());
+        }
+        let code=match &call.operation {
+            Operation::Coding{tool:Tool::ExecCommand{interactive:false,..}}|Operation::Coding{tool:Tool::Mcp{..}} if Self::known_patch_effect(&call)=>None,
+            Operation::CodeMode{..}=>{
+                let eligible:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_code_replay_safe WHERE operation_id=?1)",[mid],|r|r.get(0)).map_err(err)?;
+                if !eligible{return Err("Code Mode source lacks a known terminal execution/settled nested-effect receipt".into());}
+                Some(db.query_row("SELECT source FROM proxy_code_sources WHERE message_id=?1",[mid],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("Stored Code Mode source unavailable")?)
+            },
+            _=>return Err("Source is not a replayable known-terminal noninteractive command or external MCP call".into()),
+        };
+        let digest=crate::approval::hash(&serde_json::to_vec(&(&call.operation,&code)).map_err(|e|e.to_string())?);
+        Ok((call,code,digest))
+    }
+    pub(super) fn verify_patch_link_db(db:&Connection,run:&str,token:&str,assignment:&str,link:&crate::patchable::Link)->Result<()> {
+        let (_,_,digest)=Self::patch_source_db(db,run,token,assignment,link.source)?;
+        if digest!=link.source_digest{return Err("Patch source changed; inspect it again".into());}Ok(())
+    }
+    pub(super) fn stored_patch_link(db:&Connection,mid:i64)->Result<Option<crate::patchable::Link>>{
+        db.query_row("SELECT source_operation_id,patch_digest,source_digest FROM pool_operation_patches WHERE operation_id=?1",[mid],|r|Ok(crate::patchable::Link{source:r.get(0)?,digest:r.get(1)?,source_digest:r.get(2)?})).optional().map_err(err)
+    }
+    pub(super) fn record_patch_link(db:&Connection,mid:i64,link:&crate::patchable::Link)->Result<()> {
+        if mid==link.source{return Err("Operation cannot patch itself".into());}
+        db.execute("INSERT INTO pool_operation_patches(operation_id,source_operation_id,patch_digest,source_digest) VALUES(?1,?2,?3,?4)",params![mid,link.source,&link.digest[..],&link.source_digest[..]]).map_err(err)?;Ok(())
+    }
+    pub(crate) fn operation_patch_source(&self,run:&str,token:&str,assignment:&str,mid:i64)->Result<Option<i64>>{
+        let db=self.0.lock().unwrap();let r=check_runtime(&db,run,token)?;let a=check_assignment(&db,&r,assignment)?;
+        db.query_row("SELECT p.source_operation_id FROM pool_operation_patches p JOIN pool_message_origin o ON o.message_id=p.operation_id WHERE p.operation_id=?1 AND o.run_id=?2 AND o.assignment_id=?3 AND o.source='managed_proxy'",params![mid,run,a.id],|r|r.get(0)).optional().map_err(err)
     }
 
     pub(crate) fn managed_operation_by_request(&self,run:&str,token:&str,assignment:&str,request:&str)->Result<i64>{

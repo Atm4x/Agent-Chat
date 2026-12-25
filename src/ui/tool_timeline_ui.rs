@@ -444,7 +444,10 @@ mod anchoring_tests {
         rt.set_viewport((540.,620.),1.);settle(&mut rt);
         // A real managed Code Mode observation retains only the original caller code.
         let chat=store.create_pool_chat("Synthetic Code Mode input",false).unwrap();store.authorize_synthetic_owner_for_acceptance();
-        let (_,runtime)=store.connect_fresh_worker("fixture",Some(1),None,None).unwrap();let assignment=store.assign_pool_runtime(&runtime.run_id,&chat).unwrap();
+        // The four historical visual fixtures above occupy physical legacy seats.
+        // This unrelated Code Mode fixture needs any vacant Worker seat, not slot 01.
+        let (_,runtime)=store.connect_fresh_worker("fixture",None,None,None).unwrap();assert_eq!(runtime.slot,5);
+        let assignment=store.assign_pool_runtime(&runtime.run_id,&chat).unwrap();
         let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();store.set_project_root(&chat,Some(&root)).unwrap();
         let owner=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment.id)),"Synthetic task",&[],None).unwrap();
         store.managed_inbox(&runtime.run_id,&runtime.runtime_token,&assignment.id).unwrap();store.ack_managed_message(&runtime.run_id,&runtime.runtime_token,&assignment.id,owner).unwrap();

@@ -211,11 +211,11 @@ impl Render<'_, '_> {
                     span = span.bold();
                 }
                 if run.mono {
-                    span = span.mono();
+                    span = span.mono().size(14.);
                 }
                 spans.push(span);
             }
-            label(value, 14., 400., INK).spans(spans).selectable(true)
+            agent_chat_presentation::message_prose(value,400.,INK).spans(spans).selectable(true)
         };
         Ok(out)
     }

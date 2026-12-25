@@ -43,9 +43,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_call_mcp_tool", effects: ToolEffects::X("Invokes an authorized external tool whose effects may include external mutations."),
-        description: "Call exactly one catalogued external MCP tool. Supply arguments as an object. Treat all calls as potential mutations. Never target AgentChat.",
-        required: &["run_id", "runtime_token", "assignment_id", "server", "tool", "owner_message_id"],
-        optional: &["arguments", "request_id", "environment_id", "yield_time_ms"],
+        description: "Call exactly one catalogued external MCP tool. Supply arguments as an object. Treat all calls as potential mutations. Never target AgentChat. Alternatively patch_from={operation_id,changes} edits the stored arguments of this exact settled tool call, with fresh request_id and current owner_message_id; server/tool/environment stay fixed.",
+        required: &["run_id", "runtime_token", "assignment_id", "owner_message_id"],
+        optional: &["server","tool","arguments", "request_id", "environment_id", "yield_time_ms","patch_from"],
     },
     Definition {
         name: "managed_tool_search", effects: ToolEffects::X("Search can discover external MCP tools; it is not guaranteed to be only a local metadata read."),
@@ -55,9 +55,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec", effects: ToolEffects::X("Schedules a Code Mode cell that can invoke execution, patching or external MCP tools."),
-        description: "Primary path for multi-step work. Run JavaScript with await tools.read_file({path}) and other authorized tools. Discover supported operations and the active profile in managed_get_project_context. Use text(value) or return a value. No tokens in code. Resume via managed_wait(cell_id).",
-        required: &["run_id", "runtime_token", "assignment_id", "code"],
-        optional: &["yield_time_ms", "max_output_tokens", "request_id"],
+        description: "Primary path for multi-step work. Run JavaScript with await tools.read_file({path}) and other authorized tools. Discover supported operations and the active profile in managed_get_project_context. Use text(value) or return a value. No tokens in code. Resume via managed_wait(cell_id). Alternatively patch_from={operation_id,changes} edits retained code of a known terminal eligible cell; a fresh request_id is required. Never replay a cell with uncertain effects.",
+        required: &["run_id", "runtime_token", "assignment_id"],
+        optional: &["code","yield_time_ms", "max_output_tokens", "request_id","patch_from"],
     },
     Definition {
         name: "managed_wait", effects: ToolEffects::D("Can cancel an existing cell with terminate=true; otherwise polls with runtime validation."),
@@ -67,9 +67,9 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_exec_command", effects: ToolEffects::X("Runs process code that can overwrite files and contact external endpoints in the widest profile."),
-        description: "Start a local command for the exact Worker assignment. Supply the current authorized signed instruction ID as owner_message_id; check managed_get_project_context for the active shell profile. workdir is relative to the authorized workspace root in both profiles; in Full a command may change directory itself if the executor permits it. The working folder is not a sandbox. For ordinary noninteractive commands wait_until=exit is the default when no cursor is supplied. Explicit wait_until=output wakes on new bytes; use yield_time_ms=0 for a snapshot. All shell responses return bounded output_delta and next_action: wait/read_output via managed_get_operation(operation_id, output_cursor=next_output_cursor), done, truncated, or steering. Cursor defaults to zero. A stable request_id lets you recover the existing operation without executing again. Queued and launching are not started. Process elapsed and this wait time are separate; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY.",
-        required: &["run_id", "runtime_token", "assignment_id", "cmd", "owner_message_id"],
-        optional: &["workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "wait_until", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes","trace_id"],
+        description: "Start a local command for the exact Worker assignment. Supply the current authorized signed instruction ID as owner_message_id; check managed_get_project_context for the active shell profile. workdir is relative to the authorized workspace root in both profiles; in Full a command may change directory itself if the executor permits it. The working folder is not a sandbox. For ordinary noninteractive commands wait_until=exit is the default when no cursor is supplied. Explicit wait_until=output wakes on new bytes; use yield_time_ms=0 for a snapshot. All shell responses return bounded output_delta and next_action: wait/read_output via managed_get_operation(operation_id, output_cursor=next_output_cursor), done, truncated, or steering. Cursor defaults to zero. A stable request_id lets you recover the existing operation without executing again. Queued and launching are not started. Process elapsed and this wait time are separate; max_output_tokens defaults to 10000 (estimated via bytes). Windows tty=true is combined ConPTY, pipe_input=true allows input without PTY. Alternatively patch_from={operation_id,changes} edits stored arguments of an exact known-terminal noninteractive command; fresh request_id and current signed owner_message_id required. No replay of uncertain or denied operations.",
+        required: &["run_id", "runtime_token", "assignment_id", "owner_message_id"],
+        optional: &["cmd","patch_from","workdir", "shell", "login", "tty", "pipe_input", "cols", "rows", "yield_time_ms", "wait_until", "timeout_ms", "max_output_tokens", "request_id","output_cursor","output_window_bytes","trace_id"],
     },
     Definition {
         name: "managed_get_plan", effects: ToolEffects::A("Read of the stored plan through live assignment validation with a possible heartbeat update."),
@@ -108,6 +108,12 @@ const DEFS: &[Definition] = &[
         description: "Read authorized workspace-relative text: use path with offset/limit for one file, or files to batch up to 16 files with optional inclusive 1-based line ranges.",
         required: &["run_id", "runtime_token", "assignment_id"],
         optional: &["path","files","offset", "limit", "request_id"],
+    },
+    Definition {
+        name: "managed_dap", effects: ToolEffects::X("Launches and controls an owned diagnostic process in the current signed Full host assignment; can execute the target program."),
+        description: "Experimental Windows LLVM DAP. Launch a local built EXE in the authorized project with one or more 1-based source breakpoints; returns debug_session, actual stop_id and a bounded stack/locals snapshot when stopped. Then inspect, variables, set_breakpoints, continue, step_over, wait or terminate. No arbitrary attach, evaluation or host credentials. Requires current verified owner task. Project explicit or selected chat project.",
+        required: &["run_id","runtime_token","assignment_id","owner_message_id","action"],
+        optional: &["project","timeout_ms","wait_ms","yield_time_ms","request_id"],
     },
     Definition {
         name: "managed_lsp", effects: ToolEffects::X("Runs an installed language server in the authorized Full host profile; Rust analysis may invoke Cargo."),
@@ -207,13 +213,13 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "Worker connects directly; all metadata optional. agent_name and agent_ref only prefer a free or expired settled Worker slot, never authenticate. A new MCP runtime/identity receives no previous assignment or authority. No confirmation, credential or invitation. The restore flag is used only by the separately enrolled special Leader, not Workers. Returns first addressed inbox, not history or host attestation.",
+        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. No confirmation, credential or invitation. The restore flag is used only by the separately enrolled special Leader, not Workers. Returns first addressed inbox, not history or host attestation.",
         required: &[],
         optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
     Definition {
-        name: "managed_status", effects: ToolEffects::A("Runtime validation can update local last_seen; does not perform external I/O."),
-        description: "Report local contact and read the current assignment. Optional trace_id is a random lowercase UUIDv4 for opt-in timing diagnostics only. The response has assignment.id or assignment=null; no top-level assignment_id. Available sessions have no chat access. Share no previous assignment context without user authorization.",
+        name: "managed_status", effects: ToolEffects::A("Runtime validation can update local last_seen and deliver pending inbox items; does not perform external I/O."),
+        description: "Report local contact and read the current assignment. Optional trace_id is a random lowercase UUIDv4 for opt-in timing diagnostics only. The response has assignment.id or assignment=null; no top-level assignment_id. If this session has available unacknowledged addressed items, returns steering_inbox immediately (including a newly assigned inbox); otherwise normal status. Delivery is not signature acceptance. Available unassigned sessions have no chat access. Share no previous assignment context without user authorization.",
         required: &["run_id", "runtime_token"],
         optional: &["trace_id"],
     },
@@ -242,21 +248,22 @@ const DEFS: &[Definition] = &[
         optional: &[],
     },
     Definition {
-        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. No authorization effect."),
-        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report is not an authorization grant.",
+        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. No authorization effect."),
+        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report is not an authorization grant. A successful response may also deliver other unacknowledged addressed inbox items in steering_inbox, without waiting or accepting them.",
         required:&["run_id","runtime_token","assignment_id","message_id","expected_revision","signature_state"],
         optional:&[],
     },
     Definition {
         name: "managed_send_message", effects: ToolEffects::A("Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply."),
-        description: "Respond in the exact assignment. Use text for ordinary Markdown, or jsx for one raw JSX Document. Supply exactly one. To attach existing files you published in this assignment, pass their IDs in artifact_ids. For a response or progress tied to a delivered user message supply reply_to={message_id,revision}; omit only for a standalone remark. A final Worker reply may separately specify finish_through_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying. Poll the inbox on the same connection.",
+        description: "Respond in the exact assignment. Supply jsx as one raw JSX Document. For short replies use <Document><Text>...</Text></Document>; for Markdown use <Markdown text=\"...\"/> inside Document. To attach existing files you published in this assignment, pass their IDs in artifact_ids. For a response or progress tied to a delivered user message supply reply_to={message_id,revision}; omit only for a standalone remark. A final Worker reply may separately specify finish_through_message_id: it atomically finishes that acknowledged task prefix, not any newer messages. Keep the same request_id when retrying. Poll the inbox on the same connection.",
         required: &[
             "run_id",
             "runtime_token",
             "assignment_id",
             "request_id",
+            "jsx",
         ],
-        optional: &["text","jsx","kind","document","finish_through_message_id","reply_to","artifact_ids"],
+        optional: &["kind","document","finish_through_message_id","reply_to","artifact_ids"],
     },
     Definition {
         name: "managed_set_chat_title", effects: ToolEffects::A("Renames only the current Worker chat after acceptance of its active task; no message history or permissions change."),
@@ -325,8 +332,8 @@ const DEFS: &[Definition] = &[
         optional: &["after_seq"],
     },
     Definition {
-        name: "managed_report_activity", effects: ToolEffects::A("Updates local activity and heartbeat, including fresh time on repeated calls."),
-        description: "Report brief public activity for this exact assignment (or none while available). Visible as agent-reported, not observed inference.",
+        name: "managed_report_activity", effects: ToolEffects::A("Updates local activity and heartbeat, including fresh time on repeated calls; may deliver pending inbox items."),
+        description: "Report brief public activity for this exact assignment (or none while available). Visible as agent-reported, not observed inference. If the exact assignment has unacknowledged inbox items, returns steering_inbox without waiting or accepting them.",
         required: &["run_id", "runtime_token", "detail"],
         optional: &["assignment_id"],
     },
@@ -362,10 +369,11 @@ pub(super) fn tools() -> Vec<Tool> {
                             "message_id" | "owner_message_id" | "finish_through_message_id" | "operation_id" | "revision" => {
                                 json!({"type":"integer","minimum":1})
                             }
+                            "patch_from" => crate::patchable::schema(),
                             "reply_to" => json!({"type":"object","additionalProperties":false,"required":["message_id","revision"],"properties":{"message_id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0}}}),
                             "after_seq" => json!({"type":"integer","minimum":0}),
-                            "slot_id" => json!({"type":"integer","minimum":1,"maximum":33}),
-                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id, prefer its most recent free slot, never its old inbox. Metadata is not authority; Worker reconnect never requires approval."}),
+                            "slot_id" => json!({"type":"integer","minimum":1,"maximum":33,"description":"Exact physical slot when supplied; never fall back. If omitted, resolve known agent_ref/agent_name or select a free slot."}),
+                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id or known agent_ref, target its latest known slot; if blocked, fail without selecting another slot. Never inherit its old inbox. Metadata is not authority; Worker reconnect never requires approval."}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "work_context" | "verification_note" => json!({"type":"string","maxLength":1200}),
@@ -377,6 +385,10 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "description":{"type":"string","maxLength":320,"description":"Optional secondary task description; do not repeat the title."}
                                 }
                             }}),
+                            "action" if d.name=="managed_dap"=>crate::coding::dap::action_schema(),
+                            "project" if d.name=="managed_dap"=>json!({"type":"string","minLength":1,"description":"Explicit authorized project directory or selected chat project; same project for each debug_session call."}),
+                            "wait_ms" if d.name=="managed_dap"=>json!({"type":"integer","minimum":0,"maximum":30000,"default":5000,"description":"Bounded wait for stopped/exited event after launch/resume. Running is not failure."}),
+                            "timeout_ms" if d.name=="managed_dap"=>json!({"type":"integer","minimum":1000,"maximum":120000,"default":30000,"description":"Hard request timeout, greater than wait_ms."}),
                             "server" if d.name=="managed_lsp"=>json!({"type":"string","enum":["rust-analyzer","clangd"]}),
                             "project" if d.name=="managed_lsp"=>json!({"type":"string","minLength":1,"description":"Explicit project directory, canonical or relative to authorized context; otherwise selected chat project is required."}),
                             "queries" if d.name=="managed_lsp"=>json!({
@@ -457,7 +469,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "limit" => json!({"type":"integer","minimum":1,"maximum":16,"description":"Page size: an integer from 1 through 16."}),
                             "proposal_kind" => json!({"enum":["budget","task_distribution"]}),
                             "width" | "height" if d.name=="managed_preview_ui" => json!({"type":"integer","minimum":240,"maximum":if *f=="width"{1024}else{768}}),
-                            "jsx" => json!({"type":"string","minLength":1,"maxLength":32768,"description":"Raw Agent Chat JSX rooted at Document. No Markdown fence. Use in place of text. Markdown attachments still use document."}),
+                            "jsx" => json!({"type":"string","minLength":1,"maxLength":32768,"description":"Raw Agent Chat JSX rooted at Document. No Markdown fence. Use Text or Markdown nodes for simple prose. Markdown attachments still use document."}),
                             "document" => json!({"type":"object","additionalProperties":false,
                                 "required":["name","markdown"],"properties":{
                                     "name":{"type":"string","maxLength":128},
@@ -496,7 +508,6 @@ pub(super) fn tools() -> Vec<Tool> {
             let public_required=d.required.iter().copied().filter(|f|!session_field(d.name,f)).collect::<Vec<_>>();
             let mut input=schema(Value::Object(properties), &public_required);
             let alternatives=match d.name{
-                "managed_send_message"=>Some(("text","jsx")),
                 "managed_read_file"=>Some(("path","files")),
                 "managed_view_image"=>Some(("path","message_id")),
                 "managed_get_operation"=>Some(("operation_id","request_id")),
@@ -509,6 +520,14 @@ pub(super) fn tools() -> Vec<Tool> {
                 Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":[
                     {"required":[a,b]}, {"not":{"anyOf":[{"required":[a]},{"required":[b]}]}}
                 ]}));
+            }
+            if crate::patchable::SUPPORTED.contains(&d.name){
+                // Flat conditional schema; the server validates the identical form.
+                let original=crate::patchable::original_required(d.name);
+                let mut disallowed=vec![json!({"not":{"anyOf":[{"required":["patch_from"]},{"required":original}]}}),
+                    json!({"required":["patch_from"],"not":{"required":["request_id"]}})];
+                disallowed.extend(crate::patchable::source_fields(d.name).iter().map(|field|json!({"required":["patch_from",field]})));
+                Arc::make_mut(&mut input).insert("not".into(),json!({"anyOf":disallowed}));
             }
             if d.name=="managed_publish_artifact"{
                 // Flat object, exactly one of three source forms.
@@ -546,7 +565,7 @@ pub(super) fn validate_fields(name:&str,v:&Value)->crate::store::Result<()>{
     {
         return Err("Unexpected or missing managed arguments".into());
     }
-    Ok(())
+    crate::patchable::validate_form(name,v)
 }
 
 fn artifact_text_page(bytes:&[u8],start:usize,size:usize)->crate::store::Result<(&str,Option<usize>)>{
@@ -1028,23 +1047,8 @@ pub(super) async fn dispatch(
             Ok(json!({"reported":true,"acknowledged":matches!(next,"verified"|"unsigned")}))
         }
         "managed_send_message" => {
-            let framed;
-            let msg = match (fields.contains_key("text"),fields.contains_key("jsx")) {
-                (true,false) => {
-                    let msg=string(&v,"text")?;
-                    if msg.len()>65536 {return Err("Message too large".into());}
-                    let validation=crate::message_format::validate(msg);
-                    if !validation.valid {
-                        return Err(serde_json::to_string(&validation).map_err(|e|e.to_string())?);
-                    }
-                    msg
-                }
-                (false,true) => {
-                    framed=crate::message_format::frame_jsx_flow(string(&v,"jsx")?)?;
-                    &framed
-                }
-                _ => return Err("Supply exactly one of text (Markdown) or jsx (raw JSX Document)".into()),
-            };
+            let framed=crate::message_format::frame_jsx_flow(string(&v,"jsx")?)?;
+            let msg=&framed;
             let kind = if fields.contains_key("kind") {
                 string(&v, "kind")?
             } else {
@@ -1502,6 +1506,7 @@ pub(super) mod lifecycle_http_tests {
             ("managed_wait",false,true,false,false),
             ("managed_cancel_operation",false,true,false,false),
             ("managed_exec_command",false,true,false,true),
+            ("managed_dap",false,true,false,true),
             ("managed_call_mcp_tool",false,true,false,true),
             ("managed_apply_patch",false,true,false,false),
             ("managed_admin_action",false,true,false,false),
@@ -1709,10 +1714,12 @@ pub(super) mod lifecycle_http_tests {
         let r=crate::store::OutboundRecipient::Identity(&agent_ref);
         let exact="Исправь «тест»: \"alpha\".\nСтрока 2: λ.\n";
         let signed=s.send_user_to_recipient(&first,Some(r),exact,&[],None).unwrap();
+        let followup=s.send_user_to_recipient(&first,Some(r),"Signed sidecar followup.",&[],None).unwrap();
         wait_free().await;
         let saved=s.history(&first).unwrap();
         assert!(saved.iter().any(|m|m.id==signed && m.read && m.text==exact));
-        assert!(saved.iter().any(|m|m.role=="agent" && m.text=="Готово: \"λ\".\nДве строки."));
+        assert!(saved.iter().any(|m|m.id==followup && m.read));
+        assert!(saved.iter().any(|m|m.role=="agent" && crate::message_format::jsx_flow_copy_text(&m.text).as_deref()==Some("Готово: \"λ\".\nДве строки.")));
         let later=s.send_user_to_recipient(&second,Some(r),"Independent other chat.",&[],None).unwrap();
         tokio::time::timeout(Duration::from_secs(12),async{
             while !s.history(&second).unwrap().iter().any(|m|m.id==later && m.read) {
@@ -1946,13 +1953,8 @@ pub(super) mod lifecycle_http_tests {
         let mut foreign=Client::connect(url.clone()).await;
         let other=foreign.call("managed_connect",json!({"model":"fixture","slot_id":runtime.slot})).await;
         assert_eq!(other["slot"],runtime.slot);
-        let fresh=worker.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent,
-            "agent_name":host_ref,"slot_id":runtime.slot,"wait_ms":0})).await;
-        assert_ne!(fresh["agent_ref"],agent);
-        assert_ne!(fresh["slot"],runtime.slot);
-        assert_ne!(fresh["run_id"],runtime.run_id);
-        assert!(fresh["assignment"].is_null());
-        assert_eq!(fresh["agent_name"],host_ref);
+        let fail=worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.2-sol","agent_ref":agent,"agent_name":host_ref,"slot_id":runtime.slot,"wait_ms":0}}),false).await;
+        assert_eq!(fail["isError"],true);assert!(fail.to_string().contains("No other slot was selected"));
         assert!(!s.pool_snapshot().unwrap().control.iter().any(|e|e.id==id&&e.is_current&&e.state=="confirmed"),
             "A declared host label or fresh identity cannot authenticate old completion");
         server.abort();
@@ -1990,6 +1992,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(admin.rpc("tools/call",deny(adoption("wrong-run","completed")),false).await["isError"],true);
         assert_eq!(admin.rpc("tools/call",deny(adoption(&old_run,"unknown")),false).await["isError"],true);
         let foreign_conn=other.call("managed_connect",json!({"model":"fixture","slot_id":1})).await;
+        assert_eq!(foreign_conn["slot"],1,"historical offline escrow does not reserve a physical seat");
         assert!(foreign_conn["messages"].as_array().unwrap().is_empty());
         other.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let adopt=admin.call("managed_admin_action",adoption(&old_run,"completed")).await;
@@ -2056,10 +2059,145 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(s.agents().unwrap().iter().find(|a|a.id==chat).unwrap().name,"Nested title","{nested}");
         assert_eq!(s.agents().unwrap().iter().find(|a|a.id==other_chat).unwrap().name,"Other named");
         assert_eq!(s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().text,"Please inspect the fixture");
-        let final_reply=worker.call("managed_send_message",json!({"text":"Done","kind":"final","request_id":"done-title","finish_through_message_id":mid})).await;assert!(final_reply["message_id"].is_number());
+        let final_reply=worker.call("managed_send_message",json!({"jsx":"<Document><Text>Done</Text></Document>","kind":"final","request_id":"done-title","finish_through_message_id":mid})).await;assert!(final_reply["message_id"].is_number());
         assert_eq!(worker.rpc("tools/call",invoke(json!({"title":"too late","request_id":"late-title"})),false).await["isError"],true);
         server.abort();
     }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn status_activity_signature_deliver_exact_inbox_without_polling(){
+        use base64::Engine;
+        use image::ImageEncoder;
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let a_chat=s.create_pool_chat("Sidecar A",false).unwrap();
+        let b_chat=s.create_pool_chat("Sidecar B",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut a=Client::connect_strict(url.clone()).await;
+        let mut b=Client::connect_strict(url.clone()).await;
+        let ac=a.call("managed_connect",json!({"model":"A","wait_ms":0})).await;
+        let bc=b.call("managed_connect",json!({"model":"B","wait_ms":0})).await;
+        for c in [&mut a,&mut b] {
+            let idle=c.call("managed_status",json!({})).await;
+            assert!(idle["assignment"].is_null()&&idle.get("steering_inbox").is_none());
+            let activity=c.call("managed_report_activity",json!({"detail":"idle fixture"})).await;
+            assert_eq!(activity,json!({"recorded":true}));
+        }
+        fn recipient(c:&Value)->crate::store::OutboundRecipient<'_>{crate::store::OutboundRecipient::Identity(c["agent_ref"].as_str().unwrap())}
+        let send=|chat:&str,c:&Value,text:&str|s.send_user_to_recipient(chat,Some(recipient(c)),text,&[],None).unwrap();
+        let ids=|page:&Value|page["steering_inbox"]["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        let revision=|page:&Value,mid:i64|page["steering_inbox"]["messages"].as_array().unwrap().iter().find(|m|m["id"]==mid).unwrap()["revision"].as_i64().unwrap_or(0);
+        let check=|mid,rev,state|json!({"message_id":mid,"expected_revision":rev,"signature_state":state});
+        let unsigned=send(&b_chat,&bc,"Unsigned B");
+        let unsigned2=send(&b_chat,&bc,"Another unsigned B");
+        s.authorize_synthetic_owner_for_acceptance();
+        let first=send(&a_chat,&ac,"Signed A1");
+        // Abandon an actual successful HTTP response before consuming its
+        // body. The next status must recover the same delivery and binding.
+        a.sequence=9_000_000_000;
+        let lost=a.http.post(&url).header("Content-Type","application/json")
+            .header("Accept","application/json, text/event-stream")
+            .header("Mcp-Session-Id",a.session.as_ref().unwrap())
+            .header("MCP-Protocol-Version",&a.protocol)
+            .body(json!({"jsonrpc":"2.0","id":a.sequence,"method":"tools/call",
+                "params":{"name":"managed_status","arguments":{}}}).to_string()).send().await.unwrap();
+        assert!(lost.status().is_success());
+        tokio::time::timeout(Duration::from_secs(3),async{loop{
+            if s.history(&a_chat).unwrap().iter().any(|m|m.id==first&&m.delivered){break;}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }}).await.unwrap();
+        drop(lost);
+        let status=a.call("managed_status",json!({})).await;
+        assert_eq!(ids(&status),vec![first]);
+        assert_eq!(status["steering_inbox"]["assignment_id"],status["assignment"]["id"]);
+        let first_rev=revision(&status,first);
+        assert_eq!(status["steering_inbox"]["messages"][0]["signature_present"],true);
+        let b_status=b.call("managed_status",json!({})).await;
+        assert_eq!(ids(&b_status),vec![unsigned,unsigned2]);
+        assert_ne!(b_status["steering_inbox"]["assignment_id"],status["steering_inbox"]["assignment_id"]);
+        let br=revision(&b_status,unsigned);
+        let ub=b.call("managed_report_signature_check",check(unsigned,br,"checking")).await;
+        assert_eq!(b_status["steering_inbox"]["messages"][0]["signature_present"],false);
+        assert_eq!(ub["reported"],true);assert_eq!(ids(&ub),vec![unsigned2]);
+        assert!(!s.history(&b_chat).unwrap().iter().find(|m|m.id==unsigned).unwrap().read);
+        let ub=b.call("managed_report_signature_check",check(unsigned,br,"unsigned")).await;
+        assert_eq!(ub["acknowledged"],true);assert_eq!(ids(&ub),vec![unsigned2]);
+        let br2=revision(&ub,unsigned2);
+        b.call("managed_report_signature_check",check(unsigned2,br2,"checking")).await;
+        let ub=b.call("managed_report_signature_check",check(unsigned2,br2,"unsigned")).await;
+        assert!(ub.get("steering_inbox").is_none());
+        assert_eq!(b.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check(first,first_rev,"checking")}),false).await["isError"],true);
+        let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(&[3,5,7,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+        let second=s.send_user_to_recipient_with_artifacts(&a_chat,Some(recipient(&ac)),"Signed A2",&[],None,
+            &[crate::store::ArtifactDraft::new("sidecar.png",png.clone()).unwrap()]).unwrap();
+        let third=send(&a_chat,&ac,"Signed A3");
+        let response=a.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check(first,first_rev,"checking")}),false).await;
+        assert_ne!(response["isError"],true);
+        let checking=&response["structuredContent"];
+        assert_eq!(checking["proof"]["kind"],"owner");
+        assert_eq!(ids(checking),vec![second,third]);
+        let sr=revision(checking,second);let tr=revision(checking,third);
+        let manifest=&checking["steering_inbox"]["artifact_content"][0];
+        assert_eq!(manifest["message_id"],second);assert_eq!(manifest["revision"],sr);
+        let image=&response["content"][manifest["content_index"].as_u64().unwrap() as usize];
+        assert_eq!(image["type"],"image");assert_eq!(base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap(),png);
+        assert!(s.history(&a_chat).unwrap().iter().filter(|m|[first,second,third].contains(&m.id)).all(|m|m.delivered&&!m.read));
+        a.sequence+=1;
+        let lost_verdict=a.http.post(&url).header("Content-Type","application/json")
+            .header("Accept","application/json, text/event-stream")
+            .header("Mcp-Session-Id",a.session.as_ref().unwrap())
+            .header("MCP-Protocol-Version",&a.protocol)
+            .body(json!({"jsonrpc":"2.0","id":a.sequence,"method":"tools/call",
+                "params":{"name":"managed_report_signature_check","arguments":check(first,first_rev,"verified")}}).to_string()).send().await.unwrap();
+        assert!(lost_verdict.status().is_success());
+        tokio::time::timeout(Duration::from_secs(3),async{loop{
+            if s.history(&a_chat).unwrap().iter().any(|m|m.id==first&&m.read){break;}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }}).await.unwrap();
+        drop(lost_verdict);
+        let accepted=a.call("managed_report_signature_check",check(first,first_rev,"verified")).await;
+        assert_eq!(accepted["acknowledged"],true);assert_eq!(ids(&accepted),vec![second,third]);
+        assert_eq!(a.call("managed_report_signature_check",check(first,first_rev,"verified")).await["acknowledged"],true);
+        let activity=a.call("managed_report_activity",json!({"detail":"checking next"})).await;
+        assert_eq!(activity["recorded"],true);assert_eq!(ids(&activity),vec![second,third]);
+        assert!(a.call("managed_report_signature_check",check(second,sr,"checking")).await["proof"]["proof"].is_object());
+        assert_eq!(ids(&a.call("managed_report_signature_check",check(second,sr,"verified")).await),vec![third]);
+        let last=a.call("managed_report_signature_check",check(third,tr,"checking")).await;
+        assert!(last.get("steering_inbox").is_none());
+        let last=a.call("managed_report_signature_check",check(third,tr,"verified")).await;
+        assert_eq!(last["acknowledged"],true);assert!(last.get("steering_inbox").is_none());
+        assert!(a.call("managed_status",json!({})).await.get("steering_inbox").is_none());
+        assert_eq!(a.call("managed_report_activity",json!({"detail":"done"})).await,json!({"recorded":true}));
+        let fourth=s.send_user_to_recipient_with_artifacts(&a_chat,Some(recipient(&ac)),"Signed A4",&[],None,
+            &[crate::store::ArtifactDraft::new("activity.png",png.clone()).unwrap()]).unwrap();
+        assert!(!s.history(&a_chat).unwrap().iter().find(|m|m.id==fourth).unwrap().delivered);
+        let activity=a.rpc("tools/call",json!({"name":"managed_report_activity","arguments":{"detail":"activity first delivery"}}),false).await;
+        let page=&activity["structuredContent"];
+        assert_eq!(page["recorded"],true);assert_eq!(ids(page),vec![fourth]);
+        let fr=revision(page,fourth);let mf=&page["steering_inbox"]["artifact_content"][0];
+        assert_eq!(mf["message_id"],fourth);
+        let block=&activity["content"][mf["content_index"].as_u64().unwrap() as usize];
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(block["data"].as_str().unwrap()).unwrap(),png);
+        assert!(!s.history(&a_chat).unwrap().iter().find(|m|m.id==fourth).unwrap().read);
+        a.call("managed_report_signature_check",check(fourth,fr,"checking")).await;
+        a.call("managed_report_signature_check",check(fourth,fr,"verified")).await;
+        assert!(s.history(&a_chat).unwrap().iter().filter(|m|[first,second,third,fourth].contains(&m.id)).all(|m|m.read));
+        assert_eq!(a.call("managed_read_inbox",json!({"wait_ms":0})).await["messages"],json!([]));
+        assert!(b.call("managed_status",json!({})).await.get("steering_inbox").is_none());
+        let settled=a.call("managed_send_message",json!({"request_id":"sidecar-done","jsx":"<Document><Text>Done</Text></Document>","finish_through_message_id":fourth})).await;
+        assert_eq!(settled["assignment_released"],true);
+        let next_chat=s.create_pool_chat("Sidecar next assignment",false).unwrap();
+        let next=send(&next_chat,&ac,"New assignment after final");
+        let current=a.call("managed_status",json!({})).await;
+        assert_eq!(ids(&current),vec![next]);
+        assert_ne!(current["assignment"]["id"],status["assignment"]["id"]);
+        assert_eq!(a.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check(first,first_rev,"checking")}),false).await["isError"],true);
+        let nr=revision(&current,next);
+        a.call("managed_report_signature_check",check(next,nr,"checking")).await;
+        a.call("managed_report_signature_check",check(next,nr,"verified")).await;
+        server.abort();
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn new_worker_without_dot_signer_only_receives_its_new_owner_route_and_can_reenter(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
@@ -2096,6 +2234,8 @@ pub(super) mod lifecycle_http_tests {
                     json!({"agent_ref":old,"agent_credential":"obsolete fixture"}),json!({"restore":true})]{
             assert_eq!(other.rpc("tools/call",invoke(bad),false).await["isError"],true);
         }
+        let occupied=worker.rpc("tools/call",invoke(json!({"model":"gpt-6.2-sol","slot_id":1})),false).await;
+        assert_eq!(occupied["isError"],true);assert!(occupied.to_string().contains("No other slot was selected"));
         let owner_send=async {
             let id=tokio::time::timeout(std::time::Duration::from_secs(3),async {
                 loop {
@@ -2110,7 +2250,7 @@ pub(super) mod lifecycle_http_tests {
                 "Synthetic hello",&[],None).unwrap();
             (id,mid)
         };
-        let (conn,(id,mid))=tokio::join!(worker.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1,"wait_ms":4000})),owner_send);
+        let (conn,(id,mid))=tokio::join!(worker.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":2,"wait_ms":4000})),owner_send);
         assert_eq!(conn["agent_ref"],id);assert_ne!(conn["agent_ref"],old);
         assert_eq!(conn["role"],"worker");assert_eq!(conn["slot"],2);
         assert_eq!(conn["assignment"]["chat_id"],chat);
@@ -2120,7 +2260,9 @@ pub(super) mod lifecycle_http_tests {
         assert!(conn.get("agent_credential").is_none());
         assert!(conn.get("runtime_token").is_none());
         assert_eq!(other.rpc("tools/call",invoke(json!({"agent_ref":old,"restore":true})),false).await["isError"],true,"Worker restore flag is not an authentication method");
-        let b=other.call("managed_connect",json!({"model":"gpt-6.3-astra","slot_id":2})).await;
+        let denied=other.rpc("tools/call",invoke(json!({"model":"gpt-6.3-astra","slot_id":2})),false).await;
+        assert_eq!(denied["isError"],true);assert!(denied.to_string().contains("No other slot was selected"));
+        let b=other.call("managed_connect",json!({"model":"gpt-6.3-astra","slot_id":3})).await;
         assert_ne!(conn["slot"],b["slot"]);
         assert!(b["messages"].as_array().unwrap().is_empty());
         assert_eq!(other.rpc("tools/call",json!({"name":"managed_get_plan","arguments":{"assignment_id":conn["assignment_id"]}}),false).await["isError"],true);
@@ -2206,7 +2348,7 @@ pub(super) mod lifecycle_http_tests {
         use base64::Engine;
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap(),png);
         let progress=worker.call("managed_send_message",json!({
-            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"intermediate","text":"Earlier operation started"
+            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"intermediate","jsx":"<Document><Text>Earlier operation started</Text></Document>"
         })).await;
         assert!(progress["message_id"].is_number());
         assert_eq!(progress["steering_inbox"]["messages"][0]["id"],steer);
@@ -2232,15 +2374,12 @@ pub(super) mod lifecycle_http_tests {
         }).await.unwrap();
         // A live accepted task cannot be recovered into a different transport.
         let mut foreign=Client::connect_strict(url).await;
-        let stranger=foreign.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":id,"slot_id":conn["slot"],"wait_ms":0})).await;
-        assert_ne!(stranger["slot"],conn["slot"]);
-        assert_ne!(stranger["agent_ref"],id);
-        assert!(stranger["assignment"].is_null());
-        assert!(stranger["messages"].as_array().unwrap().is_empty());
+        let stranger=foreign.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.2-sol","agent_ref":id,"slot_id":conn["slot"],"wait_ms":0}}),false).await;
+        assert_eq!(stranger["isError"],true);assert!(stranger.to_string().contains("No other slot was selected"));
         let mut resumed=worker;
         assert_eq!(other.call("managed_status",json!({})).await["model_requested"],"gpt-6.3-astra");
         let final_args=json!({
-            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Synthetic hello back",
+            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","jsx":"<Document><Text>Synthetic hello back</Text></Document>",
             "reply_to":{"message_id":steer,"revision":rev2},"finish_through_message_id":steer
         });
         let mut pending=resumed.clone();
@@ -2280,7 +2419,7 @@ pub(super) mod lifecycle_http_tests {
             })).await;
         }
         let next_reply=resumed.call("managed_send_message",json!({
-            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Follow-up answered without re-entry",
+            "request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","jsx":"<Document><Text>Follow-up answered without re-entry</Text></Document>",
             "reply_to":{"message_id":next_mid,"revision":next_revision},"finish_through_message_id":next_mid
         })).await;
         assert_eq!(next_reply["assignment_released"],true);
@@ -2312,10 +2451,11 @@ pub(super) mod lifecycle_http_tests {
         assert!(b_conn["assignment_id"].is_null());
         assert_eq!(b_conn["messages"],json!([]));
         assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
-        // The only historical match was occupied; a fresh caller gets the first free seat.
-        let c_conn=c.call("managed_connect",json!({"model":"gpt-6.3-astra","agent_name":host_name})).await;
-        assert_eq!(c_conn["slot"],1);
-        assert!(c_conn["assignment_id"].is_null());
+        // A known historical target is exact, even when its current occupant differs.
+        let denied=c.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.3-astra","agent_name":host_name}}),false).await;
+        assert_eq!(denied["isError"],true);assert!(denied.to_string().contains("No other slot was selected"));
+        let c_conn=c.call("managed_connect",json!({"model":"gpt-6.3-astra"})).await;
+        assert_eq!(c_conn["slot"],1);assert!(c_conn["assignment_id"].is_null());
         b.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         c.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let mut original=Client::connect_strict(url.clone()).await;
@@ -2327,9 +2467,8 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(restored["messages"],json!([]));
         assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         let mut another=Client::connect_strict(url).await;
-        let another=another.call("managed_connect",json!({"model":"gpt-6.3-astra","agent_name":host_name})).await;
-        assert_eq!(another["slot"],1,"pick the latest matching seat that is actually free");
-        assert!(another["assignment_id"].is_null());
+        let denied=another.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.3-astra","agent_name":host_name}}),false).await;
+        assert_eq!(denied["isError"],true);assert!(denied.to_string().contains("No other slot was selected"));
         server.abort();
     }
 
@@ -2462,7 +2601,7 @@ pub(super) mod lifecycle_http_tests {
         let accepted=worker.call("managed_report_signature_check",check("verified")).await;
         assert_eq!(accepted["acknowledged"],true);
         assert!(s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().read);
-        let receipt=worker.call("managed_send_message",with(&auth,json!({"request_id":uuid(),"kind":"final","text":"Hello back.",
+        let receipt=worker.call("managed_send_message",with(&auth,json!({"request_id":uuid(),"kind":"final","jsx":"<Document><Text>Hello back.</Text></Document>",
             "reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid}))).await;
         assert_eq!(receipt["assignment_released"],true);
         assert!(!s.history(&old_chat).unwrap().into_iter().find(|m|m.id==old_mid).unwrap().delivered);
@@ -2735,7 +2874,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(std::fs::read_to_string(&input).unwrap(),"after\n");
         let after=worker.call("managed_read_file",with(&route,json!({"path":"fixture-repo/check.txt"}))).await;
         assert_eq!(after["output"].as_str().unwrap().trim(),"after","{after}");
-        worker.call("managed_send_message",with(&route,json!({"text":"Fixture updated and read back.","request_id":uuid(),"kind":"final","finish_through_message_id":mid}))).await;
+        worker.call("managed_send_message",with(&route,json!({"jsx":"<Document><Text>Fixture updated and read back.</Text></Document>","request_id":uuid(),"kind":"final","finish_through_message_id":mid}))).await;
         let history=admin.call("managed_admin_action",args("history",json!({"chat_id":chat}))).await;
         assert!(history["messages"].to_string().contains("Fixture updated and read back."));
         worker.close().await;admin.close().await;server.abort();
@@ -2826,19 +2965,14 @@ pub(super) mod lifecycle_http_tests {
         assert!(s.pool_snapshot().unwrap().slots.is_empty());
         let mut b=Client::connect(url).await;
         let req=json!({"model":"fixture","agent_ref":agent_ref,"slot_id":3,"wait_ms":0});
-        let (left,right)=tokio::join!(a.call("managed_connect",req.clone()),b.call("managed_connect",req.clone()));
-        assert_ne!(left["agent_ref"],agent_ref);
-        assert_ne!(right["agent_ref"],agent_ref);
-        assert_ne!(left["agent_ref"],right["agent_ref"]);
-        assert_ne!(left["run_id"],right["run_id"]);
-        assert_ne!(left["slot"],right["slot"]);
-        assert!(left["slot"]==3||right["slot"]==3);
-        for fresh in [&left,&right] {
-            assert_eq!(fresh["role"],"worker");
-            assert!(fresh["assignment"].is_null());
-            assert!(fresh.get("recovery_request_id").is_none());
-        }
-        assert_eq!(a.rpc("tools/call",attempt(req),false).await["isError"],true,"one MCP session cannot replace its own current route");
+        let (left,right)=tokio::join!(a.rpc("tools/call",attempt(req.clone()),false),b.rpc("tools/call",attempt(req.clone()),false));
+        assert_ne!(left["isError"]==true,right["isError"]==true,"exactly one client owns the requested seat");
+        let (fresh,denied)=if left["isError"]==true{(&right["structuredContent"],&left)}else{(&left["structuredContent"],&right)};
+        assert!(denied.to_string().contains("No other slot was selected"));
+        assert_ne!(fresh["agent_ref"],agent_ref);assert_eq!(fresh["slot"],3);
+        assert_eq!(fresh["role"],"worker");assert!(fresh["assignment"].is_null());assert!(fresh.get("recovery_request_id").is_none());
+        let bound=if left["isError"]==true{&mut b}else{&mut a};
+        assert_eq!(bound.rpc("tools/call",attempt(req),false).await["isError"],true,"one MCP session cannot replace its own current route");
         for (name,args) in [("managed_control_events",json!({})),("managed_control_handoff",json!({"controller_token":agent_ref,"request_id":"unrelated-control"}))] {
             assert_eq!(a.rpc("tools/call",json!({"name":name,"arguments":args}),false).await["isError"],true);
         }
@@ -3102,7 +3236,7 @@ pub(super) mod lifecycle_http_tests {
         let route=bind(&s,&mut client,&chat).await;
         let markdown="é\r\n".repeat(16_384);
         assert_eq!(markdown.len(),65_536);
-        let sent=client.call("managed_send_message",with(&json!({}),json!({"text":"Historical attachment fixture",
+        let sent=client.call("managed_send_message",with(&json!({}),json!({"jsx":"<Document><Text>Historical attachment fixture</Text></Document>",
             "kind":"intermediate","request_id":"old-document","document":{"name":"historical.md","markdown":markdown}}))).await;
         let mid=sent["message_id"].as_i64().unwrap();
         let id=format!("reply-document:{mid}");
@@ -3148,6 +3282,12 @@ pub(super) mod lifecycle_http_tests {
         let _=server.await;
         drop(s);
 
+        // Fixture only: model a pre-cutover message stored as ordinary Markdown.
+        // Current MCP cannot create this representation; historical bytes remain readable.
+        let legacy_body="**Historical Markdown**\n\n- item";
+        let fixture_db=rusqlite::Connection::open(&db_path).unwrap();
+        fixture_db.execute("UPDATE messages SET text=?2 WHERE id=?1",rusqlite::params![mid,legacy_body]).unwrap();
+        drop(fixture_db);
         // A restart preserves desktop bytes while invalidating old runtime authority.
         let reopened=Store::open_with_desktop(&db_path,true).unwrap();
         let (artifact,reopened_bytes)=reopened.chat_artifact_blob(&chat,&id).unwrap();
@@ -3156,7 +3296,15 @@ pub(super) mod lifecycle_http_tests {
         assert!(reopened.chat_artifact_blob(&foreign,&id).is_err());
         for destination in [&chat,&foreign] {
             let (mut client,server)=serve(&reopened).await;
-            let _bound=bind(&reopened,&mut client,destination).await;
+            let bound=bind(&reopened,&mut client,destination).await;
+            let request=reopened.send_user_composed_to(destination,Some(bound["assignment_id"].as_str().unwrap()),"Fixture history check",&[],None).unwrap();
+            client.call("managed_read_inbox",json!({"wait_ms":0})).await;
+            client.accept_fixture(json!({"message_id":request})).await;
+            let prior=client.call("managed_read_history",json!({"scope":"prior_chat","message_id":mid})).await;
+            if destination==&chat {
+                assert_eq!(prior["messages"][0]["text"],legacy_body);
+            }else{assert!(prior["messages"].as_array().unwrap().is_empty());}
+            assert_eq!(prior["conveys_authorization"],false);
             let list=client.call("managed_list_artifacts",with(&json!({}),json!({"message_id":mid}))).await;
             assert_eq!(list["artifacts"],json!([]));
             assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&json!({}),json!({"artifact_id":id}))),false).await["isError"],true);
@@ -3298,7 +3446,7 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(small["artifact"]["storage"],"owned");
             ids.push(small["artifact"]["id"].as_str().unwrap().to_owned());
         }
-        let reply=client.call("managed_send_message",json!({"text":"Synthetic exact files","request_id":"artifact-boundary-reply","kind":"final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid,"artifact_ids":ids})).await;
+        let reply=client.call("managed_send_message",json!({"jsx":"<Document><Text>Synthetic exact files</Text></Document>","request_id":"artifact-boundary-reply","kind":"final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid,"artifact_ids":ids})).await;
         let reply_id=reply["message_id"].as_i64().unwrap();
         let attached=s.list_chat_artifact_references(&chat).unwrap();
         assert!(attached.iter().any(|a|a.id==id&&a.message_id==Some(reply_id)&&a.size==SIZE&&a.sha256==DIGEST));
@@ -3477,7 +3625,7 @@ pub(super) mod lifecycle_http_tests {
         let split=client.rpc("tools/call",json!({"name":"managed_read_artifact","arguments":with(&route,json!({"artifact_id":text_id,"byte_offset":9}))}),false).await;
         assert_eq!(split["isError"],true);
         client.accept_fixture(with(&route,json!({"message_id":mid}))).await;
-        let document=client.call("managed_send_message",with(&route,json!({"text":"Attached report",
+        let document=client.call("managed_send_message",with(&route,json!({"jsx":"<Document><Text>Attached report</Text></Document>",
             "kind":"intermediate","request_id":"document-without-publish","document":{"name":"direct.md","markdown":"# Exact report\r\n"}
         }))).await;
         let document_mid=document["message_id"].as_i64().unwrap();
@@ -3520,12 +3668,12 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(rejected["isError"],true);
         }
         let foreign_attach=other.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&wrong,json!({
-            "text":"Must not attach.","artifact_ids":[binary_id],"request_id":"rejected-file","kind":"intermediate"
+            "jsx":"<Document><Text>Must not attach.</Text></Document>","artifact_ids":[binary_id],"request_id":"rejected-file","kind":"intermediate"
         }))}),false).await;
         assert_eq!(foreign_attach["isError"],true);
         for ids in [json!([binary_id,binary_id]),json!(["reply-document:123"]),json!([opaque_id])] {
             let rejected=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,json!({
-                "text":"Must not attach.","artifact_ids":ids,"request_id":"rejected-file","kind":"intermediate"
+                "jsx":"<Document><Text>Must not attach.</Text></Document>","artifact_ids":ids,"request_id":"rejected-file","kind":"intermediate"
             }))}),false).await;
             assert_eq!(rejected["isError"],true);
         }
@@ -3564,7 +3712,7 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(refused["isError"],true);
         }
         let stale=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&renewed,json!({
-            "text":"Old file.","artifact_ids":[binary_id],"request_id":"attach-stale","kind":"intermediate"
+            "jsx":"<Document><Text>Old file.</Text></Document>","artifact_ids":[binary_id],"request_id":"attach-stale","kind":"intermediate"
         }))}),false).await;
         assert_eq!(stale["isError"],true);
         server.abort();
@@ -3588,7 +3736,7 @@ pub(super) mod lifecycle_http_tests {
         client.accept_fixture(with(&route,json!({"message_id":instruction}))).await;
         let before=s.incoming_head().unwrap();
         let interm=client.call("managed_send_message",with(&route,json!({
-            "text":"Still working","kind":"intermediate","request_id":"progress"
+            "jsx":"<Document><Text>Still working</Text></Document>","kind":"intermediate","request_id":"progress"
         }))).await["message_id"].as_i64().unwrap();
         assert_eq!(s.incoming_since(before).unwrap(),(interm,1,0));
         assert_eq!(s.unread_final_reply_count().unwrap(),0);
@@ -3710,7 +3858,7 @@ pub(super) mod lifecycle_http_tests {
         let revision=c["messages"][0]["revision"].as_i64().unwrap_or(0);
         client.accept_fixture(json!({"message_id":first})).await;
         let args=json!({"request_id":"progress-lost-fixture","kind":"intermediate",
-            "text":"Progress receipt dropped.","reply_to":{"message_id":first,"revision":revision}});
+            "jsx":"<Document><Text>Progress receipt dropped.</Text></Document>","reply_to":{"message_id":first,"revision":revision}});
         client.sequence=9_000_000_000;
         let lost=client.http.post(&url)
             .header("Content-Type","application/json")
@@ -3722,7 +3870,7 @@ pub(super) mod lifecycle_http_tests {
         assert!(lost.status().is_success());
         let committed=tokio::time::timeout(Duration::from_secs(3),async {
             loop {
-                if let Some(row)=s.history(&chat).unwrap().into_iter().find(|r|r.text=="Progress receipt dropped."){break row.id;}
+                if let Some(row)=s.history(&chat).unwrap().into_iter().find(|r|crate::message_format::jsx_flow_copy_text(&r.text).as_deref()==Some("Progress receipt dropped.")){break row.id;}
                 tokio::time::sleep(Duration::from_millis(6)).await;
             }
         }).await.unwrap();
@@ -3737,12 +3885,12 @@ pub(super) mod lifecycle_http_tests {
         let row=recovery.call("managed_send_message",args).await;
         assert_eq!(row["message_id"],committed);
         let final_receipt=recovery.call("managed_send_message",json!({"request_id":"final-after-loss-fixture",
-            "kind":"final","text":"First task only.","finish_through_message_id":first,
+            "kind":"final","jsx":"<Document><Text>First task only.</Text></Document>","finish_through_message_id":first,
             "reply_to":{"message_id":first,"revision":revision}})).await;
         assert_eq!(final_receipt["finished_through_message_id"],first);
         assert_eq!(final_receipt["assignment_released"],false);
         let history=s.history(&chat).unwrap();
-        assert_eq!(history.iter().filter(|r|r.text=="Progress receipt dropped.").count(),1);
+        assert_eq!(history.iter().filter(|r|crate::message_format::jsx_flow_copy_text(&r.text).as_deref()==Some("Progress receipt dropped.")).count(),1);
         assert!(!history.iter().find(|r|r.id==steering).unwrap().read);
         task.abort();
     }
@@ -3790,9 +3938,8 @@ pub(super) mod lifecycle_http_tests {
         let tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_send_message").unwrap();
         assert_eq!(tool["inputSchema"]["properties"]["jsx"]["type"],"string");
         assert!(tool["inputSchema"].get("oneOf").is_none());
-        assert_eq!(tool["inputSchema"]["not"]["anyOf"][0]["required"],json!(["text","jsx"]));
-        assert_eq!(tool["inputSchema"]["not"]["anyOf"][1]["not"]["anyOf"],
-            json!([{"required":["text"]},{"required":["jsx"]}]));
+        assert!(tool["inputSchema"]["properties"].get("text").is_none());
+        assert!(tool["inputSchema"]["required"].as_array().unwrap().iter().any(|r|r=="jsx"));
         let plan=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_update_plan").unwrap();
         assert!(plan["inputSchema"].get("oneOf").is_none());
         assert_eq!(plan["inputSchema"]["properties"]["plan"]["type"],"array");
@@ -3898,7 +4045,7 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(client.call("managed_report_activity",with(&route,json!({"detail":"Checking this task"}))).await["recorded"],true);
             assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Working");
             let intermediate_started=std::time::Instant::now();
-            let progress=client.call("managed_send_message",with(&route,json!({"text":"Fixture progress",
+            let progress=client.call("managed_send_message",with(&route,json!({"jsx":"<Document><Text>Fixture progress</Text></Document>",
                 "kind":"intermediate","request_id":format!("{key}-progress")}))).await;
             let intermediate_returned=std::time::Instant::now();
             assert!(progress["message_id"].is_number()&&progress["finished_through_message_id"].is_null());
@@ -3909,6 +4056,7 @@ pub(super) mod lifecycle_http_tests {
                     json!({"jsx":"ui; <Text>Not a Document</Text>"}),
                     json!({"jsx":"ui; <Document><Invalid /></Document>"}),
                     json!({"jsx":"ui; <Document><Text>Valid</Text></Document>","text":"ambiguous"}),
+                    json!({"text":"Legacy text is not accepted"}),
                     json!({}),
                 ] {
                     let denied=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,with(&answer,invalid_body))}),false).await;
@@ -3917,7 +4065,7 @@ pub(super) mod lifecycle_http_tests {
                 answer["jsx"]=json!("ui; <Document><Section title='Comparison'><Markdown text='**Second answer**'/><Bars title='Elapsed' items={[{label:'Measured',value:8}]}/></Section></Document>");
                 answer["document"]=json!({"name":"Evidence.md","markdown":"Separate attachment."});
             } else {
-                answer["text"]=json!(response);
+                answer["jsx"]=json!(format!("<Document><Markdown text={:?}/></Document>",response));
             }
             let reply=client.rpc("tools/call",json!({"name":"managed_send_message","arguments":with(&route,answer)}),false).await;
             assert_ne!(reply["isError"],true,"fixture reply refused: {reply}");
@@ -3929,8 +4077,8 @@ pub(super) mod lifecycle_http_tests {
                 assert_eq!(bytes,b"Separate attachment.");
                 assert_eq!(crate::message_format::jsx_flow_copy_text(&stored.text).as_deref(),Some("Comparison\n\nSecond answer\n\nElapsed\n\nMeasured: 8"));
             } else {
-                assert_eq!(stored.text,response);
-                assert!(crate::message_format::jsx_flow_copy_text(&stored.text).is_none());
+                assert_eq!(crate::message_format::jsx_flow_copy_text(&stored.text).as_deref(),Some("First answer"));
+                assert!(crate::message_format::jsx_flow_copy_text(&stored.text).is_some());
             }
             eprintln!("isolated local_http send_call_us={} commit_return_to_inbox_result_us={} ack_http_us={} intermediate_http_us={} final_http_us={}",
                 (commit_returned-send_started).as_micros(),(page_returned-commit_returned).as_micros(),
@@ -3957,7 +4105,7 @@ pub(super) mod lifecycle_http_tests {
         let last=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent_ref)),"One more recovery fixture",&[],None).unwrap();
         fresh_http.call("managed_read_inbox",json!({})).await;
         fresh_http.accept_fixture(json!({"message_id":last})).await;
-        fresh_http.call("managed_send_message",json!({"request_id":"recovered-last","kind":"final","text":"Recovered response.","finish_through_message_id":last})).await;
+        fresh_http.call("managed_send_message",json!({"request_id":"recovered-last","kind":"final","jsx":"<Document><Text>Recovered response.</Text></Document>","finish_through_message_id":last})).await;
         s.lifecycle_test_make_idle_due(recovered_run).unwrap();
         let idle=fresh_http.call("managed_read_inbox",with(&route,json!({"wait_ms":4_000}))).await;
         assert_eq!(idle["idle_expired"],true);

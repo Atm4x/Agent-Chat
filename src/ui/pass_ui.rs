@@ -376,7 +376,7 @@ mod tests{
         let read=client.call("managed_read_file",json!({"path":"fixture.txt"})).await;
         assert_eq!(read["output"],"actual read receipt");assert_eq!(read["finished"],true);
         let tool=read["operation_id"].as_i64().unwrap();
-        let final_receipt=client.call("managed_send_message",json!({"text":"Actual final response","kind":"final","request_id":"fixture-final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid})).await;
+        let final_receipt=client.call("managed_send_message",json!({"jsx":"<Document><Text>Actual final response</Text></Document>","kind":"final","request_id":"fixture-final","reply_to":{"message_id":mid,"revision":revision},"finish_through_message_id":mid})).await;
         let history=store.history(&chat).unwrap();
         let answer=history.iter().find(|m|m.role=="agent"&&m.kind=="final").unwrap().id;
         assert!(final_receipt.is_object());

@@ -6,20 +6,20 @@ This section is an on-demand tool and format reference. Use managed_send_message
 
 Use `file_tree` to show a compact, collapsible snapshot of a project, not to browse the host. `spec` has `title`, optional absolute local `root`, and `entries` (1–128). Entries use forward-slash relative `path`, optional `directory` (default false), `status` (`unchanged`, `added`, `modified`, `deleted`, `renamed`) and `detail`. Implicit parent directories are generated. Duplicate paths, path traversal, file/directory conflicts and excessive depth are rejected. The root is a display/navigation hint, not a permission grant or trusted sandbox. The user can copy paths or explicitly reveal an item in the OS file manager when a root is provided. Deleted items have no Reveal action. No disk enumeration, file reads, edits or Git invocations are performed.
 
-```agent-ui
-{"type":"file_tree","spec":{"title":"Changed project files","root":"D:/Projects/demo","entries":[{"path":"src/main.rs","status":"modified"},{"path":"src/report.rs","status":"added","detail":"Report calculation"},{"path":"tests/report.rs","status":"added"},{"path":"Cargo.toml","status":"unchanged"}]}}
+```jsx
+<Document><FileTree spec={{"title":"Changed project files","root":"D:/Projects/demo","entries":[{"path":"src/main.rs","status":"modified"},{"path":"src/report.rs","status":"added","detail":"Report calculation"},{"path":"tests/report.rs","status":"added"},{"path":"Cargo.toml","status":"unchanged"}]}}/></Document>
 ```
 
 Use `diff` for a read-only review of text changes. `spec`: `title`, optional `root`, `files` (1–12), each `{path,old_path?,patch}`. Paths have the same rules as file_tree. `patch` is the exact unified text **hunk body**, starting with `@@ -oldStart,oldCount +newStart,newCount @@` (counts may be omitted for one line), followed by space-prefixed context, `-` deletion, `+` addition, and optional `\\ No newline at end of file` markers. Do not include `diff --git`, `---`/`+++` file headers, mode metadata, binary patches or combined merge diffs. The validator checks hunk counts, ranges, and ordering. The UI computes old/new line numbers and per-file addition/deletion counts. Files start collapsed. Copy hunks copies the original supplied text, not a reconstructed git-apply patch. No automatic apply. Limits: 60,000 aggregate hunk bytes and 2,048 bytes per hunk line, subject to the document byte/complexity limits. No fixed line or hunk count cap.
 
-```agent-ui
-{"type":"diff","spec":{"title":"Review changes","files":[{"path":"src/report.rs","patch":"@@ -1,3 +1,3 @@\n pub fn count(n: u64) -> u64 {\n-    n + 1\n+    n.saturating_add(1)\n }\n"}]}}
+```jsx
+<Document><Diff spec={{"title":"Review changes","files":[{"path":"src/report.rs","patch":"@@ -1,3 +1,3 @@\n pub fn count(n: u64) -> u64 {\n-    n + 1\n+    n.saturating_add(1)\n }\n"}]}}/></Document>
 ```
 
 Use `benchmark` for explicitly supplied paired numeric measurements or local what-if values. `spec`: `title`, optional `baseline_label`, `candidate_label`, and `rows` (1–24). Each row has `label`, `baseline`, `candidate` (numeric expressions), optional `unit`, and `better` (`lower`, `higher`, `neutral`, default neutral). Values must be finite, nonnegative and at most 1e15. Relative change is `(candidate-baseline)/baseline*100`; zero baseline yields N/A. Color follows the stated direction, not the sign of change. Each pair of bars shares its own maximum; do not compare bar lengths across different metrics. The renderer does not run or verify benchmarks. Clearly distinguish illustrative values from measured evidence. Expressions can depend on document state/derived values. Workspace components cannot be nested in `repeat`. Tree/diff expansion state is local to the current process; existing reactive variables retain their usual persistence.
 
-```agent-ui
-{"type":"benchmark","spec":{"title":"Illustrative comparison","baseline_label":"Before","candidate_label":"After","rows":[{"label":"Latency","baseline":10,"candidate":8,"unit":"ms","better":"lower"},{"label":"Throughput","baseline":100,"candidate":125,"unit":"ops/s","better":"higher"}]}}
+```jsx
+<Document><Benchmark spec={{"title":"Illustrative comparison","baseline_label":"Before","candidate_label":"After","rows":[{"label":"Latency","baseline":10,"candidate":8,"unit":"ms","better":"lower"},{"label":"Throughput","baseline":100,"candidate":125,"unit":"ops/s","better":"higher"}]}}/></Document>
 ```
 
 ## Reviewing actual changes

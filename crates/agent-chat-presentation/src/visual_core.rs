@@ -11,7 +11,7 @@ pub fn visual_text(text:String,tone:Option<&str>)->El {
         Some("warning"|"yellow")=>"#e4bf87",_=>INK,
     };
     let heading=tone==Some("heading");
-    label(text,if heading{17.}else{14.},if heading{650.}else{400.},ink).selectable(true)
+    if heading {label(text,17.,650.,ink)} else {crate::message_prose(text,400.,ink)}.selectable(true)
 }
 pub fn tone_color(tone: Option<dsl::TextTone>, value: &str) -> &'static str {
     use dsl::TextTone::*;

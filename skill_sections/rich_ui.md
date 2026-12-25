@@ -8,11 +8,11 @@ then place prose, section headings, tables, charts and diagrams in reading
 order, next to the claims they explain. The Document is already the page; do
 not wrap the whole answer in a Card or Callout. Use those locally only when
 something really needs emphasis. Keep short answers, progress updates and
-explanations that only need text in ordinary Markdown.
+explanations that only need text in a Document with Text or Markdown nodes.
 
 - Send `managed_send_message` with the raw `jsx` argument shown below.
   Pass the same assignment, request ID and other
-  reply fields as usual. Do not send both `text` and `jsx`.
+  reply fields as usual. The body is always `jsx`; use Text or Markdown inside Document for short replies.
 - Use `Markdown` for formatted prose, links, code or formulas within the
   document. Use `<Math>…</Math>` for a standalone equation; use native views
   for graphics and interactive controls. Put the key
@@ -21,9 +21,9 @@ explanations that only need text in ordinary Markdown.
 - Optional: use `managed_preview_ui` with that same raw `jsx` to inspect a native PNG for dense layouts. The preview is static at the requested dimensions, has no chat resources, and counts elided labels. Preview reports actual source/lowered/expanded size, layout node count, and evaluation cost against production limits.
 - The answer call validates the document before saving it. No separate preview,
   duplicate Markdown answer or extra render call is required. If validation
-  fails, fix the diagnostic or send a useful ordinary Markdown answer.
-- Existing Markdown with top-level `agent-ui` fences is still supported via
-  `text`. An immutable Markdown attachment still uses `document={name, markdown}`;
+  fails, fix the diagnostic or simplify to a Document with Text or Markdown.
+- Historical messages with top-level `agent-ui` fences still render. New replies
+  must use raw JSX, not a fenced body. Immutable Markdown attachments use `document={name, markdown}`;
   it is separate from the reply body.
 
 ### A compact threshold comparison
@@ -128,7 +128,7 @@ derive meets = ratio >= 1.125;
 </Card>
 ```
 
-JSON is an equal authoring format with the same compiler, renderer and bounds.
+JSON below describes the underlying DSL for historical documents and JSX spec objects, not a separate reply format. For all new replies use raw JSX with one Document root.
 Use `type` for a node, root `document` for `state`/`derived`/`datasets`,
 `{"var":"count"}` for a reference, and `{"op":"mul","args":[...]}` for a pure
 expression. JSON uses snake_case field names. Structured actions use
@@ -136,7 +136,7 @@ expression. JSON uses snake_case field names. Structured actions use
 `transaction`, `reset` or `send`. JSON `on_change` can use a checked assignment
 map or `{"kind":"transaction","values":{...},"edits":[...]}`; `event_value` and
 `event_previous` are the event-only references. Older tag and JSON syntax are
-still accepted; prefer the modern examples for new messages.
+still rendered in existing history. For new replies, use a raw JSX Document. Standalone JSX snippets below illustrate components; wrap their view in Document and retain any state/derive declarations before it.
 
 ```agent-ui
 {

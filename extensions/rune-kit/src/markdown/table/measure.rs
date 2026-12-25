@@ -143,8 +143,8 @@ impl Renderer<'_> {
         let caches = table_caches_slot();
         let (key, head_rkey, body_rkeys) = if can_cache {
             let epoch = rune::text::font_epoch();
-            let inline_code_key = (
-                self.s.inline_code_scale.to_bits(),
+            let inline_code_key = |font: TextStyle| (
+                (if font.family == self.s.body.family && font.size == self.s.body.size { self.s.body_inline_code_scale.unwrap_or(self.s.inline_code_scale) } else { self.s.inline_code_scale }).to_bits(),
                 self.s.inline_code_weight.to_bits(),
                 self.s.inline_code_pad.to_bits(),
                 self.s.strong_weight.to_bits(),
@@ -158,7 +158,7 @@ impl Renderer<'_> {
                 pre.map(|p| &p.head),
                 (n, true, self.s.table_head_text),
                 &head_fkey,
-                inline_code_key,
+                inline_code_key(head),
                 epoch,
             );
             let body_rkeys: Vec<(u64, u64)> = rows
@@ -170,7 +170,7 @@ impl Renderer<'_> {
                         pre.and_then(|p| p.rows.get(i)),
                         (n, false, self.s.text),
                         &body_fkey,
-                        inline_code_key,
+                        inline_code_key(body),
                         epoch,
                     )
                 })

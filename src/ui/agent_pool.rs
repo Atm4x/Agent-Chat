@@ -562,6 +562,9 @@ impl State {
             // Worker reconnect is fresh binding even for an old unregistered address.
             // Read the exact current slot at click time; never release it from here.
             let snapshot=match self.store.pool_snapshot(){Ok(v)=>v,Err(e)=>{self.error=e;return;}};
+            if let Some(reason)=snapshot.slots.iter().find(|r|r.run_id==run).and_then(|r|r.worker_connect_blocker.as_deref()){
+                self.error=tr(reason).into();return;
+            }
             let Some(slot)=snapshot.slots.iter().find(|r|r.run_id==run&&ordinary_recovery_slot(r))else{
                 self.error=tr("The inactive session changed. No restore request was copied.").into();return;
             };
@@ -575,7 +578,7 @@ impl State {
                 }
             }
             let target=if host_known{"Reconnect the same intended host agent using its saved agent_name."}else{"No saved agent_name is known. Use the same host only if you can independently identify it; otherwise this is a fresh Worker, not recovered host context."};
-            let prompt=format!("{target} Agent Chat endpoint: {}. Call ordinary managed_connect with the arguments below. This creates only a new local binding; any existing host context remains with that host. Unresolved old work and prior execution authority are not inherited. Do not claim to stop or attest the prior host or to change its permissions. Check the returned slot. If it differs, report the actual slot; do not claim the requested slot was recovered.\n\n{args}",self.endpoint);
+            let prompt=format!("{target} Agent Chat endpoint: {}. Call ordinary managed_connect with the arguments below. This creates only a new local binding; any existing host context remains with that host. Unresolved old work and prior execution authority are not inherited. Do not claim to stop or attest the prior host or to change its permissions. The selected slot is exact. If connection is blocked, report its reason without selecting another slot.\n\n{args}",self.endpoint);
             self.pool_ui.inline_action=None;
             self.pool_ui.modal=None;
             tx.copy(prompt);
@@ -727,6 +730,8 @@ fn slot_status_description(r:&Slot)->(String,String,&'static str){
     let caption=detail.map_or_else(||status.to_owned(),|d|format!("{status} · {d}"));
     let hint = if r.replacement_in_progress || (r.replacement_reserved && r.replacement_state.as_deref()==Some("cancelled")) {
         status.to_owned()
+    } else if let Some(reason)=r.worker_connect_blocker.as_deref() {
+        tr(reason).into()
     } else if r.stale || r.phase=="reconcile" {
         tr("No recent host contact. Wait for reconnect or request Restore; queued messages are not delivered.").into()
     } else if r.polling_while_working() {
@@ -758,7 +763,7 @@ fn inactive(r: &Slot) -> bool {
 }
 fn ordinary_recovery_slot(r:&Slot)->bool {
     r.role==pool::WORKER && matches!(r.phase.as_str(),"connected"|"reconcile") && inactive(r) && r.connected_at.is_some()
-        && r.stop_phase.is_none() && !r.replacement_in_progress
+        && r.stop_phase.is_none() && !r.replacement_in_progress && r.worker_connect_blocker.is_none()
 }
 fn direct_restore_available(s:&State,run:&str)->bool {
     s.pool_ui.snapshot.slots.iter().any(|r|r.run_id==run&&ordinary_recovery_slot(r))
@@ -768,7 +773,7 @@ fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
         return r.status();
     }
     if inactive(r) {
-        return tr("Inactive");
+        return if r.worker_connect_blocker.is_some(){tr("Reconnect blocked")}else{tr("Inactive")};
     }
     if r.role == pool::LEADER {
         return tr("Leader · no chat");
@@ -1210,7 +1215,7 @@ fn launch_inline(s: &State, draft: &LaunchDraft) -> El {
 }
 
 fn short_phase(r: &Slot) -> &'static str {
-    r.status()
+    if r.status()=="Reconnect blocked" {"Blocked"}else{r.status()}
 }
 
 fn action_run(form: &Form) -> Option<&str> {
@@ -1547,7 +1552,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
     use conversation_controls::menu_item;
     let slot = r.slot;
     let name = pool::model_label(&r.model);
-    let state = tr(r.status());
+    let state = r.worker_connect_blocker.as_deref().map(tr).unwrap_or_else(||tr(r.status()));
     let short = tr(short_phase(r));
     let secondary = if r.role == pool::LEADER {
         tr("Leader")
@@ -1589,6 +1594,13 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
                 && (r.role!=pool::LEADER||orchestration_enabled(&s.pool_ui.snapshot));
             let (details,restore,reset)=(run.clone(),run.clone(),run.clone());
             let reset_title=tr("Reset this session");
+            let restore_title=tr("Restore this session");
+            let restore_blocked=r.role==pool::WORKER&&r.worker_connect_blocker.is_some();
+            let restore_item=if restore_blocked {
+                conversation_controls::quiet_button(restore_title).w_full().gap(8.)
+                    .child(Icon::Restore.draw(16.,DIM))
+                    .child(l(restore_title,12.5,475.,DIM).truncate().min_w(0.))
+            }else{menu_item(Icon::Restore,restore_title)};
             let list=col().key(format!("slot-actions-{}",slot)).w(220.).padding(5.).gap(1.)
                 .child(menu_item(Icon::Info,tr("Session details")).key(format!("slot-detail-{slot}"))
                     .on_press(move|s:&mut State|{
@@ -1596,8 +1608,9 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
                         s.pool_ui.inline_action=None;
                         s.pool_ui.detail=Some(details.clone());
                     }))
-                .child(menu_item(Icon::Restore,tr("Restore this session")).key(format!("slot-restore-{slot}"))
-                    .disabled(!changeable||!inactive(r))
+                .child(restore_item.key(format!("slot-restore-{slot}"))
+                    .disabled(!changeable||!inactive(r)||restore_blocked)
+                    .help(r.worker_connect_blocker.as_deref().map(tr).unwrap_or(tr("Restore this session")))
                     .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                         if direct_restore_available(s,&restore){
                             s.pool_ui.slot_menu=None;
@@ -1716,6 +1729,7 @@ fn details_card(s: &State, r: &Slot) -> El {
                 ),
         )
         .child(flag(tr(r.status()), status_color(r)))
+        .children(r.worker_connect_blocker.as_deref().map(|reason|note(tr(reason)).key("slot-reconnect-blocker")))
         .children(session_change_controls(r,!live_orchestrator(&s.pool_ui.snapshot)))
         .child({
             let target=run.clone();
@@ -3834,6 +3848,38 @@ mod tests {
         click(&mut rt,"pool-confirm-forget");
         assert!(store.pool_snapshot().unwrap().slots.is_empty());
         assert_eq!(store.history(&chat).unwrap()[0].text,"Synthetic history stays");
+    }
+
+    #[test]
+    fn native_expired_unfinished_worker_exposes_reason_and_cannot_copy_restore(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Unfinished",true).unwrap();
+        let (id,route)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
+        store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Pending",&[],None).unwrap();
+        store.lifecycle_test_age_contact(&route.run_id).unwrap();
+        let slot=store.pool_snapshot().unwrap().slots.remove(0);
+        assert_eq!(slot.status(),"Reconnect blocked");
+        assert_eq!(slot.worker_connect_blocker.as_deref(),Some("Previous assignment has unfinished owner messages"));
+        assert!(!ordinary_recovery_slot(&slot));
+        store.set_desktop_language("ru").unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,760.),rune::Env::new(true,1.));
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        settle(&mut rt);click(&mut rt,"pool-open");click(&mut rt,"slot-more-1");
+        let (_,hint,_)=slot_status_description(&slot);assert_eq!(hint,tr("Previous assignment has unfinished owner messages"));
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_RECONNECT_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(Path::new(&dir).join("blocked-restore-ru.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        click(&mut rt,"slot-restore-1");assert!(clipboard.text().is_none());
+        if !rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("slot-detail-1")){click(&mut rt,"slot-more-1");}
+        click(&mut rt,"slot-detail-1");
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some("slot-reconnect-blocker")));
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_RECONNECT_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+            painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(Path::new(&dir).join("blocked-restore-reason-ru.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        assert_eq!(store.pool_snapshot().unwrap().slots[0].run_id,route.run_id);
     }
 
     #[test]

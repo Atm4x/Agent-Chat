@@ -416,7 +416,7 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
             }
             let run = slot.run_id.clone();
             let scope = scope.clone();
-            section = section.item(action_row(icon, label, key).disabled(!enabled).on_select(
+            section = section.item(action_row(icon, label, key).disabled(!enabled || kind=="restore" && slot.role==crate::pool::WORKER && slot.worker_connect_blocker.is_some()).on_select(
                 move |s: &mut State| {
                     s.open_pool_form(Form::SessionChange {
                         run: run.clone(),

@@ -275,6 +275,12 @@ async fn exit_wait_short_output_long_deadline_and_cursor_no_replay(){
     assert_eq!(r["wait_reason"],"deadline","{r}");
     assert_eq!(r["finished"],false);
     let id=r["operation_id"].clone();
+    let run=base["run_id"].as_str().unwrap();
+    let seat=s.pool_snapshot().unwrap().slots.iter().find(|r|r.run_id==run).unwrap().slot;
+    s.lifecycle_test_age_contact(run).unwrap();
+    let mut newcomer=Client::connect_strict(client.url.clone()).await;
+    let denied=newcomer.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":seat}}),false).await;
+    assert_eq!(denied["isError"],true);assert!(denied.to_string().contains("Previous operation is still pending or running"),"{denied}");
     client.call("managed_cancel_operation",with(&base,json!({"operation_id":id}))).await;
     let deadline=tokio::time::Instant::now()+Duration::from_secs(5);
     loop{
@@ -290,6 +296,13 @@ async fn exit_wait_short_output_long_deadline_and_cursor_no_replay(){
     assert_eq!(timed["termination_reason"],"timeout");
     let replay=client.call("managed_get_operation",with(&base,json!({"operation_id":timed["operation_id"]}))).await;
     assert_eq!(replay["termination_reason"],"timeout");
+    s.lifecycle_test_age_contact(run).unwrap();
+    let snapshot=newcomer.call("managed_admin_action",json!({"action":"snapshot","parameters":{}})).await;
+    let reason="Previous assignment is unfinished and an operation outcome is unknown";
+    assert_eq!(snapshot["slot_directory"][(seat-1) as usize]["worker_connect_blocker"],reason);
+    let denied=newcomer.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":seat}}),false).await;
+    assert_eq!(denied["isError"],true);assert!(denied.to_string().contains(reason),"{denied}");
+    assert_eq!(s.pool_snapshot().unwrap().slots.len(),1);
     server.abort();
     fs::remove_dir(&root).unwrap();
 }
@@ -857,7 +870,7 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(alias["owner_message_id"],follow);
     assert_eq!(alias["task_state"],"active");
     assert!(alias["verification_note"].is_null(),"A report for the old owner message is not verification of the new revision");
-    let finish=client.call("managed_send_message",with(&base,json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","text":"Fixture completed.","finish_through_message_id":follow}))).await;
+    let finish=client.call("managed_send_message",with(&base,json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","jsx":"<Document><Text>Fixture completed.</Text></Document>","finish_through_message_id":follow}))).await;
     assert_eq!(finish["finished_through_message_id"],follow,"{finish}");
     let final_plan=s.local_plan(&chat).unwrap();
     assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Finished));
@@ -1011,7 +1024,28 @@ time.sleep(20)
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[cfg(windows)]
 #[ignore = "uses the installed Codex app-server with an isolated home, Python test MCP server and Node"]
-async fn coding_bridge_real_app_server() {
+async fn coding_bridge_real_app_server() { coding_bridge_fixture(false).await; }
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+#[ignore = "uses installed Codex app-server with an isolated home and local HTTP MCP fixture"]
+async fn patchable_http_structured_external_mcp() { coding_bridge_fixture(true).await; }
+
+#[derive(Clone)]
+struct PatchEcho;
+impl rmcp::ServerHandler for PatchEcho {
+    fn get_info(&self)->rmcp::model::ServerConfig{
+        rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
+    }
+    async fn list_tools(&self,_:Option<rmcp::model::PaginatedRequestParams>,_:rmcp::service::RequestContext<rmcp::RoleServer>)->std::result::Result<rmcp::model::ListToolsResult,rmcp::model::ErrorData>{
+        Ok(rmcp::model::ListToolsResult{tools:vec![rmcp::model::Tool::new("echo","fixture echo",std::sync::Arc::new(json!({"type":"object"}).as_object().unwrap().clone()))],..Default::default()})
+    }
+    async fn call_tool(&self,req:rmcp::model::CallToolRequestParams,_:rmcp::service::RequestContext<rmcp::RoleServer>)->std::result::Result<rmcp::model::CallToolResponse,rmcp::model::ErrorData>{
+        let args=Value::Object(req.arguments.unwrap_or_default());
+        let word=args["word"].as_str().unwrap_or("empty");
+        let text=if let Some(value)=args.pointer("/nested/a/1"){format!("{word}|{value}")}else{word.to_owned()};
+        Ok(rmcp::model::CallToolResponse::Complete(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)])))
+    }
+}
+async fn coding_bridge_fixture(http:bool) {
     let (s, mut client, base, chat, server) = coding_fixture().await;
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     let home = root.join("codex");
@@ -1025,6 +1059,21 @@ async fn coding_bridge_real_app_server() {
     let signed=s.send_user_composed_to(&chat,Some(aid),"signed external fixture",&[],None).unwrap();
     client.call("managed_read_inbox",json!({})).await;
     client.accept_fixture(with(&base,json!({"message_id":signed}))).await;
+    let http_server=if http {
+        use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig,StreamableHttpService,session::local::LocalSessionManager};
+        use tower_service::Service;
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fs::write(home.join("config.toml"),format!("[mcp_servers.fixture]\nurl={}\n",json!(format!("http://{}/mcp",listener.local_addr().unwrap())))).unwrap();
+        let service=StreamableHttpService::new(||Ok(PatchEcho),std::sync::Arc::new(LocalSessionManager::default()),StreamableHttpServerConfig::default().with_json_response(true));
+        Some(tokio::spawn(async move {
+            while let Ok((stream,_))=listener.accept().await{
+                let service=service.clone();
+                tokio::spawn(async move{
+                    let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),hyper::service::service_fn(move |req|{let mut svc=service.clone();async move{svc.call(req).await}})).await;
+                });
+            }
+        }))
+    } else {
     let python = std::process::Command::new("python")
         .args(["-c", "import sys;print(sys.executable)"])
         .output()
@@ -1035,7 +1084,7 @@ for line in sys.stdin:
  d=json.loads(line)
  if 'id' not in d: continue
  m=d['method']
- result={'initialize':{'protocolVersion':d['params'].get('protocolVersion'),'serverInfo':{'name':'fake','version':'1'},'capabilities':{'tools':{},'resources':{}}},'tools/list':{'tools':[{'name':'echo','description':'fixture echo','inputSchema':{'type':'object'}}]},'tools/call':{'content':[{'type':'text','text':d.get('params',{}).get('arguments',{}).get('word','empty')}]},'resources/list':{'resources':[{'name':'note','uri':'test://note'}]},'resources/templates/list':{'resourceTemplates':[{'name':'sample','uriTemplate':'test://{name}'}]},'resources/read':{'contents':[{'uri':'test://note','text':'yes'}]}}.get(m,{})
+ result={'initialize':{'protocolVersion':d.get('params',{}).get('protocolVersion'),'serverInfo':{'name':'fake','version':'1'},'capabilities':{'tools':{},'resources':{}}},'tools/list':{'tools':[{'name':'echo','description':'fixture echo','inputSchema':{'type':'object'}}]},'tools/call':{'content':[{'type':'text','text':d.get('params',{}).get('arguments',{}).get('word','empty')}]},'resources/list':{'resources':[{'name':'note','uri':'test://note'}]},'resources/templates/list':{'resourceTemplates':[{'name':'sample','uriTemplate':'test://{name}'}]},'resources/read':{'contents':[{'uri':'test://note','text':'yes'}]}}.get(m,{})
  print(json.dumps({'jsonrpc':'2.0','id':d['id'],'result':result}),flush=True)"#;
     fs::write(
         home.join("config.toml"),
@@ -1046,7 +1095,9 @@ for line in sys.stdin:
         ),
     )
     .unwrap();
+    None};
     s.fixture_bridge_home(home);
+    if !http {
     for (name, extra) in [
         ("managed_list_mcp_servers", json!({})),
         ("managed_list_mcp_tools", json!({"server":"fixture"})),
@@ -1078,16 +1129,34 @@ for line in sys.stdin:
         .call("managed_exec", with(&base, json!({"code":js.replace("OWNER",&signed.to_string())})))
         .await;
     assert_eq!(reply["output"][0], "through-js", "{reply}");
+    }
+    let original=client.call("managed_call_mcp_tool",json!({"server":"fixture","tool":"echo","arguments":{"word":"first","nested":{"a":[1,2]}},"owner_message_id":signed,"request_id":"mcp-source"})).await;
+    assert_eq!(original["mcp"]["content"][0]["text"],if http{"first|2"}else{"first"},"{original}");
+    let patch=json!({"patch_from":{"operation_id":original["operation_id"],"changes":[{"path":"/arguments/word","value":"second"},{"path":"/arguments/nested/a/1","value":3}]},"owner_message_id":signed,"request_id":"mcp-patched"});
+    let updated=client.call("managed_call_mcp_tool",patch.clone()).await;
+    assert_eq!(updated["mcp"]["content"][0]["text"],if http{"second|3"}else{"second"},"{updated}");
+    assert_eq!(updated["patched_from_operation_id"],original["operation_id"]);
+    assert_ne!(updated["operation_id"],original["operation_id"]);
+    let duplicate=client.call("managed_call_mcp_tool",patch).await;assert_eq!(duplicate["operation_id"],updated["operation_id"]);
+    let invalid=client.rpc("tools/call",json!({"name":"managed_call_mcp_tool","arguments":{"patch_from":{"operation_id":original["operation_id"],"changes":[{"path":"/server","value":"other"}]},"owner_message_id":signed,"request_id":"mcp-denied"}}),false).await;
+    assert_eq!(invalid["isError"],true,"{invalid}");
     let refusal=client.rpc("tools/call",json!({"name":"managed_call_mcp_tool","arguments":with(&base,json!({"server":"agent_chat","tool":"managed_status","owner_message_id":signed}))}),false).await;
     assert_eq!(refusal["isError"], true);
     s.begin_app_shutdown();
-    server.abort();
+    drop(client);
+    server.abort();let _=server.await;
+    if let Some(http_server)=http_server{http_server.abort();let _=http_server.await;}
     drop(s);
+    let mut last_error=None;
     for _ in 0..50 {
-        if fs::remove_dir_all(&root).is_ok() {
-            return;
-        }
+        match fs::remove_dir_all(&root) {Ok(())=>return,Err(e)=>last_error=Some(e)}
         tokio::time::sleep(Duration::from_millis(100)).await
+    }
+    // The Windows Codex fixture may keep an empty home directory open until
+    // its test process exits. Preserve the isolated ignored scratch directory
+    // in this specific sharing-violation case; all MCP assertions ran above.
+    if http && last_error.as_ref().and_then(|e|e.raw_os_error())==Some(32){
+        eprintln!("Structured MCP assertions passed; Windows retained fixture directory handle until process exit");return;
     }
     panic!("Temporary directory not released")
 }
@@ -1414,3 +1483,89 @@ async fn code_cell_termination_never_reexecutes_accepted_shell(){
 mod rust_navigation_tests { include!("mcp_rust_navigation_tests.rs"); }
 
 mod lsp_benchmark_tests { include!("mcp_lsp_benchmark_tests.rs"); }
+mod dap_tests { include!("mcp_dap_tests.rs"); }
+#[cfg(windows)]
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn patchable_http_shell_and_cell() {
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-patchable-{}",uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();
+    s.fixture_grant_managed_host(&chat,"host").unwrap();s.authorize_synthetic_owner_for_acceptance();
+    let signed=s.send_user_composed_to(&chat,base["assignment_id"].as_str(),"signed patch fixture",&[],None).unwrap();
+    client.call("managed_read_inbox",json!({})).await;
+    client.accept_fixture(with(&base,json!({"message_id":signed}))).await;
+    let catalog=client.rpc("tools/list",json!({}),false).await;
+    for name in crate::patchable::SUPPORTED {
+        let tool=catalog["tools"].as_array().unwrap().iter().find(|t|t["name"]==*name).unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["patch_from"]["type"],"object");
+    }
+    let old="throw 'PATCH_FIXTURE_BAD'";let new="Write-Output 'PATCH_FIXTURE_OK'";
+    let cmd=format!("{}{}",format!("# {}\n","x".repeat(90)).repeat(120),old);
+    let initial=with(&base,json!({"cmd":cmd,"owner_message_id":signed,"request_id":"long-original","yield_time_ms":5000,"wait_until":"exit"}));
+    let bad=client.call("managed_exec_command",initial.clone()).await;
+    assert_eq!(bad["exit_code"],1,"{bad}");
+    let op=bad["operation_id"].as_i64().unwrap();
+    let patch=with(&base,json!({"patch_from":{"operation_id":op,"changes":[{"path":"/cmd","find":old,"replace":new}]},"owner_message_id":signed,"request_id":"long-patched","yield_time_ms":5000,"wait_until":"exit"}));
+    let good=client.call("managed_exec_command",patch.clone()).await;
+    assert_eq!(good["exit_code"],0,"{good}");assert_eq!(good["patched_from_operation_id"],op);assert_ne!(good["operation_id"],op);
+    assert!(good["output_delta"]["stdout"]["data"].as_str().unwrap().contains("PATCH_FIXTURE_OK"));
+    let history=s.history(&chat).unwrap();
+    let get_cmd=|id:i64| {
+        let c:crate::local_tool::Call=serde_json::from_str(&history.iter().find(|m|m.id==id).unwrap().text).unwrap();
+        match c.operation {crate::local_tool::Operation::Coding{tool:crate::coding::Tool::ExecCommand{cmd,..}}=>cmd,_=>panic!("wrong stored operation")}
+    };
+    assert_eq!(get_cmd(op),cmd);assert_eq!(get_cmd(good["operation_id"].as_i64().unwrap()),cmd.replace(old,new));
+    let receipt=client.call("managed_get_operation",json!({"operation_id":good["operation_id"]})).await;
+    assert_eq!(receipt["patched_from_operation_id"],op);
+    let replay=client.call("managed_exec_command",patch.clone()).await;assert_eq!(replay["operation_id"],good["operation_id"]);
+    eprintln!("PATCHABLE_BYTES original={} patched={}",serde_json::to_vec(&initial).unwrap().len(),serde_json::to_vec(&patch).unwrap().len());
+    for (key,source,change) in [
+        ("ambiguous",op,json!({"path":"/cmd","find":"xxx","replace":"y"})),
+        ("unknown",9999999,json!({"path":"/cmd","find":old,"replace":new})),
+        ("route",op,json!({"path":"/owner_message_id","value":signed+1})),
+        ("long-original",op,json!({"path":"/cmd","find":old,"replace":new})),
+        ("long-patched",op,json!({"path":"/cmd","find":old,"replace":"Write-Output 'different'"})),
+    ] {
+        let denied=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"patch_from":{"operation_id":source,"changes":[change]},"owner_message_id":signed,"request_id":key}}),false).await;
+        assert_eq!(denied["isError"],true,"{key}: {denied}");
+    }
+    let running=client.call("managed_exec_command",json!({"cmd":"Start-Sleep -Seconds 2; Write-Output 'ready'","owner_message_id":signed,"request_id":"running","yield_time_ms":0,"wait_until":"exit"})).await;
+    assert_eq!(running["finished"],false,"{running}");
+    let source=running["operation_id"].as_i64().unwrap();
+    let refused=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"patch_from":{"operation_id":source,"changes":[{"path":"/cmd","find":"ready","replace":"other"}]},"owner_message_id":signed,"request_id":"running-patch"}}),false).await;
+    assert_eq!(refused["isError"],true,"{refused}");
+    let end=client.call("managed_get_operation",json!({"operation_id":source,"wait_until":"exit","yield_time_ms":5000})).await;
+    assert_eq!(end["exit_code"],0,"{end}");
+    let timed=client.call("managed_exec_command",json!({"cmd":"Start-Sleep -Seconds 4; Write-Output 'late'","owner_message_id":signed,"request_id":"timed","timeout_ms":1000,"yield_time_ms":5000,"wait_until":"exit"})).await;
+    assert_ne!(timed["status"],"succeeded","{timed}");
+    let refused=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"patch_from":{"operation_id":timed["operation_id"],"changes":[{"path":"/cmd","find":"late","replace":"different"}]},"owner_message_id":signed,"request_id":"timed-patch"}}),false).await;
+    assert_eq!(refused["isError"],true,"{timed}: {refused}");
+    let other=s.create_pool_chat("Foreign route",false).unwrap();s.set_project_root(&other,Some(&root)).unwrap();s.fixture_grant_managed_host(&other,"host").unwrap();
+    let mut foreign=Client::connect_strict(client.url.clone()).await;
+    let conn=foreign.call("managed_connect",json!({"model":"fixture-foreign","wait_ms":0})).await;
+    let foreign_id=s.assign_pool_runtime(conn["run_id"].as_str().unwrap(),&other).unwrap().id;
+    let foreign_task=s.send_user_composed_to(&other,Some(&foreign_id),"signed foreign fixture",&[],None).unwrap();
+    foreign.call("managed_read_inbox",json!({})).await;foreign.accept_fixture(json!({"message_id":foreign_task})).await;
+    let denied=foreign.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"patch_from":{"operation_id":op,"changes":[{"path":"/cmd","find":old,"replace":new}]},"owner_message_id":foreign_task,"request_id":"foreign-patch"}}),false).await;
+    assert_eq!(denied["isError"],true,"{denied}");
+    let code=format!("{}throw Error('PATCH_JS_BAD');",format!("// {}\n","x".repeat(90)).repeat(120));
+    let cell=client.call("managed_exec",json!({"code":code,"request_id":"cell-original","yield_time_ms":5000})).await;
+    assert_eq!(cell["status"],"failed","{cell}");
+    let cell_patch=json!({"patch_from":{"operation_id":cell["operation_id"],"changes":[{"path":"/code","find":"throw Error('PATCH_JS_BAD');","replace":"return 'PATCH_JS_OK';"}]},"request_id":"cell-patched","yield_time_ms":5000});
+    let fixed=client.call("managed_exec",cell_patch.clone()).await;
+    assert_eq!(fixed["status"],"completed","{fixed}");assert_eq!(fixed["output"][0],"PATCH_JS_OK");assert_ne!(fixed["operation_id"],cell["operation_id"]);assert_eq!(fixed["patched_from_operation_id"],cell["operation_id"]);
+    let duplicate=client.call("managed_exec",cell_patch.clone()).await;assert_eq!(duplicate["operation_id"],fixed["operation_id"]);
+    s.code_cells().fixture_evict_settled(fixed["cell_id"].as_str().unwrap());
+    let durable=client.call("managed_exec",cell_patch).await;
+    assert_eq!(durable["operation_id"],fixed["operation_id"]);assert_eq!(durable["live_cursor_expired"],true);
+    let nested_code=format!(r#"const result = await tools.exec_command({{patch_from:{{operation_id:{op},changes:[{{path:"/cmd",find:"PATCH_FIXTURE_BAD",replace:"PATCH_FIXTURE_OK_FROM_NESTED"}},{{path:"/cmd",find:"throw",replace:"Write-Output"}}]}},owner_message_id:{signed},request_id:"nested-patch",yield_time_ms:5000,wait_until:"exit"}});return result.output_delta.stdout.data.trim();"#);
+    let nested=client.call("managed_exec",json!({"code":nested_code,"yield_time_ms":5000})).await;
+    assert_eq!(nested["status"],"completed","{nested}");assert_eq!(nested["output"][0],"PATCH_FIXTURE_OK_FROM_NESTED");
+    let next=s.send_user_composed_to(&chat,base["assignment_id"].as_str(),"new steering",&[],None).unwrap();
+    let mut stale=patch;stale["request_id"]=json!("steering-patch");
+    let refused=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":stale}),false).await;
+    assert_eq!(refused["isError"],true,"{refused}");
+    client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":next})).await;
+    s.begin_app_shutdown();server.abort();fs::remove_dir(&root).unwrap();
+}

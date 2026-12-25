@@ -1114,7 +1114,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
             .child(l(tr("Dot"),11.5,650.,ACCENT).key("delegated-dot-author")
                 .help(tr("Message from Dot. Not signed by the owner.")))
             .child(if long&&!expanded {user_message_fold::excerpt(m,display,k)} else {
-                l(&m.text,14.,400.,INK).selectable(true).wrap_anywhere()
+                agent_chat_presentation::message_prose(&m.text,400.,INK).selectable(true).wrap_anywhere()
             });
         return outgoing_user(m,s,agent,content,false,long,expanded);
     }
@@ -1123,9 +1123,9 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
     let body = if long&&!expanded {
         user_message_fold::excerpt(m,display,k)
     }else if let Some(reveal)=s.reply_reveals.get(&m.id).filter(|_|!user) {
-        l("",14.,400.,INK).live_text_reflow(&reveal.live).key(format!("reply-reveal-{}",m.id)).wrap_anywhere().selectable(true).min_w(0.)
+        agent_chat_presentation::message_prose("",400.,INK).live_text_reflow(&reveal.live).key(format!("reply-reveal-{}",m.id)).wrap_anywhere().selectable(true).min_w(0.)
     } else if let Some(answer)=m.question_answer.as_ref() {
-        col().gap(4.).child(l(&answer.question,11.5,450.,MUTED).wrap()).child(l(&answer.answer,14.,450.,INK).wrap().selectable(true))
+        col().gap(4.).child(l(&answer.question,11.5,450.,MUTED).wrap()).child(agent_chat_presentation::message_prose(&answer.answer,450.,INK).wrap().selectable(true))
     } else if let Some((id, selected)) = choice.as_ref() {
         l(selected,14.,450.,INK).selectable(true).help(format!("Selection · {id}"))
     } else {
@@ -1133,7 +1133,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
             if user&&expanded {
                 p.render_long_user(m.id,s,k,agent,display)
             }else{p.render_chat(m.id,s,k,agent)}
-        }).unwrap_or_else(||l(display,14.,400.,INK).selectable(true))
+        }).unwrap_or_else(||agent_chat_presentation::message_prose(display,400.,INK).selectable(true))
     };
     if runtime {
         let mid=m.id;
@@ -1154,7 +1154,7 @@ fn message(m: &Message, name: &str, s: &State, k: &Kit, agent: &str, first_agent
         let compact=!long&&choice.is_none()&&m.image.is_none()&&m.attachments.is_empty()&&m.question_answer.is_none()&&plain_user_text(display)
             &&s.artifacts.for_message(agent,m.id).next().is_none();
         let body=if compact {
-            l(display,14.,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
+            agent_chat_presentation::message_prose(display,400.,INK).selectable(true).min_w(0.).wrap_anywhere()
         }else if !long && (display.trim().is_empty()||m.image.as_ref().is_some_and(|i|i.local_path.as_ref()
             .is_some_and(|p|m.text==format!("Image attached: {}\nLocal path: {}\nSHA-256: {}",i.name,p,i.sha256)))) {
             col()
@@ -1892,6 +1892,12 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     }
     changed || animate || search_changed
 }
+// Rune selects rasterization at the window/app level, not per text element.
+// This keeps the existing typography and lets opaque text use Windows' native LCD path.
+fn chat_font_smoothing()->rune::FontSmoothing {
+    if cfg!(windows) { rune::FontSmoothing::ClearType } else { rune::FontSmoothing::default() }
+}
+
 pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     rune::orderly_exit();
     #[cfg(windows)] rune::set_app_icon_resource(101);
@@ -1899,7 +1905,7 @@ pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     let mut spec=AppSpec::new("Agent Chat",(1200.,850.),||panic!("initialized by app"),view);
     spec.on_key=Some(global_search::key);
     spec.poll=Some(poll_ui);
-    let mut app=App::new(spec).on_key_capture(speech_ui::key_capture).on_focus(|s,focused,tx|{
+    let mut app=App::new(spec).font_smoothing(chat_font_smoothing()).on_key_capture(speech_ui::key_capture).on_focus(|s,focused,tx|{
         s.focused=focused;s.last_tick=None;
         poll_ui(s,0.,tx);
     }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.speech.shutdown();s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
@@ -1940,6 +1946,113 @@ mod tool_render_regression {
     fn visible_text(rt:&rune::Runtime<State>,text:&str)->bool{
         rt.elements().iter().any(|e|!e.exiting&&e.text.as_ref().is_some_and(|t|t.contains(text)))
     }
+    #[test]
+    fn native_history_prose_spacing_preserves_width_and_chrome(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let credential=store.connect("prose-fixture","Reply",None).unwrap();
+        let plain="User prose: A readable paragraph with several ordinary sentences. Each line should keep a comfortable interval even when the window is narrow. The text must not be clipped or change its content as it wraps.";
+        store.send_user("prose-fixture",plain).unwrap();
+        let md="## Markdown heading\n\nMarkdown prose: A readable paragraph with several ordinary sentences. The agent can explain its work without a tight wall of words. Width must still wrap normally.\n\n```text\nCode witness\nSecond code line\n```";
+        store.send_agent("prose-fixture",&credential.session_token,md,"markdown-prose").unwrap();
+        let jsx=crate::message_format::frame_jsx_flow("<Document><Text text='JSX prose: A readable paragraph with several ordinary sentences. The same text treatment applies to an ordinary JSX Text message.'/></Document>").unwrap();
+        store.send_agent("prose-fixture",&credential.session_token,&jsx,"jsx-prose").unwrap();
+        let mut rt=rune::Runtime::new(State::new(store,"prose fixture".into()),view,(1100.,950.),rune::Env::new(true,1.));
+        for width in [1100.,760.] {
+            rt.set_viewport((width,950.),1.);rt.settle_all();rt.frame(0.016);
+            let elements=rt.elements();
+            for marker in ["User prose:","Markdown prose:","JSX prose:"]{
+                let el=elements.iter().find(|e|!e.exiting&&e.text.as_deref().is_some_and(|t|t.starts_with(marker))).unwrap_or_else(||panic!("missing {marker}"));
+                assert_eq!(el.text_style.as_ref().unwrap().size,16.);assert_eq!(el.text_style.as_ref().unwrap().line_height,26.);assert_eq!(el.text_style.as_ref().unwrap().family.as_deref(),Some("Segoe UI"));
+                assert!(el.rect[3]>26.,"{marker} must wrap, {width}: {:?}",el.rect);
+                assert!(el.rect[0]+el.rect[2]<=width+0.5,"{marker} overflows {width}");
+            }
+            let heading=elements.iter().find(|e|e.text.as_deref()==Some("Markdown heading")).unwrap();
+            assert_eq!(heading.text_style.as_ref().unwrap().line_height,24.);
+            let code=elements.iter().find(|e|e.text.as_deref()==Some("Code witness")).unwrap();
+            assert_eq!(code.text_style.as_ref().unwrap().line_height,18.);
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_PROSE_PNG_DIR"){
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(format!("chat-prose-16px-{width}.png")),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires native GPU and real-time LCD shader warmup"]
+    fn native_history_cleartype_rgb_startup_scroll_and_selection(){
+        use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
+        let gpu=Gpu::test_headless().expect("native GPU");
+        eprintln!("GPU {:?}",gpu.adapter.get_info());
+        let samples=["Плавный текст помогает читать длинные сообщения без напряжения.","Шрифт должен сохранять ясность, естественный ритм и мягкие края.","Маленькие буквы, точки и цифры: 01010101, 1234567890."];
+        let dest=std::env::var_os("AGENT_CHAT_LCD_EVIDENCE");
+        for scale in [1.,1.25] {
+            let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+            let a=store.connect("lcd-fixture","Reply",None).unwrap();
+            let group=|name:&str| {
+                let u=store.send_user("lcd-fixture",samples[0]).unwrap();
+                let m=store.send_agent("lcd-fixture",&a.session_token,samples[1],&format!("md-{name}")).unwrap();
+                let jsx=crate::message_format::frame_jsx_flow(&format!("<Document><Text text={}/></Document>",serde_json::to_string(samples[2]).unwrap())).unwrap();
+                let j=store.send_agent("lcd-fixture",&a.session_token,&jsx,&format!("jsx-{name}")).unwrap();
+                [u,m,j]
+            };
+            let early=group("early");
+            for i in 0..14 {store.send_agent("lcd-fixture",&a.session_token,&format!("Message {i}\n\n{}",("A separate paragraph.\n\n").repeat(5)),&format!("filler-{i}")).unwrap();}
+            store.send_agent("lcd-fixture",&a.session_token,"## Heading witness\n\n```text\nCode witness\n```","lcd-chrome-witness").unwrap();
+            let late=group("late");
+            let startup=Instant::now();
+            let size=(760.,950.);let spec=AppSpec::new("LCD fixture",size,||panic!("fixture init"),view);
+            let mut rt=App::new(spec).font_smoothing(chat_font_smoothing()).init(move||State::new(store,"lcd fixture".into())).headless_runtime(size,rune::Env::new(true,scale));
+            assert_eq!(rt.font_smoothing(),rune::FontSmoothing::ClearType);
+            let (w,h)=((size.0*scale) as u32,(size.1*scale) as u32);let target=Offscreen::new(&gpu.device,w,h);
+            let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+            let draw=|rt:&mut rune::Runtime<State>,r:&mut Renderer|{rt.frame(0.016);r.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,rt);};
+            let capture=|rt:&mut rune::Runtime<State>,r:&mut Renderer,label:&str|{
+                draw(rt,r);let mut enc=gpu.device.create_command_encoder(&Default::default());target.copy(&mut enc);gpu.queue.submit([enc.finish()]);let rgba=target.read(&gpu.device);
+                if let Some(dir)=&dest{image::save_buffer(std::path::Path::new(dir).join(format!("history-{label}-{scale}.png")),&rgba,w,h,image::ColorType::Rgba8).unwrap();}
+                let mut coverage=Vec::new();
+                for sample in samples {
+                    let e=rt.elements().into_iter().find(|e|!e.exiting&&e.text.as_deref()==Some(sample)).unwrap_or_else(||panic!("{label}: missing {sample}"));
+                    let style=e.text_style.unwrap();assert_eq!(style.family.as_deref(),Some("Segoe UI"));assert_eq!((style.size,style.line_height),(16.,26.));
+                    let x0=(e.rect[0]*scale).ceil().max(0.) as u32;let y0=(e.rect[1]*scale).ceil().max(0.) as u32;
+                    let x1=((e.rect[0]+e.rect[2])*scale).floor().min(w as f32) as u32;let y1=((e.rect[1]+e.rect[3])*scale).floor().min(h as f32) as u32;
+                    let mut rgb=0;let mut ink=0;
+                    for y in y0..y1{for x in x0..x1{let p=&rgba[((y*w+x)*4) as usize..][..3];let mn=*p.iter().min().unwrap();let mx=*p.iter().max().unwrap();if mx>75{ink+=1;if mx-mn>2{rgb+=1;}}}}
+                    eprintln!("{label} scale={scale} text={sample} rect={:?} ink={ink} rgb={rgb}",e.rect);coverage.push((ink,rgb));
+                }
+                coverage
+            };
+            for _ in 0..12{draw(&mut rt,&mut renderer);}
+            rt.update(|s,tx|tx.scroll_to_bottom_instant(s.history_key()));
+            for _ in 0..16{draw(&mut rt,&mut renderer);}
+            let cold=capture(&mut rt,&mut renderer,"cold");
+            let started=Instant::now();
+            while started.elapsed()<std::time::Duration::from_secs(8) && !rt.core_mut().text.atlas.lcd {draw(&mut rt,&mut renderer);std::thread::sleep(std::time::Duration::from_millis(16));}
+            eprintln!("scale {scale}: LCD warmup after cold capture {:.3}s total startup {:.3}s active={}",started.elapsed().as_secs_f32(),startup.elapsed().as_secs_f32(),rt.core_mut().text.atlas.lcd);
+            for _ in 0..24{draw(&mut rt,&mut renderer);}
+            let settled=capture(&mut rt,&mut renderer,"settled");
+            let els=rt.elements();
+            let heading=els.iter().find(|e|e.text.as_deref()==Some("Heading witness")).unwrap().text_style.as_ref().unwrap();
+            let code=els.iter().find(|e|e.text.as_deref()==Some("Code witness")).unwrap().text_style.as_ref().unwrap();
+            assert_eq!((heading.size,heading.line_height,heading.family.as_deref()),(18.,24.,Some("Inter")));
+            assert_eq!((code.size,code.line_height),(12.,18.));assert_ne!(code.family.as_deref(),Some("Segoe UI"));
+            let composer=els.iter().find(|e|e.key.as_deref()==Some("composer-lcd-fixture")).unwrap().text_style.as_ref().unwrap();
+            assert_eq!((composer.size,composer.line_height),(14.5,22.));
+            eprintln!("chrome witness heading={heading:?}, code={code:?}, composer={composer:?}");
+            assert!(settled.iter().all(|(ink,rgb)|*ink>100&&*rgb>100),"real history has grayscale fallback: cold={cold:?}, settled={settled:?}");
+            let key=format!("entry-{}",early[1]);
+            rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/{key}")));for _ in 0..32{draw(&mut rt,&mut renderer);}
+            assert!(rt.find(&format!("entry-{}",late[1])).is_none(),"late row must virtual-unmount");
+            let scrolled=capture(&mut rt,&mut renderer,"scrolled");assert!(scrolled.iter().all(|(ink,rgb)|*ink>100&&*rgb>100),"RGB lost after scroll: {scrolled:?}");
+            let el=rt.elements().into_iter().find(|e|e.text.as_deref()==Some(samples[1])).unwrap();let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+            rt.update(|_,tx|tx.select_text(el.path,0..samples[1].len()));for _ in 0..8{draw(&mut rt,&mut renderer);}
+            rt.update(|s,tx|tx.scroll_to_bottom_instant(s.history_key()));for _ in 0..32{draw(&mut rt,&mut renderer);}
+            assert!(rt.find(&key).is_none(),"early row must virtual-unmount");
+            rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});for _ in 0..8{draw(&mut rt,&mut renderer);}
+            assert_eq!(clipboard.text().as_deref().map(String::as_str),Some(samples[1]));
+        }
+    }
+
     #[test]
     fn native_rune_final_jsx_flow_copies_readable_text() {
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();

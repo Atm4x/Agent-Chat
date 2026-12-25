@@ -111,7 +111,7 @@ fn string<'a>(v:&'a Value,k:&str)->crate::store::Result<&'a str>{
 
 impl ServerHandler for ChatService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("Use Agent Chat for tasks, steering and results. For managed handoffs, start with read_chat_skill(section=managed_pool); Leaders also read section=leader. That skill explains private connection, independent signature verification, exact inbox routing, and the managed workspace. Keep credentials and proofs private. Use managed_send_message.jsx for a structured JSX document, or text for ordinary Markdown; see read_chat_skill(section=rich_ui).")
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions("Use Agent Chat for tasks, steering and results. For managed handoffs, start with read_chat_skill(section=managed_pool); Leaders also read section=leader. That skill explains private connection, independent signature verification, exact inbox routing, and the managed workspace. Keep credentials and proofs private. Use managed_send_message.jsx for every reply, with Text or Markdown inside Document for simple replies; see read_chat_skill(section=rich_ui).")
     }
     async fn on_initialized(&self,ctx:rmcp::service::NotificationContext<RoleServer>){
         // The MCP name is client-declared metadata, not identification or authority.
@@ -190,12 +190,18 @@ impl ServerHandler for ChatService {
             if let Err(error)=prepared{return Ok(tool_refused(error).into());}
             let compact_shell=matches!(name,"managed_exec_command"|"managed_write_stdin"|"managed_get_operation");
             let inbox_auth=(name=="managed_read_inbox").then(||inbox_attachments::Auth::from_args(&args)).flatten();
+            // Preserve the actual admitted binding, including status (whose
+            // public result is runtime-scoped rather than assignment-scoped).
             let steering_route=binding.as_ref().filter(|_|!matches!(name,
-                "managed_read_inbox"|"managed_report_signature_check"|"managed_disconnect"
-            )).and_then(|_|Some((
-                inbox_attachments::Auth::from_args(&args)?,
-                args.get("assignment_id")?.as_str()?.to_owned()
-            )));
+                "managed_read_inbox"|"managed_disconnect"
+            )).and_then(|b|{
+                let a=if name=="managed_status"{b.assignment()}else{Some(args.get("assignment_id")?.as_str()?)};
+                Some((inbox_attachments::Auth::from_args(&args)?,a.map(str::to_owned)))
+            });
+            // A signature reply already identifies its own exact item. Other
+            // unacknowledged messages remain eligible even after a lost reply.
+            let checking_message=(name=="managed_report_signature_check")
+                .then(||args.get("message_id").and_then(Value::as_i64)).flatten();
             let wait_ms=args.get("wait_ms").cloned();
             let mut dispatched=if let Some(value)=resumed{
                 Ok(value)
@@ -262,8 +268,27 @@ impl ServerHandler for ChatService {
                     } else {tool_refused(e)}
                 },
             };
-            if let Some((auth,assignment))=steering_route {
-                inbox_attachments::attach_steering(&self.store,auth,&assignment,&mut result).await;
+            if let Some((auth,admitted))=steering_route {
+                let successful=result.is_error!=Some(true);
+                // Only status may discover a new assignment, using its own
+                // freshly validated runtime snapshot. No caller-supplied ID.
+                let observed=if name=="managed_status"&&successful {
+                    result.structured_content.as_ref().and_then(|v|v["assignment"]["id"].as_str()).map(str::to_owned)
+                }else{None};
+                let fresh=admitted.is_none()&&observed.is_some();
+                let target=admitted.or(observed);
+                if let Some(assignment)=target {
+                    // Do not turn a rejected signature report into another
+                    // route admission. Existing steering-required errors are retained.
+                    if name!="managed_report_signature_check"||successful {
+                        inbox_attachments::attach_steering(&self.store,auth,&assignment,checking_message,&mut result).await;
+                    }
+                    if fresh && let (Some(key),Some(b),Some(page))=(key,binding.as_ref(),result.structured_content.as_ref().and_then(|v|v.get("steering_inbox"))) {
+                        // Same generation-fenced commit as explicit inbox. A
+                        // lost reply is recoverable on this same transport.
+                        self.routes.update(key,b,"managed_read_inbox",page);
+                    }
+                }
             }
             if let Some(t)=&trace{
                 result.meta=Some(MetaObject(serde_json::Map::from_iter([
@@ -307,6 +332,7 @@ fn session_route_fixture(ctx:&RequestContext<RoleServer>)->bool{
         .and_then(|p|p.headers.get("x-agent-chat-test-explicit-route"))
         .is_some_and(|v|v=="1")
 }
+pub(crate) fn validate_managed_fields(name:&str,args:&Value)->crate::store::Result<()>{managed::validate_fields(name,args)}
 fn tool_refused(detail:String)->CallToolResult {
     // The operation layer still provides human errors; preserve them rather
     // than guessing an auth or OS error code from arbitrary filesystem text.

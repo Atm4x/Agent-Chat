@@ -15,6 +15,33 @@ class ConnectOutcomeUnknown(RouteContractError):
     """The connection may already have committed. Reconcile instead of replaying."""
 
 
+class ConnectTargetBlocked(RouteContractError):
+    """The server explicitly refused the exact seat before committing a binding."""
+
+
+def exact_connect_refusal(result):
+    if not isinstance(result,dict) or result.get("isError") is not True:
+        return None
+    payload=result.get("structuredContent")
+    error=payload.get("error") if isinstance(payload,dict) and set(payload)=={"error"} else None
+    if not isinstance(error,dict) or set(error)!={"code","message"} or error.get("code")!="request_refused":
+        return None
+    message=error.get("message")
+    if not isinstance(message,str):
+        return None
+    reasons=("Slot is reserved or occupied", "Slot belongs to the Leader", "Slot has an outstanding launch",
+             "Slot has a live Worker", "Previous session change or stop is unresolved",
+             "Previous operation is still pending or running", "Previous assignment has an unanswered question",
+             "Previous assignment has unfinished owner messages",
+             "Previous assignment is unfinished and an operation outcome is unknown")
+    if message=="Selected slot changed; no other slot was selected":
+        return message
+    if any(message==f"Cannot connect to slot {seat:02}: {reason}. No other slot was selected."
+           for seat in range(1,34) for reason in reasons):
+        return message
+    return None
+
+
 def result_content(result, name):
     if not isinstance(result, dict):
         raise RouteContractError(f"{name} returned a malformed tool result")
@@ -75,6 +102,8 @@ def connect_runtime(call, *, accept_role="worker", slot_id=None, wait_ms=0, mode
         result = call("managed_connect", **args)
     except Exception:
         raise ConnectOutcomeUnknown("Connect outcome unknown; do not replay, reconcile with owner") from None
+    if not restore and (reason:=exact_connect_refusal(result)) is not None:
+        raise ConnectTargetBlocked(reason)
     packet = result_content(result, "managed_connect")
     if "agent_credential" in packet:
         raise RouteContractError("Obsolete identity-secret connect response; update the Agent Chat server")
@@ -101,6 +130,8 @@ def connect_runtime(call, *, accept_role="worker", slot_id=None, wait_ms=0, mode
     if (packet.get("role") != accept_role
         or type(packet.get("slot")) is not int or not 1 <= packet["slot"] <= 33):
         raise RouteContractError("Connection did not confirm the requested authorized role")
+    if not restore and slot_id is not None and packet["slot"] != slot_id:
+        raise ConnectOutcomeUnknown("Returned slot differs from exact requested slot; do not use or replay this binding")
     aid = assignment_id(packet)
     if packet.get("assignment_id") != aid or (aid is None and packet.get("messages")):
         raise RouteContractError("First inbox route is inconsistent")
@@ -250,6 +281,24 @@ def steering_inbox(result, aid):
             "artifact_blocks":_inbox_artifact_blocks(result,page)}
 
 
+def status_delivery(result, aid, verifier=None):
+    page = dict(result_content(result, "managed_status"))
+    observed = assignment_id(page) if "assignment" in page else None
+    # A formerly idle route may be admitted by a status delivery; do not
+    # silently switch an already bound route to a different assignment.
+    sidecar = steering_inbox(result, aid or observed)
+    page.pop("steering_inbox", None)
+    if sidecar is not None and observed == sidecar["assignment_id"]:
+        if aid is None:
+            aid = observed
+            if verifier is not None:
+                verifier.delivered({**sidecar, "assignment":page["assignment"]}, aid)
+        elif verifier is not None:
+            verifier.delivered_sidecar(sidecar, aid)
+        page["steering_inbox"] = sidecar
+    return aid,page
+
+
 # The CLI below is a local, synchronous stdlib transport, not a host launcher.
 # Keep the JSON command channel and optional private one-shot credential pipe
 # separate. In particular, never switch an entire terminal into masked input.
@@ -274,17 +323,18 @@ CODING_SPECS = {
     "list_mcp_resources": ("managed_list_mcp_resources", {"server"}, {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
     "list_mcp_resource_templates": ("managed_list_mcp_resource_templates", {"server"}, {"request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
     "read_mcp_resource": ("managed_read_mcp_resource", {"server", "uri"}, {"request_id", "environment_id", "yield_time_ms"}),
-    "call_mcp_tool": ("managed_call_mcp_tool", {"server", "tool", "owner_message_id"}, {"arguments", "request_id", "environment_id", "yield_time_ms"}),
+    "call_mcp_tool": ("managed_call_mcp_tool", {"owner_message_id"}, {"server","tool","arguments", "request_id", "environment_id", "yield_time_ms","patch_from"}),
     "tool_search": ("managed_tool_search", {"query"}, {"server", "request_id", "environment_id", "yield_time_ms", "offset", "limit"}),
-    "exec": ("managed_exec", {"code"}, {"yield_time_ms", "max_output_tokens", "request_id"}),
+    "exec": ("managed_exec", set(), {"code","yield_time_ms", "max_output_tokens", "request_id","patch_from"}),
     "cancel": ("managed_cancel_operation", {"operation_id"}, set()),
     "resize": ("managed_resize_terminal", {"session_id", "cols", "rows"}, set()),
     "get_plan": ("managed_get_plan", set(), set()),
     "update_plan": ("managed_update_plan", {"request_id", "expected_revision", "plan"}, {"explanation", "owner_message_id", "work_context", "verification_note"}),
     "wait": ("managed_wait", {"cell_id"}, {"yield_time_ms", "max_tokens", "terminate", "cursor"}),
-    "exec_command": ("managed_exec_command", {"cmd", "owner_message_id"}, {"request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes"}),
+    "exec_command": ("managed_exec_command", {"owner_message_id"}, {"cmd","patch_from","request_id", "workdir", "shell", "login", "tty", "cols", "rows", "pipe_input", "yield_time_ms", "timeout_ms", "wait_until", "max_output_tokens", "output_cursor", "output_window_bytes"}),
     "write_stdin": ("managed_write_stdin", {"session_id", "chars"}, {"yield_time_ms", "max_output_tokens", "output_cursor", "output_window_bytes"}),
     "apply_patch": ("managed_apply_patch", {"patch", "owner_message_id"}, {"request_id", "yield_time_ms"}),
+    "dap": ("managed_dap", {"action","owner_message_id"}, {"project","timeout_ms","wait_ms","yield_time_ms","request_id"}),
     "lsp": ("managed_lsp", {"server","owner_message_id","queries"}, {"project","timeout_ms","yield_time_ms","request_id"}),
     "search_files": ("managed_search_files", {"query"}, {"path", "scope", "limit", "request_id", "pattern_mode", "mode", "case_sensitive", "include", "exclude", "before", "after", "include_ignored", "cursor"}),
     "read_file": ("managed_read_file", set(), {"path","files","request_id", "offset", "limit"}),
@@ -298,7 +348,7 @@ SPECS = {
     "set_chat_title": ("managed_set_chat_title", {"request_id", "title"}, set()),
     "history": ("managed_read_history", set(), {"before_id", "limit", "scope", "message_id", "include_visuals", "include_document"}),
     "report": ("managed_report_activity", {"detail"}, set()),
-    "send": ("managed_send_message", set(), {"text", "jsx", "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),
+    "send": ("managed_send_message", {"jsx"}, { "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),
     "context": ("managed_get_project_context", set(), set()),
     "get_operation": ("managed_get_operation", set(), {"operation_id","request_id","output_cursor","output_window_bytes","yield_time_ms","max_output_tokens","wait_until","trace_id","output_find","output_find_mode","output_find_context"}),
     "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
@@ -545,6 +595,17 @@ class OwnerVerifier:
             self.route["chat_id"] = page["assignment"].get("chat_id")
         self.delivered_assignment = aid
 
+    def delivered_sidecar(self, page, aid):
+        if aid is None or aid != getattr(self,"delivered_assignment",None):
+            return
+        # A partial page, especially during checking, intentionally omits
+        # known messages. Merge exact delivered revisions rather than replacing.
+        for item in page.get("messages",[]):
+            old=self.messages.get(item["id"])
+            if old is not None and old.get("revision")!=item.get("revision"):
+                self.checking.pop((aid,item["id"],old.get("revision")),None)
+            self.messages[item["id"]]=item
+
     def prepare(self):
         import hashlib
         path = self.path.resolve(strict=True)
@@ -559,11 +620,30 @@ class OwnerVerifier:
         item = self.messages.get(message_id)
         if item is None:
             return refused
+        delivered={}
+        blocks={}
+        def with_delivery(report):
+            if delivered:
+                report={**report,"steering_inbox":{"assignment_id":aid,
+                    "messages":[delivered[k] for k in sorted(delivered)],
+                    # These are already projected blocks from separate HTTP
+                    # responses, not a single raw MCP content array.
+                    "artifact_blocks":[{k:v for k,v in block.items() if k!="content_index"}
+                        for (mid,revision,_),block in blocks.items()
+                        if delivered.get(mid,{}).get("revision")==revision]}}
+            return report
         def publish(state):
             method = "managed_report_signature_check"
-            report = result_content(link.call(method,
-                message_id=message_id, expected_revision=item["revision"] or 0,
-                signature_state=state), method)
+            response=link.call(method,message_id=message_id,
+                expected_revision=item["revision"] or 0,signature_state=state)
+            report=result_content(response,method)
+            sidecar=steering_inbox(response,aid)
+            if sidecar is not None:
+                self.delivered_sidecar(sidecar,aid)
+                for m in sidecar["messages"]:
+                    delivered[m["id"]]=m
+                for block in sidecar["artifact_blocks"]:
+                    blocks[(block["message_id"],block["revision"],block["artifact_id"])]=block
             if report.get("reported") is not True:
                 raise ValueError("Signature check status was not recorded")
             return report
@@ -573,7 +653,7 @@ class OwnerVerifier:
         if item.get("signature_present") is False:
             publish("unsigned")
             self.checking.pop(key,None)
-            return refused
+            return with_delivery(refused)
         if item.get("owner_receipt_available") is not True:
             report, outcome = refused, "unavailable"
         else:
@@ -583,15 +663,15 @@ class OwnerVerifier:
             except (ValueError,TypeError,KeyError,OSError,TimeoutError,LocalTransportError):
                 report, outcome = refused, "unavailable"
         if outcome=="unavailable" and not finalize_unavailable:
-            return {"origin_verified":False,"checking":True,"reason":"verification_preparation_pending",
-                    **({"dependency":report["dependency"]} if "dependency" in report else {})}
+            return with_delivery({"origin_verified":False,"checking":True,"reason":"verification_preparation_pending",
+                    **({"dependency":report["dependency"]} if "dependency" in report else {})})
         receipt=publish(outcome)
         if outcome=="verified" and receipt.get("acknowledged") is not True:
             raise ValueError("Verified acceptance not recorded")
         self.checking.pop(key,None)
         if outcome=="verified":
             self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
-        return report
+        return with_delivery(report)
 
     def _verify_prepared(self, path, auth, aid, message_id, item, scoped):
         import subprocess
@@ -641,7 +721,7 @@ def serve_commands(link, auth, aid, verifier=None):
                     status=link.rpc("tools/call",{"name":"managed_status","arguments":{}})
                     reconnect=bool(link.session) and status_confirms_no_binding(status)
                     if not reconnect:
-                        page=result_content(status,"managed_status")
+                        aid,page=status_delivery(status,aid,verifier)
                     link.ready=True
                 except LocalTransportError as exc:
                     if exc.status != 404 or not link.session:
@@ -663,6 +743,9 @@ def serve_commands(link, auth, aid, verifier=None):
                         link.initialize()
                     try:
                         page,auth,aid=connect_runtime(link.call,**link.connect_hints)
+                    except ConnectTargetBlocked:
+                        # Known refusal: no new binding was committed. Do not retry automatically.
+                        raise
                     except (ConnectOutcomeUnknown,RouteContractError):
                         link.connect_unknown=True
                         raise
@@ -689,24 +772,35 @@ def serve_commands(link, auth, aid, verifier=None):
             elif (op=="report_signature_check" and set(command)=={"message_id","expected_revision","signature_state"}
                   and command["signature_state"] in {"checking","unsigned","failed","unavailable"} and aid is not None):
                 # Signed acceptance uses the private verifier. Never forward a proof over this command channel.
-                report=result_content(link.call("managed_report_signature_check",**command),
-                                      "managed_report_signature_check")
+                response=link.call("managed_report_signature_check",**command)
+                report=result_content(response,"managed_report_signature_check")
                 page={k:report[k] for k in ("reported","acknowledged") if k in report}
+                sidecar=steering_inbox(response,aid)
+                if sidecar is not None:
+                    if verifier is not None:
+                        verifier.delivered_sidecar(sidecar,aid)
+                    page["steering_inbox"]=sidecar
             elif op=="status" and not command:
-                page = result_content(link.call("managed_status"),"managed_status")
+                aid,page=status_delivery(link.call("managed_status"),aid,verifier)
             elif isinstance(op,str) and op in SPECS:
                 method,required,optional = SPECS[op]
                 if not required<=command.keys() or not command.keys()<=required|optional:
                     raise ValueError("Unexpected command parameters")
                 if op=="publish_artifact" and len({"path","text","content_base64"} & command.keys())!=1:
                     raise ValueError("Supply exactly one artifact source")
-                if op=="send" and (("text" in command)==("jsx" in command)):
-                    raise ValueError("Supply exactly one reply body")
                 if op=="get_operation" and (("operation_id" in command)==("request_id" in command)):
                     raise ValueError("Supply operation_id or request_id")
+                if op in {"exec","exec_command","call_mcp_tool"}:
+                    original={"exec":{"code"},"exec_command":{"cmd"},"call_mcp_tool":{"server","tool"}}[op]
+                    source={"exec":{"code"},"exec_command":{"cmd","workdir","shell","login","tty","pipe_input","cols","rows","timeout_ms"},"call_mcp_tool":{"server","tool","environment_id","arguments"}}[op]
+                    if "patch_from" in command:
+                        if source & command.keys() or not isinstance(command.get("request_id"),str) or not command["request_id"].strip():
+                            raise ValueError("patch_from replaces original arguments and requires a fresh explicit request_id")
+                    elif not original <= command.keys():
+                        raise ValueError("Supply original arguments or patch_from")
                 if op in NEW_REQUEST and not (op=="view_image" and "message_id" in command):
                     command.setdefault("request_id",str(uuid.uuid4()))
-                if aid is None and op!="disconnect":
+                if aid is None and op not in {"disconnect","report"}:
                     raise RouteContractError("Not assigned. Poll the application inbox first.")
                 try:
                     response = link.call(method, **command)
@@ -719,7 +813,7 @@ def serve_commands(link, auth, aid, verifier=None):
                     continue
                 sidecar = steering_inbox(response, aid)
                 if sidecar is not None and verifier is not None:
-                    verifier.delivered(sidecar, aid)
+                    verifier.delivered_sidecar(sidecar, aid)
                 if response.get("isError"):
                     error = (response.get("structuredContent") or {}).get("error") or {}
                     if sidecar is not None or error.get("code") == "steering_required":
@@ -759,7 +853,9 @@ def serve_commands(link, auth, aid, verifier=None):
                 return
         except (ValueError,TypeError,KeyError,RecursionError) as ex:
             # User framing/schema must not tear down the agent or echo input.
-            if isinstance(ex,RouteContractError):
+            if isinstance(ex,ConnectTargetBlocked):
+                emit({"error":{"code":"connect_target_blocked","message":str(ex)}})
+            elif isinstance(ex,RouteContractError):
                 emit({"error":{"code":"route_refused","message":str(ex)}})
             else:
                 emit({"error":{"code":"bad_command","message":"Invalid JSON or command; next line is accepted."}})
@@ -798,6 +894,9 @@ def cli():
             if aid is not None:
                 verifier.delivered(credentials,aid)
         del credentials, handoff
+    except ConnectTargetBlocked as ex:
+        emit({"error":{"code":"connect_target_blocked","message":str(ex)}})
+        return 2
     except ConnectOutcomeUnknown:
         emit({"error":{"code":"connect_outcome_unknown","message":"Do not replay; reconcile this exact agent with the owner."}})
         return 3

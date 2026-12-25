@@ -115,6 +115,8 @@ impl MarkdownStyle {
         /// Inline code's size as a multiple of the surrounding text, and its weight (the family is
         /// always the mono slot's).
         [pair] inline_code_font(scale: f32, weight: f32) => (inline_code_scale, inline_code_weight);
+        /// Optional independent scale for inline code in body typography.
+        [some] body_inline_code_scale(scale: f32) => body_inline_code_scale;
         /// Room in points between inline code and the edges of its chip. Up to twice a narrow
         /// space's width; what's left of it is the gap between the chip and the text around it.
         [set] inline_code_pad(pad: f32) => inline_code_pad;

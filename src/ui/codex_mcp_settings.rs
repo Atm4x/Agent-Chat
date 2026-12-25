@@ -179,6 +179,7 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_find_repository"=>(Icon::Search,"Find a repository in the authorized workspace","Найти репозиторий в доступной рабочей области"),
         "managed_preview_ui"=>(Icon::FileImage,"Render a JSX preview without sending it","Отобразить предпросмотр JSX без отправки"),
         "managed_search_files"=>(Icon::Search,"Search paths or text without a shell","Искать текст или пути без оболочки"),
+        "managed_dap"=>(Icon::Search,"Debug an owned diagnostic process","Диагностика тестового процесса"),
         "managed_lsp"=>(Icon::Search,"Navigate source through a language server","Навигация по коду через языковой сервер"),
         "managed_control_events"=>(Icon::Info,"Read structured Leader control events","Прочитать структурированные события управления"),
         "managed_control_feedback"=>(Icon::Chat,"Report the exact control request outcome","Сообщить результат конкретного запроса управления"),

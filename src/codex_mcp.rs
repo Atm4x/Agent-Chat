@@ -6,7 +6,7 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 45] = [
+pub(crate) const TOOLS: [&str; 46] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -54,6 +54,7 @@ pub(crate) const TOOLS: [&str; 45] = [
     "managed_preview_ui",
     "managed_search_files",
     "managed_lsp",
+    "managed_dap",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action { Inspect, Verify, Connect, Disconnect }
@@ -117,6 +118,7 @@ struct Rpc {
     output: mpsc::Receiver<Vec<u8>>,
     deadline: Instant,
     sequence: u64,
+    #[cfg(test)] diagnostic_notifications:Vec<Value>,
 }
 impl Drop for Rpc {
     fn drop(&mut self) {
@@ -126,7 +128,8 @@ impl Drop for Rpc {
     }
 }
 impl Rpc {
-    fn open(exe: &Path, isolated_test_home: Option<&Path>) -> Result<Self> {
+    fn open(exe: &Path, isolated_test_home: Option<&Path>) -> Result<Self> { Self::open_client(exe,isolated_test_home,false) }
+    fn open_client(exe: &Path, isolated_test_home: Option<&Path>,experimental:bool) -> Result<Self> {
         if !exe.is_absolute() || !exe.is_file() { return Err(Failure::Unavailable); }
         let mut cmd = Command::new(exe);
         // The installed package's own directory, never a selected project/CWD.
@@ -154,11 +157,11 @@ impl Rpc {
         }).is_err() {
             let _ = child.kill(); let _ = child.wait(); return Err(Failure::Protocol);
         }
-        let mut this = Self { child, input, output, deadline:Instant::now()+Duration::from_secs(14), sequence:0 };
+        let mut this = Self { child, input, output, deadline:Instant::now()+Duration::from_secs(14), sequence:0, #[cfg(test)] diagnostic_notifications:vec![] };
         #[derive(Deserialize)] struct Initialized { #[serde(rename="serverInfo")] _server_info: Option<serde::de::IgnoredAny> }
         let _: Initialized = this.call("initialize", json!({
             "clientInfo":{"name":"agent-chat-local-settings","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":false}
+            "capabilities":{"experimentalApi":experimental}
         }))?;
         this.send(json!({"method":"initialized","params":{}}))?;
         Ok(this)
@@ -182,6 +185,7 @@ impl Rpc {
             })?;
             if let Ok(request)=serde_json::from_slice::<Value>(&bytes)
                 && request.get("method").is_some(){
+                #[cfg(test)] if matches!(request["method"].as_str(),Some("thread/settings/updated"|"turn/completed")){ self.diagnostic_notifications.push(request.clone()); }
                 if let Some(id)=request.get("id"){
                     self.send(json!({"id":id,"error":{"code":-32601,"message":"Interactive requests are unavailable on this connection"}}))?;
                 }
@@ -190,6 +194,7 @@ impl Rpc {
             let reply: Envelope = serde_json::from_slice(&bytes).map_err(|_|Failure::Protocol)?;
             if reply.id != Some(id) { continue; }
             if let Some(raw_error) = reply.error {
+                #[cfg(test)] if matches!(method,"thread/settings/update"|"thread/resume"){eprintln!("Synthetic {method} error {}",raw_error.get());}
                 #[derive(Deserialize)] struct ErrorCode { code: i64 }
                 let unsupported=serde_json::from_str::<ErrorCode>(raw_error.get()).is_ok_and(|e| e.code == -32601);
                 return Err(if unsupported {Failure::Incompatible} else {Failure::Rejected});
@@ -238,3 +243,255 @@ fn installed_cli() -> Option<PathBuf> {
 }
 #[cfg(not(windows))]
 fn installed_cli() -> Option<PathBuf> { None }
+#[cfg(all(test,windows,feature="desktop"))]
+mod approval_reload_experiment {
+    use super::*;
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    #[ignore="explicit installed local Codex app-server with isolated CODEX_HOME, no model turn"]
+    async fn local_codex_approval_mode_and_reload() {
+        let target=crate::project_context::canonical_existing(Path::new("target")).unwrap();
+        let root=target.join(format!("codex-approval-reload-{}",uuid::Uuid::new_v4()));
+        let home=root.join("codex");let cwd=root.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();std::fs::create_dir_all(&cwd).unwrap();
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(crate::mcp::serve(store.clone(),listener));
+        let write=|mode:&str,names:&[&str]|{
+            std::fs::write(home.join("config.toml"),format!("[mcp_servers.agent_chat]\nurl={}\nenabled=true\nenabled_tools={}\ndefault_tools_approval_mode={}\n",json!(url),json!(names),json!(mode))).unwrap();
+        };
+        write("auto",&["read_chat_skill"]);
+        let exe=installed_cli().expect("installed Codex");
+        let mut rpc=Rpc::open_client(&exe,Some(&home),true).expect("isolated app-server");
+        let config:Value=rpc.call("config/read",json!({"includeLayers":false,"cwd":cwd})).unwrap();
+        assert_eq!(config["config"]["mcp_servers"]["agent_chat"]["default_tools_approval_mode"],"auto");
+        let started:Value=rpc.call("thread/start",json!({"ephemeral":true,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"})).unwrap();
+        let other:Value=rpc.call("thread/start",json!({"ephemeral":true,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"})).unwrap();
+        let thread=started["thread"]["id"].as_str().unwrap();
+        let second=other["thread"]["id"].as_str().unwrap();
+        assert_ne!(thread,second);
+        eprintln!("ISOLATED_BASELINE_REVIEWERS {:?} {:?}",started["approvalsReviewer"],other["approvalsReviewer"]);
+        let before:Value=rpc.call("mcpServerStatus/list",json!({"threadId":thread,"serverName":"agent_chat"})).unwrap();
+        let tools=|v:&Value| v["data"][0]["tools"].as_object().map(|o|o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let b=tools(&before);assert!(b.contains(&"read_chat_skill".to_owned()),"{before}");
+        eprintln!("ISOLATED_CATALOG_BEFORE {:?}",b);
+        write("approve",&["read_chat_skill","managed_status"]);
+        let reload:Value=rpc.call("config/mcpServer/reload",json!({})).unwrap();
+        eprintln!("ISOLATED_RELOAD_ACK {reload}");
+        let config:Value=rpc.call("config/read",json!({"includeLayers":false,"cwd":cwd})).unwrap();
+        assert_eq!(config["config"]["mcp_servers"]["agent_chat"]["default_tools_approval_mode"],"approve");
+        let after:Value=rpc.call("mcpServerStatus/list",json!({"threadId":thread,"serverName":"agent_chat"})).unwrap();
+        eprintln!("ISOLATED_CATALOG_AFTER {:?}",tools(&after));assert!(tools(&after).contains(&"managed_status".to_owned()));
+        // A live ephemeral thread has no stored rollout.
+        let actual:Value=rpc.call("mcpServer/tool/call",json!({"threadId":thread,"server":"agent_chat","tool":"read_chat_skill","arguments":{"section":"managed_pool"}})).unwrap();
+        assert_ne!(actual["isError"],true);
+        eprintln!("ISOLATED_THREAD_TOOL_CALL success");
+        let settings:std::result::Result<Value,Failure>=rpc.call("thread/settings/update",json!({"threadId":thread,"approvalPolicy":"on-request","approvalsReviewer":"auto_review"}));
+        eprintln!("ISOLATED_THREAD_SETTINGS_UPDATE {:?}",settings.as_ref().map(|_|"ok"));
+        let a_call:Value=rpc.call("mcpServer/tool/call",json!({"threadId":thread,"server":"agent_chat","tool":"read_chat_skill","arguments":{"section":"managed_pool"}})).unwrap();
+        let b_call:Value=rpc.call("mcpServer/tool/call",json!({"threadId":second,"server":"agent_chat","tool":"read_chat_skill","arguments":{"section":"managed_pool"}})).unwrap();
+        assert_ne!(a_call["isError"],true);assert_ne!(b_call["isError"],true);
+        for event in &rpc.diagnostic_notifications {
+            eprintln!("ISOLATED_SETTINGS_EVENT thread={} reviewer={} policy={}",event["params"]["threadId"],event["params"]["threadSettings"]["approvalsReviewer"],event["params"]["threadSettings"]["approvalPolicy"]);
+        }
+        let a_resume:std::result::Result<Value,Failure>=rpc.call("thread/resume",json!({"threadId":thread,"excludeTurns":true}));
+        let b_resume:std::result::Result<Value,Failure>=rpc.call("thread/resume",json!({"threadId":second,"excludeTurns":true}));
+        for (label,resume) in [("A",a_resume),("B",b_resume)]{
+            eprintln!("ISOLATED_RESUME_{label} {:?}",resume.as_ref().map(|v|json!({"id":v["thread"]["id"],"reviewer":v["approvalsReviewer"],"policy":v["approvalPolicy"]})));
+        }
+        let after_override:std::result::Result<Value,Failure>=rpc.call("thread/resume",json!({"threadId":thread,"excludeTurns":true,"config":{"mcp_servers.agent_chat.enabled_tools":["read_chat_skill"],"mcp_servers.agent_chat.default_tools_approval_mode":"auto"}}));
+        eprintln!("ISOLATED_RESUME_CONFIG_OVERRIDE {:?}",after_override.as_ref().map(|_|"ok"));
+        let a_catalog:Value=rpc.call("mcpServerStatus/list",json!({"threadId":thread,"serverName":"agent_chat"})).unwrap();
+        let b_catalog:Value=rpc.call("mcpServerStatus/list",json!({"threadId":second,"serverName":"agent_chat"})).unwrap();
+        eprintln!("ISOLATED_THREAD_CATALOGS A={:?} B={:?}",tools(&a_catalog),tools(&b_catalog));
+        write("auto",&["read_chat_skill"]);
+        let _:Value=rpc.call("config/mcpServer/reload",json!({})).unwrap();
+        let config:Value=rpc.call("config/read",json!({"includeLayers":false,"cwd":cwd})).unwrap();
+        assert_eq!(config["config"]["mcp_servers"]["agent_chat"]["default_tools_approval_mode"],"auto");
+        // Per-thread startup overrides are an independent supported candidate;
+        // the isolated user's config file remains untouched for both calls.
+        let disk_before=std::fs::read(home.join("config.toml")).unwrap();
+        let scoped:std::result::Result<Value,Failure>=rpc.call("thread/start",json!({"ephemeral":false,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user","config":{"mcp_servers.agent_chat.enabled_tools":["read_chat_skill","managed_status"],"mcp_servers.agent_chat.default_tools_approval_mode":"approve"}}));
+        let ordinary:Value=rpc.call("thread/start",json!({"ephemeral":false,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"})).unwrap();
+        eprintln!("ISOLATED_START_OVERRIDE {:?}",scoped.as_ref().map(|_|"ok"));
+        if let Ok(scoped)=scoped{
+            let c=scoped["thread"]["id"].as_str().unwrap();let d=ordinary["thread"]["id"].as_str().unwrap();
+            let cc:Value=rpc.call("mcpServerStatus/list",json!({"threadId":c,"serverName":"agent_chat"})).unwrap();
+            let dc:Value=rpc.call("mcpServerStatus/list",json!({"threadId":d,"serverName":"agent_chat"})).unwrap();
+            eprintln!("ISOLATED_START_CATALOGS override={:?} default={:?}",tools(&cc),tools(&dc));
+            let resumed:std::result::Result<Value,Failure>=rpc.call("thread/resume",json!({"threadId":c,"excludeTurns":true,"config":{"mcp_servers.agent_chat.enabled_tools":["read_chat_skill"],"mcp_servers.agent_chat.default_tools_approval_mode":"auto"}}));
+            eprintln!("ISOLATED_PERSISTENT_RESUME {:?}",resumed.as_ref().map(|v|json!({"same":v["thread"]["id"]==c,"turns":v["thread"]["turns"].as_array().map_or(0,Vec::len)})));
+            let cc:Value=rpc.call("mcpServerStatus/list",json!({"threadId":c,"serverName":"agent_chat"})).unwrap();
+            let dc:Value=rpc.call("mcpServerStatus/list",json!({"threadId":d,"serverName":"agent_chat"})).unwrap();
+            eprintln!("ISOLATED_AFTER_PERSISTENT_RESUME override={:?} default={:?}",tools(&cc),tools(&dc));
+        }
+        assert_eq!(std::fs::read(home.join("config.toml")).unwrap(),disk_before);
+        drop(rpc);store.begin_app_shutdown();server.abort();let _=server.await;drop(store);
+        // Only this synthetic scratch directory; an external process can keep
+        // the isolated Windows home open until it closes.
+        if let Err(e)=std::fs::remove_dir_all(&root){eprintln!("Synthetic fixture cleanup deferred: {e}");}
+    }
+    /// Real local App Server turn orchestration with a deterministic loopback
+    /// Responses fixture. The app-server never uses a real model provider.
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    #[ignore="explicit local Codex app-server persistence with a mocked local Responses provider"]
+    async fn local_codex_interturn_persistent_mcp_refresh(){
+        use http_body_util::BodyExt;
+        use std::sync::{Arc,Mutex};
+        let target=crate::project_context::canonical_existing(Path::new("target")).unwrap();
+        let root=target.join(format!("codex-interturn-{}",uuid::Uuid::new_v4()));
+        let home=root.join("codex");let cwd=root.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();std::fs::create_dir_all(&cwd).unwrap();
+        let seen=Arc::new(Mutex::new(Vec::<Value>::new()));
+        let mock_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url=format!("http://{}/v1",mock_listener.local_addr().unwrap());
+        let captured=seen.clone();
+        let mock=tokio::spawn(async move{
+            while let Ok((stream,_))=mock_listener.accept().await{
+                let captured=captured.clone();
+                tokio::spawn(async move{
+                    let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),hyper::service::service_fn(move |req:hyper::Request<hyper::body::Incoming>|{
+                        let captured=captured.clone();
+                        async move{
+                            let path=req.uri().path().to_owned();
+                            let bytes=req.into_body().collect().await.unwrap().to_bytes();
+                            let mut response=hyper::Response::builder();
+                            let body=if path.ends_with("/responses"){
+                                let input:Value=serde_json::from_slice(&bytes).unwrap();
+                                let raw=input["input"].to_string();
+                                let call_id=if raw.contains("A_FIFTH_APPROVAL"){Some("call_A_fixture")}else if raw.contains("B_FIFTH_APPROVAL"){Some("call_B_fixture")}else{None};
+                                let call_id=call_id.filter(|id|!input["input"].as_array().is_some_and(|items|items.iter().any(|i|i["type"]=="function_call_output"&&i["call_id"]==*id)));
+                                let n={let mut log=captured.lock().unwrap();log.push(input);log.len()};
+                                let rid=format!("resp_fixture_{n}");let mid=format!("msg_fixture_{n}");let txt=format!("FIXTURE_ASSISTANT_{n}");
+                                let item=if let Some(call_id)=call_id {json!({"id":mid,"type":"function_call","namespace":"mcp__agent_chat","name":"managed_connect","call_id":call_id,"arguments":"{\"model\":\"fixture-only\",\"wait_ms\":0}","status":"completed"})}
+                                else{json!({"id":mid,"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":txt,"annotations":[]}]})};
+                                let started=json!({"id":rid,"object":"response","created_at":1,"status":"in_progress","model":"gpt-5.2","output":[]});
+                                let done=json!({"id":rid,"object":"response","created_at":1,"status":"completed","model":"gpt-5.2","output":[item],"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}});
+                                let mut events=vec![json!({"type":"response.created","response":started})];
+                                if call_id.is_some(){events.push(json!({"type":"response.output_item.added","output_index":0,"item":item}));}
+                                else{
+                                    events.push(json!({"type":"response.output_item.added","output_index":0,"item":{"id":mid,"type":"message","role":"assistant","status":"in_progress","content":[]}}));
+                                    events.push(json!({"type":"response.output_text.delta","item_id":mid,"output_index":0,"content_index":0,"delta":txt}));
+                                }
+                                events.push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+                                events.push(json!({"type":"response.completed","response":done}));
+                                response=response.header("content-type","text/event-stream");
+                                events.iter().map(|e|format!("data: {}\n\n",e)).collect::<String>().replace("\n","
+")
+                            }else{
+                                response=response.status(404).header("content-type","application/json");
+                                json!({"error":{"message":"fixture supports only responses","type":"invalid_request_error"}}).to_string()
+                            };
+                            Ok::<_,std::convert::Infallible>(response.body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap())
+                        }
+                    })).await;
+                });
+            }
+        });
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(crate::mcp::serve(store.clone(),listener));
+        let write=|mode:&str,names:&[&str]|{
+            std::fs::write(home.join("config.toml"),format!("model_provider='fixture'\nmodel='gpt-5.2'\nthread_unload_delay_secs=1\n[model_providers.fixture]\nname='fixture'\nbase_url={}\nwire_api='responses'\nrequires_openai_auth=false\nsupports_websockets=false\nrequest_max_retries=0\nstream_max_retries=0\n[mcp_servers.agent_chat]\nurl={}\nenabled=true\nenabled_tools={}\ndefault_tools_approval_mode={}\n",json!(model_url),json!(url),json!(names),json!(mode)).replace("\n","
+")).unwrap();
+        };
+        write("auto",&["read_chat_skill"]);
+        let exe=installed_cli().unwrap();let mut rpc=Rpc::open_client(&exe,Some(&home),true).unwrap();
+        let cfg:Value=rpc.call("config/read",json!({"includeLayers":false,"cwd":cwd})).unwrap();
+        assert_eq!(cfg["config"]["model_provider"],"fixture");assert_eq!(cfg["config"]["model_providers"]["fixture"]["base_url"],model_url);
+        let a:Value=rpc.call("thread/start",json!({"ephemeral":false,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"})).unwrap();
+        let b:Value=rpc.call("thread/start",json!({"ephemeral":false,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user","config":{"mcp_servers.agent_chat.enabled_tools":["managed_status","managed_connect"],"mcp_servers.agent_chat.default_tools_approval_mode":"prompt"}})).unwrap();
+        let aid=a["thread"]["id"].as_str().unwrap();let bid=b["thread"]["id"].as_str().unwrap();assert_ne!(aid,bid);
+        assert_eq!(a["modelProvider"],"fixture");assert_eq!(b["modelProvider"],"fixture");
+        fn turn(rpc:&mut Rpc,id:&str,text:&str){
+            rpc.deadline=Instant::now()+Duration::from_secs(30);
+            let start:Value=rpc.call("turn/start",json!({"threadId":id,"input":[{"type":"text","text":text}]})).unwrap();
+            let tid=start["turn"]["id"].as_str().unwrap();
+            loop{
+                let event=if let Some(index)=rpc.diagnostic_notifications.iter().position(|v|v["method"]=="turn/completed"&&v["params"]["threadId"]==id&&v["params"]["turn"]["id"]==tid){
+                    rpc.diagnostic_notifications.remove(index)
+                }else{
+                    let bytes=rpc.output.recv_timeout(rpc.deadline.saturating_duration_since(Instant::now())).expect("mock turn completion");
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                };
+                if event["method"]=="turn/completed"&&event["params"]["threadId"]==id&&event["params"]["turn"]["id"]==tid{
+                    assert_eq!(event["params"]["turn"]["status"],"completed","{event}");break;
+                }
+                if let Some(request)=event.get("id").filter(|_|event.get("method").is_some()){
+                    eprintln!("INTERTURN_INTERACTIVE {} thread={id}",event["method"]);
+                    if event["method"]=="mcpServer/elicitation/request"{
+                        rpc.send(json!({"id":request,"result":{"action":"decline"}})).unwrap();
+                    }else if event["method"]=="tool/requestUserInput"{
+                        let question=&event["params"]["questions"][0];
+                        let key=question["id"].as_str().unwrap();
+                        let decline=question["options"].as_array().and_then(|v|v.iter().find(|o|o["label"].as_str().is_some_and(|l|l.to_lowercase().contains("decline")))).and_then(|o|o["label"].as_str()).unwrap_or("Decline");
+                        rpc.send(json!({"id":request,"result":{"answers":{key:{"answers":[decline]}}}})).unwrap();
+                    }else{rpc.send(json!({"id":request,"error":{"code":-32601,"message":"Fixture refuses interactive requests"}})).unwrap();}
+                }
+            }
+        }
+        turn(&mut rpc,aid,"A_FIRST_SYNTHETIC");turn(&mut rpc,bid,"B_FIRST_SYNTHETIC");
+        let before=std::fs::read(home.join("config.toml")).unwrap();
+        // Existing persisted A changes only its own config on a supported resume.
+        let resume:std::result::Result<Value,Failure>=rpc.call("thread/resume",json!({"threadId":aid,"excludeTurns":false,"config":{"mcp_servers.agent_chat.enabled_tools":["read_chat_skill","managed_status"],"mcp_servers.agent_chat.default_tools_approval_mode":"approve"}}));
+        eprintln!("INTERTURN_RESUME {:?}",resume.as_ref().map(|v|json!({"same":v["thread"]["id"]==aid,"turns":v["thread"]["turns"].as_array().map_or(0,Vec::len)})));
+        assert_eq!(std::fs::read(home.join("config.toml")).unwrap(),before);
+        write("auto",&["read_chat_skill","managed_get_project_context"]);
+        let global:Value=rpc.call("config/mcpServer/reload",json!({})).unwrap();eprintln!("INTERTURN_DEFAULT_RELOAD_ACK {global}");
+        let before=std::fs::read(home.join("config.toml")).unwrap();
+        turn(&mut rpc,aid,"A_SECOND_SYNTHETIC");turn(&mut rpc,bid,"B_SECOND_SYNTHETIC");
+        let unsub:Value=rpc.call("thread/unsubscribe",json!({"threadId":aid})).unwrap();
+        eprintln!("INTERTURN_UNSUBSCRIBE {unsub}");
+        let unload_deadline=Instant::now()+Duration::from_secs(8);
+        let mut unloaded=false;
+        while Instant::now()<unload_deadline{
+            let loaded:Value=rpc.call("thread/loaded/list",json!({})).unwrap();
+            let ids=loaded["data"].as_array().unwrap();
+            if !ids.iter().any(|id|id==aid){
+                assert!(ids.iter().any(|id|id==bid),"neighbor thread unexpectedly unloaded");unloaded=true;break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!("INTERTURN_UNLOADED_A {unloaded}");
+        if unloaded{
+            let resumed:Value=rpc.call("thread/resume",json!({"threadId":aid,"excludeTurns":false,"config":{"mcp_servers.agent_chat.enabled_tools":["managed_read_history","managed_connect"],"mcp_servers.agent_chat.default_tools_approval_mode":"approve"}})).unwrap();
+            assert_eq!(resumed["thread"]["id"],aid);
+            eprintln!("INTERTURN_REBOUND_A turns={}",resumed["thread"]["turns"].as_array().map_or(0,Vec::len));
+        }
+        assert_eq!(std::fs::read(home.join("config.toml")).unwrap(),before);
+        turn(&mut rpc,aid,"A_THIRD_SYNTHETIC");turn(&mut rpc,bid,"B_THIRD_SYNTHETIC");
+        let read:Value=rpc.call("thread/read",json!({"threadId":aid,"includeTurns":true})).unwrap();
+        assert_eq!(read["thread"]["id"],aid);eprintln!("INTERTURN_HISTORY_A turns={}",read["thread"]["turns"].as_array().map_or(0,Vec::len));
+        let read_b:Value=rpc.call("thread/read",json!({"threadId":bid,"includeTurns":true})).unwrap();
+        assert_eq!(read_b["thread"]["id"],bid);eprintln!("INTERTURN_HISTORY_B turns={}",read_b["thread"]["turns"].as_array().map_or(0,Vec::len));
+        write("auto",&["read_chat_skill","managed_list_dir"]);
+        let ack:Value=rpc.call("config/mcpServer/reload",json!({})).unwrap();eprintln!("INTERTURN_GLOBAL_RELOAD_ACK {ack}");
+        turn(&mut rpc,aid,"A_FOURTH_SYNTHETIC");turn(&mut rpc,bid,"B_FOURTH_SYNTHETIC");
+        let original_calls=store.local_mcp_tool_usage().unwrap().get("managed_connect").map_or(0,|v|v.calls);
+        turn(&mut rpc,aid,"A_FIFTH_APPROVAL");
+        let a_calls=store.local_mcp_tool_usage().unwrap().get("managed_connect").map_or(0,|v|v.calls);
+        turn(&mut rpc,bid,"B_FIFTH_APPROVAL");
+        let b_calls=store.local_mcp_tool_usage().unwrap().get("managed_connect").map_or(0,|v|v.calls);
+        eprintln!("INTERTURN_ACTUAL_MCP_CALLS before={original_calls} after_approve_A={a_calls} after_prompt_B={b_calls}");
+        let captured=seen.lock().unwrap();
+        for (i,payload) in captured.iter().enumerate(){
+            fn collect(v:&Value,out:&mut Vec<String>){
+                match v{
+                    Value::Object(o)=>{if let Some(name)=o.get("name").and_then(Value::as_str){out.push(name.to_owned());}for v in o.values(){collect(v,out)}},
+                    Value::Array(a)=>for v in a{collect(v,out)},_=>{}
+                }
+            }
+            let mut tools=vec![];
+            for ns in payload["tools"].as_array().unwrap_or(&vec![]){
+                if ns["name"].as_str().is_some_and(|n|n.contains("agent_chat")){collect(ns,&mut tools);}
+            }
+            let raw=payload["input"].to_string();
+            eprintln!("INTERTURN_REQUEST {} tools={:?} first_A={} second_A={} third_A={} fourth_A={} first_B={} second_B={} third_B={} fourth_B={}",i+1,tools,raw.contains("A_FIRST_SYNTHETIC"),raw.contains("A_SECOND_SYNTHETIC"),raw.contains("A_THIRD_SYNTHETIC"),raw.contains("A_FOURTH_SYNTHETIC"),raw.contains("B_FIRST_SYNTHETIC"),raw.contains("B_SECOND_SYNTHETIC"),raw.contains("B_THIRD_SYNTHETIC"),raw.contains("B_FOURTH_SYNTHETIC"));
+        }
+        assert_eq!(a_calls,original_calls+1,"explicit approve must invoke this synthetic harmless MCP tool");assert_eq!(b_calls,a_calls,"the separately prompted and declined tool must not invoke");
+        drop(captured);drop(rpc);store.begin_app_shutdown();server.abort();mock.abort();let _=server.await;let _=mock.await;drop(store);
+        if let Err(e)=std::fs::remove_dir_all(&root){eprintln!("Synthetic fixture cleanup deferred: {e}");}
+    }
+
+}
