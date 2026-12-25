@@ -127,7 +127,7 @@ impl Store {
                             let limit=context_budget.min(1024);
                             let (from,to,cut)=output_context(&bytes,m.start(),m.end(),context,limit);
                             let slice=&bytes[from..to];context_budget-=slice.len();context_limited|=cut;
-                            let (encoding,data)=match std::str::from_utf8(slice){Ok(text)=>("utf8",text.to_owned()),Err(_)=>("base64",base64::engine::general_purpose::STANDARD.encode(slice))};
+                            let (encoding,data)=match crate::output_text::utf8_text(slice){Some(text)=>("utf8",text.to_owned()),None=>("base64",base64::engine::general_purpose::STANDARD.encode(slice))};
                             row["context"]=json!({"start_offset":start+from as u64,"end_offset":start+to as u64,"encoding":encoding,"data":data,"truncated":cut});
                         }
                     }
@@ -304,7 +304,7 @@ pub(super) fn process_delta(db:&Connection,call:&Call,runtime:Option<&ProcessRun
         runtime.managed_page(stream,offset,limit)?
     }else if call.in_flight() {
         if offset!=0 {return Err("Output offset exceeds available length".into())}
-        ProcessOutputPage{start:0,bytes:vec![],available_prefix:0,tail_start:None,observed:0,limitation:None}
+        ProcessOutputPage{start:0,bytes:vec![],context_start:0,context:vec![],available_prefix:0,tail_start:None,observed:0,limitation:None}
     }else{
         let capture=call.output.as_ref().map(|out|if stream=="stdout"{&out.stdout}else{&out.stderr});
         let tail:Option<i64>=db.query_row("SELECT start_offset FROM proxy_process_tail WHERE message_id=?1 AND stream=?2",
@@ -312,32 +312,40 @@ pub(super) fn process_delta(db:&Connection,call:&Call,runtime:Option<&ProcessRun
         let tail_start=tail.map(|n|n as u64);
         let prefix=capture.filter(|s|s.sha256.is_some()).map_or(0,|s|s.stored_bytes as u64);
         let observed=capture.map_or(0,|s|s.observed_bytes);
-        let (start,bytes)=if offset<prefix{
-            let bytes=db.query_row("SELECT substr(bytes,?3,?4) FROM proxy_output WHERE message_id=?1 AND stream=?2",
-                params![mid,stream,offset as i64+1,limit as i64],|r|r.get(0)).optional().map_err(err)?
-                .ok_or("Recorded output missing")?;
-            (offset,bytes)
+        let (start,bytes,context_start,context)=if offset<prefix||tail_start.is_some_and(|tail|tail<=prefix){
+            let contiguous_end=if tail_start.is_some_and(|tail|tail<=prefix){observed}else{prefix};
+            if offset>contiguous_end{return Err("Output offset exceeds observed bytes".into());}
+            let end=offset.saturating_add(limit as u64).min(contiguous_end);
+            let context_end=end.saturating_add(crate::output_text::LOOKAHEAD as u64).min(contiguous_end);
+            let mut context:Vec<u8>=if prefix==0{Vec::new()}else{db.query_row("SELECT substr(bytes,1,?3) FROM proxy_output WHERE message_id=?1 AND stream=?2",
+                params![mid,stream,context_end.min(prefix) as i64],|r|r.get(0)).optional().map_err(err)?.ok_or("Recorded output missing")?};
+            if context_end>prefix{let tail=tail_start.ok_or("Recorded tail missing")?;let suffix:Vec<u8>=db.query_row("SELECT substr(bytes,?3,?4) FROM proxy_process_tail WHERE message_id=?1 AND stream=?2",
+                params![mid,stream,(prefix-tail) as i64+1,(context_end-prefix) as i64],|r|r.get(0)).optional().map_err(err)?.ok_or("Recorded tail missing")?;context.extend(suffix);}
+            let bytes=context.get(offset as usize..end as usize).ok_or("Recorded output length mismatch")?.to_vec();
+            (offset,bytes,0,context)
         }else if let Some(tail)=tail_start{
             if offset>observed{return Err("Output offset exceeds observed bytes".into());}
             let start=offset.max(tail);
-            let bytes=db.query_row("SELECT substr(bytes,?3,?4) FROM proxy_process_tail WHERE message_id=?1 AND stream=?2",
-                params![mid,stream,(start-tail) as i64+1,limit as i64],|r|r.get(0)).optional().map_err(err)?
-                .ok_or("Recorded tail missing")?;
-            (start,bytes)
+            let end=start.saturating_add(limit as u64).min(observed);
+            let context_end=end.saturating_add(crate::output_text::LOOKAHEAD as u64).min(observed);
+            let context:Vec<u8>=db.query_row("SELECT substr(bytes,1,?3) FROM proxy_process_tail WHERE message_id=?1 AND stream=?2",
+                params![mid,stream,(context_end-tail) as i64],|r|r.get(0)).optional().map_err(err)?.ok_or("Recorded tail missing")?;
+            let bytes=context.get((start-tail) as usize..(end-tail) as usize).ok_or("Recorded tail length mismatch")?.to_vec();
+            (start,bytes,tail,context)
         }else{
             if capture.is_some() && offset>observed{return Err("Output offset exceeds observed bytes".into());}
-            (offset,vec![])
+            (offset,vec![],offset,vec![])
         };
         let limitation=if tail_start.is_some_and(|tail|tail>prefix){Some("output_overrun".into())}
             else if tail_start==Some(prefix) && capture.is_some_and(|s|s.limitation.as_deref()==Some("capture_limit")){None}
             else if let Some(s)=capture{s.limitation.clone()}
             else if offset>0||!call.stdout.is_empty()||!call.stderr.is_empty(){Some("raw_output_unavailable".into())}
             else{None};
-        ProcessOutputPage{start,bytes,available_prefix:prefix,tail_start,observed,limitation}
+        ProcessOutputPage{start,bytes,context_start,context,available_prefix:prefix,tail_start,observed,limitation}
     };
-    let ProcessOutputPage{start,mut bytes,available_prefix,tail_start,observed,limitation}=page;
+    let ProcessOutputPage{start,mut bytes,context_start,context,available_prefix,tail_start,observed,limitation}=page;
     let end=if tail_start.is_some(){observed}else{available_prefix};
-    let contiguous_end=if start<available_prefix && tail_start!=Some(available_prefix){available_prefix}else{end};
+    let contiguous_end=if start<available_prefix && !tail_start.is_some_and(|tail|tail<=available_prefix){available_prefix}else{end};
     // Keep UTF-8 boundaries where possible. If a valid prefix can't fit or
     // the child emits binary data, bytes are still available, via base64.
     if let Err(e)=std::str::from_utf8(&bytes){
@@ -345,15 +353,23 @@ pub(super) fn process_delta(db:&Connection,call:&Call,runtime:Option<&ProcessRun
             bytes.truncate(e.valid_up_to());
         }
     }
+    // Decode against the contiguous retained prefix, never against arbitrary
+    // capture/page cuts. This is a presentation sidecar, not the byte payload.
+    let local_start=(start-context_start) as usize;
+    let projection=crate::output_text::project(&context,local_start..local_start+bytes.len());
+    if let Some(p)=&projection{if p.end>local_start&&p.end<local_start+bytes.len()&&start+(bytes.len() as u64)<contiguous_end{bytes.truncate(p.end-local_start);}}
     let next=start+bytes.len() as u64;
-    let (encoding,data)=match std::str::from_utf8(&bytes){
-        Ok(s) if !bytes.contains(&0)=>("utf8",s.to_owned()),
+    let text_projection=projection.filter(|p|p.transcoded&&p.end==local_start+bytes.len()).map(|p|json!({"text":p.text,"start_offset":start,"end_offset":next,"kind":"decoded_unicode"}));
+    let (encoding,data)=match crate::output_text::utf8_text(&bytes){
+        Some(s)=>("utf8",s.to_owned()),
         _=>("base64",base64::engine::general_purpose::STANDARD.encode(bytes)),
     };
-    Ok(json!({"offset":offset,"start_offset":start,"dropped_bytes":start.saturating_sub(offset),
+    let mut result=json!({"offset":offset,"start_offset":start,"dropped_bytes":start.saturating_sub(offset),
         "next_offset":next,"has_more":next<end,"encoding":encoding,
         "data":data,"available_bytes":available_prefix,"retained_tail_start":tail_start,
         "retained_bytes":available_prefix+tail_start.map_or(0,|t|observed.saturating_sub(t.max(available_prefix))),
         "archive_prefix_limit_bytes":crate::local_tool::MAX_STREAM_BYTES,"rolling_tail_limit_bytes":crate::local_tool::LIVE_TAIL_BYTES,
-        "observed_bytes":observed,"capture_limited":limitation.is_some(),"limitation":limitation}))
+        "observed_bytes":observed,"capture_limited":limitation.is_some(),"limitation":limitation});
+    if let Some(text)=text_projection{result["text_projection"]=text;}
+    Ok(result)
 }

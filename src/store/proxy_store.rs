@@ -780,6 +780,19 @@ fn raw_output_paging_exact_import_isolation_and_restart() {
     drop(s);let _=std::fs::remove_file(path);
 }
 
+#[cfg(all(test,feature="desktop"))]
+impl Store{
+    pub(crate) fn fixture_mixed_process_output(&self,agent:&str,token:&str)->(i64,String,Vec<u8>){
+        use crate::local_tool::{CapturedOutput,CapturedStream};
+        let (raw,expected)=crate::output_text::test_mixed_capture();
+        let (mid,mut call)=self.request_local_tool_at(agent,token,"mixed-output",Operation::Terminal{backend:crate::terminal::Backend::PowerShell,command:"mixed capture fixture".into(),timeout_seconds:5},"/fixture".into()).unwrap();
+        call.status="running".into();Self::set_proxy(&self.0.lock().unwrap(),mid,&call).unwrap();
+        call.status="failed".into();call.exit_code=Some(101);call.stdout="fixture output".into();call.stderr="historical preview".into();
+        let out=CapturedOutput{stdout:CapturedStream{bytes:b"fixture output".to_vec(),observed:14,limitation:None},stderr:CapturedStream{bytes:raw.clone(),observed:raw.len() as u64,limitation:None}};
+        self.finish_local_tool(mid,&mut call,Some(&out)).unwrap();(mid,expected,raw)
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn output_quota_does_not_replace_actual_outcome_and_incomplete_diff_is_rejected() {

@@ -459,6 +459,27 @@ mod anchoring_tests {
     }
 
     #[test]
+    fn native_mixed_process_capture_renders_readable_text_and_copies_raw_plus_projection(){
+        fn fixture(s:&State,_:&mut rune::Cx<State>)->El{
+            let mut out=col().key("mixed-fixture").w_full().min_w(0.).padding(10.).fill(c("#202329"));
+            for entry in &s.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{out=out.child(flat_header(g,s));if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.calls.len(){out=out.child(flat_call(g,i,s));}}}}out
+        }
+        fn settle(rt:&mut rune::Runtime<State>){for _ in 0..24{rt.frame(0.016);}}
+        fn click(rt:&mut rune::Runtime<State>,key:&str){let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);}
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();let auth=store.connect("mixed","Mixed capture fixture",None).unwrap();
+        let (mid,expected,raw)=store.fixture_mixed_process_output("mixed",&auth.session_token);
+        let page=store.owner_tool_output_page("mixed",mid,"stderr",0).unwrap().unwrap();assert_eq!(page.text,expected);assert!(!page.binary);assert_eq!(page.next,raw.len() as u64);
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),fixture,(900.,650.),rune::Env::new(true,1.));let board=rune::clipboard::memory();rt.use_clipboard(&board);rt.update(|s,_|{s.select("mixed".into());s.refresh();});settle(&mut rt);click(&mut rt,&format!("tool-group-header-{mid}"));
+        let text=rt.elements().into_iter().find(|e|e.text.as_deref()==Some(expected.as_str())).expect("expanded stderr must contain projected text");
+        assert!(!rt.elements().iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("base64"))));
+        rt.update(|_,tx|tx.select_text(text.path,0..expected.len()));rt.frame(0.016);rt.key(rune::KeyEvent{key:rune::Key::Command('c'),mods:rune::Mods{cmd:true,..Default::default()}});rt.frame(0.016);
+        assert_eq!(board.text().as_ref().map(|t|t.as_str()),Some(expected.as_str()));
+        click(&mut rt,&format!("tool-copy-{mid}"));let copied:serde_json::Value=serde_json::from_str(board.text().as_ref().unwrap()).unwrap();use base64::Engine;
+        assert_eq!(copied["exit_code"],101);assert_eq!(copied["stderr"]["encoding"],"base64");assert_eq!(copied["stderr"]["text_projection"]["text"],expected);assert_eq!(base64::engine::general_purpose::STANDARD.decode(copied["stderr"]["data"].as_str().unwrap()).unwrap(),raw);
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_TOOL_UI_PNG_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(2);let dir=std::path::PathBuf::from(dir);painter.capture_subtree(&mut rt,"mixed-fixture").unwrap().with_rgba(|w,h,rgba|image::save_buffer(dir.join("tool-mixed-output.png"),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();rt.update(|_,tx|tx.scroll_to_instant(format!("tool-stderr-{mid}"),0.,1.0e6));settle(&mut rt);painter.capture_subtree(&mut rt,"mixed-fixture").unwrap().with_rgba(|w,h,rgba|image::save_buffer(dir.join("tool-mixed-output-end.png"),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();}
+    }
+
+    #[test]
     fn native_tool_code_wraps_unbroken_output_with_exact_copy(){
         fn view(s:&String,_:&mut rune::Cx<String>)->El{
             col().key("tool-wrap-fixture").w_full().h_full().child(code_block(s,158.).key("tool-wrap"))

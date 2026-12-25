@@ -90,9 +90,10 @@ impl Store {
         let live=if call.in_flight(){self.3.active_processes.lock().unwrap().get(&mid).cloned()}else{None};
         let page=super::process_observation::process_delta(&db,&call,live.as_deref(),mid,stream,offset,8192)?;
         let get=|key:&str|page[key].as_u64().unwrap_or_default();
-        let text=page["data"].as_str().unwrap_or_default();
+        let projected=page["text_projection"]["text"].as_str();
+        let text=projected.or_else(||page["data"].as_str()).unwrap_or_default();
         if text.is_empty(){return Ok(None);}
-        Ok(Some(OwnerToolOutputPage{text:text.to_owned(),binary:page["encoding"]=="base64",
+        Ok(Some(OwnerToolOutputPage{text:text.to_owned(),binary:projected.is_none()&&page["encoding"]=="base64",
             start:get("start_offset"),next:get("next_offset"),observed:get("observed_bytes"),more:page["has_more"]==true}))
     }
     /// Owner-only original JavaScript for the exact expanded local tool receipt.
@@ -181,7 +182,7 @@ impl Store {
         }else{
             // Legacy captures did not retain raw bytes. Preserve existing small
             // text imports but reject their explicit incompleteness markers.
-            if call.stdout.contains("[output truncated")||call.stdout.contains("[output incomplete")||call.stdout.contains("[output read error]")||call.stdout.contains('\u{fffd}'){return Err("The saved output is incomplete or contains invalid text. Use a patch file.".into())}
+            if call.stdout.contains("[output truncated")||call.stdout.contains("[output incomplete")||call.stdout.contains("[output read error]")||call.stdout.contains("[binary output;")||call.stdout.contains('\u{fffd}'){return Err("The saved output is incomplete or contains invalid text. Use a patch file.".into())}
             call.stdout
         };
         Ok((stdout,call.root))
@@ -190,12 +191,15 @@ impl Store {
 
 #[cfg(any(feature="desktop",test))]
 fn encode_copy_bytes(bytes:Vec<u8>,complete:bool,observed:u64)->Value {
+    let projected=crate::output_text::project(&bytes,0..bytes.len()).filter(|p|p.transcoded&&p.end==bytes.len());
     let (encoding,data)=match String::from_utf8(bytes){
-        Ok(s) if !s.contains('\0')=>("utf-8",s),
+        Ok(s) if crate::output_text::utf8_text(s.as_bytes()).is_some()=>("utf-8",s),
         Ok(s)=>("base64",base64::engine::general_purpose::STANDARD.encode(s.as_bytes())),
         Err(e)=>("base64",base64::engine::general_purpose::STANDARD.encode(e.as_bytes())),
     };
-    json!({"encoding":encoding,"data":data,"complete":complete,"observed_bytes":observed})
+    let mut result=json!({"encoding":encoding,"data":data,"complete":complete,"observed_bytes":observed});
+    if let Some(p)=projected{result["text_projection"]=json!({"text":p.text,"kind":"decoded_unicode"});}
+    result
 }
 #[cfg(any(feature="desktop",test))]
 fn encode_copy_with_tail(mut prefix:Vec<u8>,complete:bool,mut observed:u64,tail:Option<(u64,Vec<u8>)>)->Value{
@@ -225,6 +229,6 @@ fn output_page(mid:i64,stream:&str,offset:usize,mut bytes:Vec<u8>,available:usiz
         if e.error_len().is_none()&&e.valid_up_to()>0&&offset+bytes.len()<available {bytes.truncate(e.valid_up_to());}
     }
     let next=offset+bytes.len();
-    let (encoding,data)=match std::str::from_utf8(&bytes){Ok(s) if !bytes.contains(&0)=>("utf8",s.to_owned()),_=>("base64",base64::engine::general_purpose::STANDARD.encode(&bytes))};
+    let (encoding,data)=match crate::output_text::utf8_text(&bytes){Some(s)=>("utf8",s.to_owned()),_=>("base64",base64::engine::general_purpose::STANDARD.encode(&bytes))};
     json!({"message_id":mid,"stream":stream,"offset":offset,"next_offset":next,"has_more":next<available,"encoding":encoding,"data":data,"capture":capture,"status":status,"live":live,"finished":!live,"available_bytes":available})
 }

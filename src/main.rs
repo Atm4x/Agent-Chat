@@ -9,6 +9,7 @@ mod windows_process;
 mod windows_pty;
 mod coding;
 mod local_tool;
+mod output_text;
 mod compiler_diagnostics;
 mod task_plan;
 mod managed_path;

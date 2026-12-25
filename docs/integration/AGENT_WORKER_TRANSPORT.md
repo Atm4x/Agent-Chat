@@ -147,7 +147,7 @@ and the exact current independently verified signed owner_message_id. External
 MCP keeps its existing scope and authorization checks. The starting folder
 is not an OS sandbox; selecting ConPTY does not change permissions. Start with
 `"output_cursor":{"stdout":0,"stderr":0}`. Observe the returned operation_id using
-`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. Each sample returns only `output_delta.stdout.data` and `output_delta.stderr.data`; the omitted cursor means byte zero. Follow `next_action` until done or truncated; stop on steering. Default `max_output_tokens=10000`
+`get_operation` with the last processed `next_output_cursor`; reserve `write_stdin` for sending input. Each sample returns bounded raw byte windows in `output_delta.stdout.data` and `output_delta.stderr.data`; the omitted cursor means byte zero. When confident Unicode decoding requires transcoding (including mixed UTF-16 and UTF-8), `text_projection.text` is a readable sidecar with original byte offsets. `encoding` and `data` always retain the original bytes; ambiguous or binary output remains base64. Follow `next_action` until done or truncated; stop on steering. Default `max_output_tokens=10000`
 uses a byte estimate capped at 32 KiB of raw output per sample, not a tokenizer.
 Cursor windows are independent lossless UTF-8/base64 streams. Poll retries
 use the last committed cursor; there is no server-side consumption.

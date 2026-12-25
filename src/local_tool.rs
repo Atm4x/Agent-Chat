@@ -122,7 +122,11 @@ struct Captured { bytes: Vec<u8>, tail:VecDeque<u8>, observed: u64, done: bool, 
 impl Captured {
     fn text(&self, finished:bool, preview_limit:usize)->String {
         let prefix=&self.bytes[..self.bytes.len().min(preview_limit)];
-        let mut s=String::from_utf8_lossy(prefix).into_owned();
+        let context=&self.bytes[..self.bytes.len().min(prefix.len().saturating_add(crate::output_text::LOOKAHEAD))];
+        let mut s=match crate::output_text::project(context,0..prefix.len()){
+            Some(p) if p.end==prefix.len()||prefix.len()<self.bytes.len()=>p.text,
+            _=>{use base64::Engine;format!("[binary output; base64: {}]",base64::engine::general_purpose::STANDARD.encode(prefix))}
+        };
         if self.observed>prefix.len() as u64 {s.push_str("\n[output truncated; use recorded output if available]");}
         if finished && !self.done {s.push_str("\n[output incomplete: pipe still open]");}
         if self.read_error {s.push_str("\n[output read error]");}
@@ -141,7 +145,7 @@ pub struct CapturedOutput { pub stdout:CapturedStream, pub stderr:CapturedStream
 impl CapturedStream {
     pub fn summary(&self, stored:bool)->StreamSummary {
         let digest=stored.then(||ring::digest::digest(&ring::digest::SHA256,&self.bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect());
-        StreamSummary{observed_bytes:self.observed,stored_bytes:if stored{self.bytes.len()}else{0},complete:stored&&self.limitation.is_none(),utf8_text:stored&&std::str::from_utf8(&self.bytes).is_ok()&&!self.bytes.contains(&0),sha256:digest,limitation:if stored{self.limitation.map(str::to_owned)}else{Some("chat_storage_quota".into())}}
+        StreamSummary{observed_bytes:self.observed,stored_bytes:if stored{self.bytes.len()}else{0},complete:stored&&self.limitation.is_none(),utf8_text:stored&&crate::output_text::utf8_text(&self.bytes).is_some(),sha256:digest,limitation:if stored{self.limitation.map(str::to_owned)}else{Some("chat_storage_quota".into())}}
     }
 }
 /// Text preview of combined ConPTY output, not a VT screen emulator. The
@@ -264,19 +268,24 @@ impl ProcessRuntime {
         if offset>g.observed{return Err("Output offset exceeds observed bytes".into());}
         let prefix=g.bytes.len() as u64;
         let tail_start=g.observed-g.tail.len() as u64;
-        let (start,bytes)=if offset<prefix {
-            let end=(offset as usize+limit).min(g.bytes.len());
-            (offset,g.bytes[offset as usize..end].to_vec())
+        let (start,bytes,context_start,context)=if offset<prefix||(!g.tail.is_empty()&&tail_start<=prefix) {
+            let end=offset.saturating_add(limit as u64).min(if tail_start<=prefix{g.observed}else{prefix});
+            let context_end=end.saturating_add(crate::output_text::LOOKAHEAD as u64).min(if tail_start<=prefix{g.observed}else{prefix});
+            let mut context=g.bytes[..(context_end.min(prefix) as usize)].to_vec();
+            if context_end>prefix{context.extend(g.tail.range((prefix-tail_start) as usize..(context_end-tail_start) as usize).copied());}
+            (offset,context[offset as usize..end as usize].to_vec(),0,context)
         }else if !g.tail.is_empty(){
             let start=offset.max(tail_start);
             let head=(start-tail_start) as usize;
-            (start,g.tail.range(head..(head+limit).min(g.tail.len())).copied().collect())
-        }else{(offset,vec![])};
+            let end=(head+limit).min(g.tail.len());
+            let context=g.tail.range(..(end+crate::output_text::LOOKAHEAD).min(g.tail.len())).copied().collect();
+            (start,g.tail.range(head..end).copied().collect(),tail_start,context)
+        }else{(offset,vec![],offset,vec![])};
         let gap=tail_start>prefix&&!g.tail.is_empty();
         let limitation=if g.read_error{Some("pipe_read_error")}
             else if gap{Some("output_overrun")}
             else if g.frozen&&!g.done{Some("pipe_still_open")}else{None};
-        Ok(ProcessOutputPage{start,bytes,available_prefix:prefix,
+        Ok(ProcessOutputPage{start,bytes,context_start,context,available_prefix:prefix,
             tail_start:(!g.tail.is_empty()).then_some(tail_start),observed:g.observed,
             limitation:limitation.map(str::to_owned)})
     }
@@ -289,6 +298,8 @@ impl ProcessRuntime {
 pub(crate) struct ProcessOutputPage {
     pub(crate) start:u64,
     pub(crate) bytes:Vec<u8>,
+    pub(crate) context_start:u64,
+    pub(crate) context:Vec<u8>,
     pub(crate) available_prefix:u64,
     pub(crate) tail_start:Option<u64>,
     pub(crate) observed:u64,

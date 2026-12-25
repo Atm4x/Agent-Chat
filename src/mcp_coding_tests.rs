@@ -308,6 +308,25 @@ async fn exit_wait_short_output_long_deadline_and_cursor_no_replay(){
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn managed_mixed_encoding_keeps_exact_bytes_and_readable_projection_across_pages(){
+    use base64::Engine;
+    let (s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("agent-chat-mixed-output-{}",uuid::Uuid::new_v4()));fs::create_dir(&root).unwrap();
+    let (raw,expected)=crate::output_text::test_mixed_capture();fs::write(root.join("capture.bin"),&raw).unwrap();
+    fs::write(root.join("probe.py"),"import sys\nsys.stderr.buffer.write(open('capture.bin','rb').read())\nsys.stderr.buffer.flush()\nsys.exit(101)\n").unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();s.authorize_synthetic_owner_for_acceptance();
+    let aid=base["assignment_id"].as_str().unwrap();let signed=s.send_user_composed_to(&chat,Some(aid),"signed mixed output fixture",&[],None).unwrap();client.call("managed_read_inbox",json!({})).await;client.accept_fixture(with(&base,json!({"message_id":signed}))).await;
+    let out=client.call("managed_exec_command",with(&base,json!({"cmd":"python -u probe.py","owner_message_id":signed,"request_id":"mixed-encoding","output_window_bytes":32768}))).await;
+    assert_eq!(out["exit_code"],101,"{out}");let mid=out["operation_id"].as_i64().unwrap();
+    let first=&out["output_delta"]["stderr"];assert_eq!(first["encoding"],"base64");assert_eq!(first["text_projection"]["text"],expected);assert_eq!(base64::engine::general_purpose::STANDARD.decode(first["data"].as_str().unwrap()).unwrap(),raw);
+    let mut rebuilt=Vec::new();let mut decoded=String::new();let mut cursor=json!({"stdout":0,"stderr":0});
+    loop{let v=client.call("managed_get_operation",with(&base,json!({"operation_id":mid,"output_cursor":cursor,"output_window_bytes":31,"yield_time_ms":0}))).await;let p=&v["output_delta"]["stderr"];let data=p["data"].as_str().unwrap();let bytes=if p["encoding"]=="base64"{base64::engine::general_purpose::STANDARD.decode(data).unwrap()}else{data.as_bytes().to_vec()};rebuilt.extend(bytes);decoded.push_str(p["text_projection"]["text"].as_str().unwrap_or(data));let next=v["next_output_cursor"].clone();if p["has_more"]==false{break;}assert!(next["stderr"].as_u64().unwrap()>cursor["stderr"].as_u64().unwrap());cursor=next;}
+    assert_eq!(rebuilt,raw);assert_eq!(decoded,expected);assert_eq!(s.owner_tool_output_page(&chat,mid,"stderr",0).unwrap().unwrap().text,expected);
+    client.close().await;server.abort();let _=server.await;fs::remove_file(root.join("probe.py")).unwrap();fs::remove_file(root.join("capture.bin")).unwrap();fs::remove_dir(&root).unwrap();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn managed_process_proves_launch_quiet_byte_cursor_retry_and_durable_copy() {
     let (s,mut client,base,chat,server)=coding_fixture().await;
     let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
