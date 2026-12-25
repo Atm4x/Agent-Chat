@@ -3776,6 +3776,28 @@ pub(super) mod lifecycle_http_tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn jsx_entities_http_reply_preserves_source_and_readable_projection(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("JSX entity fixture",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut client=Client::connect(url).await;
+        let credential=client.call("managed_connect",json!({"model":"entity fixture","wait_ms":0})).await;
+        let bound=s.assign_pool_runtime(credential["run_id"].as_str().unwrap(),&chat).unwrap();
+        let instruction=s.send_user_composed_to(&chat,Some(&bound.id),"Synthetic entity request",&[],None).unwrap();
+        client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":instruction})).await;
+        let jsx="ui;<Document><Text>R&amp;D &lt;Tag&gt; &amp;amp;</Text><Text text='R&D'/><Markdown text='&amp;amp;'/></Document>";
+        let args=json!({"jsx":jsx,"kind":"final","request_id":"entity-final","finish_through_message_id":instruction});
+        let receipt=client.call("managed_send_message",args.clone()).await;let mid=receipt["message_id"].as_i64().unwrap();
+        assert_eq!(client.call("managed_send_message",args).await["message_id"],mid);
+        let row=s.history(&chat).unwrap().into_iter().find(|r|r.id==mid).unwrap();
+        assert!(row.text.contains(jsx));
+        assert_eq!(crate::message_format::jsx_flow_copy_text(&row.text).as_deref(),Some("R&D <Tag> &amp;\n\nR&D\n\n&amp;"));
+        server.abort();
+    }
+
     #[cfg(feature="desktop")]
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn native_wasmi_math_preview_geometry_and_pixels(){

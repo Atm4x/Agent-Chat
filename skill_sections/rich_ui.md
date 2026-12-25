@@ -82,6 +82,12 @@ forms and attachments.
   in component properties follow the documented schema (`row_checks`,
   `min_column_width` in a legacy `style` object). Use quoted literal attributes
   for exact text and literal braces.
+- Standard semicolon-terminated JSX character references decode once in literal
+  text and quoted attributes: `R&amp;D` and `R&D` both display `R&D`, and
+  `&lt;Tag&gt;` displays literal `<Tag>`, not a child tag. Named references
+  and decimal/hex Unicode references are supported; unknown references remain
+  literal. `&amp;amp;` displays `&amp;`. Expression string literals are not
+  entity-decoded; Markdown and Math payloads retain their own escaping rules.
 - `state name = literal;` is writable; `derive name = expression;` is
   read-only and dependency-ordered. Unknown references, type mismatches and
   cycles are rejected. `<Text>Value: {expr}</Text>` and `<Text value={expr}/>`

@@ -6,6 +6,77 @@ type Result<T> = std::result::Result<T, String>;
 // Dense literal point arrays consume several parser steps per coordinate.
 // This is separate from the byte, nesting, and scene geometry limits.
 const MAX_MARKUP_STEPS: usize = 50_000;
+
+/// Decode one complete, semicolon-terminated JSX character reference. Only isolated
+/// alphanumeric names are passed to the existing CommonMark HTML entity table: no
+/// surrounding text, tags, Markdown syntax or secondary decoding is involved.
+fn entity_at(s: &str) -> Option<(usize, String)> {
+    let body = s.strip_prefix('&')?;
+    // The longest standard HTML named entity is 31 ASCII characters. A bounded
+    // lookahead also prevents quadratic scanning of malformed ampersands.
+    let end = body.as_bytes().iter().take(40).position(|&b| b == b';')?;
+    let name = &body[..end];
+    let value = if let Some(number) = name.strip_prefix('#') {
+        let (radix, digits) = number.strip_prefix(['x', 'X']).map_or((10, number), |s| (16, s));
+        if digits.is_empty() || !digits.bytes().all(|b| if radix == 16 { b.is_ascii_hexdigit() } else { b.is_ascii_digit() }) {
+            return None;
+        }
+        // Invalid Unicode scalar values are the replacement character, as in
+        // CommonMark/HTML numeric references, never a NUL or a surrogate.
+        let ch = u32::from_str_radix(digits, radix).ok().and_then(char::from_u32)
+            .filter(|&ch| ch != '\0').unwrap_or('\u{fffd}');
+        ch.to_string()
+    } else {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) { return None; }
+        match name {
+            "amp" | "AMP" => "&".into(), "lt" | "LT" => "<".into(), "gt" | "GT" => ">".into(),
+            "quot" | "QUOT" => "\"".into(), "apos" => "'".into(), "nbsp" => "\u{a0}".into(),
+            _ => {
+                let encoded = &s[..end + 2];
+                let mut value = String::new();
+                for event in pulldown_cmark::Parser::new(encoded) {
+                    if let pulldown_cmark::Event::Text(text) = event { value.push_str(&text); }
+                }
+                if value == encoded || value.is_empty() { return None; }
+                value
+            }
+        }
+    };
+    Some((end + 2, value))
+}
+
+fn decode_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some((n, value)) = entity_at(rest) {
+            out.push_str(&value);
+            rest = &rest[n..]; // Never scan the replacement again.
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Legacy {{name}} interpolation is syntax in this DSL. An entity must not
+/// manufacture a new interpolation or change a template's identifier.
+fn template_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(at) = rest.find("{{") {
+        rest = &rest[at + 2..];
+        if let Some(end) = rest.find("}}") {
+            out.push(&rest[..end]); rest = &rest[end + 2..];
+        } else { break; }
+    }
+    out
+}
+
 pub fn recognizes(source: &str) -> bool {
     let source = source.trim_start();
     source.starts_with('<')
@@ -611,11 +682,13 @@ impl<'a> Parser<'a> {
         let mut parts = Vec::new();
         let mut literal = String::new();
         let mut has_expr = false;
+        let mut has_legacy = false;
         while !self.rest().starts_with('<') {
             if self.rest().is_empty() {
                 return self.fail("Missing closing tag");
             }
             if self.eat("{{") {
+                has_legacy = true;
                 let end = self
                     .rest()
                     .find("}}")
@@ -627,7 +700,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat("{") {
                 if !literal.is_empty() {
-                    self.push(&mut parts, Value::from(std::mem::take(&mut literal)))?;
+                    self.push(&mut parts, Value::from(decode_entities(&std::mem::take(&mut literal))))?;
                 }
                 let expr = self.expr(0, depth + 1)?;
                 self.ws();
@@ -641,17 +714,19 @@ impl<'a> Parser<'a> {
                 literal.push(self.take_char()?);
             }
         }
-        let literal = literal.trim_end().to_owned();
+        let literal = literal.trim_end();
+        let decoded = decode_entities(literal);
         if !has_expr {
-            return Ok((literal, None));
+            if template_tokens(literal) != template_tokens(&decoded) {
+                if !has_legacy { return Ok((String::new(), Some(decoded.into()))); }
+                return self.fail("Entity cannot introduce or alter a legacy text template");
+            }
+            return Ok((decoded, None));
         }
-        if !literal.is_empty() {
-            parts.push(literal.into());
+        if !decoded.is_empty() {
+            parts.push(decoded.into());
         }
-        if parts
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.contains("{{")))
-        {
+        if has_legacy {
             return self.fail("Use either expression text or legacy interpolation, not both");
         }
         fn join(parts: &[Value]) -> Value {
@@ -838,7 +913,22 @@ impl<'a> Parser<'a> {
                 self.expect("}")?;
                 if kind.starts_with("scene_"){self.scene_click(v)?}else{v}
             } else if self.quoted() {
-                Value::from(self.string()?)
+                let literal = self.string()?;
+                if matches!((kind.as_str(), k.as_str()), ("markdown", "text") | ("math", "tex")) {
+                    Value::from(literal) // Embedded languages own their escaping.
+                } else {
+                    let decoded = decode_entities(&literal);
+                    if template_tokens(&literal) != template_tokens(&decoded) {
+                        if kind == "text" && k == "text" && template_tokens(&literal).is_empty() {
+                            k = "value".into();
+                            Value::from(decoded) // ComputedText literal; no interpolation.
+                        } else if kind == "button" && k == "label" && template_tokens(&literal).is_empty() {
+                            call("concat", vec![decoded.into(), "".into()])
+                        } else {
+                            return self.fail("Entity cannot introduce or alter a legacy attribute template");
+                        }
+                    } else { Value::from(decoded) }
+                }
             } else {
                 self.expect("{")?;
                 let v = self.expr(0, depth + 1)?;
@@ -996,7 +1086,17 @@ impl<'a> Parser<'a> {
                 let Some(end) = self.rest().find('<') else {
                     return self.fail("Missing closing tag");
                 };
-                body = Some(self.rest()[..end].trim_end().to_owned());
+                let literal = self.rest()[..end].trim_end();
+                if kind == "markdown" {
+                    body = Some(literal.to_owned());
+                } else {
+                    let decoded = decode_entities(literal);
+                    if template_tokens(literal) != template_tokens(&decoded) {
+                        if matches!(kind.as_str(), "text" | "button") && template_tokens(literal).is_empty() {
+                            text_expr = Some(if kind == "button" { call("concat", vec![decoded.into(), "".into()]) } else { decoded.into() });
+                        } else { return self.fail("Entity cannot introduce or alter a legacy text template"); }
+                    } else { body = Some(decoded); }
+                }
                 self.at += end;
             } else {
                 return self.fail("Expected child tag or closing tag");
@@ -1004,6 +1104,7 @@ impl<'a> Parser<'a> {
         }
         if let Some(expr) = text_expr {
             if kind=="text"{m.insert("type".into(), "computed_text".into());}
+            let expr = if kind == "button" && expr.as_str().is_some() { call("concat", vec![expr, "".into()]) } else { expr };
             self.put(&mut m, if kind=="button"{"label"}else{"value"}, expr)?;
         } else if let Some(text) = body {
             self.put(
@@ -1593,6 +1694,29 @@ fn snake(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jsx_entities_are_single_pass_unicode_literals() {
+        let raw="R&amp;D R&D &lt;Tag&gt; &quot;hi&quot; &apos;x&apos; &nbsp; &#65; &#x1F600; &copy; &NotEqualTilde; &unknown; &amp;amp; &#0; &#xD800; &#1114112; &unterminated";
+        let expected="R&D R&D <Tag> \"hi\" 'x' \u{a0} A 😀 © ≂\u{338} &unknown; &amp; � � � &unterminated";
+        assert_eq!(decode_entities(raw),expected);
+        assert_eq!(decode_entities("a&\u{0436}; &#xGG; &#; &#x; &#123456789012345678901234567890;"),"a&\u{0436}; &#xGG; &#; &#x; �");
+        let doc=format!("<Document><Section title='R&amp;D'><Text>{raw}</Text><Text text='R&amp;D'/><Text text={{'R&amp;D'}}/><Markdown text='&amp;amp;'/><Math tex='x&amp;y'/></Section></Document>");
+        let lowered=lower(&doc).unwrap();let section=&lowered["children"][0];
+        assert_eq!(section["title"],"R&D");
+        assert_eq!(section["children"][0]["text"],expected);
+        assert_eq!(section["children"][1]["text"],"R&D");
+        assert_eq!(section["children"][2]["text"],"R&amp;D"); // expression string is not JSX text
+        assert_eq!(section["children"][3]["text"],"&amp;amp;"); // embedded Markdown owns decoding
+        assert_eq!(section["children"][4]["tex"],"x&amp;y");
+        let copy=crate::message_format::jsx_flow_copy_text(&crate::message_format::frame_jsx_flow("ui;<Document><Text>R&amp;D &lt;Tag&gt; &amp;amp;</Text><Text>R&D</Text><Text>{'R&amp;D'}</Text><Markdown text='&amp;amp;'/></Document>").unwrap()).unwrap();
+        assert_eq!(copy,"R&D <Tag> &amp;\n\nR&D\n\nR&amp;D\n\n&amp;");
+        let brace="ui;state n=9;<Document><Text>&#123;&#123;n&#125;&#125;</Text><Text text='&#123;&#123;n&#125;&#125;'/><Text>R&amp;D {n} &amp;amp;</Text></Document>";
+        let copy=crate::message_format::jsx_flow_copy_text(&crate::message_format::frame_jsx_flow(brace).unwrap()).unwrap();
+        assert_eq!(copy,"{{n}}\n\n{{n}}\n\nR&D 9 &amp;");
+        assert!(lower("ui;state n=9;<Text>{{n}} &#123;&#123;n&#125;&#125;</Text>").is_err());
+        assert_eq!(lower("ui;<Markdown>&lt;Tag&gt; &amp;amp;</Markdown>").unwrap()["text"],"&lt;Tag&gt; &amp;amp;");
+    }
+
     #[test]
     fn native_jsx_accepts_dense_motherboard_scene_without_raising_other_limits() {
         use std::fmt::Write as _;

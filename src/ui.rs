@@ -2054,6 +2054,24 @@ mod tool_render_regression {
     }
 
     #[test]
+    fn native_jsx_entities_render_and_copy_once(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let credential=store.connect("entities-fixture","Reply",None).unwrap();
+        let raw="ui;<Document><Section title='Research &amp; Development'><Text>R&amp;D &lt;Tag&gt; &amp;amp; &#x1F600;</Text><Text text='R&D'/><Text>{'R&amp;D'}</Text><Markdown text='&amp;amp;'/></Section></Document>";
+        let framed=crate::message_format::frame_jsx_flow(raw).unwrap();
+        let mid=store.send_agent("entities-fixture",&credential.session_token,&framed,"entities-final").unwrap();
+        let mut rt=rune::Runtime::new(State::new(store,"render fixture".into()),view,(950.,720.),rune::Env::new(true,1.));
+        let board=rune::clipboard::memory();rt.use_clipboard(&board);settle(&mut rt);
+        for expected in ["Research & Development","R&D <Tag> &amp; 😀","R&D","R&amp;D","&amp;"]{assert!(visible_text(&rt,expected),"native missing {expected}");}
+        let key=format!("copy-reply-{mid}");let [x,y,w,h]=rt.elements().iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);rt.frame(0.016);
+        assert_eq!(board.text().as_deref().map(String::as_str),Some("Research & Development\n\nR&D <Tag> &amp; 😀\n\nR&D\n\nR&amp;D\n\n&amp;"));
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_JSX_ENTITIES_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join("jsx-entities.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn native_rune_final_jsx_flow_copies_readable_text() {
         let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
         let credential=store.connect("flow-fixture","Reply",None).unwrap();
