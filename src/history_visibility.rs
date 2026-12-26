@@ -7,6 +7,8 @@ pub(crate) struct ViewToken {
     timeline_epoch:u64,
 }
 
+impl ViewToken{pub(crate) fn same_generation(self,other:Self)->bool{self.generation==other.generation}}
+
 #[derive(Default, Debug)]
 pub(crate) struct HistoryVisibility {
     generation: u64,
@@ -45,6 +47,7 @@ impl HistoryVisibility {
         if eligible { self.visible.last().copied() } else { None }
     }
     pub(crate) fn preserve_window(&self) -> bool { self.at_bottom == Some(false) }
+    pub(crate) fn at_bottom(&self) -> bool { self.at_bottom == Some(true) }
     pub(crate) fn report_at_bottom(&mut self, generation: u64, at: bool) -> bool {
         if generation != self.generation { return false; }
         let changed = self.at_bottom != Some(at);

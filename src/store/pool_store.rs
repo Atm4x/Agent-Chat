@@ -216,6 +216,7 @@ impl Store {
                 role TEXT NOT NULL,
                 source TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS pool_managed_operation_history ON pool_message_origin(run_id,assignment_id,message_id) WHERE source='managed_proxy';
             CREATE TABLE IF NOT EXISTS pool_stop_requests(
                 run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
                 phase TEXT NOT NULL CHECK(phase IN ('pending','accepted','declined','reported_stopped')),
@@ -1568,7 +1569,7 @@ impl Store {
                     "bootstrap_pending":profile=="isolation_pending","process_isolation":isolation,
                     "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"},
                     "full_mode_scope":"host executor permissions; not a claim of machine-wide access"},
-                "code_mode_runtime":crate::code_mode::runtime_availability(),
+                "code_mode_runtime":crate::code_mode::runtime_availability_for_timeout(timeout),
                 "lsp":crate::coding::lsp::capabilities(),"dap":crate::coding::dap::capabilities(),
                 "write_forbidden":write_forbidden,
                 "initial_managed_cwd":".","workspace_display":display,
@@ -1585,7 +1586,7 @@ impl Store {
             "approved_roots":[],"shell_execution":{"initial_cwd":null,"cwd_display":null,"workdir_parameter":"workspace_relative",
                 "profile":"workspace_unavailable","mode":mode,"profile_ready":false,"max_timeout_ms":timeout_ms,"timeout_unlimited":timeout==0,"bootstrap_pending":false,"process_isolation":"unavailable_or_unconfirmed",
                 "process_launch_observed":false,"default_shell":if cfg!(windows){"powershell"}else{"sh"}},
-            "code_mode_runtime":crate::code_mode::runtime_availability(),
+            "code_mode_runtime":crate::code_mode::runtime_availability_for_timeout(timeout),
             "lsp":crate::coding::lsp::capabilities(),"dap":crate::coding::dap::capabilities(),
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
             "managed_shell_profile":"workspace_unavailable","managed_shell_mode":mode,"managed_shell_schedule":null,
@@ -2342,11 +2343,15 @@ impl Store {
         if &self.code_scope_db(&db,&a)?!=scope {
             return Err("STEERING_REQUIRED: Code Mode scope changed before start".into());
         }
-        if code.len()>262144{return Err("Code Mode source exceeds retained input limit".into());}
+        if code.len()>crate::code_mode::MAX_SOURCE{return Err("Code Mode source exceeds request budget".into());}
         if let Some(link)=link{Self::verify_patch_link_db(&db,run,token,assignment,link)?;}
         let key=request_id.map(|k|Self::code_request_key(assignment,k)).unwrap_or_else(||format!("code-cell:{cell_id}"));
+        let owner_timeout=Self::managed_shell_timeout_seconds(&db)?;
+        let lease:i64=db.query_row("SELECT lease_expires_at FROM pool_runs WHERE id=?1",[run],|r|r.get(0)).map_err(err)?;
+        let expires_at=if owner_timeout==0{lease as u64}else{(now() as u64).saturating_add(owner_timeout).min(lease as u64)};
+        crate::file_io::require_space(&super::artifact_store::object_root(&db)?,code.len() as u64+4096)?;
         let call=Call{operation:Operation::CodeMode{cell_id:cell_id.to_owned(),code_bytes:code.len()},
-            root:scope.2.clone(),status:"running".into(),expires_at:(now()+300) as u64,
+            root:scope.2.clone(),status:"running".into(),expires_at,
             stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:Some(0),
             output:None,cancel_requested:false,trace:None,diagnostics:vec![]};
         let mid=Self::append(&db,&a.chat_id,"tool",&json(&call)?,&key)?;
@@ -2520,19 +2525,23 @@ impl Store {
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
             "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
     }
-    pub(crate) fn coding_input(&self,run:&str,token:&str,assignment:&str,mid:i64,chars:&str)->Result<()> {
+    pub(crate) fn coding_input(&self,run:&str,token:&str,assignment:&str,mid:i64,chars:&str,stop:&std::sync::atomic::AtomicBool)->Result<()> {
         use std::io::Write;
         let call=self.pool_read_result(run,token,assignment,mid)?;
         if !matches!(call.operation,crate::local_tool::Operation::Coding{tool:crate::coding::Tool::ExecCommand{interactive:true,..}}){
             return Err("Session does not accept input. Start with tty=true for ConPTY or pipe_input=true for non-PTY stdin.".into())
         }
         let process=self.3.active_processes.lock().unwrap().get(&mid).cloned().ok_or("Session is not running")?;
-        if chars.len()>4096{return Err("Terminal input is limited to 4096 UTF-8 bytes per call".into());}
+        if chars.len()>4*1024*1024{return Err("Terminal input exceeds 4 MiB request budget".into());}
         let mut guard=process.stdin.try_lock().map_err(|_|"Terminal input is already busy")?;
         if process.cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Operation is stopping".into());}
         let pipe=guard.as_mut().ok_or("Input pipe not ready or closed")?;
         self.admit_proxy_worker(mid)?;
-        pipe.write_all(chars.as_bytes()).map_err(|e|e.to_string())?;
+        for chunk in chars.as_bytes().chunks(16*1024){
+            if stop.load(std::sync::atomic::Ordering::Acquire)||process.cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Terminal input may have been partially written; do not replay".into());}
+            self.admit_proxy_worker(mid).map_err(|e|format!("Terminal input may have been partially written; do not replay: {e}"))?;
+            pipe.write_all(chunk).map_err(|e|format!("Terminal input may have been partially written: {e}"))?;
+        }
         pipe.flush().map_err(|e|e.to_string())
     }
     pub(crate) fn coding_resize(&self,run:&str,token:&str,assignment:&str,mid:i64,size:crate::local_tool::PtySize)->Result<()> {

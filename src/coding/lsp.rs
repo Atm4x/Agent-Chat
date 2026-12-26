@@ -75,15 +75,16 @@ impl Server {
 /// Discover the actual supported adapters, without pretending a process or
 /// any particular project has already been initialized. Launch on demand.
 pub(crate) fn capabilities()->Value{
-    json!({"tool":"managed_lsp","server_choices":["rust-analyzer","clangd"],"project_argument":"explicit_or_selected_chat_project","initialization":"lazy_on_request","profile_required":"full","requires_current_verified_owner_instruction":true,"max_idle_sessions":4,"idle_ttl_ms":60000,"max_session_age_ms":300000})
+    json!({"tool":"managed_lsp","server_choices":["rust-analyzer","clangd"],"project_argument":"explicit_or_selected_chat_project","initialization":"lazy_on_request","profile_required":"full","requires_current_verified_owner_instruction":true,"max_idle_sessions":4,"idle_ttl_ms":60000,"max_session_age_ms":300000,"max_batch_source_bytes":67108864,"max_outgoing_frame_bytes":67108864,"max_incoming_frame_bytes":4194304})
 }
 #[cfg(windows)]
 mod native {
 use super::*;
 use std::{collections::{BTreeMap,BTreeSet},io::{BufRead,BufReader,Read,Write},sync::{Mutex,mpsc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
-const FRAME:usize=4*1024*1024;
+const FRAME:usize=4*1024*1024; // analyzer incoming response memory budget
+const OUT_FRAME:usize=64*1024*1024; // full-text LSP notification wire limit
+const DOCS_BYTES:usize=64*1024*1024; // aggregate resident input source bytes per batch
 const EXCLUDED:[&str;7]=["target","vendor","vendor-rune","rune_candidates",".git","evidence","node_modules"];
-const MAX_DOC:usize=256*1024;
 const MAX_ROW:usize=8192;
 
 fn file_url(path:&Path)->Result<String,String>{
@@ -254,8 +255,8 @@ fn read_frame(r:&mut impl BufRead)->Result<Value,String>{
 fn read_doc(root:&Path,p:&str)->Result<(String,String),String>{
     let path=crate::managed_path::target_file(root,p)?;
     let uri=file_url(&path)?;
-    let mut b=Vec::new();crate::managed_path::checked_open(&path)?.take(MAX_DOC as u64+1).read_to_end(&mut b).map_err(|_|"LSP source read failed")?;
-    if b.len()>MAX_DOC{return Err("LSP source exceeds document budget".into());}
+    let mut b=Vec::new();crate::managed_path::checked_open(&path)?.take(DOCS_BYTES as u64+1).read_to_end(&mut b).map_err(|_|"LSP source read failed")?;
+    if b.len()>DOCS_BYTES{return Err("LSP source exceeds aggregate 64 MiB resident document budget".into());}
     Ok((uri,String::from_utf8(b).map_err(|_|"LSP source must be UTF-8")?))
 }
 fn valid_position(s:&str,line:u32,col:u32)->bool{
@@ -264,7 +265,7 @@ fn valid_position(s:&str,line:u32,col:u32)->bool{
     n==col
 }
 struct Session {
-    tx:mpsc::SyncSender<Value>,rx:mpsc::Receiver<Result<Value,String>>,
+    tx:mpsc::SyncSender<Vec<u8>>,rx:mpsc::Receiver<Result<Value,String>>,
     child:crate::windows_pty::Child,server:Server,settings:Value,ready:bool,pull:bool,health:String,
     graph_loaded:bool,autoreload_disabled:bool,config_generation:u64,
     published:BTreeMap<String,Value>,root:PathBuf,diagnostics_uris:BTreeSet<String>,
@@ -290,7 +291,11 @@ impl<F:FnMut()->Result<(),String>> Rpc<'_,F>{
     }
     fn send(&mut self,v:Value)->Result<(),String>{
         self.check()?;
-        self.tx.try_send(v).map_err(|_|"Analyzer writer unavailable or backpressured".into())
+        // Actual serialized outgoing frame, not the local file size, defines the transport budget.
+        struct Bounded(Vec<u8>);
+        impl Write for Bounded{fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.0.len().saturating_add(b.len())>OUT_FRAME{return Err(std::io::Error::other("Analyzer outgoing frame exceeds 64 MiB transport budget"));}self.0.extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
+        let mut data=Bounded(Vec::new());serde_json::to_writer(&mut data,&v).map_err(|e|e.to_string())?;
+        self.tx.try_send(data.0).map_err(|_|"Analyzer writer unavailable or backpressured".into())
     }
     fn observe(&mut self)->Result<Option<Value>,String>{
         self.check()?;
@@ -424,7 +429,7 @@ fn fingerprint(server:Server,root:&Path)->Option<String>{
             if crate::managed_path::is_link(&meta){continue;}
             if meta.is_dir(){queue.push((e.path(),rel));}
             else if meta.is_file()&&graph_file{
-                if meta.len()>256*1024||files.len()>=512{return None;}
+                if files.len()>=512{return None;}
                 files.push(rel);
             }
         }
@@ -433,10 +438,13 @@ fn fingerprint(server:Server,root:&Path)->Option<String>{
     for rel in files{
         if begin.elapsed()>Duration::from_secs(1){return None;}
         let path=crate::managed_path::target_file(root,&rel).ok()?;
-        let mut bytes=Vec::new();crate::managed_path::checked_open(&path).ok()?.take(256*1024+1).read_to_end(&mut bytes).ok()?;
-        if bytes.len()>256*1024{return None;}
+        let mut f=crate::managed_path::checked_open(&path).ok()?;let meta=f.metadata().ok()?;
+        let stamp=crate::file_io::stamp(&meta).ok()?;let mut total=0u64;let mut buf=[0;crate::file_io::BUFFER];
         hash.update(&(rel.len() as u64).to_le_bytes());hash.update(rel.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());hash.update(&bytes);
+        hash.update(&meta.len().to_le_bytes());
+        loop{if begin.elapsed()>Duration::from_secs(1){return None;}let n=f.read(&mut buf).ok()?;if n==0{break;}total+=n as u64;if total>meta.len(){return None;}hash.update(&buf[..n]);}
+        if total!=meta.len()||crate::file_io::stamp(&f.metadata().ok()?).ok()?!=stamp{return None;}
+
     }
     Some(crate::approval::b64(hash.finish().as_ref()))
 }
@@ -461,8 +469,8 @@ impl Session {
             Server::RustAnalyzer=>crate::windows_pty::spawn_rust_analyzer_pipes(&cmd,admission)?,
             Server::Clangd=>crate::windows_pty::spawn_pipes(&cmd,admission)?,
         };
-        let (tx,reader)=mpsc::sync_channel::<Value>(24);let (writer,rx)=mpsc::sync_channel::<Result<Value,String>>(4);
-        std::thread::spawn(move||{while let Ok(v)=reader.recv(){let Ok(data)=serde_json::to_vec(&v) else{break;};if write!(input,"Content-Length: {}\r\n\r\n",data.len()).and_then(|_|input.write_all(&data)).and_then(|_|input.flush()).is_err(){break;}}});
+        let (tx,reader)=mpsc::sync_channel::<Vec<u8>>(24);let (writer,rx)=mpsc::sync_channel::<Result<Value,String>>(4);
+        std::thread::spawn(move||{while let Ok(data)=reader.recv(){if write!(input,"Content-Length: {}\r\n\r\n",data.len()).and_then(|_|input.write_all(&data)).and_then(|_|input.flush()).is_err(){break;}}});
         std::thread::spawn(move||{let mut r=BufReader::new(output);loop{let v=read_frame(&mut r);let end=v.is_err();if writer.send(v).is_err()||end{break;}}});
         std::thread::spawn(move||{let _=std::io::copy(&mut stderr,&mut std::io::sink());});
         Ok(Self{tx,rx,child,server,settings,ready:false,pull:false,health:"loading".into(),graph_loaded:false,autoreload_disabled:server==Server::Clangd,config_generation:0,published:BTreeMap::new(),root:root.to_path_buf(),
@@ -497,12 +505,17 @@ impl Pool{
         validate(server,queries)?;admit()?;crate::managed_path::check_root(root)?;
         if self.closed.load(Ordering::Acquire){return Err("Agent Chat closing; no analyzer started".into());}
         let started=Instant::now();let deadline=started+Duration::from_secs(timeout);
-        let mut docs=BTreeMap::new();
-        for q in queries{if let Some(p)=&q.path{
+        let mut docs=BTreeMap::new();let mut invalid=BTreeMap::<usize,Value>::new();
+        for (index,q) in queries.iter().enumerate(){if let Some(p)=&q.path{
             if p.split('/').next().is_some_and(|part|EXCLUDED.iter().any(|e|part.eq_ignore_ascii_case(e))){return Err("Query source is excluded from analyzer scope".into());}
-            if !docs.contains_key(p){docs.insert(p.clone(),read_doc(root,p)?);}
-            if let (Some(line),Some(col))=(q.line,q.column_utf16){if !valid_position(&docs[p].1,line,col){return Err("Position is outside document or splits a UTF-16 surrogate pair".into());}}
+            if !docs.contains_key(p){let doc=read_doc(root,p)?;if docs.values().map(|(_,s):&(String,String)|s.len()).sum::<usize>().saturating_add(doc.1.len())>DOCS_BYTES{return Err("LSP batch exceeds aggregate 64 MiB resident document budget".into());}docs.insert(p.clone(),doc);}
+            if let (Some(line),Some(col))=(q.line,q.column_utf16){if !valid_position(&docs[p].1,line,col){
+                let source=&docs[p].1;let available=source.split('\n').nth(line as usize);let max=available.map(|l|l.trim_end_matches('\r').encode_utf16().count());
+                invalid.insert(index,json!({"kind":q.kind,"status":"invalid_position","complete":false,"items":[],"query_index":index,"path":p,"line":line,"column_utf16":col,"max_line":source.split('\n').count().saturating_sub(1),"max_column_utf16":max,"reason":if available.is_none(){"line_out_of_range"}else if max.is_some_and(|n|col as usize>n){"column_out_of_range"}else{"splits_utf16_surrogate_pair"}}));
+            }}
         }}
+        if invalid.len()==queries.len(){return Err(format!("LSP_INVALID_POSITIONS: {}",json!({"batch_status":"invalid","complete":false,"results":invalid.values().collect::<Vec<_>>()})));}
+        docs.retain(|p,_|queries.iter().enumerate().any(|(i,q)|!invalid.contains_key(&i)&&q.path.as_ref()==Some(p)));
         let fingerprint_started=Instant::now();let manifest_fingerprint=fingerprint(server,root);
         let fingerprint_before_ms=fingerprint_started.elapsed().as_secs_f64()*1000.;
         admit()?;
@@ -513,7 +526,7 @@ impl Pool{
         }else{None};
         let cold=reusable.is_none();
         let mut session=if let Some(x)=reusable{x.session}else{Session::spawn(server,root,manifest_fingerprint.clone(),cancel,admit)?};
-        let result=run_batch(&mut session,key,docs,queries,started,deadline,cold,cancel,admit,&self.closed);
+        let result=run_batch(&mut session,key,docs,queries,&invalid,started,deadline,cold,cancel,admit,&self.closed);
         if result.is_err()||cancel.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire){
             let (stopped,_)=session.child.stop();if !stopped{return Err("Analyzer process tree stop could not be confirmed; effects may be unknown".into());}
             if cancel.load(Ordering::Acquire)||result.as_ref().err().is_some_and(|e|e=="CANCELLED_BEFORE_START"||e=="CANCELLED_ANALYZER"){return Err("CANCELLED_ANALYZER".into());}
@@ -563,7 +576,7 @@ impl Pool{
         Ok((output.to_string(),Some((lease,key.to_owned(),mid))))
     }
 }
-fn run_batch(session:&mut Session,lease_key:&str,docs:BTreeMap<String,(String,String)>,queries:&[Query],started:Instant,deadline:Instant,cold:bool,cancel:&AtomicBool,admit:&mut impl FnMut()->Result<(),String>,closed:&AtomicBool)->Result<String,String>{
+fn run_batch(session:&mut Session,lease_key:&str,docs:BTreeMap<String,(String,String)>,queries:&[Query],invalid:&BTreeMap<usize,Value>,started:Instant,deadline:Instant,cold:bool,cancel:&AtomicBool,admit:&mut impl FnMut()->Result<(),String>,closed:&AtomicBool)->Result<String,String>{
     let root=session.root.clone();let root=root.as_path();
     session.published.clear();
     session.diagnostics_uris=queries.iter().filter(|q|q.kind=="diagnostics").filter_map(|q|q.path.as_ref().map(|p|docs[p].0.clone())).collect();
@@ -605,6 +618,7 @@ fn run_batch(session:&mut Session,lease_key:&str,docs:BTreeMap<String,(String,St
     let ready_ms=started.elapsed().as_millis() as u64;let mut results=Vec::new();
        for (i,q) in queries.iter().enumerate(){
            (rpc.admit)()?;
+           if let Some(error)=invalid.get(&i){results.push(error.clone());continue;}
            let u=q.path.as_ref().map(|p|docs[p].0.clone());
            let p=json!({"textDocument":{"uri":u},"position":{"line":q.line,"character":q.column_utf16}});
            if matches!(q.kind.as_str(),"incoming_calls"|"outgoing_calls"){
@@ -706,7 +720,7 @@ fn run_batch(session:&mut Session,lease_key:&str,docs:BTreeMap<String,(String,St
         }}
     }
     Ok(json!({"server":rpc.server.name(),"language":if rpc.server==Server::RustAnalyzer{"rust"}else{"c_cpp"},"position_encoding":"utf-16","workspace_relative":true,"source":rpc.server.name(),"index_ready":if rpc.server==Server::RustAnalyzer{json!(true)}else{Value::Null},"index_state":if rpc.server==Server::RustAnalyzer{"workspace_ready"}else{"document_AST_background_index_disabled"},"server_capabilities":rpc.features,"cold_start":cold,
-         "analyzer_instance":rpc.id,"analyzer_version":rpc.version,"index_health":rpc.health,"autoreload_disabled_confirmed":if rpc.server==Server::RustAnalyzer{json!(rpc.autoreload_disabled)}else{Value::Null},"document_versions":versions,"analysis_excludes":EXCLUDED,"index_ready_ms":ready_ms,"elapsed_ms":started.elapsed().as_millis() as u64,"results":results,
+         "analyzer_instance":rpc.id,"analyzer_version":rpc.version,"index_health":rpc.health,"autoreload_disabled_confirmed":if rpc.server==Server::RustAnalyzer{json!(rpc.autoreload_disabled)}else{Value::Null},"document_versions":versions,"analysis_excludes":EXCLUDED,"index_ready_ms":ready_ms,"elapsed_ms":started.elapsed().as_millis() as u64,"batch_status":if invalid.is_empty(){"completed"}else{"partial"},"invalid_queries":invalid.len(),"results":results,
          "freshness":if rpc.server==Server::RustAnalyzer{"Input documents rechecked; server watches workspace source, concurrent changes elsewhere may require reindexing."}else{"Input documents rechecked; clangd background index disabled; project-wide completeness not guaranteed."}}).to_string())
 }
 }

@@ -45,13 +45,29 @@ impl Store {
         // replay, signature generation, task ACK, execution grant or queue move.
         if tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3 WHERE id=?1 AND phase IN ('connected','reconcile')",params![run,hashed(&token),now()]).map_err(err)?!=1{return Err("Previous runtime changed during recovery".into());}
         if tx.execute("UPDATE pool_worker_transport_continuity SET session_hash=?2 WHERE run_id=?1 AND session_hash=?3",params![run,session.as_slice(),previous.as_slice()]).map_err(err)?!=1{return Err("Previous transport changed during recovery".into());}
-        let restores={let mut q=tx.prepare("SELECT c.id FROM pool_controls c JOIN pool_change_targets t ON t.request_id=c.id WHERE c.run_id=?1 AND c.kind='restore' AND c.state IN ('pending','accepted') AND c.owner_cancelled=0 AND c.replacement IS NULL AND t.assignment_id IS ?2").map_err(err)?;q.query_map(params![run,assignment.as_ref().map(|a|a.id.as_str())],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
-        for id in restores{control::transition(&tx,&id,"confirmed","managed_mcp","Previous authenticated Worker transport resumed in its exact slot and assignment; host context not attested")?;}
+        control::confirm_worker_restore_contact(&tx,&run,true)?;
         let operations=if let Some(a)=&assignment{recent_operations(&tx,&run,&a.id)?}else{vec![]};
         event(&tx,&run,"runtime.transport_resumed","managed_mcp",assignment.as_ref().map(|a|a.chat_id.as_str()),"Previous opaque MCP session authenticated; same assignment retained, provider context not attested")?;
         tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();
         let mut out=serde_json::to_value(RuntimeCredentials{run_id:run.clone(),role:pool::WORKER.into(),slot:seat,runtime_token:token.clone(),lease_expires_at:expires,assignment}).map_err(|e|e.to_string())?;
         out["agent_ref"]=json!(identity);out["agent_name"]=json!(stored_name);out["assignment_id"]=out["assignment"]["id"].clone();out["state"]=json!("connected");out["device_id"]=json!(self.device_id());out["app_instance_id"]=json!(self.instance_id());out["recovery"]=json!({"transport_authenticated":true,"host_context_attested":false,"recent_operations":operations,"task":self.pool_runtime_state(&run,&token).unwrap_or(Value::Null)["task"],"next_action":"Inspect prior operation IDs and current task before effects; do not replay uncertain work"});Ok(out)
+    }
+
+    /// Only actual incoming authenticated MCP contact can satisfy a stale
+    /// pending Restore on an existing binding. Background process checks
+    /// and unauthenticated status snapshots must not do so.
+    pub(crate) fn confirm_bound_worker_contact(&self,run:&str,token:&str)->Result<()> {
+        if self.app_shutdown_signal().is_some(){return Ok(());}
+        let mut db=self.0.lock().unwrap();
+        let pending=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE run_id=?1 AND kind='restore' AND state='pending' AND owner_cancelled=0 AND replacement IS NULL)",[run],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !pending{return Ok(());}
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let worker=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND role='worker' AND phase='connected' AND lease_expires_at>?3)",params![run,hashed(token),now()],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if worker&&!control::idle_view(&tx,run,now())?.is_some_and(|v|v.expired){
+            tx.execute("UPDATE pool_runs SET last_seen=?2 WHERE id=?1",params![run,now()]).map_err(err)?;
+            control::confirm_worker_restore_contact(&tx,run,false)?;
+        }
+        tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();Ok(())
     }
 
     pub(crate) fn discard_recovery_transport(&self,session:[u8;32])->Result<()> {

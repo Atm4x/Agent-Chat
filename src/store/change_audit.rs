@@ -169,7 +169,7 @@ impl Store {
     ) -> Result<Vec<ChangeFile>> {
         let db = self.0.lock().unwrap();
         let sql = if patch {
-            "SELECT s.path,s.before_bytes IS NOT NULL,s.after_bytes IS NOT NULL,s.before_mode,s.after_mode,s.state
+            "SELECT s.path,(s.before_bytes IS NOT NULL OR s.before_digest IS NOT NULL),(s.after_bytes IS NOT NULL OR s.after_digest IS NOT NULL),s.before_mode,s.after_mode,s.state
              FROM file_checkpoint_steps s JOIN messages m ON m.id=s.operation_id
              JOIN pool_message_origin origin ON origin.message_id=m.id AND origin.source='managed_proxy'
              WHERE s.operation_id=?1 AND m.agent=?2 AND CASE WHEN json_valid(m.text) THEN json_extract(m.text,'$.operation.kind') END='apply_patch' AND s.state!='planned'
@@ -206,9 +206,10 @@ impl Store {
         // Keep the actual byte read separate from loading the operation/file list.
         let db = self.0.lock().unwrap();
         let sql = if patch {
-            "SELECT s.before_bytes IS NOT NULL,s.after_bytes IS NOT NULL,
+            "SELECT (s.before_bytes IS NOT NULL OR s.before_digest IS NOT NULL),(s.after_bytes IS NOT NULL OR s.after_digest IS NOT NULL),
                    CASE WHEN length(s.before_bytes)<=131072 THEN s.before_bytes END,
-                   CASE WHEN length(s.after_bytes)<=131072 THEN s.after_bytes END
+                   CASE WHEN length(s.after_bytes)<=131072 THEN s.after_bytes END,
+                   s.before_mode,s.after_mode,s.before_digest,s.before_size,s.after_digest,s.after_size
              FROM file_checkpoint_steps s JOIN messages m ON m.id=s.operation_id
              JOIN pool_message_origin origin ON origin.message_id=m.id AND origin.source='managed_proxy'
              WHERE s.operation_id=?1 AND m.agent=?2 AND s.path=?3
@@ -218,18 +219,16 @@ impl Store {
              FROM command_change_file f JOIN messages m ON m.id=f.operation_id
              WHERE f.operation_id=?1 AND m.agent=?2 AND f.path=?3"
         };
-        let result = db
-            .query_row(sql, params![mid, chat, path], |r| {
-                Ok(FileChange {
-                    path: path.to_owned(),
-                    before_present: r.get(0)?,
-                    after_present: r.get(1)?,
-                    before: r.get(2)?,
-                    after: r.get(3)?,
-                })
-            })
-            .optional()
-            .map_err(err)?;
+        let result = if patch {
+            let raw=db.query_row(sql,params![mid,chat,path],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<Vec<u8>>>(2)?,r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,Option<u32>>(4)?,r.get::<_,Option<u32>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?))).optional().map_err(err)?;
+            if let Some((before_present,after_present,b,a,bm,am,bd,bs,ad,asize))=raw{
+                let before=if b.is_some()||bd.is_some(){Self::checkpoint_preview_image(&db,b,bm,bd,bs)?}else{None};
+                let after=if a.is_some()||ad.is_some(){Self::checkpoint_preview_image(&db,a,am,ad,asize)?}else{None};
+                Some(FileChange{path:path.to_owned(),before_present,after_present,before,after})
+            }else{None}
+        }else{
+            db.query_row(sql,params![mid,chat,path],|r|Ok(FileChange{path:path.to_owned(),before_present:r.get(0)?,after_present:r.get(1)?,before:r.get(2)?,after:r.get(3)?})).optional().map_err(err)?
+        };
         Ok(result.map(|mut f| {
             if f.before
                 .as_deref()

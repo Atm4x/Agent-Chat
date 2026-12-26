@@ -37,7 +37,7 @@ use rune::{
     App, AppSpec, Cx, El, ScrollSpec, Shape, TextEdit, TextStyle, canvas, col, row,
     spacer, text_input,
 };
-use rune_kit::{Kit, math};
+use rune_kit::{Kit, math, ScrollBar, ScrollBarStyle};
 const RULE: &str = "#292929";
 const HOVER: &str = "#222222";
 const SELECTED: &str = "#252525";
@@ -86,6 +86,11 @@ pub(crate) struct State {
     quiet_passes:HashMap<i64,crate::store::AgentPass>,
     collapsed_passes:HashSet<i64>,
     expanded_completed_passes:HashSet<i64>,
+    inner_requests:HashMap<i64,crate::store::InnerRequest>,
+    visible_inner_edges:Vec<(i64,crate::store::HistoryEdge)>,
+    visible_inner_anchors:HashSet<i64>,
+    recent_inner_edges:Vec<(i64,crate::store::HistoryEdge)>,
+    inner_range:Option<(crate::history_visibility::ViewToken,std::ops::Range<usize>)>,
     pass_clocks:pass_ui::PassClocks,
     pass_generation:u64,
     task_plan:crate::task_plan::Plan,
@@ -252,7 +257,7 @@ impl State {
             tool_output_pages: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
             expanded_runtime_notices: HashSet::new(),
-            pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),expanded_completed_passes:HashSet::new(),pass_clocks:Default::default(),pass_generation:0,
+            pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),expanded_completed_passes:HashSet::new(),inner_requests:HashMap::new(),visible_inner_edges:Vec::new(),visible_inner_anchors:HashSet::new(),recent_inner_edges:Vec::new(),inner_range:None,pass_clocks:Default::default(),pass_generation:0,
             tool_timeline: Vec::new(),
             task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,plan_open_row:None,plan_keyboard_row:None,plan_cancel_confirm:None,
             diagnostic_preview:None,
@@ -352,12 +357,38 @@ impl State {
         let selection_invalidated=false;
         let mut history_change=HistoryChange::Unchanged;
         let mut history_error=false;
-        if let Some(id) = self.active.as_ref().filter(|id|!self.is_draft_chat(id)) {
+        let prior_tail=self.history.bounds.last;let mut inner_navigated=false;
+        let missing_inner_tail=self.missing_inner_tail().is_some();
+        let at_global_tail=self.history_visibility.at_bottom()&&!self.history.bounds.has_newer&&!missing_inner_tail;
+        if let Some(id) = self.active.clone().filter(|id|!self.is_draft_chat(id)) {
+            // A scrolled archive can end at the actual current tail. On a new
+            // arrival, resume live mode only if that exact end was visible;
+            // do not jump from an older retained page or a reading position.
+            if !self.live_history()&&at_global_tail&&prior_tail>0
+                &&self.store.history_page_available(&id,HistoryRequest::After(prior_tail)).unwrap_or(false) {
+                self.history_request=HistoryRequest::Latest;
+                self.history_visibility.reset();
+                self.history_motion.discard_intent();
+            }
             let expanded=self.expanded_tools.iter().filter_map(|(id,group)|(self.expanded_tool_groups.contains(group)&&!self.pass_by_row.get(id).is_some_and(|p|self.pass_is_closed(p))).then_some(*id)).collect::<Vec<_>>();
             self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
             let details=||crate::store::ToolDetails::new(expanded.clone(),Vec::new());
+            // Consume only an actual scroll gesture with a currently mounted
+            // inner boundary. The outer cursor remains independent.
+            let inner_move=if !force_follow&&tx.is_some()&&self.history_motion_allowed(){
+                self.history_motion.take_inner_direction().and_then(|edge|{
+                    let mut edges=self.recent_inner_edges.iter().chain(self.visible_inner_edges.iter());
+                    if edge==crate::store::HistoryEdge::Older{edges.rev().find(|(_,e)|*e==edge).copied()}else{edges.find(|(_,e)|*e==edge).copied()}
+                })
+            }else{None};
+            self.recent_inner_edges.clear();
+            if let Some((pass,edge))=inner_move {
+                let older=edge==crate::store::HistoryEdge::Older;
+                if let Some(tx)=tx.as_deref_mut(){inner_navigated=self.advance_inner(pass,older,tx);}
+            }
+            let spec=crate::store::DesktopPassSpec{expanded:self.expanded_completed_passes.clone(),collapsed:self.collapsed_passes.clone(),requests:self.inner_requests.clone(),expanded_groups:self.expanded_tool_groups.clone(),expanded_details:self.expanded_tools.keys().copied().collect(),expanded_users:self.expanded_user_messages.clone(),generation:self.store.agent_pass_generation()};
             let observed=self.history_visibility.frontier(self.history_request==HistoryRequest::Latest&&self.focused&&self.visible&&self.visual.comparison.is_none()&&!self.pool_ui.panel&&!self.pool_ui.chat_list&&self.pool_ui.modal.is_none()&&self.pool_ui.settings_page.is_none());
-            let policy=if !force_follow&&(self.history_visibility.preserve_window()
+            let policy=if !force_follow&&(self.history_visibility.preserve_window()||missing_inner_tail||inner_navigated
                 ||(self.live_history()&&self.history.bounds.has_newer)) {LiveWindowPolicy::Preserve}else{LiveWindowPolicy::FollowTail};
             // The observed outer edge is consumed once per refresh, never inside layout feedback.
             let slide=if !force_follow&&self.history_motion_allowed() {
@@ -370,12 +401,12 @@ impl State {
             let mut adopted=false;
             let projection_profile=crate::history_profile::phase("projection");
             let result=if let Some(slide)=slide {
-                match self.history.slide_view(&self.store,id,slide,details()) {
+                match self.history.refresh_desktop(&self.store,&id,self.history_request,details(),None,policy,spec.clone(),Some(slide)) {
                     Ok(change) if change.changed()=>{adopted=true;Ok(change)},
-                    Ok(_)=>self.history.refresh_view(&self.store,id,self.history_request,details(),observed,policy),
+                    Ok(_)=>self.history.refresh_desktop(&self.store,&id,self.history_request,details(),observed,policy,spec.clone(),None),
                     Err(e)=>Err(e),
                 }
-            }else{self.history.refresh_view(&self.store,id,self.history_request,details(),observed,policy)};
+            }else{self.history.refresh_desktop(&self.store,&id,self.history_request,details(),observed,policy,spec.clone(),None)};
             drop(projection_profile);
             if adopted {
                 #[cfg(feature="rune-native-history")]
@@ -398,7 +429,7 @@ impl State {
                     if self.history_request!=HistoryRequest::Latest && bounds.first>0 {
                         self.history_request=HistoryRequest::Fixed{first:bounds.first,last:bounds.last};
                     }
-                    if let Some(a)=self.agents.iter_mut().find(|a|a.id==*id){a.unread=self.history.unread;}
+                    if let Some(a)=self.agents.iter_mut().find(|a|a.id==id){a.unread=self.history.unread;}
                     let rows=&self.history.rows;
                     self.history_visibility.retain(|mid| rows.binary_search_by_key(&mid,|m|m.id).is_ok_and(|i|rows[i].role=="agent"&&!rows[i].read));
                 }
@@ -442,6 +473,7 @@ impl State {
         }
         let metadata_changed=preferences_changed || pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
         let timeline_profile=crate::history_profile::phase("timeline");
+        let prior_open_groups=if history_change.changed()&&self.history.desktop_spec.is_some(){self.tool_timeline.iter().filter_map(|entry|match entry{crate::tool_timeline::Entry::Tools(g) if self.expanded_tool_groups.contains(&g.id())=>Some((g.calls.first()?.id,g.calls.last()?.id)),_=>None}).collect::<Vec<_>>()}else{vec![]};
         match &history_change {
             HistoryChange::Unchanged=>{},
             HistoryChange::Replaced=>{
@@ -465,10 +497,17 @@ impl State {
             self.pass_generation=pass_generation;
             let ids=self.history.rows.iter().map(|m|m.id).collect::<Vec<_>>();
             let passes=self.active.as_deref().and_then(|chat|self.store.agent_passes_for_rows(chat,&ids).ok()).unwrap_or_default();
-            let quiet=self.active.as_deref().and_then(|chat|self.store.agent_passes_without_members(chat,&ids).ok()).unwrap_or_default();
+            let quiet=if self.history.desktop_spec.is_some(){
+                let represented=passes.values().map(|p|p.id).collect::<HashSet<_>>();
+                let mut all=self.active.as_deref().and_then(|chat|self.store.agent_passes_by_owner(chat,&ids).ok()).unwrap_or_default();all.retain(|_,p|!represented.contains(&p.id));all
+            }else{self.active.as_deref().and_then(|chat|self.store.agent_passes_without_members(chat,&ids).ok()).unwrap_or_default()};
             passes_changed=self.pass_by_row!=passes||self.quiet_passes!=quiet;
             self.pass_by_row=passes;
             self.quiet_passes=quiet;
+            // Returning to the real end of an active inner history restores
+            // its live tail on subsequent appends; a search/older window does not.
+            let active=self.pass_by_row.values().filter(|p|p.ended_ms.is_none()).map(|p|p.id).collect::<HashSet<_>>();
+            self.inner_requests.retain(|id,request|!(active.contains(id)&&matches!(request,crate::store::InnerRequest::From(_))&&self.history.inner_pages.get(id).is_some_and(|p|!p.has_newer)));
             if passes_changed {
                 self.timeline_epoch=self.timeline_epoch.wrapping_add(1);
                 self.pass_clocks.prune(|id|self.pass_by_row.values().any(|p|p.id==id&&p.ended_ms.is_none()));
@@ -477,7 +516,23 @@ impl State {
                 crate::tool_timeline::split_pass_groups(&mut self.tool_timeline,&self.pass_by_row);
             }
         }
+        if history_change.changed()||passes_changed {
+            // A stable group carries exact whole-run metadata and a bounded
+            // visual child index; representative summaries are never children.
+            for entry in &mut self.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{let meta=self.history.inner_pages.values().find_map(|p|p.groups.get(&g.id())).cloned();g.apply_projection(meta);}}
+        }
         if history_change.changed() {
+            if !prior_open_groups.is_empty(){for entry in &self.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{
+                let first=g.id();let last=g.calls.last().unwrap().id;
+                if prior_open_groups.iter().any(|(a,b)|*a<=last&&first<=*b){self.expanded_tool_groups.insert(first);for c in &g.calls{if self.expanded_tools.contains_key(&c.id){self.expanded_tools.insert(c.id,first);}}}
+            }}}
+            if self.history.desktop_spec.is_some(){
+                let selected=self.history.rows.iter().map(|m|m.id).collect::<HashSet<_>>();
+                self.expanded_tools.retain(|mid,gid|selected.contains(mid)&&self.tool_timeline.iter().any(|e|matches!(e,crate::tool_timeline::Entry::Tools(g) if g.id()==*gid&&g.child_index(*mid).is_some())));self.tool_output_pages.retain(|mid,_|self.expanded_tools.contains_key(mid));
+                // Disclosure is a small durable-ID set; eviction of a visual
+                // page must not collapse a group the user explicitly opened.
+                // Raw detail bodies and per-call output page state are evicted above.
+            }
             let mut viewport=std::mem::take(&mut self.tool_viewport);
             viewport.retain(|surface| tool_viewport::surface_is_running(self,surface));
             viewport.prune_clocks(|mid| crate::tool_timeline::find_tool(&self.tool_timeline,&self.history.rows,mid).is_some_and(|entry|entry.running()));
@@ -508,7 +563,7 @@ impl State {
             let keep=&self.active_message_ids;
             if self.visual.active_popup.as_ref().is_some_and(|(sc,_)|!keep.contains(&sc.message)){self.visual.active_popup=None;}
             self.expanded_runtime_notices.retain(|id|keep.contains(id));
-            self.parsed.retain(|id,p|keep.contains(id)||!p.has_stored_diff());
+            self.parsed.retain(|id,p|keep.contains(id)||(self.history.desktop_spec.is_none()&&!p.has_stored_diff()));
             self.visual.review_cache.get_mut().retain(keep);
             if self.visual.comparison.as_ref().is_some_and(|v|!keep.contains(&v.scope.message)){self.visual.comparison=None;}
             if self.parsed.len() > 1200 {
@@ -517,6 +572,12 @@ impl State {
                 self.visual.prune(keep);
             }
         }
+        // Native allocation estimates can move the virtual tail during a
+        // structural update (e.g. completed pass collapses). Honor the prior
+        // proven tail position, not a transient layout gap after the append.
+        if at_global_tail&&!inner_navigated&&self.live_history()&&!self.history.bounds.has_newer
+            &&self.history.bounds.last>prior_tail&&history_change.changed()
+            &&let Some(tx)=tx.as_deref_mut(){tx.scroll_to_bottom_instant(self.history_key());}
         let search_invalidated=self.reconcile_search_scope();
         metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated||plan_changed||passes_changed
     }
@@ -524,6 +585,7 @@ impl State {
         self.visual.active_popup=None;
         self.history_request=HistoryRequest::Latest;
         self.history.clear();
+        self.inner_requests.clear();self.visible_inner_edges.clear();self.visible_inner_anchors.clear();self.recent_inner_edges.clear();self.inner_range=None;
         self.history_visibility.reset();
         self.reset_history_motion();
         self.active_message_ids.clear();
@@ -538,9 +600,31 @@ impl State {
         if let Some(lane)=&self.search_lane {lane.discard();}
         self.search_input.replace_text("");
     }
+    fn missing_inner_tail(&self)->Option<(i64,bool)>{
+        self.history.inner_pages.iter().find_map(|(&id,page)|{
+            if !page.has_newer{return None;}
+            let p=self.pass_by_row.values().find(|p|p.id==id).or_else(||self.quiet_passes.values().find(|p|p.id==id))?;
+            (p.final_message_id.is_none()&&p.last_row_id.max(p.last_steering_id)==Some(self.history.bounds.last)).then_some((id,p.ended_ms.is_some()))
+        })
+    }
+    fn jump_to_true_tail(&mut self,tx:&mut rune::Tx){
+        let mut inner_changed=false;
+        if let Some((pass,ended))=self.missing_inner_tail(){
+            if ended{self.inner_requests.insert(pass,crate::store::InnerRequest::Through(i64::MAX));inner_changed=true;}
+        }
+        // A search anchored an archived outer window before an active pass
+        // appended. Its recorded last member is now beyond that window's last
+        // raw ID, so missing_inner_tail() alone cannot identify it. An explicit
+        // latest jump always returns active passes to their default live tail.
+        for p in self.pass_by_row.values().chain(self.quiet_passes.values()) {
+            if p.ended_ms.is_none(){inner_changed|=self.inner_requests.remove(&p.id).is_some();}
+        }
+        if !self.live_history()||self.history.bounds.has_newer{self.change_history(HistoryRequest::Latest,tx);}
+        else{if inner_changed{self.refresh_with_follow(true);}self.history_motion.discard_intent();tx.scroll_to_bottom(self.history_key());}
+    }
     fn live_history(&self)->bool {self.history_request==HistoryRequest::Latest}
     fn history_motion_allowed(&self)->bool {
-        self.focused&&self.visible&&self.active.is_some()
+        self.visible&&self.active.is_some()
             &&self.controls.is_none()&&self.visual.comparison.is_none()&&self.visual.active_popup.is_none()
     }
     #[cfg(feature="rune-native-history")]
@@ -564,7 +648,7 @@ impl State {
     fn reset_history_motion(&mut self) {
         #[cfg(feature="rune-native-history")]
         {self.history_selection=None;}
-        self.history_motion.reset();
+        self.history_motion.reset();self.visible_inner_edges.clear();self.visible_inner_anchors.clear();self.recent_inner_edges.clear();self.inner_range=None;
         self.tool_viewport.retain(|_|false);
         self.history_view_epoch=self.history_view_epoch.wrapping_add(1);
     }
@@ -592,6 +676,7 @@ impl State {
     fn change_history(&mut self,request:HistoryRequest,tx:&mut rune::Tx) {
         let _op=matches!(request,HistoryRequest::Around(_)|HistoryRequest::Window(_)).then(||crate::history_profile::operation("reveal"));
         let Some(agent)=self.active.clone() else{return;};
+        if let HistoryRequest::Around(mid)|HistoryRequest::Window(mid)=request{self.prepare_inner_hit(mid);}
         let availability_profile=crate::history_profile::phase("availability");
         match self.store.history_page_available(&agent,request) {
             Ok(false)=>return,
@@ -611,8 +696,34 @@ impl State {
             _=>tx.scroll_to_bottom_instant(key),
         }
     }
+    fn advance_inner(&mut self,pass:i64,older:bool,tx:&mut rune::Tx)->bool{
+        let Some(page)=self.history.inner_pages.get(&pass) else{return false;};
+        let Some(request)=page.advance(older)else{return false;};
+        let overlap=page.overlap(older);
+        let anchor=overlap.iter().copied().find(|id|self.visible_inner_anchors.contains(id)).and_then(|id|{
+            if let Some(entry)=crate::tool_timeline::find_tool(&self.tool_timeline,&self.history.rows,id){
+                let group=self.tool_timeline.iter().find_map(|e|if let crate::tool_timeline::Entry::Tools(g)=e{g.calls.binary_search_by_key(&id,|c|c.id).is_ok().then_some(g)}else{None})?;
+                if self.expanded_tool_groups.contains(&group.id()){Some(entry.row_key().to_owned())}
+                else if overlap.contains(&group.id()){Some(format!("tool-group-{}",group.id()))}else{None}
+            }else{Some(format!("entry-{id}"))}
+        }).unwrap_or_else(||format!("pass-inner-edge-{pass}-{}",if older{"older"}else{"newer"}));
+        tx.release_stick_bottom(self.history_key());tx.keep_on_screen(anchor);
+        self.inner_requests.insert(pass,request);self.history_motion.discard_intent();true
+    }
+    fn prepare_inner_hit(&mut self,mid:i64){
+        let Some(chat)=self.active.as_deref()else{return;};
+        if let Ok(Some((pass,_,ended)))=self.store.desktop_pass_for_inner(chat,mid){
+            if ended{self.expanded_completed_passes.insert(pass);}else{self.collapsed_passes.remove(&pass);}
+            let mut seek=self.history.rows.binary_search_by_key(&mid,|m|m.id).is_err();
+            if let Ok(Some(gid))=self.store.desktop_tool_group_for_inner(chat,pass,mid){
+                seek|=self.expanded_tool_groups.insert(gid)||self.history.inner_pages.get(&pass).and_then(|p|p.groups.get(&gid)).is_none_or(|g|g.children.binary_search(&mid).is_err());
+            }
+            if seek{self.inner_requests.insert(pass,crate::store::InnerRequest::Around(mid));}
+        }
+    }
     fn scroll_to_history_hit(&mut self,mid:i64,tx:&mut rune::Tx) {
-        let key=self.history_key();
+        let key=self.history_key();self.prepare_inner_hit(mid);
+        if self.history.rows.binary_search_by_key(&mid,|m|m.id).is_err(){self.refresh();}
         if let Some(pass)=self.pass_by_row.get(&mid)
             && pass.final_message_id!=Some(mid) {
             if pass.ended_ms.is_some(){self.expanded_completed_passes.insert(pass.id);}
@@ -638,6 +749,7 @@ impl State {
         tx.scroll_center_unless_visible_in_instant(key,target);
     }
     fn reveal_history_search_result(&mut self,mid:i64,tx:&mut rune::Tx) {
+        self.prepare_inner_hit(mid);
         let mounted=self.history.rows.binary_search_by_key(&mid,|m|m.id).is_ok();
         // A hit already in the current projection only needs a scroll. For an
         // older hit, load context on both sides and let ordinary scrolling
@@ -903,6 +1015,12 @@ impl State {
             Ok(HelloResult::Completed)
         });
     }
+    fn send_from_ui(&mut self,tx:&mut rune::Tx) {
+        let before=self.history.bounds.last;
+        let follow=!self.history_visibility.preserve_window()&&!self.history.bounds.has_newer&&self.missing_inner_tail().is_none();
+        self.send();
+        if follow&&self.live_history()&&self.history.bounds.last>before{tx.scroll_to_bottom_instant(self.history_key());}
+    }
     fn send(&mut self) {
         if self.speech.recording(){return;}
         if self.image_pick_open{return;}
@@ -932,8 +1050,8 @@ impl State {
                     self.pool_ui.draft_recipient.remove(id);
                     if let Some(run)=worker{self.pool_ui.preferred_worker.insert(id.clone(),run);}
                     self.error.clear();
-                    self.set_history_request(HistoryRequest::Latest);
-                    self.refresh();
+                    let follow=self.live_history()&&!self.history_visibility.preserve_window()&&!self.history.bounds.has_newer&&self.missing_inner_tail().is_none();
+                    self.refresh_with_follow(follow);
                     self.refresh_artifact_browser();
                 }
                 Err(e) => self.error = tr(&e).into(),
@@ -1515,11 +1633,11 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 /// Compact prefix sums map a single visual list onto the logical timeline.
 /// No per-call presentation descriptors are allocated here.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
-struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, hidden:bool, reference:Option<usize>, hoisted:bool }
+struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, quiet_footer:bool, before:bool, after:bool, hidden:bool, reference:Option<usize>, hoisted:bool }
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
 #[derive(Clone,Copy)]
-enum FlatPart { Reference(usize), Header(i64), Footer(i64), Body(usize) }
+enum FlatPart { Reference(usize), Header(i64), Footer(i64), Earlier, Later, Body(usize) }
 impl FlatHistoryRows {
     fn new(s:&State)->Self {
         let grouped=!s.pass_by_row.is_empty()||!s.quiet_passes.is_empty();
@@ -1530,15 +1648,19 @@ impl FlatHistoryRows {
             let id=entry.id(&s.history.rows);
             let mut overlay=PassOverlay::default();
             if let Some(p)=s.pass_by_row.get(&id){
-                if seen.insert(p.id){overlay.head=Some(id);}
+                if seen.insert(p.id){overlay.head=Some(id);overlay.before=s.history.inner_pages.get(&p.id).is_some_and(|page|page.has_older);}
                 let last=match entry{crate::tool_timeline::Entry::Tools(g)=>g.calls.last().unwrap().id,_=>id};
-                if p.ended_ms.is_some()&&p.final_message_id.is_none()&&p.last_row_id.max(p.last_steering_id)==Some(last){overlay.tail=Some(id);}
+                let inner=s.history.inner_pages.get(&p.id);
+                let selected_last=inner.and_then(|page|page.units.last()).map(|u|u.id);
+                let final_unit=selected_last.is_some_and(|mid|mid>=id&&mid<=last);
+                overlay.after=inner.is_some_and(|page|page.has_newer&&final_unit);
+                if p.ended_ms.is_some()&&p.final_message_id.is_none()&&inner.is_none_or(|page|!page.has_newer)&&p.last_row_id.max(p.last_steering_id)==Some(last){overlay.tail=Some(id);}
                 overlay.hidden=s.pass_is_closed(p)&&p.final_message_id!=Some(id);
             }
-            overlay.quiet=s.quiet_passes.contains_key(&id).then_some(id);
-            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+2*usize::from(overlay.quiet.is_some());
+            if let Some(p)=s.quiet_passes.get(&id){overlay.quiet=Some(id);overlay.quiet_footer=p.ended_ms.is_some()&&p.final_message_id.is_none();}
+            end+=usize::from(overlay.head.is_some())+usize::from(overlay.tail.is_some())+usize::from(overlay.quiet.is_some())+usize::from(overlay.quiet_footer)+usize::from(overlay.before)+usize::from(overlay.after);
             if !overlay.hidden{
-                end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.calls.len(),_=>0};
+                end+=1+match entry{crate::tool_timeline::Entry::Tools(g) if s.expanded_tool_groups.contains(&g.id())=>g.child_count(),_=>0};
             }
             if grouped {pass.push(overlay);}
             end
@@ -1574,10 +1696,12 @@ impl FlatHistoryRows {
         if let Some(id)=p.head{
             if n==0{return FlatPart::Header(id);} n-=1;
         }
+        if p.before{if n==0{return FlatPart::Earlier;}n-=1;}
         let length=self.ends[i]-self.base(i)-usize::from(p.head.is_some())-usize::from(p.reference.is_some())
-            -usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some());
+            -usize::from(p.tail.is_some())-usize::from(p.quiet.is_some())-usize::from(p.quiet_footer)-usize::from(p.before)-usize::from(p.after);
         if n<length{return FlatPart::Body(n);}
         n-=length;
+        if p.after{if n==0{return FlatPart::Later;}n-=1;}
         if let Some(id)=p.tail{
             if n==0{return FlatPart::Footer(id);} n-=1;
         }
@@ -1595,12 +1719,12 @@ impl FlatHistoryRows {
         let i=entries.binary_search_by_key(&surface.group,|entry|entry.id(messages)).ok()?;
         let p=self.overlay(i);
         if p.hidden{return None;}
-        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some());
+        let base=self.base(i)+usize::from(p.head.is_some())+usize::from(p.reference.is_some())+usize::from(p.before);
         if surface.headline{return Some(base);}
         let crate::tool_timeline::Entry::Tools(group)=&entries[i] else{return None};
-        let call=group.calls.binary_search_by_key(&surface.message,|entry|entry.id).ok()?;
+        let call=group.child_index(surface.message)?;
         let row=base+1+call;
-        (row<self.ends[i]-usize::from(p.tail.is_some())-2*usize::from(p.quiet.is_some())).then_some(row)
+        (row<self.ends[i]-usize::from(p.tail.is_some())-usize::from(p.quiet.is_some())-usize::from(p.quiet_footer)-usize::from(p.after)).then_some(row)
     }
     fn key(&self,s:&State,index:usize)->String {
         let (i,sub)=self.at(index);
@@ -1608,7 +1732,8 @@ impl FlatHistoryRows {
             FlatPart::Reference(msg)=>format!("pass-reply-row-{}",s.history.rows[msg].id),
             FlatPart::Header(id)=>pass_ui::header_key(self.record(s,id).id,self.overlay(i).reference.is_some()),
             FlatPart::Footer(id)=>format!("pass-footer-{}",self.record(s,id).id),
-            FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.calls[sub-1].row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
+            FlatPart::Earlier|FlatPart::Later=>format!("pass-inner-edge-{}-{}",self.record(s,s.tool_timeline[i].id(&s.history.rows)).id,if matches!(self.part(i,sub),FlatPart::Earlier){"older"}else{"newer"}),
+            FlatPart::Body(sub)=>match &s.tool_timeline[i] {crate::tool_timeline::Entry::Tools(g) if sub>0=>g.child(sub-1).row_key().to_owned(),entry=>entry.view_key(&s.history.rows)},
         }
     }
     fn build(&self,s:&State,index:usize,k:&Kit)->El {
@@ -1621,6 +1746,11 @@ impl FlatHistoryRows {
                 let record=self.record(s,id);
                 col().w_full().min_w(0.).child(pass_ui::footer(record))
                     .children(changes::ended_pass_diff_attachment(s,record.id)).mb(13.)
+            },
+            FlatPart::Earlier|FlatPart::Later=>{
+                let id=self.record(s,s.tool_timeline[i].id(&s.history.rows)).id;
+                let older=matches!(self.part(i,sub),FlatPart::Earlier);
+                pass_ui::inner_edge(s,id,older)
             },
             FlatPart::Body(sub)=>{
                 let row=match &s.tool_timeline[i]{
@@ -1651,11 +1781,11 @@ impl FlatHistoryRows {
     fn estimate(&self,s:&State,index:usize)->f32{
         let (i,sub)=self.at(index);
         match self.part(i,sub){
-            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,
+            FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,FlatPart::Earlier|FlatPart::Later=>1.,
             FlatPart::Body(sub)=>{
                 let height=match &s.tool_timeline[i]{
-                    crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.calls[sub-1].id)=>300.,
-                    crate::tool_timeline::Entry::Tools(_)=>28.,_=>96.,
+                    crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.child(sub-1).id)=>300.,
+                    crate::tool_timeline::Entry::Tools(_)=>28.,crate::tool_timeline::Entry::Message(idx)=>{let m=&s.history.rows[*idx];let text=&m.text;crate::store::visible_prose_weight(text.len() as u64,1+text.bytes().filter(|b|*b==b'\n').count() as u64,user_message_fold::long_user(m,text)&&!s.expanded_user_messages.contains(&m.id)) as f32},
                 };
                 height+self.body_spacing(s,index,i,sub)
             }
@@ -1679,7 +1809,24 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
         .virtual_row_estimates_version((s.timeline_epoch,&*rows));
     body.on_visible_rows(move|s:&mut State,range|{
             if epoch!=s.history_view_epoch||token!=s.history_visibility.view_token(s.timeline_epoch)||*observe_rows!=FlatHistoryRows::new(s){return false;}
+            // Rune may report the previously mounted range on the first frame
+            // after a fold reduced the flat row count. The current projection
+            // owns all row indices; never interpret an outgoing row as data.
+            let len=observe_rows.len();let range=range.start.min(len)..range.end.min(len);
             let entries=&s.tool_timeline;let messages=&s.history.rows;
+            let edge_at=|row|{if row>=len{return None;}let (i,sub)=observe_rows.at(row);let edge=match observe_rows.part(i,sub){FlatPart::Earlier=>crate::store::HistoryEdge::Older,FlatPart::Later=>crate::store::HistoryEdge::Newer,_=>return None};Some((observe_rows.record(s,entries[i].id(messages)).id,edge))};
+            // Fast wheel/drag may cross a 24px inner boundary between two
+            // reported ranges. Remember the crossed boundaries, not merely
+            // the ones still mounted after the gesture. A real scroll source
+            // is still required by the consumer.
+            let crossed=s.inner_range.as_ref().filter(|(t,_)|*t==token).map_or(range.clone(),|(_,old)|old.start.min(range.start).min(len)..old.end.max(range.end).min(len));
+            let crossed=crossed.filter_map(&edge_at).collect::<Vec<_>>();
+            let visible=range.clone().filter_map(edge_at).collect();
+            for edge in crossed{if !s.recent_inner_edges.contains(&edge){s.recent_inner_edges.push(edge);}}
+            s.inner_range=Some((token,range.clone()));
+            s.visible_inner_edges=visible;
+            s.history_motion.note_inner_edges(&s.visible_inner_edges);
+            s.visible_inner_anchors=range.clone().filter_map(|row|{let (i,sub)=observe_rows.at(row);match observe_rows.part(i,sub){FlatPart::Body(n)=>match &entries[i]{crate::tool_timeline::Entry::Tools(g) if n>0=>(n<=g.child_count()).then(||g.child(n-1).id),e=>Some(e.id(messages))},_=>None}}).collect();
             if !observe_rows.pass.is_empty(){
                 let ids=range.clone().filter_map(|row|{
                     let (i,sub)=observe_rows.at(row);
@@ -1734,7 +1881,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.)
         .min_h(0.)
         .scroll(ScrollSpec { stick_bottom: s.live_history() && !(s.history.bounds.has_newer) })
-        .on_at_bottom_if(move|s:&mut State,at|s.live_history()&&s.history_visibility.report_at_bottom(generation,at))
+        .on_at_bottom_if(move|s:&mut State,at|s.history_visibility.report_at_bottom(generation,at))
         .on_scroll_tail_gap_if(64.,move|s:&mut State,far|s.history_visibility.report_tail_gap(generation,far))
         .child(
             col().w_full().px(if narrow { 17. } else { 34. }).py(26.).items_center().child(
@@ -1747,7 +1894,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         {history=history.on_vertical_wheel_exhausted(s.history_motion.exhaustion_observer(s.history_visibility.view_token(s.timeline_epoch),s.history.bounds,s.history_motion_allowed()));}
     }
     let history=col().key("conversation-messages").w_full().grow(1.).min_h(0.)
-        .child(history)
+        .child(history.scroll_bar_styled(ScrollBarStyle::native(c("#494949"),c("#777777")).inside().always_visible().thumb_only().width(5.).hover_width(7.)))
         .children(conversation_controls::latest_button(s,selected));
     drop(phase);
     let phase=view_part(ViewPart::Composer);
@@ -1763,7 +1910,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_input_key(|s: &mut State, e, tx| {
             if e.key == rune::Key::Enter && !e.mods.shift {
                 if !tx.key_repeat() {
-                    s.send()
+                    s.send_from_ui(tx)
                 }
                 true
             } else {
@@ -1844,7 +1991,8 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let now=std::time::Instant::now();
     s.pass_clocks.tick(s.visible);
     const REPLY_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f52504c59);
-    let show=s.visible&&!s.history_visibility.preserve_window();
+    let show=s.visible&&s.focused&&!s.history_visibility.preserve_window();
+    let reply_paint=!s.reply_reveals.is_empty();
     s.reply_reveals.retain(|id,r|r.advance(now,show&&s.active_message_ids.contains(id)));
     if s.reply_reveals.is_empty(){tx.cancel_wake(REPLY_WAKE);}
     else{tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
@@ -1859,7 +2007,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     let paint_in=if s.search_pending.is_some(){Duration::from_millis(16)}
         else if animate{Duration::from_millis(33)}else{cadence};
     tx.wake_after(if data_in.is_zero(){paint_in}else{paint_in.min(data_in)});
-    if !data_in.is_zero(){return animate||search_changed||artifact_preview_changed||speech_changed;}
+    if !data_in.is_zero(){return reply_paint||animate||search_changed||artifact_preview_changed||speech_changed;}
     s.last_tick=Some(now);
     if let Err(e)=s.visual.flush(&s.store){s.error=e;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.artifacts.unsaved();
@@ -1870,7 +2018,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     s.last_incoming=incoming.0;
     let mut changed=speech_changed | artifact_preview_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
     if incoming.1>0 {
-        if prior_chat.is_some() && prior_chat==s.active {
+        if s.focused&&prior_chat.is_some() && prior_chat==s.active {
             let prior_reveals=s.reply_reveals.len();
             s.begin_reply_reveals(prior_incoming,incoming.0,now);
             changed|=prior_reveals!=s.reply_reveals.len();
@@ -1891,7 +2039,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
         s.title_unread=Some(s.unread_total);
         tx.set_title(if s.unread_total>0{format!("Agent Chat ({})",s.unread_total)}else{"Agent Chat".into()});
     }
-    changed || animate || search_changed
+    changed || reply_paint || animate || search_changed
 }
 // Rune selects rasterization at the window/app level, not per text element.
 // This keeps the existing typography and lets opaque text use Windows' native LCD path.
@@ -4024,7 +4172,7 @@ mod history_ui_tests {
         let rect=|rt:&rune::Runtime<State>,key:&str|rt.elements().into_iter()
             .find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;
         settle(&mut rt);
-        assert!(rt.state.history.bounds.first>target,"fixture must start outside the target projection");
+        assert!(rt.find(&format!("entry-{target}")).is_none(),"fixture must start with the target outside the rendered projection; a closed pass may now retain its compact raw rows");
         let geometry=[rect(&rt,&rt.state.history_key()),rect(&rt,"composer-frame")];
         let [x,y,w,h]=rect(&rt,&format!("reply-reference-{reply}"));
         rt.pointer_move(x+w/2.,y+h/2.);
@@ -4034,7 +4182,7 @@ mod history_ui_tests {
         assert!(y<geometry[0][1]+geometry[0][3]&&y+h>geometry[0][1],"jump must put target in viewport");
         assert_eq!([rect(&rt,&rt.state.history_key()),rect(&rt,"composer-frame")],geometry);
         let bounds=rt.state.history.bounds;
-        assert!(bounds.first<ids[11]&&bounds.last>ids[13]&&bounds.has_newer,
+        assert!(bounds.first<ids[11]&&bounds.last>ids[13]&&(bounds.has_newer||bounds.last==reply),
             "reply navigation must not truncate preceding or following history: {bounds:?}");
         assert_eq!(store.history(&chat).unwrap().len(),97,"reply navigation cannot change the underlying history");
     }

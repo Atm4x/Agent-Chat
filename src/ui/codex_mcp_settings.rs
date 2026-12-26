@@ -147,6 +147,7 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_send_message"=>(Icon::Send,"Send progress, a reply or final result","Отправить промежуточный или итоговый ответ"),
         "managed_disconnect"=>(Icon::Release,"Disconnect the idle local agent","Отключить свободного локального агента"),
         "managed_request_owner_authorization"=>(Icon::Shield,"Ask for authorization to sign new messages","Запросить авторизацию для подписи новых сообщений"),
+        "managed_list_operations"=>(Icon::Info,"List own operation metadata and totals","Журнал своих операций и итоги"),
         "managed_get_operation"=>(Icon::Info,"Inspect existing operation and output","Получить состояние и вывод существующей операции"),
         "managed_list_artifacts"=>(Icon::ArtifactLibrary,"List accessible chat artifacts","Получить список доступных артефактов"),
         "managed_read_artifact"=>(Icon::File,"Read an artifact preview or original bytes","Прочитать предпросмотр или оригинал артефакта"),

@@ -144,7 +144,6 @@ pub(crate) struct Preview {
 }
 #[cfg(any(feature = "desktop", test))]
 pub(crate) fn preview(root: &Path, cwd: &Path, diag: &Diagnostic) -> Result<Preview, String> {
-    use std::io::Read;
     let file = diag.file.as_deref().ok_or("This diagnostic has no file")?;
     let filename = Path::new(file);
     let absolute = if filename.is_absolute() {
@@ -166,24 +165,17 @@ pub(crate) fn preview(root: &Path, cwd: &Path, diag: &Diagnostic) -> Result<Prev
         return Err("Diagnostic path is not a canonical workspace file".into());
     }
     let path = crate::managed_path::target_file(root, &relative)?;
-    let mut text = String::new();
-    crate::managed_path::checked_open(&path)?
-        .take(524289)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() > 524288 {
-        return Err("Source preview supports files up to 512 KiB".into());
-    }
+    let mut lines=crate::file_io::Lines::new(crate::managed_path::checked_open(&path)?);
+    let stamp=crate::file_io::stamp(&lines.metadata()?)?;
     let line = diag.line.ok_or("This diagnostic has no line")?;
     let column = diag.column.ok_or("This diagnostic has no column")?;
     let start = line.saturating_sub(6).max(1);
-    let excerpt = text
-        .lines()
-        .enumerate()
-        .skip((start - 1) as usize)
-        .take(13)
-        .map(|(i, l)| ((i + 1) as u32, l.chars().take(360).collect()))
-        .collect::<Vec<_>>();
+    let mut excerpt=Vec::new();
+    for i in 1..=start.saturating_add(12) {
+        let Some(row)=lines.next(0,if i>=start{1444}else{0},&mut ||Ok(()))? else{break;};
+        if i>=start{let text=row.content().map(Ok).unwrap_or_else(||row.fragment())?;excerpt.push((i,text.chars().take(360).collect()));}
+    }
+    if crate::file_io::stamp(&lines.metadata()?)?!=stamp{return Err("Source changed during preview".into());}
     if !excerpt.iter().any(|(n, _)| *n == line) {
         return Err("Source changed since compilation: this line no longer exists".into());
     }

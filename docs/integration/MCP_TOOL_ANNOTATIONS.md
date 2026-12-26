@@ -38,7 +38,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_resize_terminal` | false | true | false | true | Changes live PTY state; the attached process may react to the resize. |
 | `managed_write_stdin` | false | true | false | true | Writes input that can drive arbitrary behavior in the exact live process. |
 | `managed_apply_patch` | false | true | false | false | Can replace, move or remove workspace files. |
-| `managed_read_file` | false | false | false | false | Reads a bounded workspace file through a recorded managed operation and heartbeat. |
+| `managed_read_file` | false | false | false | false | Reads bounded pages of an authorized workspace file through a recorded managed operation and heartbeat. |
 | `managed_list_dir` | false | false | false | false | Lists a bounded workspace directory through a recorded managed operation and heartbeat. |
 | `managed_view_image` | false | false | false | false | Reads and converts a local workspace image through a recorded operation. |
 | `managed_control_events` | false | false | false | false | Leader authentication can refresh heartbeat and bounded polling records wait state. |
@@ -74,6 +74,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_propose_allocation` | false | false | false | false | Adds an allocation proposal to the app control lane; does not launch a host. |
 | `managed_read_leader_advice` | true | false | true | false | Reads an advice page after paired token lookup without runtime heartbeat. |
 | `managed_report_activity` | false | false | false | false | Updates local activity and heartbeat, including fresh time on repeated calls; may deliver pending inbox items. |
+| `managed_list_operations` | false | false | false | false | Reads only authorized operation metadata; validates the runtime and updates its heartbeat, and may return pending inbox items. |
 | `managed_get_operation` | false | false | false | false | Reads an operation result with runtime validation; not a pure stateless read. |
 
 Operation polling and cursor replay are read observations of an existing authorized operation; they never execute a retry. The existing truthful annotations remain unchanged.

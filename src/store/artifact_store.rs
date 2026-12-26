@@ -75,7 +75,7 @@ fn root_for_database(path:&Path)->Result<PathBuf>{
     let mut name=absolute.file_name().ok_or("Database filename missing")?.to_os_string();name.push(".artifacts");
     Ok(parent.join(name))
 }
-fn object_root(db:&Connection)->Result<PathBuf>{
+pub(super) fn object_root(db:&Connection)->Result<PathBuf>{
     let filename:String=db.query_row("SELECT file FROM pragma_database_list WHERE name='main'",[],|r|r.get(0)).map_err(err)?;
     let root=if filename.is_empty(){
         PathBuf::from(db.query_row("SELECT path FROM temp.agent_chat_artifact_root",[],|r|r.get::<_,String>(0)).map_err(err)?)
@@ -153,17 +153,14 @@ fn safe_filename(name: &str)->Result<()> {
 fn text_kind(name:&str,bytes:&[u8])->Option<(ArtifactKind,&'static str)> {
     let utf8=std::str::from_utf8(bytes).ok()?;
     if utf8.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\n'|'\r')){return None;}
-    text_name_kind(name)
+    if crate::file_io::opaque_text_header(bytes){return None;}
+    Some(text_name_kind(name))
 }
-fn text_name_kind(name:&str)->Option<(ArtifactKind,&'static str)> {
-    // Extension controls presentation, never admission.
-    let ext=name.rsplit_once('.')?.1.to_ascii_lowercase();
-    match ext.as_str() {
-        "md"|"markdown"=>Some((ArtifactKind::Markdown,"text/markdown")),
-        "txt"|"csv"|"tsv"|"json"|"jsonl"|"log"|"toml"|"yaml"|"yml"|"rs"|"py"|"js"|"ts"|"c"|"h"|"cpp"
-        |"cs"|"ini"|"conf"|"rtf"|"rst"|"tex"|"sql"|"xml"|"diff"|"patch"=>Some((ArtifactKind::Text,"text/plain")),
-        _=>None,
-    }
+fn text_name_kind(name:&str)->(ArtifactKind,&'static str) {
+    // Markdown is a rendering hint. Otherwise any validated text is plain text.
+    if name.rsplit_once('.').is_some_and(|(_,ext)|matches!(ext.to_ascii_lowercase().as_str(),"md"|"markdown")) {
+        (ArtifactKind::Markdown,"text/markdown")
+    }else{(ArtifactKind::Text,"text/plain")}
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -200,7 +197,7 @@ fn scan_file(mut file:std::fs::File,name:Option<&str>)->Result<(String,Vec<Strin
     let expected_size=usize::try_from(file.metadata().map_err(|e|e.to_string())?.len()).map_err(|_|"File too large for this platform")?;
     let mut hash=ring::digest::Context::new(&ring::digest::SHA256);
     let mut chunk_hashes=Vec::new();let mut buf=vec![0;CHUNK_BYTES];let mut carry=Vec::new();
-    let mut valid_text=name.and_then(text_name_kind).is_some();
+    let mut valid_text=name.is_some();
     let mut sample=if name.is_some()&&expected_size<=PREVIEW_BYTES{Some(Vec::with_capacity(expected_size))}else{None};
     let mut size=0usize;
     loop {
@@ -209,10 +206,10 @@ fn scan_file(mut file:std::fs::File,name:Option<&str>)->Result<(String,Vec<Strin
         size=size.checked_add(n).ok_or("Artifact size exceeds address space")?;
         hash.update(&buf[..n]);chunk_hashes.push(digest(&buf[..n]));
         if let Some(sample)=&mut sample{if size<=PREVIEW_BYTES{sample.extend_from_slice(&buf[..n]);}else{return Err("Artifact source changed since it was attached".into());}}
-        if valid_text{valid_text=valid_text_chunk(&mut carry,&buf[..n]);}
+        if valid_text{valid_text=!(size==n&&crate::file_io::opaque_text_header(&buf[..n]))&&valid_text_chunk(&mut carry,&buf[..n]);}
     }
     if size!=expected_size||file_stamp(&file)?!=initial{return Err("Artifact source changed since it was attached".into());}
-    let kind=name.map(|name|if let Some(sample)=sample{classify(name,&sample)}else if valid_text&&carry.is_empty(){text_name_kind(name).unwrap()}else{(ArtifactKind::Opaque,"application/octet-stream")});
+    let kind=name.map(|name|if let Some(sample)=sample{classify(name,&sample)}else if valid_text&&carry.is_empty(){text_name_kind(name)}else{(ArtifactKind::Opaque,"application/octet-stream")});
     Ok((hex_digest(hash.finish().as_ref()),chunk_hashes,size,kind))
 }
 impl ArtifactDraft {
@@ -536,9 +533,15 @@ impl Store {
         for entry in std::fs::read_dir(root).map_err(|e|e.to_string())?{
             let entry=entry.map_err(|e|e.to_string())?;let path=entry.path();
             let Some(name)=path.file_name().and_then(|v|v.to_str())else{continue;};
-            if let Some(part)=name.strip_suffix(".part"){
+            if let Some(part)=name.strip_suffix(".checkpoint.part").or_else(||name.strip_suffix(".part")){
                 if Uuid::parse_str(part).is_ok()&&entry.file_type().map_err(|e|e.to_string())?.is_file(){std::fs::remove_file(path).map_err(|e|e.to_string())?;}
                 continue;
+            }
+            if let Some(hash)=name.strip_suffix(".checkpoint"){
+                if object_id_valid(hash)&&entry.file_type().map_err(|e|e.to_string())?.is_file(){
+                    let used:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM file_checkpoint_steps WHERE before_digest=?1 OR after_digest=?1)",[hash],|r|r.get(0)).map_err(err)?;
+                    if !used{std::fs::remove_file(path).map_err(|e|e.to_string())?;}
+                }continue;
             }
             let Some(hash)=name.strip_suffix(".blob")else{continue;};
             if !object_id_valid(hash)||!entry.file_type().map_err(|e|e.to_string())?.is_file(){continue;}
@@ -887,6 +890,14 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn artifact_text_content_and_streamed_reference_are_suffix_neutral(){
+        for name in ["Architecture.lean","README","source.unusual","text.bin"]{assert_eq!(ArtifactDraft::new(name,b"valid source\n".to_vec()).unwrap().kind,ArtifactKind::Text);}
+        for name in ["binary.lean","binary.unknown"]{assert_eq!(ArtifactDraft::new(name,vec![0,255]).unwrap().kind,ArtifactKind::Opaque);}
+        assert_eq!(ArtifactDraft::new("report.unusual",b"%PDF-1.6\n".to_vec()).unwrap().kind,ArtifactKind::Opaque);
+        let dir=std::env::current_dir().unwrap().join("target").join(format!("artifact-content-{}",Uuid::new_v4()));std::fs::create_dir(&dir).unwrap();let file=dir.join("README");
+        let text="line of valid text\n".repeat(PREVIEW_BYTES/19+20);assert!(text.len()>PREVIEW_BYTES);std::fs::write(&file,text).unwrap();assert_eq!(ArtifactDraft::from_path(&file).unwrap().kind,ArtifactKind::Text);std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn artifact_opaque_fallback_is_not_suffix_based_and_names_are_safe() {
         for bad in ["../secret.txt","CON.txt","LPT¹.md","snapshot.png:other.txt"] {

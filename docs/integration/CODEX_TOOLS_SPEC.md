@@ -23,10 +23,10 @@ verified regular files through checked handles. File metadata changes invalidate
 continuations; changes that restore identical file metadata are not guaranteed
 detectable. Read authorization is checked on each call and during traversal.
 
-Scan/page limits are independent: 80,000 visited entries, depth 64, 16 MiB per
-file, 1 MiB per line, 250,000 lines per file, 32 MiB raw scan per page, 28 KiB
+Scan/page limits are independent: 80,000 visited entries, depth 64, 1 MiB per
+line, 32 MiB raw scan per page, 28 KiB
 serialized match records, about eight seconds for traversal/scan checkpoints.
-A hard manifest-budget failure cannot resume because the complete traversal
+No fixed total file size or total line count applies; byte-offset continuations preserve whole-file UTF-8 validation before emitting matches. A hard manifest-budget failure cannot resume because the complete traversal
 identity was not built; narrow the query area. `complete=false` and
 `stop_reasons` distinguish page continuation, unscanned limits and read errors;
 binary/non-UTF-8, protected paths, links and ignored entries have separate
@@ -41,7 +41,7 @@ above a selected subdirectory and all gitignore corner cases are not supported.
 repository exploration use shell rg when appropriate; this remains a scoped,
 shell-free alternative.
 
-The local owner may select a 10, 30, 60, 120 or 240 minute command limit, or Unlimited, in Settings > Access. The setting governs newly admitted commands in all existing and new conversations. Omitting `timeout_ms` uses the current application-wide setting (30 minutes by default). `shell_execution.timeout_unlimited:true` and a null `max_timeout_ms` mean no local command timer; cancellation, host policy, session and steering checks remain. Explicit finite durations must fit any finite application ceiling. Code Mode cells retain their independent 5-minute lifetime: an already dispatched command may continue after cell expiry. Keep its stable request_id or operation_id and observe with standalone `managed_get_operation`. `managed_get_operation(request_id=...)` resolves existing accepted work without replay. Settled commands support `output_find` (UTF-8, max 256 bytes), `output_find_mode="literal"|"regex"` (literal default), and `output_find_context` (bounded lines, up to 5; at most 8 KiB raw across contexts). Matches return original stream byte offsets and explicit capture/match completeness. Example: `managed_get_operation({operation_id:42, output_find:"FAILED|error", output_find_mode:"regex", output_find_context:5})`. This search does not change the page cursor.
+The local owner may select a 10, 30, 60, 120 or 240 minute command limit, or Unlimited, in Settings > Access. The setting governs newly admitted commands in all existing and new conversations. Omitting `timeout_ms` uses the current application-wide setting (30 minutes by default). `shell_execution.timeout_unlimited:true` and a null `max_timeout_ms` mean no local command timer; cancellation, host policy, session and steering checks remain. Explicit finite durations must fit any finite application ceiling. Code Mode cells follow the owner-global command timeout (Unlimited leaves the timer disabled, but authorization and runtime fencing remain): an already dispatched command may continue after cell expiry. Keep its stable request_id or operation_id and observe with standalone `managed_get_operation`. `managed_get_operation(request_id=...)` resolves existing accepted work without replay. Settled commands support `output_find` (UTF-8, max 256 bytes), `output_find_mode="literal"|"regex"` (literal default), and `output_find_context` (bounded lines, up to 5; at most 8 KiB raw across contexts). Matches return original stream byte offsets and explicit capture/match completeness. Example: `managed_get_operation({operation_id:42, output_find:"FAILED|error", output_find_mode:"regex", output_find_context:5})`. This search does not change the page cursor.
 
 ### Native semantic navigation (LSP)
 
@@ -87,7 +87,7 @@ locations in the available analyzer result, while `complete` also requires the
 last page and a backend that can claim the analyzed scope. Clangd retains
 `complete:false` when background indexing is disabled. Counters distinguish
 filtered, duplicate, invalid/outside, oversized and unscanned locations.
-The native frame is capped at 4 MiB, references scan at 8192 analyzer locations,
+The native incoming response frame is capped at 4 MiB, references scan at 8192 analyzer locations,
 each page at 64 entries and 8 KiB serialized items. If the analyzer exceeds
 the scan bound, narrow the request or report incompleteness; the scan cap
 cannot be overcome by additional cursors. The same contract applies in
@@ -106,7 +106,7 @@ outside file URIs. The query scope excludes target, vendor, vendor-rune,
 rune_candidates, .git, evidence and node_modules; dependency or generated source
 navigation is consequently limited.
 
-Each batch opens current UTF-8 documents (256 KiB/document), waits for a new
+Each batch opens current UTF-8 documents (64 MiB aggregate resident source bytes and a 64 MiB serialized outgoing frame budget; no 256 KiB per-file ceiling), waits for a new
 Rust analyzer's quiescent index (clangd issues document AST queries), and rechecks input file bytes before delivery. Under
 the same exact authorized run/assignment/session/owner task/profile/epoch, an idle analyzer may be reused across separate MCP operations: document
 edits use full-text didChange with incremented versions, while bounded Cargo
@@ -129,3 +129,9 @@ Navigation timing fields: `index_ready_ms` is the elapsed batch interval before 
 ## Explicit argument patching
 
 Same-tool `patch_from` is available on managed_exec_command, managed_call_mcp_tool and managed_exec. Supply a fresh explicit request_id, immutable prior operation_id, and 1–16 changes to existing arguments (JSON Pointer with unique find/replace, or value). Original input and patch form are mutually exclusive. Current authorization and ordinary validation are mandatory. Unknown/in-flight/cancelled/denied sources and uncertain nested cell effects are not replayable. New receipt records patched_from_operation_id; no automatic retry or rollback. See managed_pool skill for examples.
+
+See [MCP_LIMITS.md](MCP_LIMITS.md) for all tool bounds and streamed checkpoint/read contracts.
+
+`managed_search_files.path` accepts either a checked regular file or a directory tree; direct file selection retains parent ignore rules and path guards. The LSP batch reports `invalid_position` with query index, path, zero-based line and UTF-16 coordinate limits; other valid queries may run, yielding `batch_status=partial`. An all-invalid batch is failed without analyzer launch. See [MCP_LIMITS.md](MCP_LIMITS.md) for updated wire budgets and timeout settings.
+
+`managed_list_operations` lists metadata only for the current assigned conversation and exact authenticated Worker identity, including its previous assignments in that same chat. Optional `tool_name`, `status`, `since_unix`, `until_unix` (UTC seconds), `assignment_filter`, `project_root` (exact recorded string), `before_id`, `limit` (1–100, default 50). Use `next_before_id`; aggregates are a live snapshot over all matches, not just the page. No full command or output, no foreign records, no replay. It does not broaden `managed_get_operation` authorization. Available directly and as `tools.list_operations` in Code Mode after the host refreshes the actual catalog.

@@ -99,12 +99,12 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_apply_patch", effects: ToolEffects::D("Can replace, move or remove workspace files."),
-        description: "Apply a bounded project-relative patch through the existing signed owner-message route. The current authenticated owner_message_id is required.",
+        description: "Apply a request-budget-bounded project-relative UTF-8 text patch, independent of filename extension, with no fixed file/hunk count, through the existing signed owner-message route. Arbitrary binary deltas are not textual patches. The current authenticated owner_message_id is required.",
         required: &["run_id", "runtime_token", "assignment_id", "patch", "owner_message_id"],
         optional: &["yield_time_ms", "request_id"],
     },
     Definition {
-        name: "managed_read_file", effects: ToolEffects::A("Reads a bounded workspace file through a recorded managed operation and heartbeat."),
+        name: "managed_read_file", effects: ToolEffects::A("Reads bounded pages of an authorized workspace file through a recorded managed operation and heartbeat."),
         description: "Read authorized workspace-relative text: use path with offset/limit for one file, or files to batch up to 16 files with optional inclusive 1-based line ranges.",
         required: &["run_id", "runtime_token", "assignment_id"],
         optional: &["path","files","offset", "limit", "request_id"],
@@ -123,7 +123,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_search_files", effects: ToolEffects::A("Searches a bounded authorized workspace and records the managed operation."),
-        description: "Search literal text or relative paths in the authorized workspace, without a shell. Returns bounded matches and whether the search completed.",
+        description: "Search literal text or relative paths in one authorized regular file or a directory tree, without a shell. Returns bounded matches and whether the search completed.",
         required: &["run_id","runtime_token","assignment_id","query"],
         optional: &["path","scope","limit","request_id","mode","pattern_mode","case_sensitive","include","exclude","before","after","cursor","include_ignored"],
     },
@@ -338,6 +338,12 @@ const DEFS: &[Definition] = &[
         optional: &["assignment_id"],
     },
     Definition {
+        name: "managed_list_operations", effects: ToolEffects::A("Reads only authorized operation metadata; validates the runtime and updates its heartbeat, and may return pending inbox items."),
+        description: "List your own recorded managed operation metadata in the current assigned chat, including earlier assignments of the same authenticated Worker identity. Filter by tool_name, status, since_unix/until_unix (UTC seconds), assignment_filter, exact project_root. Descending operation_id, next_before_id for the next page; aggregates cover all matching authorized receipts. No command, arguments, full input/output, or foreign identity/chat records. Never executes or retries. managed_get_operation retains its exact current-assignment scope.",
+        required: &["run_id","runtime_token","assignment_id"],
+        optional: &["tool_name","status","since_unix","until_unix","assignment_filter","project_root","before_id","limit"],
+    },
+    Definition {
         name: "managed_get_operation", effects: ToolEffects::A("Reads an operation result with runtime validation; not a pure stateless read."),
         description: "Inspect this assignment's recorded operation by operation_id or original request_id. For a process, page output from a {stdout,stderr} byte cursor and follow next_action. A settled command accepts output_find for literal or regex retained byte-offset matches and optional bounded context. Does not send input, execute or retry.",
         required: &["run_id", "runtime_token", "assignment_id"],
@@ -378,7 +384,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "work_context" | "verification_note" => json!({"type":"string","maxLength":1200}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
-                            "plan" => json!({"type":"array","minItems":1,"maxItems":16,"items":{
+                            "plan" => json!({"type":"array","minItems":1,"items":{
                                 "type":"object","additionalProperties":false,"required":["step","status"],"properties":{
                                     "step":{"type":"string","minLength":1,"maxLength":160},
                                     "status":{"enum":["pending","in_progress","completed"]},
@@ -436,7 +442,7 @@ pub(super) fn tools() -> Vec<Tool> {
                                 "type":"object","required":["path"],"additionalProperties":false,"properties":{
                                     "path":{"type":"string"},"start_line":{"type":"integer","minimum":1},
                                     "end_line":{"type":"integer","minimum":1},
-                                    "start_byte":{"type":"integer","minimum":0,"maximum":4194303,"description":"UTF-8 byte offset within start_line; use the previous page's next_start_byte."}
+                                    "start_byte":{"type":"integer","minimum":0,"description":"UTF-8 byte offset within start_line; use the previous page's next_start_byte."}
                                 }}}),
                             "arguments" => json!({"type":"object","additionalProperties":true}),
                             "cursor" => json!({"type":"integer","minimum":0}),
@@ -456,13 +462,20 @@ pub(super) fn tools() -> Vec<Tool> {
                                     "stderr":{"type":"integer","minimum":0,"maximum":coding::MAX_OUTPUT_CURSOR}
                                 }}),
                             "max_output_tokens" if matches!(d.name,"managed_exec_command"|"managed_write_stdin") =>
-                                json!({"type":"integer","minimum":1,"maximum":1000000,"default":coding::DEFAULT_SHELL_OUTPUT_TOKENS,"description":"Approximate byte budget (4 raw bytes per requested token, at most 32768 bytes total)."}),
-                            "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
+                                json!({"type":"integer","minimum":1,"maximum":1000000,"default":coding::DEFAULT_SHELL_OUTPUT_TOKENS,"description":"Approximate byte budget (4 raw bytes per requested token, at most 1048576 bytes per observation)."}),
+                            "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":1048576}),
                             "include_document" => json!({"type":"boolean","description":"With prior_chat and message_id, include an eligible public Markdown attachment from the earlier final reply."}),
                             "include_visuals" => json!({"type":"boolean","description":"With prior_chat and message_id, include eligible static visual source published by an earlier agent."}),
                             "restore" => json!({"type":"boolean","description":"Exceptional owner-requested exact Restore after transport proof loss, or separately enrolled Leader recovery. Not required for ordinary Worker connect or authenticated continuity."}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
+                            "limit" if d.name=="managed_list_operations" => json!({"type":"integer","minimum":1,"maximum":100,"default":50}),
+                            "status" if d.name=="managed_list_operations" => json!({"type":"string","enum":["queued","pending","running","succeeded","failed","cancelled","expired","denied","unknown","interrupted"]}),
+                            "since_unix"|"until_unix" if d.name=="managed_list_operations" => json!({"type":"integer","minimum":0}),
+                            "assignment_filter" if d.name=="managed_list_operations" => json!({"type":"string","format":"uuid","description":"Optional historical assignment filter within your authorized identity and current chat; never a routing field."}),
+                            "before_id" if d.name=="managed_list_operations" => json!({"type":"integer","minimum":1}),
+                            "tool_name" if d.name=="managed_list_operations" => json!({"type":"string","minLength":1,"maxLength":100}),
+                            "project_root" if d.name=="managed_list_operations" => json!({"type":"string","minLength":1,"maxLength":32767,"description":"Exact recorded root string filter, not an access grant."}),
                             "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
                             "limit" if d.name=="managed_search_files" => json!({"type":"integer","minimum":1,"maximum":100}),
                             "limit" if matches!(d.name,"managed_read_file"|"managed_list_dir") => json!({"type":"integer","minimum":1,"maximum":10000}),
@@ -589,6 +602,7 @@ pub(crate) async fn nested_call(s:&Store,name:&str,v:&Value,ctx:&RequestContext<
     if !crate::code_mode::NESTED.contains(&name){return Err("Tool unavailable in Code Mode".into())}
     let observed=registered_name(name).filter(|name|s.record_mcp_tool_invocation(name,true).is_ok());
     let result=async {validate_fields(name,v)?;
+        if name=="managed_list_operations"{return s.managed_list_operations(string(v,"run_id")?,string(v,"runtime_token")?,string(v,"assignment_id")?,v);}
         if name=="managed_set_chat_title"{return s.managed_set_chat_title(string(v,"run_id")?,string(v,"runtime_token")?,string(v,"assignment_id")?,string(v,"request_id")?,string(v,"title")?);}
         coding::dispatch(s,name,v,ctx).await
     }.await;
@@ -789,6 +803,7 @@ pub(super) async fn dispatch(
         return Ok(json!({"recorded":true}));
     }
     let assignment = string(&v, "assignment_id")?;
+    if name=="managed_list_operations"{return s.managed_list_operations(run,token,assignment,&v);}
     if matches!(name,"managed_exec"|"managed_wait"){
         return crate::code_mode::dispatch(s,name,&v,ctx).await;
     }
@@ -807,7 +822,7 @@ pub(super) async fn dispatch(
         "managed_update_plan"=>{
             let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
             let steps=&v["plan"];
-            if !steps.as_array().is_some_and(|steps|(1..=16).contains(&steps.len())){return Err("Expected 1-16 structured plan steps".into());}
+            if !steps.as_array().is_some_and(|steps|!steps.is_empty()){return Err("Expected nonempty structured plan steps".into());}
             let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(steps.clone()).map_err(|e|e.to_string())?;
             let message=v.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?;
             let explanation=if v["explanation"].is_null(){None}else{optional_string("explanation")?.map(str::to_owned)};
@@ -1229,6 +1244,10 @@ pub(super) mod lifecycle_http_tests {
             assert_eq!(denied["isError"],true,"pending recovery must not bind an MCP session");
             store.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
             self.call("managed_connect",args).await
+        }
+        pub(crate) fn retained_transport_fixture(&self)->String {self.session.clone().unwrap()}
+        pub(crate) async fn resume_transport_fixture(&mut self,previous:String,args:Value)->Value{
+            self.previous_session=Some(previous);let out=self.call("managed_connect",args).await;self.previous_session=None;out
         }
         pub(crate) async fn close(mut self) {
             let session=self.session.take().expect("MCP session");
@@ -2241,7 +2260,7 @@ pub(super) mod lifecycle_http_tests {
         let blocked=legacy.rpc("tools/call",attempt(fresh,"legacy-blocked","git status --short"),false).await;
         assert_eq!(blocked["structuredContent"]["error"]["code"],"steering_required","{blocked}");
         legacy.close().await;server.abort();let _=server.await;drop(s);
-        {let db=rusqlite::Connection::open(&path).unwrap();db.execute_batch("DROP TABLE pool_recovery_messages; DELETE FROM schema_migrations WHERE version=19;").unwrap();}
+        {let db=rusqlite::Connection::open(&path).unwrap();db.execute_batch("DROP TABLE pool_recovery_messages; DELETE FROM schema_migrations WHERE version>=19;").unwrap();}
         let s=Store::open_with_desktop(&path,true).unwrap();
         {let db=rusqlite::Connection::open(&path).unwrap();let n:i64=db.query_row("SELECT count(*) FROM pool_recovery_messages WHERE superseded_by IS NULL",[],|r|r.get(0)).unwrap();assert_eq!(n,5,"legacy migration recognizes exactly the old five, not the later accepted instruction");}
         let pin=s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
@@ -4354,7 +4373,7 @@ print("Adapter exact continuity passed")
         // Old local MCP client goes away. Reinitializing HTTP does not start
         // a model or change the assignment and must not invent Working.
         s.lifecycle_test_age_contact(&run).unwrap();
-        assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"No recent signal");
+        assert_eq!(s.pool_snapshot().unwrap().slots[0].status(),"Offline");
         let mut fresh_http=Client::connect(url).await;
         assert_eq!(fresh_http.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
         let recovered=fresh_http.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"slot_id":credential["slot"],"wait_ms":0})).await;

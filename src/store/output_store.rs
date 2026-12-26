@@ -5,7 +5,7 @@ use crate::local_tool::{Call, CapturedOutput, OutputSummary, StreamSummary};
 use serde_json::{Value,json};
 use base64::Engine;
 pub(super) const CHAT_BYTES: i64 = 64 * 1024 * 1024;
-const MAX_PAGE: usize = 32768;
+const MAX_PAGE: usize = crate::mcp::MAX_OPERATION_OUTPUT_PAGE;
 
 #[cfg(any(feature="desktop",test))]
 pub(crate) struct OwnerToolOutputPage {

@@ -96,12 +96,22 @@ pub struct ToolGroup {
     running: std::collections::BTreeSet<usize>,
     pending: std::collections::BTreeSet<usize>,
     issues: usize,
+    #[cfg(feature="desktop")]
+    desktop:Option<crate::store::ToolGroupProjection>,
 }
 impl ToolGroup {
     pub fn id(&self) -> i64 { self.calls[0].id }
-    pub fn pending_count(&self) -> usize { self.pending.len() }
-    pub fn running_count(&self) -> usize { self.running.len() }
-    pub fn issue_count(&self) -> usize { self.issues }
+    pub fn pending_count(&self) -> usize { #[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.pending;} self.pending.len() }
+    pub fn running_count(&self) -> usize { #[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.running;} self.running.len() }
+    pub fn issue_count(&self) -> usize { #[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.issues;} self.issues }
+    pub(crate) fn total_count(&self)->usize {#[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.total;}self.calls.len()}
+    pub(crate) fn review_count(&self)->usize{#[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.review;}self.calls.iter().filter(|e|e.status()=="pending"&&e.origin.as_ref().is_some_and(|o|o.source=="managed_proxy")).count()}
+    pub(crate) fn child_count(&self)->usize{#[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.children.len();}self.calls.len()}
+    pub(crate) fn child(&self,index:usize)->&ToolEntry{#[cfg(feature="desktop")] if let Some(g)=&self.desktop{return &self.calls[self.calls.binary_search_by_key(&g.children[index],|e|e.id).expect("selected child is materialized")];}&self.calls[index]}
+    pub(crate) fn child_index(&self,mid:i64)->Option<usize>{#[cfg(feature="desktop")] if let Some(g)=&self.desktop{return g.children.binary_search(&mid).ok();}self.calls.binary_search_by_key(&mid,|e|e.id).ok()}
+    #[cfg(feature="desktop")]
+    pub(crate) fn apply_projection(&mut self,projection:Option<crate::store::ToolGroupProjection>){self.desktop=projection;}
+
     fn issue(call:&ToolEntry)->bool { matches!(call.status(),"failed"|"denied"|"invalid"|"unknown") }
     fn add_status(&mut self,index:usize) {
         let call=&self.calls[index];
@@ -119,6 +129,7 @@ impl ToolGroup {
     }
     /// Prefer the newest executing call, then a request awaiting review, then the last call.
     pub fn headline(&self) -> &ToolEntry {
+        #[cfg(feature="desktop")] if let Some(g)=&self.desktop{return &self.calls[self.calls.binary_search_by_key(&g.headline,|e|e.id).expect("group headline is materialized")];}
         self.running.last().or_else(||self.pending.last()).map(|i|&self.calls[*i])
             .unwrap_or_else(||self.calls.last().expect("nonempty group"))
     }

@@ -158,14 +158,18 @@ impl Request {
         Ok(self.page(items))
     }
 }
+// Local bridge deadlines are independently configurable, never a permission grant.
+pub(super) fn startup_timeout_seconds()->u64{timeout_env("AGENT_CHAT_MCP_STARTUP_TIMEOUT_SECONDS",30)}
+fn tool_timeout_seconds()->u64{timeout_env("AGENT_CHAT_MCP_TOOL_TIMEOUT_SECONDS",300)}
+fn timeout_env(name:&str,default:u64)->u64{std::env::var(name).ok().and_then(|v|v.parse::<u64>().ok()).filter(|v|*v>0&&*v<=86400).unwrap_or(default)}
 struct Session {
     rpc: Rpc,
     thread: String,
 }
 impl Session {
-    fn connect(root: &Path, home: Option<&Path>) -> Result<Self> {
+    fn connect(root: &Path, home: Option<&Path>,owner_deadline:Option<Instant>) -> Result<Self> {
         let cli = installed_cli().ok_or("Installed Codex App Server unavailable")?;
-        let mut rpc = Rpc::open(&cli, home).map_err(|e| format!("Codex initialization: {e:?}"))?;
+        let mut rpc = Rpc::open(&cli, home,owner_deadline).map_err(|e| format!("Codex initialization: {e:?}"))?;
         let start: Value = rpc
             .call("thread/start", json!({"ephemeral":true,"cwd":root}))
             .map_err(|e| format!("Codex temporary thread: {e:?}"))?;
@@ -175,8 +179,9 @@ impl Session {
             .to_owned();
         Ok(Self { rpc, thread })
     }
-    fn invoke(&mut self, req: &Request, mut admit: impl FnMut() -> Result<()>) -> Result<Value> {
-        self.rpc.deadline = Instant::now() + Duration::from_secs(90);
+    fn invoke(&mut self, req: &Request, owner_deadline:Option<Instant>, mut admit: impl FnMut() -> Result<()>) -> Result<Value> {
+        let bound=|seconds:u64|{let deadline=Instant::now()+Duration::from_secs(seconds);owner_deadline.map_or(deadline,|d|d.min(deadline))};
+        self.rpc.deadline = bound(startup_timeout_seconds());
         let mut params = json!({"threadId":self.thread,"limit":32});
         if let Some(server) = &req.server {
             params["serverName"] = json!(server)
@@ -186,7 +191,7 @@ impl Session {
             admit()?;
             let page: Value = self
                 .rpc
-                .call("mcpServerStatus/list", params.clone())
+                .call_guarded("mcpServerStatus/list", params.clone(),&mut admit)
                 .map_err(|e| format!("MCP discovery: {e:?}"))?;
             for row in page["data"].as_array().ok_or("Invalid MCP catalog")? {
                 if recursive(row)
@@ -218,6 +223,7 @@ impl Session {
         if !call && req.kind != "read_mcp_resource" {
             return req.inventory(&rows);
         }
+        self.rpc.deadline = bound(tool_timeout_seconds());
         let [row] = rows.as_slice() else {
             return Err("Select one MCP registration via environment_id".into());
         };
@@ -238,7 +244,7 @@ impl Session {
             "mcpServer/resource/read"
         };
         admit()?;
-        let mut value: Value = self.rpc.call(method, args).map_err(|e| {
+        let mut value: Value = self.rpc.call_guarded(method, args,&mut admit).map_err(|e| {
             if call {
                 format!("MCP call: {e:?}; effects may be unknown. Do not retry automatically.")
             } else {
@@ -268,8 +274,10 @@ impl Pool {
         assignment: &str,
         root: &Path,
         req: &Request,
+        owner_timeout:u64,
         mut admit: impl FnMut() -> Result<()>,
     ) -> Result<String> {
+        let owner_deadline=(owner_timeout!=0).then(||Instant::now()+Duration::from_secs(owner_timeout));
         let key = (assignment.to_string(), root.to_owned());
         let slot = self
             .sessions
@@ -280,6 +288,7 @@ impl Pool {
             .clone();
         let mut guard = slot.lock().unwrap();
         admit()?;
+        if owner_deadline.is_some_and(|d|Instant::now()>=d){return Err("MCP owner timeout elapsed before dispatch; no remote tool called".into());}
         if guard
             .as_mut()
             .is_some_and(|s| s.rpc.child.try_wait().ok().flatten().is_some())
@@ -306,9 +315,9 @@ impl Pool {
                     }
                 }
             });
-            *guard = Some(Session::connect(root, home.as_deref())?);
+            *guard = Some(Session::connect(root, home.as_deref(),owner_deadline)?);
         }
-        let result = guard.as_mut().unwrap().invoke(req, &mut admit);
+        let result = guard.as_mut().unwrap().invoke(req, owner_deadline, &mut admit);
         if result.is_err()
             && guard
                 .as_mut()

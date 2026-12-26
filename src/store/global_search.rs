@@ -481,12 +481,13 @@ mod tests {
         test("typed", |store| {
             store.send_user("a", "plain").unwrap();
             let owned=crate::store::ArtifactDraft::new("owned.txt","\u{043d}\u{0430}\u{0434}\u{043f}\u{0438}\u{0441}\u{044c} needle".as_bytes().to_vec()).unwrap();
-            let opaque=crate::store::ArtifactDraft::new("fixture.bin",b"needle".to_vec()).unwrap();
+            let suffix_text=crate::store::ArtifactDraft::new("source.bin",b"needle".to_vec()).unwrap();
+            let opaque=crate::store::ArtifactDraft::new("fixture.bin",b"needle\x00\xff".to_vec()).unwrap();
             let invalid=crate::store::ArtifactDraft::new("fixture-invalid.txt",b"needle\xFF\xFE".to_vec()).unwrap();
             let mut large=b"needle".to_vec();
             large.resize(TEXT_LIMIT as usize+1,b'a');
             let large=crate::store::ArtifactDraft::new("large.txt",large).unwrap();
-            store.send_user_composed_with_artifacts("a",None,"Fixture artifacts",&[],None,&[owned,opaque,invalid,large]).unwrap();
+            store.send_user_composed_with_artifacts("a",None,"Fixture artifacts",&[],None,&[owned,suffix_text,opaque,invalid,large]).unwrap();
             let owned_id=store.list_chat_artifacts("a").unwrap().into_iter().find(|a|a.name=="owned.txt").unwrap().id;
             let db = store.0.lock().unwrap();
             db.execute("INSERT INTO messages(agent,role,text,request_id) VALUES('b','tool',?1,'output')",
@@ -496,9 +497,9 @@ mod tests {
             assert!(search(&db,SearchGroup::Tools,"do-not-search-me",None,None,||false).unwrap().hits.is_empty());
             assert!(search(&db,SearchGroup::Messages,"tool witness",None,None,||false).unwrap().hits.is_empty());
             let artifact=search(&db,SearchGroup::Artifacts,"NEEDLE",None,None,||false).unwrap();
-            assert_eq!(artifact.hits.len(),1);
-            assert_eq!(artifact.hits[0].artifact.as_deref(),Some(owned_id.as_str()));
-            assert_eq!(artifact.hits[0].context[1],"needle");
+            assert_eq!(artifact.hits.len(),2);
+            let owned=artifact.hits.iter().find(|h|h.artifact.as_deref()==Some(owned_id.as_str())).unwrap();
+            assert_eq!(owned.context[1],"needle");assert!(artifact.hits.iter().any(|h|h.label=="source.bin"));assert!(!artifact.hits.iter().any(|h|h.label=="fixture.bin"));
             assert!(Store::artifact_search_bytes(&db,"b",&owned_id,TEXT_LIMIT as usize).is_err());
         });
     }

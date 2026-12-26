@@ -19,6 +19,7 @@ use tokio::{
 pub(crate) const NESTED: &[&str] = &[
     "managed_exec_command",
     "managed_get_operation",
+    "managed_list_operations",
     "managed_write_stdin",
     "managed_read_file",
     "managed_search_files",
@@ -36,7 +37,13 @@ pub(crate) const NESTED: &[&str] = &[
     "managed_tool_search",
     "managed_set_chat_title",
 ];
-const MAX_FRAME: usize = 6 * 1024 * 1024;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SOURCE:usize=4*1024*1024; // HTTP request budget
+const MAX_ITEMS:usize=32*1024;
+const MAX_PENDING:usize=64;
+const MAX_CALLS:usize=4096;
+const MAX_MEMORY:usize=4*1024*1024;
+const HEAP_MIB:usize=512;
 type Scope = (i64, i64, String);
 type Context = RequestContext<RoleServer>;
 struct Link {
@@ -83,9 +90,9 @@ impl Cells {
         assert!(entries.get(id).unwrap().state.lock().unwrap().end.is_some());
         entries.remove(id);
     }
-    fn lifetime(&self)->Duration{
-        #[cfg(test)] {let ms=self.fixture_expiry_ms.load(Ordering::Acquire);if ms>0{return Duration::from_millis(ms);}}
-        Duration::from_secs(300)
+    fn lifetime(&self,owner_seconds:u64)->Option<Duration>{
+        #[cfg(test)] {let ms=self.fixture_expiry_ms.load(Ordering::Acquire);if ms>0{return Some(Duration::from_millis(ms));}}
+        (owner_seconds!=0).then(||Duration::from_secs(owner_seconds))
     }
     #[cfg(feature="desktop")]
     pub(crate) fn started(&self, id: &str, message: i64) -> Option<Instant> {
@@ -116,6 +123,8 @@ struct State {
     replay_uncertain:bool,
     lines: Vec<String>,
     bytes: usize,
+    omitted_bytes:usize,
+    omitted_items:usize,
     cursor: usize,
     yielded: bool,
     end: Option<(Instant, &'static str, Option<String>)>,
@@ -131,8 +140,8 @@ impl Cell {
             .map(str::to_owned)
             .unwrap_or_else(|| v.to_string());
         let mut state = self.state.lock().unwrap();
-        if state.bytes + text.len() + 1 > 1024 * 1024 || state.lines.len() >= 4096 {
-            return Err("Cell output exceeded 1 MiB or 4096 records".into());
+        if state.bytes + text.len() + 1 > 1024 * 1024 || state.lines.len() >= MAX_ITEMS {
+            state.omitted_bytes=state.omitted_bytes.saturating_add(text.len());state.omitted_items=state.omitted_items.saturating_add(1);return Ok(());
         }
         const PREVIEW:usize=16*1024;
         if state.preview.len()<PREVIEW {
@@ -157,6 +166,7 @@ impl Cell {
         state.published_bytes=state.bytes;
         let mut text=state.preview.clone();
         if text.len()<state.bytes {text.push_str("\n[preview truncated]");}
+        if state.omitted_items>0{text.push_str(&format!("\n[output omitted: {} items, {} UTF-8 bytes]",state.omitted_items,state.omitted_bytes));}
         Some(text)
     }
     fn finish(&self, status: &'static str, reason: Option<String>) {
@@ -192,7 +202,7 @@ impl Cell {
         }
         let elapsed=s.end.as_ref().map_or_else(||self.started.elapsed(),|e|e.0.saturating_duration_since(self.started));
         let mut result = json!({"cell_id":id,"status":s.end.as_ref().map_or("running",|e|e.1),"operation_id":self.message_id,"cursor":start,"next_cursor":end,
-            "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations,
+            "has_more":end<s.lines.len(),"output":s.lines[start..end],"operation_ids":s.operations,"omitted_output_items":s.omitted_items,"omitted_output_bytes":s.omitted_bytes,
             "cell_elapsed_seconds":elapsed.as_secs_f64(),
             "wait_reason":if s.end.is_some(){"finished"}else if voluntarily_yielded{"yield"}else if end>start{"output"}else{"deadline"}});
         if let Some(link)=&self.patch_link{result["patched_from_operation_id"]=json!(link.source);}
@@ -255,7 +265,7 @@ impl Worker {
             return Err("Nested patch_from requires an explicit fresh request_id".into());
         }
         if matches!(name,"managed_write_stdin"|"managed_dap") {cell.state.lock().unwrap().replay_uncertain=true;}
-        if !matches!(name,"managed_write_stdin"|"managed_get_operation") {
+        if !matches!(name,"managed_write_stdin"|"managed_get_operation"|"managed_list_operations") {
             obj.entry("request_id")
                 .or_insert_with(|| json!(format!("cell-{id}-{seq}")));
         }
@@ -311,7 +321,7 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
     .clamp(1, 262144)
         * 4;
     let cursor = if v.get("cursor").is_some() {
-        Some(number(v, "cursor", 0, 4097)?)
+        Some(number(v, "cursor", 0, MAX_ITEMS+1)?)
     } else {
         None
     };
@@ -341,8 +351,8 @@ pub(crate) async fn dispatch(s: &Store, name: &str, v: &Value, ctx: &Context) ->
         let rebuilt=crate::patchable::rebuild(s,run,token,a,name,v)?;
         let (input,patch_link)=rebuilt.as_ref().map_or((v,None),|(args,link)|(args,Some(link)));
         let code=input["code"].as_str().ok_or("Missing code")?;
-        if code.len() > 256 * 1024 {
-            return Err("JavaScript exceeds 256 KiB".into());
+        if code.len() > MAX_SOURCE {
+            return Err("JavaScript exceeds 4 MiB request budget".into());
         }
         let key = v
             .get("request_id")
@@ -458,7 +468,9 @@ async fn supervise(worker: Worker, cell: Arc<Cell>, ctx: Context, code: String, 
     let notifier=worker.store.notifier();
     let run=drive(&worker,&cell,&ctx,code,&id);
     tokio::pin!(run);
-    let expiry=tokio::time::sleep(worker.store.code_cells().lifetime());
+    let limit=worker.store.managed_shell_timeout_for_route(&worker.run,&worker.token,&worker.assignment).unwrap_or(1);
+    let expires=worker.store.code_cells().lifetime(limit);
+    let expiry=async move{if let Some(duration)=expires{tokio::time::sleep(duration).await}else{std::future::pending::<()>().await}};
     tokio::pin!(expiry);
     let mut progress=tokio::time::interval(Duration::from_millis(100));
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -469,7 +481,7 @@ async fn supervise(worker: Worker, cell: Arc<Cell>, ctx: Context, code: String, 
         tokio::select! {
             biased;
             _=cell.cancel.notified()=>break ("terminated",None),
-            _=&mut expiry=>break ("failed",Some("Cell exceeded 5 minutes".into())),
+            _=&mut expiry=>break ("failed",Some("Cell exceeded the owner command-timeout budget".into())),
             result=&mut run=>break match (worker.check(),result) {
                 (Err(e),_)=>("interrupted",Some(e)),
                 (_,Err(e))=>("failed",Some(e)),
@@ -527,10 +539,14 @@ pub(crate) fn runtime_availability()->Value {
     json!({"available":if found{Value::Null}else{json!(false)},
         "state":if found{"candidate_found_version_unverified"}else{"node_not_found"},
         "minimum_node":"22.15.0","bundled":false,
-        "limits":{"cell_timeout_ms":300000,"nested_concurrent":32,"nested_total":256,
-            "assignment_memory_bytes":262144,"code_bytes":262144},
+        "limits":{"cell_timeout_ms":null,"cell_timeout":"owner_global_command_timeout","nested_concurrent":MAX_PENDING,"nested_total":MAX_CALLS,
+            "assignment_memory_bytes":MAX_MEMORY,"code_bytes":MAX_SOURCE,"frame_bytes":MAX_FRAME,"heap_mib":HEAP_MIB,"output_items":MAX_ITEMS},
         "supported_nested_tools":NESTED,
         "standalone_tools_depend_on_profile":true})
+}
+
+pub(crate) fn runtime_availability_for_timeout(seconds:u64)->Value{
+    let mut value=runtime_availability();value["limits"]["cell_timeout_ms"]=json!((seconds!=0).then(||seconds.saturating_mul(1000)));value
 }
 
 fn supported_node_version(version:&str)->bool{
@@ -567,7 +583,7 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
             "--experimental-permission",
             "--no-warnings",
             "--no-addons",
-            "--max-old-space-size=96",
+            &format!("--max-old-space-size={HEAP_MIB}"),
             "-e",
             include_str!("code_mode_host.js"),
         ])
@@ -607,7 +623,6 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
     let mut jobs = JoinSet::<(u64, Result<Value>)>::new();
     let mut seen = HashSet::new();
     let mut frame = Vec::new();
-    let mut output_size = 0;
     loop {
         let mut reader = (&mut source).take((MAX_FRAME - frame.len()) as u64);
         tokio::select! {
@@ -623,8 +638,6 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
             read=reader.read_until(b'\n',&mut frame)=>{
                 if read.map_err(|e|e.to_string())?==0{return Err("Code Mode host stopped without a result. Check Node.js compatibility and memory.".into())}
                 if frame.len()>=MAX_FRAME{return Err("Oversized JavaScript frame".into())}
-                output_size+=frame.len();
-                if output_size>16*1024*1024{return Err("Cell transport limit exceeded".into())}
                 let msg:Value=serde_json::from_slice(&frame).map_err(|_|"Invalid JavaScript frame")?;
                 frame.clear();
                 match msg["type"].as_str(){
@@ -642,14 +655,15 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
                         *when=Instant::now();
                         let mut next=data.clone();
                         next.insert(key.into(),msg["value"].clone());
-                        if serde_json::to_vec(&next).map_err(|e|e.to_string())?.len()>262144{return Err("Assignment memory exceeds 256 KiB".into())}
+                        if serde_json::to_vec(&next).map_err(|e|e.to_string())?.len()>MAX_MEMORY{return Err("Assignment memory exceeds 4 MiB".into())}
                         *data=next;
                     }
                     Some("call")=>{
                         let serial=msg["id"].as_u64().ok_or("Invalid nested id")?;
-                        if !seen.insert(serial)||seen.len()>256||jobs.len()>=32{return Err("Use at most 32 concurrent and 256 total nested calls".into())}
+                        if !seen.insert(serial)||seen.len()>MAX_CALLS||jobs.len()>=MAX_PENDING{return Err("Use at most 64 concurrent and 4096 total nested calls".into())}
                         let name=msg["name"].as_str().ok_or("Invalid tool name")?.to_owned();
                         let args=msg["args"].clone();
+                        if serde_json::to_vec(&args).map_err(|e|e.to_string())?.len()>MAX_SOURCE{return Err("Nested arguments exceed 4 MiB request budget".into());}
                         if name=="$yield"{
                             cell.state.lock().unwrap().yielded=true;
                             cell.changed.notify_waiters();
@@ -659,7 +673,7 @@ async fn drive(w: &Worker, cell: &Arc<Cell>, ctx: &Context, code: String, id: &s
                         let (worker,c,context,parent)=(w.clone(),cell.clone(),ctx.clone(),id.to_owned());
                         jobs.spawn(async move{
                             let result=if name=="$sleep"{
-                                tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0).min(300000))).await;
+                                tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0).min(86_400_000))).await;
                                 Ok(Value::Null)
                             }else{worker.nested(&context,&c,&name,args,serial,&parent).await};
                             (serial,result)

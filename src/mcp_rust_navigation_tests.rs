@@ -459,3 +459,24 @@ async fn lsp_http_scheduler_independent_reads_and_queue_visibility(){
     assert!(result["lsp"]["results"][0]["items"].as_array().unwrap().iter().any(|x|x.to_string().contains("synthetic_widget")),"{result}");
     s.begin_app_shutdown(); server.abort();
 }
+
+#[cfg(all(windows,feature="desktop"))]
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+async fn comparable_limits_lsp_http_100k_line_document(){
+    let(s,mut client,base,chat,server)=coding_fixture().await;
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+    let root=target.join(format!("large-lsp-{}",uuid::Uuid::new_v4()));fs::create_dir(&root).unwrap();fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"),"[package]\nname=\"large_lsp_fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n").unwrap();
+    fs::write(root.join("Cargo.lock"),"version = 3\n\n[[package]]\nname = \"large_lsp_fixture\"\nversion = \"0.1.0\"\n").unwrap();
+    let mut source=String::from("pub struct DurableModelDelta { pub value: u32 }\n");source.push_str(&"// synthetic large document, not project data, padding 0123456789\n".repeat(99_998));source.push_str("pub fn inspect(x: DurableModelDelta) -> u32 { x.value }\n");assert_eq!(source.lines().count(),100_000);assert!(source.len()>4*1024*1024);fs::write(root.join("src/lib.rs"),source).unwrap();
+    s.set_project_root(&chat,Some(&root)).unwrap();s.enable_owner_full_project_commands(&chat,root.to_str().unwrap(),None).unwrap();s.authorize_synthetic_owner_for_acceptance();
+    let task=s.send_user_composed_to(&chat,base["assignment_id"].as_str(),"signed large source navigation",&[],None).unwrap();client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":task})).await;
+    let mut result=client.call("managed_lsp",json!({"server":"rust-analyzer","owner_message_id":task,"request_id":"large-document","timeout_ms":120000,"yield_time_ms":1000,"queries":[{"kind":"hover","path":"src/lib.rs","line":99999,"column_utf16":19},{"kind":"definition","path":"src/lib.rs","line":99999,"column_utf16":19},{"kind":"hover","path":"src/lib.rs","line":999999,"column_utf16":0}]})).await;
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(130);
+    while result["finished"]!=true{assert!(std::time::Instant::now()<deadline);result=client.call("managed_get_operation",json!({"operation_id":result["operation_id"],"yield_time_ms":1000})).await;}
+    assert_eq!(result["status"],"succeeded","{result}");let out=&result["lsp"];assert!(!out["results"][0]["items"].as_array().unwrap().is_empty(),"{out}");assert_eq!(out["results"][1]["items"][0]["path"],"src/lib.rs");assert_eq!(out["results"][1]["items"][0]["range"]["start"]["line"],0);assert_eq!(out["batch_status"],"partial");assert_eq!(out["results"][2]["status"],"invalid_position");assert_eq!(out["results"][2]["query_index"],2);assert_eq!(out["results"][2]["max_line"],100000);
+    let mut invalid=client.call("managed_lsp",json!({"server":"rust-analyzer","owner_message_id":task,"request_id":"invalid-large-document","yield_time_ms":1000,"queries":[{"kind":"hover","path":"src/lib.rs","line":999999,"column_utf16":0}]})).await;
+    while invalid["finished"]!=true{invalid=client.call("managed_get_operation",json!({"operation_id":invalid["operation_id"],"yield_time_ms":1000})).await;}
+    assert_eq!(invalid["status"],"failed","{invalid}");assert_eq!(invalid["error"]["code"],"invalid_lsp_positions");assert_eq!(invalid["lsp"]["results"][0]["reason"],"line_out_of_range");
+    s.begin_app_shutdown();server.abort();fs::remove_dir_all(root).unwrap();
+}

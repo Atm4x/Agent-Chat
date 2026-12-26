@@ -6,7 +6,7 @@ use crate::{
 };
 use tokio::time::{Instant, sleep_until};
 pub(super) const DEFAULT_SHELL_OUTPUT_TOKENS: u64 = 10_000;
-pub(super) const MAX_SHELL_OUTPUT_BYTES: u64 = 32_768;
+pub(super) const MAX_SHELL_OUTPUT_BYTES: u64 = crate::mcp::MAX_OPERATION_OUTPUT_PAGE as u64;
 pub(super) const MAX_OUTPUT_CURSOR:u64=9_007_199_254_740_991;
 
 struct Route<'a> {
@@ -317,10 +317,15 @@ async fn execute(
                 route.assignment.to_owned(),
                 chars.to_owned(),
             );
-            let write=tokio::task::spawn_blocking(move || s.coding_input(&r,&t,&a,id,&input));
-            tokio::time::timeout(Duration::from_secs(2),write).await
-                .map_err(|_|"Terminal input outcome is unknown; inspect the same operation and do not replay the input")?
-                .map_err(|e|e.to_string())??;
+            struct StopInput(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for StopInput{fn drop(&mut self){self.0.store(true,std::sync::atomic::Ordering::Release);}}
+            let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let _guard=StopInput(stop.clone());let worker_stop=stop.clone();
+            let write=tokio::task::spawn_blocking(move || s.coding_input(&r,&t,&a,id,&input,&worker_stop));
+            // A timeout can leave the one in-flight OS write uncertain, but must
+            // never continue dispatching subsequent chunks after the caller stops.
+            let waited=tokio::time::timeout(Duration::from_secs(30),write).await;
+            if waited.is_err(){stop.store(true,std::sync::atomic::Ordering::Release);}
+            waited.map_err(|_|"Terminal input outcome is unknown; inspect the same operation and do not replay the input")?.map_err(|e|e.to_string())??;
         }
         id
     } else {
@@ -372,6 +377,8 @@ async fn execute(
         "operation_elapsed_seconds":call.elapsed_ms.map(|n|n as f64/1000.0),
             "output_mode":if pty{"terminal_combined"}else if process{"separate_pipes"}else{"result"},
         "diagnostics":if shell_request { compact_diagnostics(&call) } else { json!(call.diagnostics) }});
+    #[cfg(windows)] if let Some(code)=call.process_exit_code().filter(|x|*x<0){result["windows_exit_code_u32"]=json!(code as u32);result["windows_exit_code_hex"]=json!(format!("0x{:08X}",code as u32));}
+    if let Some(detail)=call.stderr.strip_prefix("LSP_INVALID_POSITIONS: "){if let Ok(v)=serde_json::from_str::<Value>(detail){result["lsp"]=v;result["error"]=json!({"code":"invalid_lsp_positions","message":"Every query has invalid UTF-16 coordinates; no analyzer was started. See lsp.results for exact bounds."});}}
     if let Some(source)=route.store.operation_patch_source(route.run,route.token,route.assignment,mid)?{result["patched_from_operation_id"]=json!(source);}
     if shell_request {
         result["diagnostics_total"]=json!(call.diagnostics.len());

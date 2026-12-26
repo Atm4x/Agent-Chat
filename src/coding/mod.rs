@@ -12,7 +12,7 @@ use parser::Hunk;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -100,42 +100,7 @@ impl Tool {
                 offset,
                 limit,
             } => {
-                let path=crate::managed_path::target_file(root,path)?;
-                let file=crate::managed_path::checked_open(&path)?;
-                admit()?;
-                if !file.metadata().map_err(io_err)?.is_file() {
-                    return Err("Expected a regular file".into());
-                }
-                let mut reader = BufReader::new(file);
-                let mut bytes = Vec::new();
-                let mut out = String::new();
-                let mut n = 1;
-                while n < offset.saturating_add(*limit as u64) {
-                    bytes.clear();
-                    let len = (&mut reader)
-                        .take(131072)
-                        .read_until(b'\n', &mut bytes)
-                        .map_err(io_err)?;
-                    if len == 0 {
-                        break;
-                    }
-                    if n >= *offset {
-                        if bytes.last() != Some(&b'\n') && len == 131072 {
-                            return Err(
-                                "Line exceeds 128 KiB. Ask for a smaller source representation.".into()
-                            );
-                        }
-                        if out.len() + len > 262144 {
-                            out.push_str(&format!("\n[continue at line {n}]"));
-                            break;
-                        }
-                        out.push_str(&String::from_utf8_lossy(&bytes));
-                    } else if bytes.last() != Some(&b'\n') && len == 131072 {
-                        continue;
-                    }
-                    n += 1;
-                }
-                Ok(out)
+                crate::file_read::plain(root,path,*offset,*limit,true,admit)
             }
             Self::ListDir {
                 path,

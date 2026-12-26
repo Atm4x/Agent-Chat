@@ -52,6 +52,7 @@ pub(super) fn disclosure(m:&Message,expanded:bool)->El {
                     s.parse_expanded_user_message(mid);
                 }
                 s.timeline_epoch=s.timeline_epoch.wrapping_add(1);
+                if let Some(p)=s.pass_by_row.get(&mid){s.inner_requests.insert(p.id,crate::store::InnerRequest::Around(mid));s.refresh();}
                 tx.instant();
             })
 }

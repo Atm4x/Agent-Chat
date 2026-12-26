@@ -251,10 +251,10 @@ Browsing a diff does not modify files.
   files and changes that were made and undone between observations are outside
   this coverage. No extra command execution or Git checkout occurs.
 - The observer skips links, hidden and common generated directories, names with
-  sensitive markers and unsupported extensions. It reads at most 1,024 eligible
+  sensitive markers and protected paths, but does not filter by file extension. It reads at most 1,024 eligible
   files/4,096 entries, 96 KiB per file, 12 MiB and a 220 ms soft sampling window
   per observation. The recorded text budget is 1 MiB per command; unsupported
-  or sensitive-looking changes can appear without a textual preview. Only
+  or sensitive-looking changes can appear without a textual preview; text eligibility is validated from the bytes, not the name. Only
   changed previews are retained, for at most 64 commands locally. This is not a
   credential scanner: avoid embedding secrets in otherwise ordinary source.
 - Commands executed outside Agent Chat, including native host tooling, are not

@@ -19,19 +19,23 @@ struct ScrollSignal {
     pending:Option<HistoryEdge>,
     checked:bool,
     compact_exhaustion:bool,
+    inner_direction:Option<HistoryEdge>,
+    inner_older:bool,
+    inner_newer:bool,
 }
 impl ScrollSignal {
     fn sync(&mut self,scope:Scope) {
-        if self.scope!=Some(scope) {*self=Self{scope:Some(scope),..Self::default()};}
+        if self.scope!=Some(scope) {let previous=self.scope.filter(|old|old.source==scope.source&&old.view.same_generation(scope.view)).and(self.previous);*self=Self{scope:Some(scope),previous,..Self::default()};}
     }
     #[cfg(feature="rune-native-history")]
     fn observe_exhaustion(&mut self,scope:Scope,delta:f32)->bool {
         if self.scope!=Some(scope)||!delta.is_finite()||delta==0.{return false;}
         let Some((y,max,_))=self.previous else{return false;};
         let edge=if delta<0.{HistoryEdge::Older}else{HistoryEdge::Newer};
-        if !match edge{HistoryEdge::Older=>scope.source.has_older&&y.abs()<=0.75,HistoryEdge::Newer=>scope.source.has_newer&&(max-y).abs()<=0.75}{return false;}
+        let (outer,inner,at)=match edge{HistoryEdge::Older=>(scope.source.has_older,self.inner_older,y.abs()<=0.75),HistoryEdge::Newer=>(scope.source.has_newer,self.inner_newer,(max-y).abs()<=0.75)};
+        if !at||(!outer&&!inner){return false;}
         if self.pending!=Some(edge){self.checked=false;}
-        self.direction=Some(edge);self.pending=Some(edge);
+        self.direction=Some(edge);if outer{self.pending=Some(edge);}self.inner_direction=Some(edge);
         self.compact_exhaustion=max<=2.*EDGE_GAP;
         true
     }
@@ -54,6 +58,7 @@ impl ScrollSignal {
         if !stable_start{self.checked=false;}
         if moved || max>2.*EDGE_GAP { self.compact_exhaustion=false; }
         let direction=if dy<0.{HistoryEdge::Older}else{HistoryEdge::Newer};
+        if moved&&matches!(motion,Motion::Direct|Motion::Momentum){self.inner_direction=Some(direction);}
         let armed=self.pending;
         self.direction=match motion {
             Motion::Direct if moved=>Some(direction),
@@ -93,8 +98,10 @@ impl HistoryMotion {
     #[cfg(test)]
     pub(super) fn pending_edge_for_test(&self)->Option<HistoryEdge>{self.scroll.borrow().pending}
     pub(super) fn discard_intent(&mut self) {
-        let mut scroll=self.scroll.borrow_mut();scroll.pending=None;scroll.direction=None;scroll.checked=false;scroll.compact_exhaustion=false;
+        let mut scroll=self.scroll.borrow_mut();scroll.pending=None;scroll.direction=None;scroll.checked=false;scroll.compact_exhaustion=false;scroll.inner_direction=None;
     }
+    pub(super) fn note_inner_edges(&self,edges:&[(i64,HistoryEdge)]){let mut s=self.scroll.borrow_mut();s.inner_older=edges.iter().any(|(_,e)|*e==HistoryEdge::Older);s.inner_newer=edges.iter().any(|(_,e)|*e==HistoryEdge::Newer);}
+    pub(super) fn take_inner_direction(&self)->Option<HistoryEdge>{self.scroll.borrow_mut().inner_direction.take()}
     pub(super) fn observe_range(&mut self,view:ViewToken,entries:&[Entry],rows:&[Message]) {
         self.visible=entries.first().zip(entries.last()).map(|(first,last)|(view,VisibleSpan{
             first:first.id(rows),last:last.id(rows),raw_last:raw_end(last,rows),

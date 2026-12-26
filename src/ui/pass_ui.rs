@@ -124,6 +124,7 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
             .chrome_button().focusable(true).press_on_return()
             .label(if p.steering_count>0 {format!("{}, {}",tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}),steering_label(p.steering_count,s.language))}else{tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}).into()})
             .child(arrow)
+            .help(format!("{}: {} · {}: {}",tr("Tool calls"),p.tool_count,tr("Activity records"),p.member_count+p.steering_count))
             .on_hover_change(move|s:&mut State,on,_|{
                 if on{s.pass_clocks.hovered=Some(id);}
                 else if s.pass_clocks.hovered==Some(id){s.pass_clocks.hovered=None;}
@@ -138,6 +139,7 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
                     false
                 };
                 if newly_closed{
+                    s.inner_requests.remove(&id);
                     s.tool_viewport.retain(|surface|!s.pass_by_row.get(&surface.message).is_some_and(|p|p.id==id));
                 }
                 s.visual.active_popup=None;
@@ -148,6 +150,15 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
         .child(super::transcript_agent_icon(name,p.role==crate::pool::LEADER).a11y_hidden())
         .child(l(identity,11.5,650.,super::ACCENT).key(format!("pass-author-{id}")).truncate().min_w(0.))
         .child(timing)
+}
+
+/// A compact boundary, not a second scroller or numbered page. The normal
+/// wheel/drag route requests it when approaching from the matching direction.
+/// Click is a fallback for a physically short viewport with no scroll motion.
+pub(super) fn inner_edge(_s:&State,id:i64,older:bool)->El{
+    // Invisible edge witness for normal wheel/drag prefetch, not a row or
+    // pagination control in the conversation.
+    col().key(format!("pass-inner-edge-{id}-{}",if older{"older"}else{"newer"})).w_full().h(1.).a11y_hidden()
 }
 
 pub(super) fn footer(p:&AgentPass)->El {
@@ -232,7 +243,7 @@ mod tests{
         assert!(rt.state.collapsed_passes.contains(&id));
         assert!(!exists(&rt,&format!("entry-{p1}"))&&!exists(&rt,&format!("entry-{p2}")));
         assert!(!exists(&rt,&format!("tool-group-{tool}")));
-        assert!(exists(&rt,&format!("entry-{first}")));
+        assert!(exists(&rt,&format!("entry-{first}")),"collapse owner missing: rows={:?}, quiet={:?}, entries={:?}",rt.state.history.rows.iter().map(|m|(m.id,m.role.as_str())).collect::<Vec<_>>(),rt.state.quiet_passes.keys(),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
         assert!(!exists(&rt,&format!("entry-{next}"))&&!exists(&rt,&format!("entry-{next2}")));
         assert!(exists(&rt,&format!("pass-steering-count-{id}")));
         assert_eq!(rect(&rt)[3],before[3]);
@@ -267,6 +278,216 @@ mod tests{
         assert!(exists(&rt,&format!("entry-{p2}"))&&exists(&rt,&format!("entry-{next}")));
     }
 
+
+    #[test]
+    fn native_long_collapsed_pass_history_can_reach_older_rows_and_follow_new_messages(){
+        use crate::store::{Store,OutboundRecipient};
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Long pass history",true).unwrap();
+        let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let owner=|text:&str|{let m=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),text,&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap().to_owned();store.managed_inbox(run,auth,&a).unwrap();store.ack_managed_message(run,auth,&a,m).unwrap();(m,a)};
+        let mut older=0;
+        for n in 0..40{let (m,a)=owner(&format!("Earlier task {n}"));let (r,_)=store.send_pool_composed_bound(run,auth,&a,&format!("Earlier response {n}"),&format!("earlier-{n}"),"final",None,Some(m)).unwrap();older=r;}
+        let (first,a)=owner("Long task begins here");
+        for n in 0..100{store.send_pool_message(run,auth,&a,&format!("Hidden progress {n}"),&format!("long-progress-{n}"),"intermediate").unwrap();}
+        let (answer,_)=store.send_pool_composed_bound(run,auth,&a,&format!("Long final answer.\n\n{}", "A line of details in the final answer.\n\n".repeat(16)),"long-final","final",None,Some(first)).unwrap();
+        let pass=store.agent_passes_for_rows(&chat,&[answer]).unwrap()[&answer].id;
+        let mut s=State::new(store.clone(),"fixture".into());s.focused=true;s.active=Some(chat.clone());s.refresh();
+        let mut rt=rune::Runtime::new(s,super::super::view,(1080.,710.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.last_tick=None;super::super::poll_ui(s,0.,tx);});settle(rt);};
+        let key=rt.state.history_key();settle(&mut rt);
+        assert_eq!(rt.state.history.bounds.last,answer);assert!(rt.state.history.bounds.has_older);
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        for _ in 0..12{rt.wheel(x+w/2.,y+h/2.,700.);settle(&mut rt);poll(&mut rt);poll(&mut rt);if rt.state.history.bounds.first<=older{break;}}
+        assert!(rt.state.history.bounds.first<=older,"could not reach prior turn: bounds={:?} pass={pass}",rt.state.history.bounds);
+        assert_eq!(rt.state.history_key(),key);
+        // An archived window which actually ends at the global tail must
+        // resume live mode on the next arrival without a jump-button click.
+        rt.update(|s,tx|{s.change_history(crate::store::HistoryRequest::Window(answer),tx);tx.scroll_to_bottom_instant(s.history_key());});settle(&mut rt);poll(&mut rt);
+        assert!(!rt.state.live_history());assert!(!rt.state.history.bounds.has_newer);
+        rt.update(|s,_|s.focused=false); // background polling must still render, never ACK offscreen.
+        let (newer,a)=owner("New owner message at the tail");poll(&mut rt);
+        assert_eq!(rt.state.history.bounds.last,newer);assert!(rt.find(&format!("entry-{newer}")).is_some(),"newer not mounted: bounds={:?}, tail={:?}/{:?}, visible={:?}",rt.state.history.bounds,rt.scroll_offset_f64(&rt.state.history_key()),rt.scroll_max_f64(&rt.state.history_key()),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
+        let progress=store.send_pool_message(run,auth,&a,"New agent response at the tail","tail-progress","intermediate").unwrap();poll(&mut rt);
+        assert_eq!(rt.state.history.bounds.last,progress);assert!(rt.find(&format!("entry-{progress}")).is_some());
+        assert!(rt.state.live_history());assert!(rt.elements().iter().any(|e|e.text.as_deref()==Some("New agent response at the tail")),"unfocused arriving reply is visible in full, not stalled on a reveal prefix");
+        assert!((rt.scroll_max_f64(&rt.state.history_key()).unwrap().1-rt.scroll_offset_f64(&rt.state.history_key()).unwrap().1).abs()<=1.);
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_HISTORY_REPAIR_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join("long-history-tail.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        }
+        let key=rt.state.history_key();
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("thumb")&&e.rect[2]>0.&&e.rect[3]>0.).unwrap().rect;
+        let bottom=rt.scroll_offset_f64(&key).unwrap().1;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_move(x+w/2.,y+h/2.-100.);rt.pointer_up(x+w/2.,y+h/2.-100.);settle(&mut rt);
+        let up=rt.scroll_offset_f64(&key).unwrap().1;assert!(up<bottom-5.,"native thumb actually drags the history: {bottom} -> {up}");
+        let next=store.send_pool_message(run,auth,&a,"Another message while reading above","tail-progress-2","intermediate").unwrap();poll(&mut rt);
+        assert!(rt.scroll_offset_f64(&key).unwrap().1<rt.scroll_max_f64(&key).unwrap().1-5.);
+        assert!(rt.find("history-jump-latest").is_some());assert!(rt.state.history.bounds.last==next||rt.state.history.bounds.has_newer);
+    }
+
+    #[test]
+    fn native_disconnected_twelve_hour_pass_keeps_preceding_history_reachable(){
+        use crate::store::{Store,OutboundRecipient};
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Disconnected 12h pass",true).unwrap();
+        let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let owner=|text:&str|{let m=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),text,&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap().to_owned();store.managed_inbox(run,auth,&a).unwrap();store.ack_managed_message(run,auth,&a,m).unwrap();(m,a)};
+        let mut previous=0;
+        for n in 0..76{let (m,a)=owner(&format!("Earlier task {n}"));let (r,_)=store.send_pool_composed_bound(run,auth,&a,&format!("Earlier response {n}"),&format!("previous-{n}"),"final",None,Some(m)).unwrap();previous=r;}
+        let (first,a)=owner("A twelve-hour task starts here");
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();store.set_project_root(&chat,Some(&root)).unwrap();
+        let scope=store.code_scope(run,auth,&a).unwrap();let mut member=0;let mut last_tool=0;
+        for n in 0..591{
+            if n<39{member=store.send_pool_message(run,auth,&a,&format!("Hidden progress {n}"),&format!("disconnect-progress-{n}"),"intermediate").unwrap();}
+            let id=store.begin_code_observation(run,auth,&a,&format!("disconnect-tool-{n}"),"return 23;",&scope).unwrap();last_tool=id;
+            store.publish_code_observation(id,&format!("disconnect-tool-{n}"),"Fixture settled tool".into(),1,Some(("completed",None))).unwrap();
+        }
+        let pass=store.agent_passes_for_rows(&chat,&[member]).unwrap()[&member].id;
+        store.finish_exit().unwrap();store.fixture_closed_pass_elapsed(pass,43_272_000).unwrap();
+        let record=store.agent_passes_for_rows(&chat,&[member]).unwrap()[&member].clone();assert_eq!(record.outcome,"disconnected");assert!(record.final_message_id.is_none());assert_eq!(record.member_count,630);assert_eq!(record.tool_count,591);
+        let mut projection=crate::store::HistoryProjection::default();
+        let now=std::time::Instant::now();projection.refresh_desktop(&store,&chat,crate::store::HistoryRequest::Latest,crate::store::ToolDetails::default(),None,crate::store::LiveWindowPolicy::FollowTail,crate::store::DesktopPassSpec::default(),None).unwrap();
+        let collapsed=projection.desktop_materialization.clone();assert_eq!(collapsed.inner,0);assert_eq!(collapsed.decoded,collapsed.selected);assert!(collapsed.selected<=80);assert!(projection.rows.iter().all(|m|m.id<=first));
+        let raw=store.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0;assert!(raw.len()>630);
+        println!("12h before raw rows={}, compact outer decoded={} bytes={} inner={} elapsed={:?}",raw.len(),collapsed.decoded,collapsed.decoded_text_bytes,collapsed.inner,now.elapsed());
+        let mut s=State::new(store.clone(),"fixture".into());s.set_ui_language(UiLanguage::Russian);s.active=Some(chat.clone());s.refresh();
+        let mut rt=rune::Runtime::new(s,super::super::view,(1080.,710.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        settle(&mut rt);let key=rt.state.history_key();
+        assert!(rt.state.history.bounds.first<=previous);assert!(rt.state.history.bounds.has_older);
+        assert!(rt.find(&format!("pass-header-{pass}")).is_some());
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|if let Some(dir)=std::env::var_os("AGENT_CHAT_HISTORY_REPAIR_PNG_DIR"){
+            let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+        };
+        capture(&mut rt,"disconnected-12h-before.png");
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        let bottom=rt.scroll_offset_f64(&key).unwrap().1;
+        assert!(bottom>100.,"visible preceding context must give real scrollbar range");
+        rt.wheel(x+w/2.,y+h/2.,160.);settle(&mut rt);for _ in 0..2{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(&mut rt);}
+        assert!(rt.state.history.bounds.first<=previous,"collapsed disconnected pass prevented preceding page: {:?}",rt.state.history.bounds);
+        assert!(rt.scroll_offset_f64(&key).unwrap().1<bottom-5.);
+        let earlier_visible=rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref().and_then(|k|k.strip_prefix("entry-")).and_then(|k|k.parse::<i64>().ok()).is_some_and(|id|id<first));
+        assert!(earlier_visible,"prior turn must actually mount while scrolling above the pass");
+        capture(&mut rt,"disconnected-12h-older.png");
+        // Expand in the existing scrollport, then navigate several pages with
+        // actual wheel gestures; no page/next-button click is used.
+        rt.update(|s,tx|tx.scroll_to_bottom_instant(s.history_key()));settle(&mut rt);
+        let toggle=format!("pass-toggle-{pass}");let click=|rt:&mut rune::Runtime<State>,key:&str|{let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap().rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);};
+        click(&mut rt,&toggle);
+        let page=rt.state.history.inner_pages.get(&pass).unwrap();assert!(page.weight()<=crate::store::INNER_WINDOW_PX);assert!(page.has_newer);let first_page=rt.state.history.desktop_materialization.clone();assert_eq!(first_page.inner,page.ids.len());assert!(first_page.decoded<=page.ids.len());assert!(rt.state.history.rows.len()<=collapsed.selected+page.ids.len());
+        let mut starts=std::collections::BTreeSet::from([page.units[0].id]);
+        println!("first inner page: {:?}",first_page);
+        capture(&mut rt,"disconnected-12h-expanded.png");
+        for _ in 0..45{
+            rt.wheel(x+w/2.,y+h/2.,-420.);settle(&mut rt);for _ in 0..2{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(&mut rt);}
+            let page=rt.state.history.inner_pages.get(&pass).unwrap();starts.insert(page.units[0].id);assert!(page.weight()<=crate::store::INNER_WINDOW_PX);assert!(rt.state.history.rows.len()<=collapsed.selected+page.ids.len());
+            if starts.len()>=2{break;}
+        }
+        assert!(starts.len()>=2,"automatic inner forward scroll stalled: starts={starts:?}, page={:?}, edges={:?}, offset={:?}/{:?}",rt.state.history.inner_pages[&pass],rt.state.visible_inner_edges,rt.scroll_offset_f64(&key),rt.scroll_max_f64(&key));
+        let latest_start=rt.state.history.inner_pages[&pass].units.first().unwrap().id;
+        for _ in 0..25{rt.wheel(x+w/2.,y+h/2.,420.);settle(&mut rt);for _ in 0..2{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(&mut rt);}if rt.state.history.inner_pages[&pass].units[0].id<latest_start{break;}}
+        assert!(rt.state.history.inner_pages[&pass].units[0].id<latest_start,"automatic backward inner scroll stalled: starts={starts:?}, page={:?}, edges={:?}, offset={:?}/{:?}",rt.state.history.inner_pages[&pass],rt.state.visible_inner_edges,rt.scroll_offset_f64(&key),rt.scroll_max_f64(&key));
+        println!("automatic inner page starts={starts:?}, final materialization={:?}",rt.state.history.desktop_materialization);
+        capture(&mut rt,"disconnected-12h-paged.png");
+        rt.update(|s,tx|s.reveal_history_search_result(last_tool,tx));settle(&mut rt);
+        assert!(rt.state.history.inner_pages[&pass].ids.contains(&last_tool));assert!(rt.find(&format!("tool-entry-{last_tool}")).is_some(),"exact hidden tool search reveal");assert!(rt.state.history.rows.len()<=collapsed.selected+rt.state.history.inner_pages[&pass].ids.len());
+        // Collapse evicts the inner bodies and parsed rows rather than hiding them.
+        rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/pass-header-{pass}")));settle(&mut rt);click(&mut rt,&toggle);
+        assert!(!rt.state.history.inner_pages.contains_key(&pass));assert!(rt.state.history.rows.len()<=collapsed.selected);assert!(!rt.state.parsed.contains_key(&member));
+
+    }
+
+    #[test]
+    fn native_weighted_group_130_calls_is_one_collapsed_visual_row(){
+        use crate::store::{Store,OutboundRecipient};use crate::local_tool::Operation;use crate::coding::Tool;
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("130-call visual fixture",true).unwrap();let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let owner=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),"Inspect the project",&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,owner).unwrap();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();store.set_project_root(&chat,Some(&root)).unwrap();let scope=store.code_scope(run,auth,a).unwrap();
+        let prose=store.send_pool_message(run,auth,a,"I will inspect the relevant code.","130-progress","intermediate").unwrap();
+        let create=|n:usize|{let key=format!("visual-130-{n}");let id=store.begin_code_observation(run,auth,a,&key,"return 23;",&scope).unwrap();store.publish_code_observation(id,&key,format!("Result for operation {n}"),1,Some(("completed",None))).unwrap();let operation=match n {
+            0..=104=>Operation::ReadFiles{files:vec![]},
+            105..=117=>Operation::Terminal{backend:crate::terminal::Backend::PowerShell,command:"Get-ChildItem".into(),timeout_seconds:30},
+            118..=125=>Operation::Coding{tool:Tool::Search{path:".".into(),query:"fixture".into(),scope:"text".into(),limit:5,options:Default::default(),assignment_key:String::new()}},
+            126..=127=>Operation::ReadFile{path:"fixture.rs".into()},
+            _=>Operation::ApplyPatch{patch:"*** Begin Patch\n*** End Patch".into()},
+        };store.fixture_visible_history_call(id,operation,if n==129{673}else{10},"succeeded").unwrap();id};
+        let ids=(0..130).map(create).collect::<Vec<_>>();let gid=ids[0];let pass=store.agent_passes_for_rows(&chat,&[prose]).unwrap()[&prose].id;
+        let mut state=State::new(store.clone(),"fixture".into());state.set_ui_language(UiLanguage::Russian);state.active=Some(chat.clone());state.focused=true;state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(1080.,710.),rune::Env::new(true,1.));let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(rt);};settle(&mut rt);
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|if let Some(dir)=std::env::var_os("AGENT_CHAT_HISTORY_REPAIR_PNG_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();};
+        let page=&rt.state.history.inner_pages[&pass];assert!(!page.has_older&&!page.has_newer);assert_eq!(page.units.len(),2);assert_eq!(page.units[1].px,30);assert_eq!(page.groups[&gid].total,130);assert!(page.groups[&gid].children.is_empty());assert_eq!(page.groups[&gid].headline,ids[129]);assert!(page.ids.len()<=4);
+        let group=crate::tool_timeline::find_group(&rt.state.tool_timeline,&rt.state.history.rows,gid).unwrap();assert_eq!(group.total_count(),130);assert_eq!(group.headline().title(),"apply_patch");assert_eq!(group.headline().call.as_ref().unwrap().elapsed_ms,Some(673));assert!(group.calls.len()<=3);assert_eq!(group.child_count(),0);
+        let text=rt.elements().iter().filter_map(|e|e.text.clone()).collect::<Vec<_>>();assert!(text.iter().any(|t|t.contains("130 вызовов")),"{text:?}");assert!(!text.iter().any(|t|t.contains("загружено")));assert!(rt.find(&format!("pass-inner-edge-{pass}-older")).is_none());assert!(rt.find(&format!("pass-inner-edge-{pass}-newer")).is_none());
+        println!("collapsed 130: visual units {}, group weight {}px, materialization {:?}",page.units.len(),page.units[1].px,rt.state.history.desktop_materialization);capture(&mut rt,"weighted-130-collapsed.png");
+        // Counts and headline are over the entire durable run, even when
+        // these middle operations have no materialized summary yet.
+        for (mid,status) in [(ids[10],"running"),(ids[11],"pending"),(ids[12],"failed")]{store.fixture_visible_history_call(mid,Operation::ReadFiles{files:vec![]},10,status).unwrap();}poll(&mut rt);
+        let g=crate::tool_timeline::find_group(&rt.state.tool_timeline,&rt.state.history.rows,gid).unwrap();assert_eq!(g.headline().id,ids[10]);assert_eq!((g.running_count(),g.pending_count(),g.review_count(),g.issue_count()),(1,1,1,1));assert!(g.calls.len()<=3);
+        for mid in [ids[10],ids[11],ids[12]]{store.fixture_visible_history_call(mid,Operation::ReadFiles{files:vec![]},10,"succeeded").unwrap();}poll(&mut rt);
+        let header=format!("tool-group-header-{gid}");let click=|rt:&mut rune::Runtime<State>,key:&str|{let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap().rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);};
+        click(&mut rt,&header);let initial=&rt.state.history.inner_pages[&pass];assert!(initial.has_newer);assert_eq!(initial.groups[&gid].children[0],gid);assert!(initial.groups[&gid].children.len()>64);assert!(initial.groups[&gid].children.len()<130);assert!(initial.weight()<=crate::store::INNER_WINDOW_PX);let loaded_first=initial.groups[&gid].children.clone();capture(&mut rt,"weighted-130-expanded.png");
+        let key=rt.state.history_key();let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        let mut reached_64=false;for _ in 0..45{rt.wheel(x+w/2.,y+h/2.,-420.);settle(&mut rt);poll(&mut rt);poll(&mut rt);reached_64|=rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(&format!("tool-entry-{}",ids[65])));let page=&rt.state.history.inner_pages[&pass];if !page.has_newer{break;}}
+        let last=&rt.state.history.inner_pages[&pass];assert!(reached_64,"wheel never actually mounted the 66th child");assert!(!last.has_newer,"wheel did not reach tail: {last:?}");assert_eq!(last.groups[&gid].children.last(),Some(&ids[129]));assert_eq!(last.groups[&gid].total,130);assert_eq!(crate::tool_timeline::find_group(&rt.state.tool_timeline,&rt.state.history.rows,gid).unwrap().id(),gid);let tail_start=last.groups[&gid].children[0];assert!(tail_start>gid);capture(&mut rt,"weighted-130-tail.png");
+        for _ in 0..40{rt.wheel(x+w/2.,y+h/2.,420.);settle(&mut rt);poll(&mut rt);poll(&mut rt);if rt.state.history.inner_pages[&pass].groups[&gid].children[0]<tail_start{break;}}assert!(rt.state.history.inner_pages[&pass].groups[&gid].children[0]<tail_start);
+        let older=rt.state.history.inner_pages[&pass].groups[&gid].children.clone();let extra=create(130);poll(&mut rt);assert_eq!(rt.state.history.inner_pages[&pass].groups[&gid].total,131);assert_eq!(rt.state.history.inner_pages[&pass].groups[&gid].children,older);assert!(!older.contains(&extra));
+        rt.update(|s,tx|s.reveal_history_search_result(ids[129],tx));settle(&mut rt);assert!(rt.find(&format!("tool-entry-{}",ids[129])).is_some());assert_eq!(rt.state.expanded_tools.get(&ids[129]),Some(&gid));
+        rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/tool-group-{gid}")));settle(&mut rt);click(&mut rt,&header);assert_eq!(rt.state.history.inner_pages[&pass].groups[&gid].total,131);assert!(rt.state.history.inner_pages[&pass].groups[&gid].children.is_empty());assert!(rt.state.history.inner_pages[&pass].ids.len()<=4);
+        println!("expanded first children={} weight={}px, tail first id={} stable group={}, appended id={extra}",loaded_first.len(),loaded_first.len()*30,tail_start,gid);
+    }
+
+    #[test]
+    fn native_weighted_prose_tracks_line_count_and_measured_height(){
+        use crate::store::{Store,OutboundRecipient};let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Weighted prose fixture",true).unwrap();let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let owner=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),"Compare the visual weight",&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,owner).unwrap();
+        let short=store.send_pool_message(run,auth,a,"Short text","weighted-short","intermediate").unwrap();let body=(0..35).map(|i|format!("Line {i}\n\n")).collect::<String>();let long=store.send_pool_message(run,auth,a,&body,"weighted-long","intermediate").unwrap();
+        let pass=store.agent_passes_for_rows(&chat,&[short]).unwrap()[&short].id;let mut s=State::new(store.clone(),"fixture".into());s.active=Some(chat.clone());s.refresh();let mut rt=rune::Runtime::new(s,super::super::view,(1080.,710.),rune::Env::new(true,1.));let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};settle(&mut rt);
+        let page=&rt.state.history.inner_pages[&pass];let px=|mid|page.units.iter().find(|u|u.id==mid).unwrap().px;let (sw,lw)=(px(short),px(long));assert!(lw>sw*10,"weights short={sw}, long={lw}");assert!(page.weight()<=crate::store::INNER_WINDOW_PX);
+        let measure=|rt:&mut rune::Runtime<State>,mid:i64|{let row=format!("entry-{mid}");rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/{row}")));settle(rt);rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some(row.as_str())).unwrap().rect[3]};let sh=measure(&mut rt,short);let lh=measure(&mut rt,long);assert!(lh>sh*5.,"native measured short={sh} long={lh}");println!("weighted prose estimate short={sw}px long={lw}px; native measured short={sh}px long={lh}px");
+    }
+
+    #[test]
+    fn native_weighted_user_disclosure_charges_only_visible_excerpt_until_open(){
+        use crate::store::{Store,OutboundRecipient};let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Weighted steering preview",true).unwrap();let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let owner=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),"Start",&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,owner).unwrap();let progress=store.send_pool_message(run,auth,a,"Progress","weighted-steer-progress","intermediate").unwrap();
+        let body=(0..100).map(|i|format!("Steering paragraph {i}\n\n")).collect::<String>();let mid=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),&body,&[],None).unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,mid).unwrap();
+        let pass=store.agent_passes_for_rows(&chat,&[progress]).unwrap()[&progress].id;let mut s=State::new(store.clone(),"fixture".into());s.active=Some(chat.clone());s.refresh();let mut rt=rune::Runtime::new(s,super::super::view,(1080.,710.),rune::Env::new(true,1.));let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};settle(&mut rt);
+        let weight=|rt:&rune::Runtime<State>|rt.state.history.inner_pages[&pass].units.iter().find(|u|u.id==mid).unwrap().px;let folded=weight(&rt);assert!(folded<500);assert!(rt.find(&format!("user-message-preview-{mid}")).is_some());let toggle=format!("user-message-toggle-{mid}");
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(toggle.as_str())).unwrap().rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
+        assert!(rt.state.expanded_user_messages.contains(&mid));let expanded=weight(&rt);assert!(expanded>folded*4);assert!(rt.state.history.inner_pages[&pass].weight()<=crate::store::INNER_WINDOW_PX);assert!(!rt.state.history.inner_pages[&pass].has_newer);println!("folded steering visual weight {folded}px -> {expanded}px when explicitly opened");
+    }
+
+    #[test]
+    fn native_active_inner_history_keeps_old_page_then_resumes_live_tail(){
+        use crate::store::{Store,OutboundRecipient};
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Active paged pass",true).unwrap();
+        let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let run=&worker.run_id;let auth=&worker.runtime_token;
+        let first=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),"Active task",&[],None).unwrap();
+        let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,first).unwrap();
+        let ids:Vec<_>=(0..100).map(|n|store.send_pool_message(run,auth,a,&format!("Progress row {n}"),&format!("active-page-{n}"),"intermediate").unwrap()).collect();
+        let pass=store.agent_passes_for_rows(&chat,&[ids[0]]).unwrap()[&ids[0]].id;
+        let mut state=State::new(store.clone(),"fixture".into());state.active=Some(chat.clone());state.focused=true;state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(1080.,710.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(rt);};
+        settle(&mut rt);assert_eq!(rt.state.history.inner_pages[&pass].ids.last(),ids.last());
+        rt.update(|s,tx|s.reveal_history_search_result(ids[5],tx));settle(&mut rt);poll(&mut rt);
+        assert!(rt.state.history.inner_pages[&pass].has_newer);let older=rt.state.history.inner_pages[&pass].ids.clone();let key=rt.state.history_key();let y=rt.scroll_offset_f64(&key).unwrap().1;
+        let added=store.send_pool_message(run,auth,a,"New progress during old page","active-page-new","intermediate").unwrap();poll(&mut rt);
+        assert_eq!(rt.state.history.inner_pages[&pass].ids,older);assert!(!rt.state.history.rows.iter().any(|m|m.id==added));
+        assert!((rt.scroll_offset_f64(&key).unwrap().1-y).abs()<=1.0);assert!(rt.find("history-jump-latest").is_some());
+        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("history-jump-latest")).unwrap().rect;
+        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);poll(&mut rt);
+        assert_eq!(rt.state.history.inner_pages[&pass].ids.last(),Some(&added));assert!(!rt.state.history.inner_pages[&pass].has_newer);let key=rt.state.history_key();
+        let subsequent=store.send_pool_message(run,auth,a,"New progress at live tail","active-page-next","intermediate").unwrap();poll(&mut rt);
+        assert_eq!(rt.state.history.inner_pages[&pass].ids.last(),Some(&subsequent));assert!(rt.find(&format!("entry-{subsequent}")).is_some());
+        assert!((rt.scroll_max_f64(&key).unwrap().1-rt.scroll_offset_f64(&key).unwrap().1).abs()<=1.0);
+    }
 
     #[test]
     fn native_pass_recovery_preserves_four_accepted_clarifications(){
@@ -325,14 +546,14 @@ mod tests{
         assert!(store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap_err().contains("Slot has a live Worker"));
         let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());state.set_ui_language(UiLanguage::Russian);state.active=Some(chat.clone());state.refresh();
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,1080.),rune::Env::new(true,1.));settle(&mut rt);
-        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")));
+        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")),"recovery rows={:?}, quiet={:?}, entries={:?}",rt.state.history.rows.iter().map(|m|(m.id,m.role.as_str())).collect::<Vec<_>>(),rt.state.quiet_passes.keys(),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
         assert!(steering.iter().all(|mid|!exists(&rt,format!("entry-{mid}"))));
         assert!(exists(&rt,format!("pass-steering-count-{id}")));
         capture(&mut rt,"recovery-pass-after-collapsed.png",&mut gpu);
         let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(&format!("pass-toggle-{id}"))).unwrap().rect;
         rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
         assert!(steering.iter().all(|mid|exists(&rt,format!("entry-{mid}"))));assert!(exists(&rt,format!("entry-{progress}")));
-        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")));
+        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")),"recovery rows={:?}, quiet={:?}, entries={:?}",rt.state.history.rows.iter().map(|m|(m.id,m.role.as_str())).collect::<Vec<_>>(),rt.state.quiet_passes.keys(),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
         assert!(!rt.state.pass_by_row.contains_key(&current));capture(&mut rt,"recovery-pass-after-expanded.png",&mut gpu);
     }
 

@@ -353,6 +353,7 @@ SPECS = {
     "report": ("managed_report_activity", {"detail"}, set()),
     "send": ("managed_send_message", {"jsx"}, { "request_id", "kind", "reply_to", "finish_through_message_id", "document", "artifact_ids"}),
     "context": ("managed_get_project_context", set(), set()),
+    "list_operations": ("managed_list_operations", set(), {"tool_name", "status", "since_unix", "until_unix", "assignment_filter", "project_root", "before_id", "limit"}),
     "get_operation": ("managed_get_operation", set(), {"operation_id","request_id","output_cursor","output_window_bytes","yield_time_ms","max_output_tokens","wait_until","trace_id","output_find","output_find_mode","output_find_context"}),
     "read_artifact": ("managed_read_artifact", {"artifact_id"}, {"mode", "byte_offset", "max_bytes"}),
     "publish_artifact": ("managed_publish_artifact", {"filename"}, {"path", "text", "content_base64"}),

@@ -625,7 +625,7 @@ fn sidebar_actions(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
-    selected.filter(|_| s.history_visibility.tail_gap() || s.history.bounds.has_newer).map(|_| {
+    selected.filter(|_| s.history_visibility.tail_gap() || s.history.bounds.has_newer || s.missing_inner_tail().is_some()).map(|_| {
         let label=tr("Jump to latest message");
         let glyph=rune::canvas(rune::Shape::new()
             .stroke(vec![[8.,2.5],[8.,13.]],1.5,c(INK))
@@ -637,13 +637,7 @@ pub(super) fn latest_button(s: &State, selected: Option<&Agent>) -> Option<El> {
             .chrome_button().focusable(true).press_on_return().label(label).help(label).help_above()
             .child(glyph)
             .on_press(|s:&mut State,tx:&mut rune::Tx|{
-                if !s.live_history()||s.history.bounds.has_newer {
-                    // Older virtual pages do not contain the tail; switch pages and land there without traversing unrelated rows.
-                    s.change_history(HistoryRequest::Latest,tx);
-                } else {
-                    s.history_motion.discard_intent();
-                    tx.scroll_to_bottom(s.history_key());
-                }
+                s.jump_to_true_tail(tx);
             }))
     })
 }

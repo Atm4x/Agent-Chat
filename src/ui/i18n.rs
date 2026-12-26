@@ -37,6 +37,10 @@ pub(super) fn tr(text: &str) -> &str {
         return text;
     }
     match text {
+        "loaded" => "загружено",
+        "More earlier activity" => "Ещё ранее",
+        "More later activity" => "Ещё далее",
+        "Activity records" => "Записи активности",
         "Artifacts" => "Артефакты",
         "Plan" => "План",
         "No plan in this chat yet" => "В этом чате пока нет плана",
@@ -479,7 +483,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Leader · no chat" => "Руководитель · вне чата",
         "Current worker" => "Текущий агент",
         "Busy" => "Занят",
-        "Inactive" => "Неактивен",
+        "Offline" => "Не на связи",
         "Available" => "Свободен",
         "Unavailable" => "Недоступен",
         "Working" => "Работает",
@@ -501,13 +505,9 @@ pub(super) fn tr(text: &str) -> &str {
         "No recent host contact. Wait for reconnect or request Restore; queued messages are not delivered." => "Нет свежего контакта с хостом. Дождитесь подключения или запросите восстановление. Сообщения в очереди ещё не доставлены.",
         "Listening" => "Слушает",
         "Controller channel ready" => "Канал контроллера готов",
-        "No recent signal" => "Нет свежего сигнала",
         "Launch pending" => "Запуск ожидается",
         "Accepted · not connected" => "Принято · не подключено",
         "Awaiting Dot · session change" => "Смена сессии · ждёт Dot",
-        "Connection expired" => "Подключение истекло",
-        "Reconnect blocked" => "Переподключение заблокировано",
-        "Blocked" => "Заблокирован",
         "Previous session change or stop is unresolved" => "Предыдущее изменение сессии или остановка не завершены",
         "Previous operation is still pending or running" => "Предыдущая операция ещё выполняется или ожидает запуска",
         "Previous assignment has an unanswered question" => "В предыдущем задании остался вопрос без ответа",

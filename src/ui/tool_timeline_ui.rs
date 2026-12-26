@@ -102,9 +102,10 @@ fn clock(entry:&ToolEntry,gid:i64,headline:bool,s:&State)->El {
 }
 fn group_header(group:&ToolGroup,s:&State)->El {
     let gid=group.id();let expanded=s.expanded_tool_groups.contains(&gid);
-    let singleton=group.calls.len()==1;
+    let total=group.total_count();
+    let singleton=total==1;
     let running=group.running_count();
-    let review=group.calls.iter().filter(|e|e.status()=="pending"&&e.origin.as_ref().is_some_and(|o|o.source=="managed_proxy")).count();
+    let review=group.review_count();
     let pending=group.pending_count().saturating_sub(review);let issues=group.issue_count();
     let quantity=|count:usize,singular:&str,few:&str,plural:&str| {
         let noun=if tr("call")=="call" { if count==1{singular}else{plural} }
@@ -113,7 +114,7 @@ fn group_header(group:&ToolGroup,s:&State)->El {
         format!("{count} {}",tr(noun))
     };
     let headline=group.headline();
-    let mut aggregate=quantity(group.calls.len(),"call","calls-few","calls");
+    let mut aggregate=quantity(total,"call","calls-few","calls");
     for (count,label) in [(running,"Running"),(pending,"Queued"),(review,"Awaiting review")] {
         if count>0 {aggregate.push_str(&format!(" · {}: {count}",tr(label)));}
     }
@@ -135,11 +136,18 @@ fn group_header(group:&ToolGroup,s:&State)->El {
             s.history_motion.discard_intent();
             if s.expanded_tool_groups.remove(&gid) {
                 s.tool_viewport.retain(|surface|surface.group!=gid||surface.headline);
-                if singleton {s.expanded_tools.remove(&gid);s.tool_output_pages.remove(&gid);}
+                // Legacy groups keep remembered disclosure just as before.
+                // Weighted managed groups evict all hidden details by design.
+                if singleton{s.expanded_tools.remove(&gid);s.tool_output_pages.remove(&gid);}
+                else if s.history.inner_pages.values().any(|p|p.groups.contains_key(&gid)){s.expanded_tools.retain(|_,g|*g!=gid);s.tool_output_pages.retain(|mid,_|s.expanded_tools.contains_key(mid));}
             } else {
                 s.expanded_tool_groups.insert(gid);
                 if singleton {s.expanded_tools.insert(gid,gid);}
             }
+            // Explicit disclosure seeks the stable group identity, never an
+            // arbitrary first call of a retained slice. Start at its first
+            // children instead of silently showing only the newest calls.
+            if let Some(p)=s.pass_by_row.get(&gid){s.inner_requests.insert(p.id,crate::store::InnerRequest::Around(gid));}
             s.refresh();
         });
     line
@@ -148,8 +156,8 @@ pub(super) fn flat_header(group:&ToolGroup,s:&State)->El {
     row().key(format!("tool-group-{}",group.id())).w_full().gap(9.).items_start().child(col().size(28.,1.).shrink()).child(col().grow(1.).min_w(0.).max_w(840.).child(group_header(group,s)))
 }
 pub(super) fn flat_call(group:&ToolGroup,index:usize,s:&State)->El {
-    let entry=&group.calls[index];
-    let singleton=group.calls.len()==1;
+    let entry=group.child(index);
+    let singleton=group.total_count()==1;
     let body=if singleton {expanded_details(entry,s)}else{call_body(entry,group.id(),s)};
     let body=col().w_full().min_w(0.).pl(12.)
         .child(super::global_search::emphasize(s,entry.id,body).key("call-body"));
@@ -380,7 +388,7 @@ mod anchoring_tests {
             let mut out=col().key("tool-card-fixture").w_full().min_w(0.).padding(12.).gap(3.).fill(c("#202329"));
             for entry in &s.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{
                 out=out.child(flat_header(g,s));
-                if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.calls.len(){out=out.child(flat_call(g,i,s));}}
+                if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.child_count(){out=out.child(flat_call(g,i,s));}}
             }}out
         }
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..24{rt.frame(0.016);}}
@@ -462,7 +470,7 @@ mod anchoring_tests {
     fn native_mixed_process_capture_renders_readable_text_and_copies_raw_plus_projection(){
         fn fixture(s:&State,_:&mut rune::Cx<State>)->El{
             let mut out=col().key("mixed-fixture").w_full().min_w(0.).padding(10.).fill(c("#202329"));
-            for entry in &s.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{out=out.child(flat_header(g,s));if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.calls.len(){out=out.child(flat_call(g,i,s));}}}}out
+            for entry in &s.tool_timeline{if let crate::tool_timeline::Entry::Tools(g)=entry{out=out.child(flat_header(g,s));if s.expanded_tool_groups.contains(&g.id()){for i in 0..g.child_count(){out=out.child(flat_call(g,i,s));}}}}out
         }
         fn settle(rt:&mut rune::Runtime<State>){for _ in 0..24{rt.frame(0.016);}}
         fn click(rt:&mut rune::Runtime<State>,key:&str){let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(rt);}

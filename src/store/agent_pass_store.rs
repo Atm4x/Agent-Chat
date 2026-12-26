@@ -12,11 +12,21 @@ pub(crate) struct AgentPass {
     pub last_row_id:Option<i64>,
     pub final_message_id:Option<i64>,
     pub steering_count:u32,
+    pub member_count:u32,
+    pub tool_count:u32,
     pub last_steering_id:Option<i64>,
     pub started_ms:i64,
     pub ended_ms:Option<i64>,
     pub outcome:&'static str,
 }
+
+pub(super) const HISTORICAL_STEERING:&str="m.agent=p.chat AND m.role='user'
+            AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
+            AND o.assignment_id=p.assignment AND o.run_id=p.run AND o.source='desktop'
+            AND e.kind='message'
+            AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.agent=m.agent AND sa.message_id=m.id
+                AND sa.revision=e.revision AND sa.event='inbox.acknowledged'
+                AND (p.ended_ms IS NULL OR sa.created_at_ms<=p.ended_ms))";
 
 fn stamp()->i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -30,6 +40,14 @@ impl Store {
 
     pub(super) fn bump_agent_pass_generation(&self){
         self.3.agent_pass_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_closed_pass_elapsed(&self,id:i64,millis:i64)->Result<()> {
+        let db=self.0.lock().unwrap();
+        if db.path()!=Some(""){return Err("Only an in-memory history fixture may adjust elapsed display".into());}
+        if db.execute("UPDATE agent_passes SET started_ms=ended_ms-?2 WHERE id=?1 AND ended_ms IS NOT NULL",params![id,millis]).map_err(err)?!=1{return Err("No closed fixture pass".into());}
+        Ok(())
     }
 
     pub(super) fn init_agent_passes(db:&Connection)->Result<()> {
@@ -55,6 +73,7 @@ impl Store {
             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             pass_id INTEGER NOT NULL REFERENCES agent_passes(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS agent_pass_members_by_pass ON agent_pass_members(pass_id,message_id);
         UPDATE agent_passes SET ended_ms=max(started_ms,observed_ms),
             outcome='disconnected' WHERE ended_ms IS NULL
             AND EXISTS(SELECT 1 FROM pool_assignments a WHERE a.id=agent_passes.assignment AND a.ended_at IS NOT NULL);").map_err(err)
@@ -138,16 +157,21 @@ impl Store {
 
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn agent_passes_for_rows(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,AgentPass>>{
-        self.agent_passes_for_rows_impl(chat,ids,false)
+        self.agent_passes_for_rows_impl(chat,ids,0)
     }
 
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn agent_passes_without_members(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,AgentPass>>{
-        self.agent_passes_for_rows_impl(chat,ids,true)
+        self.agent_passes_for_rows_impl(chat,ids,1)
     }
 
     #[cfg(any(feature="desktop",test))]
-    fn agent_passes_for_rows_impl(&self,chat:&str,ids:&[i64],empty:bool)->Result<HashMap<i64,AgentPass>>{
+    pub(crate) fn agent_passes_by_owner(&self,chat:&str,ids:&[i64])->Result<HashMap<i64,AgentPass>>{
+        self.agent_passes_for_rows_impl(chat,ids,2)
+    }
+
+    #[cfg(any(feature="desktop",test))]
+    fn agent_passes_for_rows_impl(&self,chat:&str,ids:&[i64],mode:u8)->Result<HashMap<i64,AgentPass>>{
         if ids.is_empty(){return Ok(HashMap::new());}
         let db=self.0.lock().unwrap();
         // A steering row is an exact accepted desktop message on the same
@@ -156,14 +180,10 @@ impl Store {
         // The immutable ACK event proves historical acceptance even after a
         // replacement transport invalidates the mutable authorization receipt.
         // Count over durable history, not the current viewport projection.
-        let steering="m.agent=p.chat AND m.role='user'
-            AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
-            AND o.assignment_id=p.assignment AND o.run_id=p.run AND o.source='desktop'
-            AND e.kind='message'
-            AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.agent=m.agent AND sa.message_id=m.id
-                AND sa.revision=e.revision AND sa.event='inbox.acknowledged'
-                AND (p.ended_ms IS NULL OR sa.created_at_ms<=p.ended_ms))";
-        let source=if empty{
+        let steering=HISTORICAL_STEERING;
+        let source=if mode==2{
+            "SELECT j.value AS mid,p.id AS pid FROM json_each(?2) j JOIN agent_passes p ON p.first_owner_message_id=j.value WHERE p.chat=?1".to_owned()
+        }else if mode==1{
             "SELECT j.value AS mid,p.id AS pid FROM json_each(?2) j
                 JOIN agent_passes p ON p.first_owner_message_id=j.value
                 WHERE p.chat=?1 AND p.ended_ms IS NOT NULL AND p.first_row_id IS NULL".to_owned()
@@ -176,7 +196,7 @@ impl Store {
                 JOIN inbox_entries e ON e.message_id=m.id
                 JOIN agent_passes p ON p.assignment=o.assignment_id WHERE p.chat=?1 AND {steering}")
         };
-        let empty_condition=if empty{"AND coalesce(st.cnt,0)=0"}else{""};
+        let empty_condition=if mode==1{"AND coalesce(st.cnt,0)=0"}else{""};
         let mut query=db.prepare(&format!("WITH matches AS MATERIALIZED ({source}),
             wanted AS (SELECT DISTINCT pid FROM matches),
             stats AS MATERIALIZED (SELECT p.id AS pid,count(*) AS cnt,max(m.id) AS last
@@ -184,18 +204,19 @@ impl Store {
                 JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
                 JOIN pool_message_origin o ON o.message_id=m.id
                 JOIN inbox_entries e ON e.message_id=m.id
-                WHERE {steering} GROUP BY p.id)
+                WHERE {steering} GROUP BY p.id),
+            member_stats AS MATERIALIZED (SELECT b.pass_id AS pid,count(*) AS n,sum(m.role='tool') AS tools FROM wanted w JOIN agent_pass_members b ON b.pass_id=w.pid JOIN messages m ON m.id=b.message_id GROUP BY b.pass_id)
             SELECT x.mid,p.id,p.first_owner_message_id,p.through_owner_message_id,
-            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role,coalesce(st.cnt,0),st.last
+            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role,coalesce(st.cnt,0),st.last,coalesce(ms.n,0),coalesce(ms.tools,0)
             FROM matches x JOIN agent_passes p ON p.id=x.pid JOIN pool_runs r ON r.id=p.run
-            LEFT JOIN stats st ON st.pid=p.id WHERE p.chat=?1 {empty_condition}")).map_err(err)?;
+            LEFT JOIN stats st ON st.pid=p.id LEFT JOIN member_stats ms ON ms.pid=p.id WHERE p.chat=?1 {empty_condition}")).map_err(err)?;
         let encoded=serde_json::to_string(ids).map_err(|e|e.to_string())?;
         let rows=query.query_map(params![chat,encoded],|r|{
             let outcome=match r.get::<_,String>(9)?.as_str(){
                 "active"=>"active","completed"=>"completed",_=>"disconnected",
             };
             Ok((r.get(0)?,AgentPass{id:r.get(1)?,first_owner_message_id:r.get(2)?,through_owner_message_id:r.get(3)?,
-                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?,steering_count:r.get(12)?,last_steering_id:r.get(13)?}))
+                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?,steering_count:r.get(12)?,last_steering_id:r.get(13)?,member_count:r.get(14)?,tool_count:r.get(15)?}))
         }).map_err(err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(err)
     }

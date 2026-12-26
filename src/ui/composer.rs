@@ -111,7 +111,7 @@ pub(super) fn send_button(enabled: bool) -> El {
         .help_above()
         .disabled(!enabled)
         .child(Icon::Send.composer_glyph(21., if enabled { BG } else { DIM }).key("composer-send-glyph"))
-        .on_press(|s: &mut State| s.send())
+        .on_press(|s: &mut State,tx:&mut rune::Tx| s.send_from_ui(tx))
 }
 
 pub(super) fn question(s: &State, agent: &str, q: &crate::store::QuestionRequest) -> El {

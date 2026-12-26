@@ -61,6 +61,12 @@ impl Drop for ProxyFixtureGate{
 }
 impl Store {
     #[cfg(test)]
+    pub(crate) fn fixture_age_queued_receipts(&self,mid:i64,expired:i64)->Result<i64>{
+        let db=self.0.lock().unwrap();let deadline:i64=db.query_row("SELECT expires FROM proxy_calls WHERE message_id=?1 AND status='queued'",[mid],|r|r.get(0)).map_err(err)?;
+        if db.execute("UPDATE proxy_process_observation SET queued_ms=queued_ms-601000 WHERE message_id=?1",[mid]).map_err(err)?!=1{return Err("Fixture queue observation missing".into());}
+        if db.execute("UPDATE proxy_calls SET expires=0 WHERE message_id=?1 AND status='queued'",[expired]).map_err(err)?!=1{return Err("Fixture queued receipt missing".into());}Ok(deadline)
+    }
+    #[cfg(test)]
     pub(crate) fn fixture_gate_next_proxy(&self)->ProxyFixtureGate{
         self.fixture_hold_proxy_workers(1)
     }
@@ -185,7 +191,13 @@ impl Store {
             params![id,approval::now() as i64],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         if all>=proxy_admission::MAX_QUEUED_ALL{return Err("LOCAL_QUEUE_FULL: app backlog full; wait for an existing operation".into());}
         if chat>=proxy_admission::MAX_QUEUED_CHAT{return Err("LOCAL_QUEUE_FULL: this chat's backlog full; wait for an existing operation".into());}
-        let call=Call{operation,root,status:if fixture{"pending"}else{"queued"}.into(),expires_at:approval::now()+600,stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:None,output:None,cancel_requested:false,trace:crate::code_mode::invocation_trace(),diagnostics:vec![]};
+        let now=approval::now();let expires_at=if let Some(scope)=scope{
+            let limit=Self::managed_shell_timeout_seconds(&db)?;
+            let lease:i64=db.query_row("SELECT lease_expires_at FROM pool_runs WHERE id=?1",[scope.run],|r|r.get(0)).map_err(err)?;
+            let lease=u64::try_from(lease).map_err(|_|"Invalid managed lease expiry")?;
+            if limit==0{lease}else{now.saturating_add(limit).min(lease)}
+        }else{now+600};
+        let call=Call{operation,root,status:if fixture{"pending"}else{"queued"}.into(),expires_at,stdout:String::new(),stderr:String::new(),exit_code:None,elapsed_ms:None,output:None,cancel_requested:false,trace:crate::code_mode::invocation_trace(),diagnostics:vec![]};
         let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;
         if let Some(link)=link{Self::record_patch_link(&db,mid,link)?;}
         if matches!(call.operation,Operation::Coding{..}|Operation::ApplyPatch{..}){Self::record_process_request(&db,mid)?;}
@@ -361,7 +373,8 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
                     let assignment:String=store.0.lock().unwrap().query_row(
                         "SELECT assignment_id FROM pool_message_origin WHERE message_id=?1 AND source='managed_proxy'",
                         [mid],|row|row.get(0)).map_err(err)?;
-                    store.3.bridge.execute(&assignment,root,request,||store.admit_proxy_worker(mid))
+                    let owner_timeout=Self::managed_shell_timeout_seconds(&store.0.lock().unwrap())?;
+                    store.3.bridge.execute(&assignment,root,request,owner_timeout,||store.admit_proxy_worker(mid))
                 }
                 _=>store.execute_managed(mid,root,op)
             },&token,scoped);
@@ -622,7 +635,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         Ok(())
     }
     pub(super) fn revoke_proxy(db:&Connection,agent:&str)->Result<()>{let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON m.id=p.message_id WHERE p.status IN ('pending','queued') AND m.agent=?1").map_err(err)?;q.query_map([agent],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;call.status="expired".into();Self::set_proxy(db,id,&call)?;}Ok(())}
-    fn expire_proxy_rows(db:&Connection)->Result<()> {let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE p.status IN ('pending','queued') AND p.expires<=?1").map_err(err)?;q.query_map([approval::now() as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;call.status="expired".into();Self::set_proxy(db,id,&call)?;}Ok(())}
+    fn expire_proxy_rows(db:&Connection)->Result<()> {let rows={let mut q=db.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE p.status IN ('pending','queued') AND p.expires<=?1").map_err(err)?;q.query_map([approval::now() as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;let queued=call.status=="queued";call.status="expired".into();if queued{call.stderr="Queued operation deadline or managed lease expired before reservation; no process was started. Submit a fresh authorized request if still needed.".into();Self::record_process_queue_reason(db,id,"queue_deadline_expired")?;}Self::set_proxy(db,id,&call)?;Self::finish_managed_proxy(db,id,&call.status)?;}Ok(())}
     pub(super) fn expire_proxy(db:&Connection)->Result<()> {let expired:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls WHERE status IN ('pending','queued') AND expires<=?1)",[approval::now() as i64],|r|r.get(0)).map_err(err)?;if expired{let tx=db.unchecked_transaction().map_err(err)?;Self::expire_proxy_rows(&tx)?;tx.commit().map_err(err)?;}Ok(())}
     pub(super) fn reset_proxy(db:&Connection)->Result<()>{db.execute_batch("CREATE TABLE IF NOT EXISTS proxy_calls(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,session_id TEXT NOT NULL,status TEXT NOT NULL,expires INTEGER NOT NULL);").map_err(err)?;let tx=db.unchecked_transaction().map_err(err)?;let rows={let mut q=tx.prepare("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON m.id=p.message_id WHERE p.status IN ('pending','queued','running')").map_err(err)?;q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};for (id,raw) in rows{let mut call:Call=from_json(&raw)?;call.status=if call.status=="running"{"unknown"}else{"expired"}.into();Self::set_proxy(&tx,id,&call)?;}tx.commit().map_err(err)?;Ok(())}
 }

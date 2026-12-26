@@ -123,14 +123,11 @@ impl Slot {
         if self.stop_phase.as_deref() == Some("accepted") {
             return "Stop accepted · awaiting host";
         }
-        if self.role==WORKER && (self.stale || self.phase=="reconcile") && self.worker_connect_blocker.is_some() {
-            return "Reconnect blocked";
-        }
         match self.phase.as_str() {
             "pending" => "Launch pending",
             "accepted" => "Accepted · not connected",
-            "reconcile" => "Connection expired",
-            "connected" if self.stale => "No recent signal",
+            "reconcile" => "Offline",
+            "connected" if self.stale => "Offline",
             "connected" if self.active_tool.is_some()
                 || self.active_reads > 0
                 || (self.role == WORKER && self.worker_state.as_deref() == Some("working")) => "Working",

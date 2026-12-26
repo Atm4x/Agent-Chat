@@ -327,6 +327,30 @@ pub(super) fn finished_task_lease(db:&Connection,run:&str,assignment:&str)->Resu
     ).optional().map_err(err)
 }
 
+/// A Worker with authenticated continuity can satisfy an unreserved Restore
+/// without authorizing any replacement. A reconcile-era request on an idle
+/// run may capture its most recent *completed* historical assignment instead
+/// of NULL. Match that exact settled target, never another run/chat or an
+/// unfinished historical assignment. The caller owns the database transaction.
+pub(super) fn confirm_worker_restore_contact(db:&Connection,run:&str,rotated:bool)->Result<()> {
+    let active=pool_assignment(db,run)?;
+    let historical=if active.is_none(){
+        latest_change_assignment(db,run)?.map(|(id,chat,_)|->Result<_>{
+            Ok((finished_task_lease(db,run,&id)?.is_some()&&!operations_pending(db,&id)?).then_some((id,chat)))
+        }).transpose()?.flatten()
+    }else{None};
+    let target=active.as_ref().map(|a|(a.id.as_str(),a.chat_id.as_str()));
+    let historic=historical.as_ref().map(|(id,chat)|(id.as_str(),chat.as_str()));
+    let restores={let mut q=db.prepare("SELECT c.id FROM pool_controls c JOIN pool_change_targets t ON t.request_id=c.id
+        WHERE c.run_id=?1 AND c.kind='restore' AND (c.state='pending' OR (?2 AND c.state='accepted'))
+          AND c.owner_cancelled=0 AND c.replacement IS NULL
+          AND ((t.assignment_id IS ?3 AND c.chat_id IS ?4) OR ( ?5 IS NOT NULL AND t.assignment_id=?5 AND c.chat_id=?6))
+          AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=?1 AND s.phase IN ('pending','accepted'))") .map_err(err)?;
+        q.query_map(params![run,rotated,target.map(|v|v.0),target.map(|v|v.1),historic.map(|v|v.0),historic.map(|v|v.1)],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+    for id in restores{transition(db,&id,"confirmed","managed_mcp","Authenticated Worker contacted Agent Chat in its exact slot and route; no replacement was reserved and host context is not attested")?;}
+    Ok(())
+}
+
 pub(super) fn has_open_replacement(db:&Connection,run:&str)->Result<bool>{
     db.query_row("SELECT EXISTS(SELECT 1 FROM pool_controls WHERE run_id=?1 AND kind IN ('restore','reset')
                     AND state IN ('pending','accepted'))",[run],|r|r.get(0)).map_err(err)

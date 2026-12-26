@@ -51,9 +51,11 @@ impl Plan {
         work_context: Option<String>,
         verification_note: Option<String>,
     ) -> Result<Self, String> {
-        if expected < 0 || expected == i64::MAX || steps.is_empty() || steps.len() > 16 {
-            return Err("Supply an exact nonnegative plan revision and 1–16 steps".into());
+        if expected < 0 || expected == i64::MAX || steps.is_empty() {
+            return Err("Supply an exact nonnegative plan revision and nonempty steps".into());
         }
+        // Bound the actual persisted/rendered plan payload, not the number of tasks.
+        if serde_json::to_vec(&steps).map_err(|e|e.to_string())?.len()>1024*1024{return Err("Plan payload exceeds 1 MiB metadata budget".into());}
         if explanation.as_ref().is_some_and(|x| !text(x, 400))
             || steps.iter().any(|s| !text(&s.step, 160) || s.description.as_ref().is_some_and(|d| !text(d,320)))
         {

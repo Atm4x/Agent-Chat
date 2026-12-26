@@ -19,6 +19,12 @@ pub(crate) enum HistoryRequest {
     Fixed { first: i64, last: i64 },
 }
 
+#[cfg(feature="desktop")]
+#[path="history_desktop.rs"]
+mod desktop;
+#[cfg(feature="desktop")]
+pub(crate) use desktop::{DesktopPassSpec,DesktopMaterialization,InnerPage,InnerRequest,ToolGroupProjection,INNER_WINDOW_PX,prose_weight,visible_prose_weight};
+
 /// Retain the mounted live page when an arrival would evict its leading rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LiveWindowPolicy {
@@ -149,7 +155,36 @@ fn complete_groups(db:&Connection,agent:&str,mut first:i64,mut last:i64)->Result
 }
 
 fn page_bounds(db: &Connection, agent: &str, request: HistoryRequest) -> Result<HistoryBounds> {
-    let Some((first,last))=bounds(db,agent,request)? else {return Ok(HistoryBounds::default());};
+    let Some((mut first,mut last))=bounds(db,agent,request)? else {return Ok(HistoryBounds::default());};
+    // Closed passes are presented as one durable visual header (and a final
+    // or footer). Cutting a page in the hidden interior can make successive
+    // windows show exactly the same header and fail the visible-span guard.
+    // Align fresh pages to the actual pass envelope, while retaining fixed
+    // windows precisely and still virtualizing all expanded rows.
+    if !matches!(request,HistoryRequest::Fixed{..}) {
+        let containing=|mid:i64|->Result<Option<(i64,i64)>>{
+            let p=db.query_row("SELECT first_owner_message_id,max(coalesce(last_row_id,0),through_owner_message_id)
+                FROM agent_passes WHERE chat=?1 AND first_owner_message_id<=?2 AND ended_ms IS NOT NULL
+                ORDER BY first_owner_message_id DESC LIMIT 1",params![agent,mid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional().map_err(err)?;
+            Ok(p.filter(|(start,end)|*start<=mid&&mid<=*end))
+        };
+        if let Some((start,_))=containing(first)?{
+            if start<first {
+                first=start;
+                // The raw page budget may have been consumed entirely by one
+                // hidden pass. Supply one normal preceding page, so even a
+                // short collapsed header has genuine scrollable context and
+                // a visible scrollbar immediately, not only after repeated
+                // exhausted wheel gestures. Preserve explicit Before/After.
+                if matches!(request,HistoryRequest::Latest|HistoryRequest::Window(_)) {
+                    if let Some((prior,_))=bounds(db,agent,HistoryRequest::Before(start))? {
+                        first=containing(prior)?.map_or(prior,|(s,_)|s);
+                    }
+                }
+            }
+        }
+        if let Some((_,end))=containing(last)?{last=end;}
+    }
     let (first,last)=complete_groups(db,agent,first,last)?;
     let (has_older,has_newer)=db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE agent=?1 AND id<?2),EXISTS(SELECT 1 FROM messages WHERE agent=?1 AND id>?3)",params![agent,first,last],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
     Ok(HistoryBounds{first,last,has_older,has_newer})
@@ -237,6 +272,12 @@ pub(crate) struct HistoryProjection {
     pub bounds:HistoryBounds,
     pub unread:i64,
     cursor:Option<HistoryCursor>,
+    #[cfg(feature="desktop")]
+    pub inner_pages:HashMap<i64,InnerPage>,
+    #[cfg(feature="desktop")]
+    pub desktop_spec:Option<DesktopPassSpec>,
+    #[cfg(feature="desktop")]
+    pub desktop_materialization:DesktopMaterialization,
 }
 
 #[cfg(feature="rune-native-history")]

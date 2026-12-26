@@ -6,7 +6,7 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 46] = [
+pub(crate) const TOOLS: [&str; 47] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -20,6 +20,7 @@ pub(crate) const TOOLS: [&str; 46] = [
     "managed_disconnect",
     "managed_request_owner_authorization",
     "managed_get_operation",
+    "managed_list_operations",
     "managed_list_artifacts",
     "managed_read_artifact",
     "managed_publish_artifact",
@@ -104,7 +105,7 @@ use serde_json::{Value,json,value::RawValue};
 use std::{io::{self,BufRead,BufReader,Read,Write},path::{Path,PathBuf},
     process::{Child,ChildStdin,Command,Stdio},sync::mpsc,time::{Duration,Instant}};
 #[derive(Clone,Copy,Debug)]
-enum Failure{Unavailable,Incompatible,Protocol,Rejected,Timeout}
+enum Failure{Unavailable,Incompatible,Protocol,Rejected,Timeout,Interrupted}
 type Result<T>=std::result::Result<T,Failure>;
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -128,8 +129,9 @@ impl Drop for Rpc {
     }
 }
 impl Rpc {
-    fn open(exe: &Path, isolated_test_home: Option<&Path>) -> Result<Self> { Self::open_client(exe,isolated_test_home,false) }
-    fn open_client(exe: &Path, isolated_test_home: Option<&Path>,experimental:bool) -> Result<Self> {
+    fn open(exe: &Path, isolated_test_home: Option<&Path>, owner_deadline:Option<Instant>) -> Result<Self> { Self::open_client_bounded(exe,isolated_test_home,false,owner_deadline) }
+    fn open_client(exe: &Path, isolated_test_home: Option<&Path>,experimental:bool) -> Result<Self> {Self::open_client_bounded(exe,isolated_test_home,experimental,None)}
+    fn open_client_bounded(exe:&Path,isolated_test_home:Option<&Path>,experimental:bool,owner_deadline:Option<Instant>)->Result<Self>{
         if !exe.is_absolute() || !exe.is_file() { return Err(Failure::Unavailable); }
         let mut cmd = Command::new(exe);
         // The installed package's own directory, never a selected project/CWD.
@@ -157,7 +159,8 @@ impl Rpc {
         }).is_err() {
             let _ = child.kill(); let _ = child.wait(); return Err(Failure::Protocol);
         }
-        let mut this = Self { child, input, output, deadline:Instant::now()+Duration::from_secs(14), sequence:0, #[cfg(test)] diagnostic_notifications:vec![] };
+        let startup=Instant::now()+Duration::from_secs(bridge::startup_timeout_seconds());
+        let mut this = Self { child, input, output, deadline:owner_deadline.map_or(startup,|d|d.min(startup)), sequence:0, #[cfg(test)] diagnostic_notifications:vec![] };
         #[derive(Deserialize)] struct Initialized { #[serde(rename="serverInfo")] _server_info: Option<serde::de::IgnoredAny> }
         let _: Initialized = this.call("initialize", json!({
             "clientInfo":{"name":"agent-chat-local-settings","version":env!("CARGO_PKG_VERSION")},
@@ -173,16 +176,21 @@ impl Rpc {
             self.input.flush()
         })().map_err(|_|Failure::Protocol)
     }
-    fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
+    fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {self.call_guarded(method,params,||Ok(()))}
+    fn call_guarded<T: DeserializeOwned>(&mut self, method: &str, params: Value, mut admit:impl FnMut()->crate::store::Result<()>) -> Result<T> {
+        admit().map_err(|_|Failure::Interrupted)?;
+        if Instant::now()>=self.deadline{return Err(Failure::Timeout);}
         self.sequence += 1;
         let id=self.sequence;
         self.send(json!({"id":id,"method":method,"params":params}))?;
         loop {
             let time_left = self.deadline.checked_duration_since(Instant::now()).ok_or(Failure::Timeout)?;
-            let bytes = self.output.recv_timeout(time_left).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout=>Failure::Timeout,
-                mpsc::RecvTimeoutError::Disconnected=>Failure::Protocol,
-            })?;
+            admit().map_err(|_|Failure::Interrupted)?;
+            let bytes=match self.output.recv_timeout(time_left.min(Duration::from_millis(250))){
+                Ok(v)=>v,
+                Err(mpsc::RecvTimeoutError::Timeout)=>continue,
+                Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(Failure::Protocol),
+            };
             if let Ok(request)=serde_json::from_slice::<Value>(&bytes)
                 && request.get("method").is_some(){
                 #[cfg(test)] if matches!(request["method"].as_str(),Some("thread/settings/updated"|"turn/completed")){ self.diagnostic_notifications.push(request.clone()); }

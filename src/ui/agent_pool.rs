@@ -773,7 +773,7 @@ fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
         return r.status();
     }
     if inactive(r) {
-        return if r.worker_connect_blocker.is_some(){tr("Reconnect blocked")}else{tr("Inactive")};
+        return tr("Offline");
     }
     if r.role == pool::LEADER {
         return tr("Leader · no chat");
@@ -922,7 +922,7 @@ pub(super) fn recipient_picker(s: &State, a: &Agent, k: &Kit, layer: &mut Vec<El
         .map(|p| pool::model_label(&p.model))
         .or_else(||exact.map(|identity|pool::model_label(&identity.model)))
         .unwrap_or_else(|| if selected_identity.is_some(){tr("Worker disconnected")}else{tr("Choose agent")});
-    let status=shown.map(slot_status_description).or_else(||saved_offline.then(||(tr("Inactive").into(),tr("Worker disconnected").into(),OFFLINE)));
+    let status=shown.map(slot_status_description).or_else(||saved_offline.then(||(tr("Offline").into(),tr("Worker disconnected").into(),OFFLINE)));
     let hint=status.as_ref().map(|(_,hint,_)|hint.as_str()).unwrap_or(tr("Select an available Worker or request a new one"));
     let trigger = action_style::composer_surface(quiet_button(format!("Recipient: {title} · {hint}")))
         .key("pool-pick").h(action_style::COMPOSER_SECONDARY).min_h(action_style::COMPOSER_SECONDARY)
@@ -1212,10 +1212,6 @@ fn launch_inline(s: &State, draft: &LaunchDraft) -> El {
                         }),
                 ),
         )
-}
-
-fn short_phase(r: &Slot) -> &'static str {
-    if r.status()=="Reconnect blocked" {"Blocked"}else{r.status()}
 }
 
 fn action_run(form: &Form) -> Option<&str> {
@@ -1554,7 +1550,7 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
     let slot = r.slot;
     let name = pool::model_label(&r.model);
     let state = r.worker_connect_blocker.as_deref().map(tr).unwrap_or_else(||tr(r.status()));
-    let short = tr(short_phase(r));
+    let short = tr(r.status());
     let secondary = if r.role == pool::LEADER {
         tr("Leader")
     } else {
@@ -3043,7 +3039,7 @@ mod tests {
         click(&mut rt, "pool-pick");
         for (i, state) in [
             (1, "Busy"),
-            (2, "Inactive"),
+            (2, "Offline"),
             (3, "Available"),
             (4, "Launch pending"),
         ] {
@@ -3860,14 +3856,17 @@ mod tests {
         store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Pending",&[],None).unwrap();
         store.lifecycle_test_age_contact(&route.run_id).unwrap();
         let slot=store.pool_snapshot().unwrap().slots.remove(0);
-        assert_eq!(slot.status(),"Reconnect blocked");
+        assert_eq!(slot.status(),"Offline");
         assert_eq!(slot.worker_connect_blocker.as_deref(),Some("Previous assignment has unfinished owner messages"));
         assert!(!ordinary_recovery_slot(&slot));
         store.set_desktop_language("ru").unwrap();
         let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,760.),rune::Env::new(true,1.));
         let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
         settle(&mut rt);click(&mut rt,"pool-open");click(&mut rt,"slot-more-1");
-        let (_,hint,_)=slot_status_description(&slot);assert_eq!(hint,tr("Previous assignment has unfinished owner messages"));
+        let (caption,hint,color)=slot_status_description(&slot);
+        assert_eq!(caption,tr("Offline"));assert_eq!(picker_status(&slot,false),tr("Offline"));
+        assert_eq!(color,OFFLINE);assert_eq!(hint,tr("Previous assignment has unfinished owner messages"));
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Не на связи")));
         if let Some(dir)=std::env::var_os("AGENT_CHAT_RECONNECT_PNG_DIR"){
             let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
             painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(Path::new(&dir).join("blocked-restore-ru.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
@@ -4004,7 +4003,7 @@ mod tests {
         store.pool_session_change_feedback(&id,handoff["change_invitation"].as_str().unwrap(),1,"error",Some("old_host_unknown")).unwrap();
         let stale=store.pool_snapshot().unwrap();
         assert_eq!(stale.slots[0].replacement_state.as_deref(),Some("error"));
-        assert_eq!(stale.slots[0].status(),"No recent signal");
+        assert_eq!(stale.slots[0].status(),"Offline");
         assert_eq!(status_color(&stale.slots[0]),OFFLINE);
         assert!(stale.control.iter().any(|e|e.id==id&&e.state=="error"));
         // A genuine current runtime contact changes live health but must not

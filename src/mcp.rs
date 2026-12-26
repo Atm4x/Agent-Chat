@@ -1,3 +1,4 @@
+pub(crate) const MAX_OPERATION_OUTPUT_PAGE:usize=1024*1024;
 use crate::store::Store;
 #[path="mcp_managed.rs"]
 mod managed;
@@ -185,6 +186,7 @@ impl ServerHandler for ChatService {
                         let b=self.routes.get(key.ok_or("A confirmed MCP transport session is required")?)?;
                         let replay=if name=="managed_send_message"{b.previous_reply_route(&self.store,&args)?}else{None};
                         b.inject(&mut args,assignment,required&&replay.is_none())?;
+                        if name!="managed_disconnect"{b.confirm_contact(&self.store)?;}
                         if let Some(old)=replay{
                             args["assignment_id"]=json!(old);
                             // A receipt-only replay must not clear the newer

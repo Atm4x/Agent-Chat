@@ -106,6 +106,10 @@ impl Routes {
 impl Binding {
     pub(super) fn assignment(&self)->Option<&str>{self.assignment.as_deref()}
 
+    pub(super) fn confirm_contact(&self,store:&Store)->crate::store::Result<()> {
+        store.confirm_bound_worker_contact(&self.run,&self.token)
+    }
+
     pub(super) fn previous_reply_route(&self,store:&Store,args:&Value)->crate::store::Result<Option<String>>{
         let Some(request)=args["request_id"].as_str() else{return Ok(None)};
         Ok(store.bound_reply_assignment(&self.run,&self.token,request)?

@@ -27,7 +27,20 @@ const STEPS:&[Step]=&[
     Step{version:17,name:"global-command-timeout",run:global_command_timeout},
     Step{version:18,name:"worker-transport-continuity",run:worker_transport_continuity},
     Step{version:19,name:"recovery-message-disposition",run:recovery_message_disposition},
+    Step{version:20,name:"streamed-checkpoint-objects",run:streamed_checkpoint_objects},
+    Step{version:21,name:"code-source-wire-budget",run:code_source_wire_budget},
 ];
+
+// Preserve legacy checkpoint BLOBs; new rows reference immutable file images.
+fn streamed_checkpoint_objects(db:&Connection)->Result<()> {
+    for column in ["before_digest TEXT","before_size INTEGER","after_digest TEXT","after_size INTEGER"] {
+        let name=column.split(' ').next().unwrap();
+        let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_checkpoint_steps') WHERE name=?1)",[name],|r|r.get(0)).map_err(err)?;
+        if !present{db.execute_batch(&format!("ALTER TABLE file_checkpoint_steps ADD COLUMN {column}")).map_err(err)?;}
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS checkpoint_before_digest ON file_checkpoint_steps(before_digest) WHERE before_digest IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS checkpoint_after_digest ON file_checkpoint_steps(after_digest) WHERE after_digest IS NOT NULL;").map_err(err)
+}
 
 // An unavailable historical signature is neither a verified instruction nor
 // an ordinary pending message once a newer trusted owner instruction supersedes it.
@@ -130,6 +143,14 @@ fn retain_code_mode_input(db:&Connection)->Result<()> {
         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         source TEXT NOT NULL CHECK(length(CAST(source AS BLOB))<=262144)
     );").map_err(err)
+}
+
+fn code_source_wire_budget(db:&Connection)->Result<()> {
+    // Existing rows retain exact caller source; the transaction either replaces
+    // the table with the current request budget or rolls back in full.
+    db.execute_batch("CREATE TABLE proxy_code_sources_v21(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, source TEXT NOT NULL CHECK(length(CAST(source AS BLOB))<=4194304));
+       INSERT INTO proxy_code_sources_v21 SELECT message_id,source FROM proxy_code_sources;
+       DROP TABLE proxy_code_sources; ALTER TABLE proxy_code_sources_v21 RENAME TO proxy_code_sources;").map_err(err)
 }
 
 fn transport_bound_agent_recovery(db:&Connection)->Result<()> {
@@ -604,7 +625,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),21);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -949,7 +970,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),21);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

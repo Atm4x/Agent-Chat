@@ -56,59 +56,8 @@ fn hidden_or_generated(name: &str) -> bool {
         .iter()
         .any(|marker| n.contains(marker))
 }
-fn eligible_file(name: &str) -> bool {
-    match Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some(e) => matches!(
-            e,
-            "rs" | "md"
-                | "txt"
-                | "toml"
-                | "json"
-                | "yaml"
-                | "yml"
-                | "py"
-                | "cs"
-                | "c"
-                | "h"
-                | "cpp"
-                | "hpp"
-                | "js"
-                | "jsx"
-                | "ts"
-                | "tsx"
-                | "html"
-                | "css"
-                | "sql"
-                | "go"
-                | "java"
-                | "kt"
-                | "swift"
-                | "vue"
-                | "svelte"
-                | "sh"
-                | "ps1"
-                | "csv"
-                | "xml"
-                | "svg"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "webp"
-                | "gif"
-                | "bin"
-                | "pdf"
-        ),
-        None => matches!(name, "README" | "LICENSE" | "Makefile" | "Dockerfile"),
-    }
-}
-
-// Preview of source is allow-listed and omits common credential markers.
-// This cannot identify all private strings in otherwise ordinary source.
+// Preview only validated text, with the existing credential-marker, path,
+// generated-directory and resource guards. A filename is not a content type.
 pub(crate) fn safe_text(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
         return false;
@@ -116,6 +65,7 @@ pub(crate) fn safe_text(bytes: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(bytes) else {
         return false;
     };
+    if crate::file_io::opaque_text_header(bytes)||s.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\n'|'\r')){return false;}
     let folded = s.to_ascii_lowercase();
     ![
         "private key-----",
@@ -161,18 +111,9 @@ fn image(scope: &Path, path: &str, budget: &mut usize) -> Option<Image> {
         return None;
     }
     let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    let binary_format = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bin" | "pdf"
-            )
-        });
     Some(Image {
         hash,
-        text: (!binary_format && safe_text(&bytes)).then_some(bytes),
+        text: safe_text(&bytes).then_some(bytes),
     })
 }
 
@@ -275,7 +216,7 @@ impl Snapshot {
                     } else {
                         result.all_paths = false;
                     }
-                } else if meta.is_file() && eligible_file(name) {
+                } else if meta.is_file() {
                     result
                         .entries
                         .insert(relative.clone(), image(&scope, &relative, &mut budget));
@@ -361,6 +302,16 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn change_capture_uses_contents_for_all_regular_names(){
+        let dir=std::env::current_dir().unwrap().join("target").join(format!("change-suffix-{}",uuid::Uuid::new_v4()));fs::create_dir_all(dir.join(".git")).unwrap();let root=crate::project_context::canonical_directory(&dir).unwrap();
+        let names=["Architecture.lean","README","source.unusual","text.bin"];
+        for name in names{fs::write(root.join(name),b"before").unwrap();}fs::write(root.join("binary.lean"),[0,255]).unwrap();let capture=Snapshot::initial(&root,".");
+        for name in names{fs::write(root.join(name),b"after").unwrap();}fs::write(root.join("binary.lean"),[0,254]).unwrap();fs::write(root.join("protected.key"),b"private").unwrap();fs::write(root.join("ordinary.foo"),b"access_token = 'xxx'").unwrap();
+        let changes=capture.finish();assert!(!changes.incomplete);assert_eq!(changes.files.len(),6);
+        for name in names{let f=changes.files.iter().find(|f|f.path==name).unwrap();assert_eq!(f.before.as_deref(),Some(b"before".as_slice()));assert_eq!(f.after.as_deref(),Some(b"after".as_slice()));}
+        assert!(changes.files.iter().filter(|f|matches!(f.path.as_str(),"binary.lean"|"ordinary.foo")).all(|f|f.after.is_none()));assert!(!changes.files.iter().any(|f|f.path=="protected.key"));fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn change_audit_bounded_delta_excludes_preexisting_and_withholds_binary_and_private() {
         let dir = std::env::current_dir()

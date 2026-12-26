@@ -13,6 +13,7 @@ mod output_text;
 mod compiler_diagnostics;
 mod task_plan;
 mod managed_path;
+mod file_io;
 mod file_read;
 mod patch;
 #[cfg(any(feature="desktop",test))]

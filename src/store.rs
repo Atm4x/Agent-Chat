@@ -764,10 +764,11 @@ mod diff_store;
 #[cfg(any(feature="desktop",test))]
 pub(crate) use history_store::HistoryRequest;
 #[cfg(feature="desktop")]
-pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide, ToolDetails, MAX_LIVE_TOOL_DETAILS};
+pub(crate) use history_store::{HistoryMatch, HistoryProjection, HistoryChange, LiveWindowPolicy, HistoryBounds, HistoryEdge, HistorySlide, ToolDetails, DesktopPassSpec, InnerPage, InnerRequest, ToolGroupProjection, INNER_WINDOW_PX, prose_weight, visible_prose_weight, MAX_LIVE_TOOL_DETAILS};
 #[cfg(feature="rune-native-history")]
 pub(crate) use history_store::HistorySelectionWitness;
 mod proxy_store;
+mod operation_history;
 mod proxy_admission;
 mod plan_store;
 mod agent_pass_store;
