@@ -153,11 +153,16 @@ impl Store {
         // A steering row is an exact accepted desktop message on the same
         // assignment/run inside the pass's settled owner prefix. Neither
         // adjacency nor the mere fact of delivery is a membership signal.
+        // The immutable ACK event proves historical acceptance even after a
+        // replacement transport invalidates the mutable authorization receipt.
         // Count over durable history, not the current viewport projection.
         let steering="m.agent=p.chat AND m.role='user'
             AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
             AND o.assignment_id=p.assignment AND o.run_id=p.run AND o.source='desktop'
-            AND a.acknowledged=1 AND e.kind='message'";
+            AND e.kind='message'
+            AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.agent=m.agent AND sa.message_id=m.id
+                AND sa.revision=e.revision AND sa.event='inbox.acknowledged'
+                AND (p.ended_ms IS NULL OR sa.created_at_ms<=p.ended_ms))";
         let source=if empty{
             "SELECT j.value AS mid,p.id AS pid FROM json_each(?2) j
                 JOIN agent_passes p ON p.first_owner_message_id=j.value
@@ -168,7 +173,7 @@ impl Store {
                 WHERE p.chat=?1
                 UNION ALL SELECT j.value,p.id FROM json_each(?2) j
                 JOIN messages m ON m.id=j.value JOIN pool_message_origin o ON o.message_id=m.id
-                JOIN agent_receipts a ON a.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
+                JOIN inbox_entries e ON e.message_id=m.id
                 JOIN agent_passes p ON p.assignment=o.assignment_id WHERE p.chat=?1 AND {steering}")
         };
         let empty_condition=if empty{"AND coalesce(st.cnt,0)=0"}else{""};
@@ -178,7 +183,7 @@ impl Store {
                 FROM wanted w JOIN agent_passes p ON p.id=w.pid
                 JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
                 JOIN pool_message_origin o ON o.message_id=m.id
-                JOIN agent_receipts a ON a.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
+                JOIN inbox_entries e ON e.message_id=m.id
                 WHERE {steering} GROUP BY p.id)
             SELECT x.mid,p.id,p.first_owner_message_id,p.through_owner_message_id,
             p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role,coalesce(st.cnt,0),st.last

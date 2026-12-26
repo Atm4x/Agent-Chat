@@ -247,6 +247,7 @@ impl Store {
             );
         ")).map_err(err)?;
         schema_migrations::apply(&tx)?;
+        control::init(&tx)?;
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS pool_agent_recovery(
             id TEXT PRIMARY KEY, transport BLOB NOT NULL UNIQUE,
             agent_ref TEXT NOT NULL, run_id TEXT, assignment_id TEXT,
@@ -271,9 +272,10 @@ impl Store {
                     AND EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
                         LEFT JOIN agent_receipts rec ON rec.message_id=m.id
                         WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id
-                        AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND coalesce(rec.acknowledged,0)=0)
+                        AND o.run_id=r.id AND o.assignment_id=pool_assignments.id
+                        AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=r.id),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
                     AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id
-                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id AND coalesce(rec.acknowledged,0)=0
+                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id AND (coalesce(rec.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
                         AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND o.source IN ('desktop','dot'))));
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
             CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
@@ -296,7 +298,6 @@ impl Store {
               ON CONFLICT(singleton) DO UPDATE SET enabled=1 WHERE enabled=0"),
             [],
         ).map_err(err)?;
-        control::init(&tx)?;
         Self::init_harness(&tx)?;
         Self::init_managed_host_profiles(&tx)?;
         tx.commit().map_err(err)?;
@@ -1203,9 +1204,9 @@ impl Store {
                  FROM messages m LEFT JOIN agent_receipts ar ON ar.message_id=m.id
                  WHERE m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
                     AND m.id>coalesce(w.finished_through,0) AND m.id<=w.latest_message
-                    AND coalesce(ar.acknowledged,0)=0)
+                    AND (coalesce(ar.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
                END,
-               ch.revision,ch.replacement IS NOT NULL,
+               ch.revision,coalesce(ch.replacement IS NOT NULL AND ch.state<>'confirmed',0),
                CASE WHEN ch.replacement=r.id AND r.invitation_hash IS NOT NULL THEN r.invitation_expires_at
                     WHEN ch.replacement IS NULL AND ticket.revision=ch.revision THEN ticket.expires_at END,
                (SELECT CASE WHEN t.finished_through IS NOT NULL THEN p.id END FROM pool_assignments p
@@ -1214,7 +1215,7 @@ impl Store {
              FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
             LEFT JOIN pool_controls ch ON ch.id=(SELECT ct.id FROM pool_controls ct
                WHERE (ct.run_id=r.id OR ct.replacement=r.id) AND ct.kind IN ('restore','reset')
-               ORDER BY ct.rowid DESC LIMIT 1)
+               ORDER BY CASE WHEN ct.state IN ('pending','accepted') OR ct.replacement IS NOT NULL AND ct.state<>'confirmed' THEN 0 ELSE 1 END,ct.rowid DESC LIMIT 1)
             LEFT JOIN pool_change_tickets ticket ON ticket.request_id=ch.id
             LEFT JOIN agents c ON c.id=coalesce(a.chat_id,CASE WHEN r.phase IN ('pending','accepted') THEN r.requested_chat END)
              LEFT JOIN chat_projects x ON x.agent=a.chat_id
@@ -1675,7 +1676,7 @@ impl Store {
                  LEFT JOIN message_images i ON i.message_id=m.id
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
-                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND (?3 IS NULL OR m.id<>?3)
+                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
@@ -1751,7 +1752,7 @@ impl Store {
 
     pub(crate) fn report_signature_check(
         &self,run:&str,token:&str,assignment:&str,mid:i64,revision:i64,next:&str,
-    )->Result<()>{
+    )->Result<Vec<i64>>{
         if !matches!(next,"checking"|"verified"|"unsigned"|"failed"|"unavailable"){return Err("Unknown signature check state".into());}
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction().map_err(err)?;
@@ -1762,6 +1763,7 @@ impl Store {
             LEFT JOIN inbox_entries e ON e.message_id=m.id
             WHERE c.message_id=?1 AND c.run_id=?2 AND c.assignment_id=?3 AND c.revision=?4
               AND coalesce(e.revision,0)=c.revision AND m.role='user' AND m.agent=?5 AND m.id>?6
+              AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)
               AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
                 AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
               ",
@@ -1770,17 +1772,22 @@ impl Store {
         if current.as_deref()==Some(next) {
             if matches!(next,"verified"|"unsigned") {
                 let accepted=tx.query_row("SELECT acknowledged FROM agent_receipts WHERE message_id=?1",[mid],|row|row.get::<_,bool>(0)).map_err(err)?;
-                if !accepted {
-                    Self::accept_delivered_message(&tx,&r,&a,run,mid)?;
-                    tx.commit().map_err(err)?;
-                    self.2.notify_waiters();
-                }
+                if !accepted {Self::accept_delivered_message(&tx,&r,&a,run,mid)?;}
+                let settled=if next=="verified"&&r.role==pool::WORKER{self.supersede_recovery_messages(&tx,&a.chat_id,run,&a.id,mid)?}else{vec![]};
+                tx.commit().map_err(err)?;self.2.notify_waiters();return Ok(settled);
             }
-            return Ok(());
+            return Ok(vec![]);
         }
         if (next=="checking" && !matches!(current.as_deref(),None|Some("failed"|"unavailable")))
             || (next!="checking" && current.as_deref()!=Some("checking")){
             return Err("Invalid signature check transition; report checking before an outcome".into());
+        }
+        if next=="verified"&&tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_recovery_messages
+            WHERE message_id=?1 AND run_id=?2 AND assignment_id=?3 AND revision=?4 AND superseded_by IS NULL)",
+            params![mid,run,a.id,revision],|r|r.get::<_,bool>(0)).map_err(err)?{
+            let available=current_device_lease(&tx)?.is_some_and(|(epoch,_)|
+                self.3.signing.lock().unwrap().device_receipt(&epoch,&a.id,mid,approval::now()).is_some());
+            if !available{return Err("Historical recovery signature receipt unavailable; report unavailable, then verify a fresh owner instruction".into());}
         }
         let present=Self::managed_signature_presence(&tx,mid,revision)?;
         if next=="verified"&&present!=Some(true) || next=="unsigned"&&present!=Some(false){
@@ -1791,9 +1798,10 @@ impl Store {
         if matches!(next,"verified"|"unsigned") {
             Self::accept_delivered_message(&tx,&r,&a,run,mid)?;
         }
+        let settled=if next=="verified"&&r.role==pool::WORKER{self.supersede_recovery_messages(&tx,&a.chat_id,run,&a.id,mid)?}else{vec![]};
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
-        Ok(())
+        Ok(settled)
     }
 
     #[cfg(test)]
@@ -2506,7 +2514,7 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         let state=Self::inbox_state(&db,&a.chat_id)?;
         let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0 AND (?3 IS NULL OR m.id<>?3)
+            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
                  ",
             params![a.chat_id,a.after_id,exclude_message],|row|row.get(0)).map_err(err)?;
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,

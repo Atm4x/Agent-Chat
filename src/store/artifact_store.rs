@@ -310,7 +310,7 @@ const MANAGED_VISIBLE:&str="(a.message_id IS NULL OR a.message_id>(SELECT after_
 const INBOX_MESSAGE_CURRENT:&str="EXISTS (
     SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
     LEFT JOIN inbox_entries e ON e.message_id=m.id WHERE m.id=?4 AND m.agent=?1 AND m.role='user'
-    AND e.revision IS ?5 AND r.acknowledged=0
+    AND e.revision IS ?5 AND r.acknowledged=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)
     AND EXISTS (SELECT 1 FROM managed_signature_checks sc WHERE sc.message_id=m.id
         AND sc.run_id=?2 AND sc.assignment_id=?3 AND sc.revision=coalesce(?5,0)))";
 

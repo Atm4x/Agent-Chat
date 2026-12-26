@@ -92,6 +92,38 @@ impl Store {
             "receipt":receipt}))
     }
 
+    /// Terminalize only the unavailable signed historical prefix captured by
+    /// an exact owner-confirmed recovery. A live newer signature and independent
+    /// verified report are both required; neither old receipt nor ACK is minted.
+    pub(super) fn supersede_recovery_messages(&self,db:&Connection,chat:&str,run:&str,assignment:&str,mid:i64)->Result<Vec<i64>>{
+        let mut settled={let mut q=db.prepare("SELECT message_id FROM pool_recovery_messages WHERE run_id=?1 AND assignment_id=?2 AND superseded_by=?3 ORDER BY message_id").map_err(err)?;
+            q.query_map(params![run,assignment,mid],|r|r.get::<_,i64>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+        let Some(scope)=Self::managed_owner_message_scope(db,chat,mid)?
+            .filter(|s|s.run_id==run&&s.assignment_id==assignment&&s.recipient_role=="worker") else{return Ok(settled)};
+        if Self::latest_managed_owner_message(db,assignment)?!=Some(mid)||Self::inbox_state(db,chat)?.inbox_revision!=scope.revision{return Ok(settled);}
+        let Some((epoch,_))=current_device_lease(db)? else{return Ok(settled)};
+        let now=approval::now();
+        let signer=self.3.signing.lock().unwrap();
+        if signer.device_proof(&epoch,now).is_none()||!signer.device_receipt(&epoch,assignment,mid,now).is_some_and(|r|r.body.scope==scope){return Ok(settled);}
+        let candidates={let mut q=db.prepare("SELECT d.message_id,d.revision FROM pool_recovery_messages d
+            JOIN messages m ON m.id=d.message_id JOIN pool_message_origin o ON o.message_id=m.id
+            JOIN inbox_entries e ON e.message_id=m.id LEFT JOIN agent_receipts r ON r.message_id=m.id
+            WHERE d.run_id=?1 AND d.assignment_id=?2 AND d.message_id<?3 AND d.superseded_by IS NULL
+              AND m.agent=?4 AND m.role='user' AND o.run_id=d.run_id AND o.assignment_id=d.assignment_id
+              AND o.source='desktop' AND e.revision=d.revision AND coalesce(r.acknowledged,0)=0
+            ORDER BY d.message_id").map_err(err)?;
+            q.query_map(params![run,assignment,mid,chat],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+        for (old,revision) in candidates{
+            if signer.device_receipt(&epoch,assignment,old,now).is_some(){continue;}
+            if db.execute("UPDATE pool_recovery_messages SET superseded_by=?2 WHERE message_id=?1 AND superseded_by IS NULL",params![old,mid]).map_err(err)?!=1{continue;}
+            db.execute("UPDATE managed_signature_checks SET state='unavailable' WHERE message_id=?1 AND run_id=?2 AND assignment_id=?3 AND revision=?4",
+                params![old,run,assignment,revision]).map_err(err)?;
+            Self::audit(db,chat,"inbox.recovery_superseded",Some(old),Some(revision),&format!("Historical owner signature unavailable; superseded by verified owner message #{mid}; not acknowledged or executed"))?;
+            settled.push(old);
+        }
+        settled.sort_unstable();Ok(settled)
+    }
+
     // Link a work attempt to the exact verified live instruction. This only
     // narrows existing project/executor permissions; it never creates any.
     pub(super) fn check_signed_managed_task(

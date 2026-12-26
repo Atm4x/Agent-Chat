@@ -213,7 +213,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. No confirmation, credential or invitation. The restore flag is used only by the separately enrolled special Leader, not Workers. Returns first addressed inbox, not history or host attestation.",
+        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true requests exact transport-bound owner confirmation before any previous message is delivered; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
         required: &[],
         optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
@@ -248,8 +248,8 @@ const DEFS: &[Definition] = &[
         optional: &[],
     },
     Definition {
-        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. No authorization effect."),
-        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report is not an authorization grant. A successful response may also deliver other unacknowledged addressed inbox items in steering_inbox, without waiting or accepting them.",
+        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. After exact recovery, a fresh verified current owner instruction may terminally supersede unavailable historical signatures; returned recovery_superseded_messages are NOT acknowledged or verified. No authorization effect."),
+        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report is not an authorization grant. A successful response may also deliver other unacknowledged addressed inbox items in steering_inbox, without waiting or accepting them. After exact recovery, a fresh verified current owner instruction may return recovery_superseded_messages (historical unavailable signatures, not verified or acknowledged); use the fresh owner_message_id for effects.",
         required:&["run_id","runtime_token","assignment_id","message_id","expected_revision","signature_state"],
         optional:&[],
     },
@@ -460,7 +460,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":32768}),
                             "include_document" => json!({"type":"boolean","description":"With prior_chat and message_id, include an eligible public Markdown attachment from the earlier final reply."}),
                             "include_visuals" => json!({"type":"boolean","description":"With prior_chat and message_id, include eligible static visual source published by an earlier agent."}),
-                            "restore" => json!({"type":"boolean","description":"Only for separately enrolled Leader, not Worker reconnect."}),
+                            "restore" => json!({"type":"boolean","description":"Exceptional owner-requested exact Restore after transport proof loss, or separately enrolled Leader recovery. Not required for ordinary Worker connect or authenticated continuity."}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
                             "limit" if d.name.starts_with("managed_list_mcp_") || d.name=="managed_tool_search" => json!({"type":"integer","minimum":1,"maximum":100}),
@@ -1037,14 +1037,14 @@ pub(super) async fn dispatch(
             let revision=v["expected_revision"].as_i64().filter(|n|*n>=0).ok_or("Invalid expected_revision")?;
             let next=string(&v,"signature_state")?;
             let mid=positive("message_id")?;
-            s.report_signature_check(run,token,assignment,mid,revision,next)?;
+            let superseded=s.report_signature_check(run,token,assignment,mid,revision,next)?;
             if next=="checking" {
                 let proof=if let Ok(owner)=s.managed_owner_message_authentication(run,token,assignment,mid) {
                     json!({"kind":"owner","proof":owner})
                 } else {Value::Null};
                 return Ok(json!({"reported":true,"proof":proof}));
             }
-            Ok(json!({"reported":true,"acknowledged":matches!(next,"verified"|"unsigned")}))
+            Ok(json!({"reported":true,"acknowledged":matches!(next,"verified"|"unsigned"),"recovery_superseded_messages":superseded}))
         }
         "managed_send_message" => {
             let framed=crate::message_format::frame_jsx_flow(string(&v,"jsx")?)?;
@@ -1193,6 +1193,7 @@ pub(super) mod lifecycle_http_tests {
         http:reqwest::Client,
         url:String,
         session:Option<String>,
+        previous_session:Option<String>,
         protocol:String,
         instructions:String,
         sequence:u64,
@@ -1206,7 +1207,7 @@ pub(super) mod lifecycle_http_tests {
         async fn connect_named(url:String,name:&str)->Self {
             let mut s=Self{
                 http:reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap(),
-                url,session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,last_app_us:None,fixture_items:Default::default(),fixture_proofs:Default::default(),
+                url,session:None,previous_session:None,protocol:"2025-11-25".into(),instructions:String::new(),sequence:0,last_app_us:None,fixture_items:Default::default(),fixture_proofs:Default::default(),
             };
             let init=s.rpc("initialize",json!({"protocolVersion":s.protocol,"capabilities":{},
                 "clientInfo":{"name":name,"version":"1"}}),false).await;
@@ -1245,6 +1246,7 @@ pub(super) mod lifecycle_http_tests {
                 .header("Accept","application/json, text/event-stream")
                 .header("MCP-Protocol-Version",&self.protocol);
             if let Some(session)=&self.session {req=req.header("Mcp-Session-Id",session);}
+            if method=="tools/call"&&wire["params"]["name"]=="managed_connect"&&let Some(previous)=&self.previous_session{req=req.header("X-Agent-Chat-Previous-MCP-Session",previous);}
             let res=req.body(wire.to_string()).send().await.unwrap();
             assert!(res.status().is_success(),"MCP HTTP status {}",res.status());
             self.last_app_us=res.headers().get("x-agent-chat-fixture-app-us").and_then(|v|v.to_str().ok()).and_then(|v|v.parse().ok());
@@ -2196,6 +2198,244 @@ pub(super) mod lifecycle_http_tests {
         a.call("managed_report_signature_check",check(next,nr,"checking")).await;
         a.call("managed_report_signature_check",check(next,nr,"verified")).await;
         server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_transport_continuity_supersedes_only_unavailable_recovery_prefix_after_legacy_handoff_and_reopen(){
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let root=target.join(format!("worker-supersession-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
+        let path=root.join("isolated.sqlite3");
+        assert!(std::process::Command::new("git").args(["init","--quiet"]).current_dir(&root).status().unwrap().success());
+        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Recovered CFMD fixture",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut admin=Client::connect_strict(url.clone()).await;
+        let settings=admin.call("managed_admin_action",json!({"action":"get_settings","parameters":{"chat_id":chat}})).await;
+        let profile=admin.call("managed_admin_action",json!({"action":"update_settings","parameters":{"chat_id":chat,"request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":settings["revision"],"command_profile":"full"}})).await;
+        assert_eq!(profile["settings"]["command_profile"],"full");
+        admin.close().await;
+        let mut old=Client::connect_strict(url).await;let conn=old.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1})).await;let run=conn["run_id"].as_str().unwrap();let agent=conn["agent_ref"].as_str().unwrap();let assignment=s.assign_pool_runtime(run,&chat).unwrap().id;
+        let send=|store:&Store,text:&str|store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment)),text,&[],None).unwrap();
+        let mut historical=vec![send(&s,"Old signed instruction one")];old.call("managed_read_inbox",json!({})).await;old.accept_fixture(json!({"message_id":historical[0]})).await;
+        let receipt=old.call("managed_exec_command",json!({"cmd":r#"python -c "print('original receipt')""#,"owner_message_id":historical[0],"request_id":"recovery-old-operation"})).await;
+        let op=receipt["operation_id"].as_i64().unwrap();assert_eq!(receipt["exit_code"],0);
+        for text in ["Old signed instruction two","Old signed instruction three","Old signed instruction four","Old signed instruction five"]{historical.push(send(&s,text));}
+        old.call("managed_read_inbox",json!({})).await;old.close().await;server.abort();let _=server.await;drop(s);
+        // The v18 handoff event had only whole-second timestamps. Make the
+        // old prefix provably earlier than the event without changing clocks.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut legacy=Client::connect_strict(url).await;let restore=json!({"restore":true,"agent_ref":agent,"slot_id":1});
+        let pending=legacy.call("managed_connect",restore.clone()).await;s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
+        let handed=legacy.call("managed_connect",restore.clone()).await;
+        assert_eq!(handed["assignment_id"],assignment);
+        assert_eq!(handed["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),historical);
+        assert!(handed["messages"].as_array().unwrap().iter().all(|m|m["signature_present"]==true&&m["owner_receipt_available"]==false));
+        // Recreate the previous shipped format in this isolated DB: it had
+        // the owner_handoff event and original receipts, but no disposition.
+        rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM pool_recovery_messages",[]).unwrap();
+        let fresh=send(&s,"Continue from the previous work");legacy.call("managed_read_inbox",json!({})).await;
+        assert_eq!(legacy.accept_fixture(json!({"message_id":fresh})).await["acknowledged"],true);
+        let attempt=|mid,request:&str,cmd:&str|json!({"name":"managed_exec_command","arguments":{"owner_message_id":mid,"request_id":request,"cmd":cmd}});
+        let blocked=legacy.rpc("tools/call",attempt(fresh,"legacy-blocked","git status --short"),false).await;
+        assert_eq!(blocked["structuredContent"]["error"]["code"],"steering_required","{blocked}");
+        legacy.close().await;server.abort();let _=server.await;drop(s);
+        {let db=rusqlite::Connection::open(&path).unwrap();db.execute_batch("DROP TABLE pool_recovery_messages; DELETE FROM schema_migrations WHERE version=19;").unwrap();}
+        let s=Store::open_with_desktop(&path,true).unwrap();
+        {let db=rusqlite::Connection::open(&path).unwrap();let n:i64=db.query_row("SELECT count(*) FROM pool_recovery_messages WHERE superseded_by IS NULL",[],|r|r.get(0)).unwrap();assert_eq!(n,5,"legacy migration recognizes exactly the old five, not the later accepted instruction");}
+        let pin=s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut worker=Client::connect_strict(url.clone()).await;let pending=worker.call("managed_connect",restore.clone()).await;s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
+        let again=worker.call("managed_connect",restore).await;historical.push(fresh);
+        assert_eq!(again["assignment_id"],assignment);assert_eq!(again["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),historical);
+        assert!(again["messages"].as_array().unwrap().iter().all(|m|m["owner_receipt_available"]==false));
+        let old_rev=again["messages"][0]["revision"].as_i64().unwrap();
+        let old_check=|state|json!({"message_id":historical[0],"expected_revision":old_rev,"signature_state":state});
+        assert_eq!(worker.call("managed_report_signature_check",old_check("checking")).await["proof"]["proof"]["verification"],"receipt_unavailable");
+        let invented=worker.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":old_check("verified")}),false).await;
+        assert_eq!(invented["isError"],true,"unavailable historical receipt must not be reported as verified");
+        assert_eq!(worker.call("managed_report_signature_check",old_check("unavailable")).await["acknowledged"],false);
+
+        // Independent, fresh proof is sent on the replacement transport.
+        let current=send(&s,"Please continue this work now");let page=worker.call("managed_read_inbox",json!({})).await;
+        let item=page["messages"].as_array().unwrap().iter().find(|m|m["id"]==current).unwrap();
+        let rev=item["revision"].as_i64().unwrap();
+        let args=|state|json!({"message_id":current,"expected_revision":rev,"signature_state":state});
+        let initial=worker.call("managed_report_signature_check",args("checking")).await;
+        assert_eq!(initial["proof"]["proof"]["current_owner_message"],true);
+        if let Some(bundle)=std::env::var_os("AGENT_CHAT_TEST_REVIEWED_VERIFIER"){
+            use std::{io::Write,process::{Command,Stdio}};
+            let packet=json!({"pin":pin,"packet":{"route":{"device_id":s.device_id(),"app_instance_id":s.instance_id(),"chat_id":chat,"run_id":run,"assignment_id":assignment,"recipient_role":"worker"},"message_id":current,"revision":rev,"replay_after":{"message_id":0,"revision":0},"payload":{"text":item["text"],"attachments":item["attachments"],"question_answer":item["question_answer"],"image":item["image"]},"proof":initial["proof"]["proof"]}});
+            let mut independent=Command::new("node").arg("-e").arg("const fs=require('node:fs'),vm=require('node:vm');const {pin,packet}=JSON.parse(fs.readFileSync(0,'utf8'));const c=vm.createContext({});vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c);const verify=vm.runInContext('Verifier.verifyOwner',c);process.exit(verify(pin,packet,Math.floor(Date.now()/1000))===true?0:2);").arg(bundle).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            independent.stdin.take().unwrap().write_all(packet.to_string().as_bytes()).unwrap();assert!(independent.wait().unwrap().success());
+        }
+        let accepted=worker.call("managed_report_signature_check",args("verified")).await;
+        assert_eq!(accepted["acknowledged"],true);assert_eq!(accepted["recovery_superseded_messages"],json!(historical));assert_eq!(worker.call("managed_report_signature_check",args("verified")).await["recovery_superseded_messages"],json!(historical));
+        assert!(worker.call("managed_read_inbox",json!({})).await["messages"].as_array().unwrap().is_empty());
+        let rows=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0;
+        for old in &historical{let row=rows.iter().find(|m|m.id==*old).unwrap();assert!(!row.read);assert_eq!(row.signature_check.as_deref(),Some("superseded"));}
+        assert_eq!(rows.iter().find(|m|m.id==current).unwrap().signature_check.as_deref(),Some("verified"));
+        {let db=rusqlite::Connection::open(&path).unwrap();let n:i64=db.query_row("SELECT count(*) FROM pool_recovery_messages d LEFT JOIN agent_receipts r ON r.message_id=d.message_id WHERE d.superseded_by=?1 AND coalesce(r.acknowledged,0)=0",[current],|r|r.get(0)).unwrap();assert_eq!(n,6);let n:i64=db.query_row("SELECT count(*) FROM steering_audit WHERE event='inbox.recovery_superseded' AND agent=?1",[&chat],|r|r.get(0)).unwrap();assert_eq!(n,6);}
+        let previous_receipt=worker.call("managed_get_operation",json!({"operation_id":op})).await;assert_eq!(previous_receipt["exit_code"],0);assert_eq!(previous_receipt["operation_id"],op);assert_eq!(previous_receipt["stdout"],receipt["stdout"]);
+        assert_eq!(worker.rpc("tools/call",attempt(historical[0],"old-denied",r#"python -c "print('never run')""#),false).await["isError"],true);
+        let read=worker.call("managed_exec_command",attempt(current,"new-read","git status --short")["arguments"].clone()).await;assert_eq!(read["exit_code"],0);
+        let write=worker.call("managed_exec_command",attempt(current,"new-write",r#"python -c "from pathlib import Path; Path('recovery-write.txt').write_text('new trusted instruction')""#)["arguments"].clone()).await;assert_eq!(write["exit_code"],0);assert_eq!(std::fs::read_to_string(root.join("recovery-write.txt")).unwrap(),"new trusted instruction");
+        let foreign_chat=s.create_pool_chat("Other assignment",false).unwrap();let mut other=Client::connect_strict(url).await;let c=other.call("managed_connect",json!({"slot_id":2})).await;let a=s.assign_pool_runtime(c["run_id"].as_str().unwrap(),&foreign_chat).unwrap();
+        let other_mid=s.send_user_to_recipient(&foreign_chat,Some(crate::store::OutboundRecipient::Assignment(&a.id)),"Foreign signed instruction",&[],None).unwrap();other.call("managed_read_inbox",json!({})).await;
+        assert_eq!(other.rpc("tools/call",attempt(current,"foreign-denied",r#"python -c "print('never run')""#),false).await["isError"],true);
+        assert_eq!(other.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":args("checking")}),false).await["isError"],true);
+        let next=send(&s,"New steering, not yet checked");
+        worker.call("managed_read_inbox",json!({})).await;
+        assert_eq!(worker.rpc("tools/call",attempt(current,"new-steering-blocks",r#"python -c "print('never run')""#),false).await["structuredContent"]["error"]["code"],"steering_required");
+        let still=worker.call("managed_read_inbox",json!({})).await;assert_eq!(still["messages"][0]["id"],next);
+        assert_eq!(other.call("managed_read_inbox",json!({})).await["messages"][0]["id"],other_mid);
+        assert_eq!(worker.accept_fixture(json!({"message_id":next})).await["acknowledged"],true);
+        let final_reply=worker.call("managed_send_message",json!({"request_id":"recovery-final","kind":"final","jsx":"<Document><Text>Finished current authorized work.</Text></Document>","finish_through_message_id":next})).await;
+        assert_eq!(final_reply["assignment_released"],true,"superseded historical instructions must not block final completion");
+        let retired=worker.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        assert_eq!(retired["local_session"],"disconnected");
+        let fresh=Client::connect_strict(other.url.clone()).await;
+        let mut fresh=fresh;
+        let new_run=fresh.call("managed_connect",json!({"slot_id":1})).await;
+        assert_ne!(new_run["run_id"],run);assert!(new_run["assignment"].is_null(),"settled slot reconnect must not inherit historical authority");
+
+        server.abort();let _=server.await;
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_transport_continuity_native_idle_retains_session_not_authority(){
+        assert_eq!(super::super::MCP_TRANSPORT_IDLE,Duration::from_secs(3600));
+        assert!(super::super::MCP_TRANSPORT_IDLE.as_secs()>crate::pool::FIRST_IDLE_SECONDS as u64);
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());
+        // Shorten the actual RMCP manager's idle configuration in a fixture,
+        // not Agent Chat's application lease or idle policy.
+        let server=tokio::spawn(super::super::serve_with_transport_idle(s.clone(),listener,None,Duration::from_secs(2)));
+        let mut native=Client::connect_strict(url.clone()).await;
+        let conn=native.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1})).await;
+        let run=conn["run_id"].as_str().unwrap();
+        let retained=native.session.clone().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        native.http=reqwest::Client::builder().no_proxy().build().unwrap(); // new TCP client, same opaque MCP capability
+        let status=native.call("managed_status",json!({})).await;
+        assert_eq!(native.session.as_deref(),Some(retained.as_str()));
+        assert_eq!(status["lease_expires_at"],conn["lease_expires_at"]);
+        s.lifecycle_test_make_idle_due(run).unwrap();
+        assert_eq!(native.call("managed_read_inbox",json!({})) .await["idle_expired"],true);
+        assert_eq!(native.call("managed_disconnect",json!({"disconnect_reason":"idle_timeout"})).await["local_session"],"disconnected");
+        assert_eq!(native.rpc("tools/call",json!({"name":"managed_status","arguments":{}}),false).await["isError"],true);
+        let mut other=Client::connect_strict(url.clone()).await;other.previous_session=Some(retained);
+        assert_eq!(other.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":1}}),false).await["isError"],true);
+        other.previous_session=None;
+        let new_conn=other.call("managed_connect",json!({"slot_id":1})).await;
+        assert_ne!(new_conn["run_id"],run);
+        let expired=other.session.clone().unwrap();
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        let response=other.http.post(&url).header("Mcp-Session-Id",expired)
+            .header("MCP-Protocol-Version",&other.protocol).header("Accept","application/json, text/event-stream")
+            .header("Content-Type","application/json").body(json!({"jsonrpc":"2.0","id":999,"method":"tools/call","params":{"name":"managed_status","arguments":{}}}).to_string()).send().await.unwrap();
+        assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND,"real expired transport cannot be read as a live session");
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_transport_continuity_reopens_accepted_only_assignment(){
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let root=target.join(format!("worker-restart-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
+        let path=root.join("isolated.sqlite3");
+        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Restart continuity fixture",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut old=Client::connect_strict(url).await;let conn=old.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1})).await;let run=conn["run_id"].as_str().unwrap();let agent=conn["agent_ref"].as_str().unwrap();let assignment=s.assign_pool_runtime(run,&chat).unwrap().id;
+        let first=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment)),"Accepted only; unfinished",&[],None).unwrap();old.call("managed_read_inbox",json!({})).await;old.accept_fixture(json!({"message_id":first})).await;
+        let previous=old.session.clone().unwrap();old.close().await;server.abort();let _=server.await;drop(s);
+        let s=Store::open_with_desktop(&path,true).unwrap();assert_ne!(conn["app_instance_id"],s.instance_id());
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut resumed=Client::connect_strict(url).await;resumed.previous_session=Some(previous);
+        let got=resumed.call("managed_connect",json!({"agent_ref":agent,"slot_id":1})).await;resumed.previous_session=None;
+        assert_eq!(got["run_id"],run);assert_eq!(got["assignment_id"],assignment);assert_eq!(got["recovery"]["task"]["owner_message_id"],first);
+        assert!(got["messages"].as_array().unwrap().is_empty());assert_eq!(got["recovery"]["host_context_attested"],false);
+        assert!(s.pool_snapshot().unwrap().device.lease_expires_at.is_none(),"recovery must not mint a new device lease");
+        resumed.close().await;server.abort();let _=server.await;drop(s);
+        // The isolated file and its adjacent artifacts stay in ignored target
+        // for inspection; never recursively delete an arbitrary resolved path.
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_transport_continuity_private_adapter_reenter(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Adapter continuity fixture",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let script=r#"
+import sys, urllib.request
+from unittest.mock import patch
+sys.path.insert(0,"tools")
+from agent_chat_worker import LocalMcp, connect_runtime, serve_commands
+link=LocalMcp(sys.argv[1]); link.initialize()
+link.connect_hints={"slot_id":1,"model":"gpt-6.2-sol","agent_name":"adapter-fixture","wait_ms":5000}
+page,auth,aid=connect_runtime(link.call,**link.connect_hints)
+assert aid and page["messages"], "initial exact delivery"
+link.connect_hints.update(agent_ref=page["agent_ref"],wait_ms=0)
+req=urllib.request.Request(link.endpoint,headers={"Mcp-Session-Id":link.session,"MCP-Protocol-Version":link.protocol},method="DELETE")
+with link.opener.open(req,timeout=10) as reply:
+    assert reply.status in (200,202,204)
+with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
+    serve_commands(link,auth,aid)
+recovered=emit.call_args_list[0].args[0]["result"]
+assert recovered["run_id"] == page["run_id"] and recovered["assignment_id"] == aid
+assert recovered["agent_ref"] == page["agent_ref"] and recovered["agent_name"]=="adapter-fixture"
+assert recovered["recovery"]["transport_authenticated"] and not recovered["recovery"]["host_context_attested"]
+assert recovered["messages"][0]["id"]==page["messages"][0]["id"]
+print("Adapter exact continuity passed")
+"#;
+        let child=tokio::process::Command::new("python").args(["-c",script,&url]).kill_on_drop(true).output();
+        let owner=async {
+            let id=tokio::time::timeout(Duration::from_secs(8),async{
+                loop{
+                    if let Some(slot)=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.slot==1){
+                        break s.agent_ref_for_run(&slot.run_id).unwrap().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Exact adapter delivery",&[],None).unwrap();
+        };
+        let (output,())=tokio::join!(child,owner);let output=output.unwrap();
+        assert!(output.status.success(),"adapter failed: {}",String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Adapter exact continuity passed"));
+        assert!(s.pool_snapshot().unwrap().recent.iter().any(|e|e.event=="runtime.transport_resumed"));
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn worker_transport_continuity_preserves_unfinished_exact_assignment_and_owner_handoff_is_separate(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Continuity fixture",false).unwrap();let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let root=target.join(format!("worker-continuity-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut old=Client::connect_strict(url.clone()).await;let conn=old.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1})).await;let run=conn["run_id"].as_str().unwrap();let agent=conn["agent_ref"].as_str().unwrap();let assignment=s.assign_pool_runtime(run,&chat).unwrap().id;
+        let first=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment)),"First accepted instruction",&[],None).unwrap();old.call("managed_read_inbox",json!({})).await;old.accept_fixture(json!({"message_id":first})).await;
+        let completed=old.call("managed_exec_command",json!({"cmd":"python -c \"print('continuity receipt')\"","owner_message_id":first,"request_id":"continuity-command"})).await;assert_eq!(completed["exit_code"],0);let op=completed["operation_id"].as_i64().unwrap();
+        let second=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment)),"Unaccepted pending instruction",&[],None).unwrap();
+        let previous=old.session.clone().unwrap();old.close().await;let restore=s.queue_pool_replacement(run,"restore").unwrap();
+        let mut foreign=Client::connect_strict(url.clone()).await;let direct=json!({"name":"managed_connect","arguments":{"agent_ref":agent,"slot_id":1}});assert_eq!(foreign.rpc("tools/call",direct.clone(),false).await["isError"],true);
+        foreign.previous_session=Some("unrelated-private-session-fixture".into());assert_eq!(foreign.rpc("tools/call",direct.clone(),false).await["isError"],true);foreign.previous_session=None;
+        let mut resumed=Client::connect_strict(url.clone()).await;resumed.previous_session=Some(previous.clone());assert_eq!(resumed.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent,"slot_id":2}}),false).await["isError"],true);
+        let got=resumed.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent,"slot_id":1,"wait_ms":60000})).await;resumed.previous_session=None;
+        assert_eq!(got["run_id"],run);assert_eq!(got["agent_ref"],agent);assert_eq!(got["assignment_id"],assignment);assert_eq!(got["recovery"]["transport_authenticated"],true);assert_eq!(got["recovery"]["host_context_attested"],false);assert_eq!(got["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![second]);assert!(got["recovery"]["recent_operations"].as_array().unwrap().iter().any(|o|o["operation_id"]==op&&o["status"]=="succeeded"));assert_eq!(got["recovery"]["task"]["owner_message_id"],first);assert!(got.get("runtime_token").is_none());
+        let replay=resumed.call("managed_get_operation",json!({"operation_id":op})).await;assert_eq!(replay["exit_code"],0);assert_eq!(replay["operation_id"],op);
+        foreign.previous_session=Some(previous);assert_eq!(foreign.rpc("tools/call",direct.clone(),false).await["isError"],true);foreign.previous_session=None;
+        assert!(s.pool_snapshot().unwrap().recent.iter().any(|e|e.event=="runtime.transport_resumed"));assert!(s.pool_snapshot().unwrap().slots.iter().any(|v|v.run_id==run&&v.slot==1));
+        // The owner-confirmed route is intentionally different when the old
+        // capability is lost: confirmation is bound to the exact new transport,
+        // and original unfinished acceptance must be established again.
+        resumed.close().await;let second_restore=s.queue_pool_replacement(run,"restore").unwrap();assert_ne!(restore,second_restore);
+        let mut claimant=Client::connect_strict(url.clone()).await;let args=json!({"restore":true,"agent_ref":agent,"slot_id":1});let pending=claimant.call("managed_connect",args.clone()).await;assert_eq!(pending["state"],"pending_owner");assert!(pending.get("messages").is_none());s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
+        let other_pending=foreign.call("managed_connect",args.clone()).await;assert_eq!(other_pending["state"],"pending_owner");assert_ne!(other_pending["recovery_request_id"],pending["recovery_request_id"]);
+        let handed=claimant.call("managed_connect",args).await;assert_eq!(handed["run_id"],run);assert_eq!(handed["assignment_id"],assignment);assert_eq!(handed["recovery"]["owner_confirmed_handoff"],true);assert_eq!(handed["recovery"]["requires_reverification"],true);assert!(handed["recovery"]["recent_operations"].as_array().unwrap().iter().any(|o|o["operation_id"]==op&&o["status"]=="succeeded"));assert_eq!(handed["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![first,second]);assert!(handed["messages"].as_array().unwrap().iter().all(|m|m["signature_present"]==true));
+        let denied=claimant.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"python -c \"print('must not run')\"","owner_message_id":first,"request_id":"no-old-proof"}}),false).await;assert_eq!(denied["isError"],true);
+        assert_eq!(claimant.call("managed_get_operation",json!({"operation_id":op})).await["exit_code"],0);
+        server.abort();std::fs::remove_dir(&root).unwrap();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

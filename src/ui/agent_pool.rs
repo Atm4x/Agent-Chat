@@ -1361,12 +1361,13 @@ fn occupied_slot(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
         .children(show_details.then(||details_card(s,r).key("agent-context-details")))
 }
 
-fn leader_recovery_requests(s:&State)->Option<El>{
-    // The server exposes pending recovery only for the registered Leader.
+fn transport_recovery_requests(s:&State)->Option<El>{
+    // Explicit owner-confirmed handoff only; authenticated Worker continuity
+    // does not generate a request or need owner interaction.
     let requests=&s.pool_ui.snapshot.recovery_requests;
     if requests.is_empty(){return None;}
     let mut list=col().key("pool-recovery-requests").w_full().gap(5.)
-        .child(l(tr("Leader recovery requests"),11.,600.,DIM).px(5.));
+        .child(l(tr("Transport recovery requests"),11.,600.,DIM).px(5.));
     for request in requests{
         let id=request.id.clone();
         let label=|value:&str| value.chars().filter(|ch|!ch.is_control() && !matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(160).collect::<String>();
@@ -1463,7 +1464,7 @@ fn pane(s: &State, max_body_height: f32, k: &Kit, layer: &mut Vec<El>) -> El {
         .pb(6.)
         .gap(6.)
         .child(orchestration_switch(s))
-        .children(leader_recovery_requests(s))
+        .children(transport_recovery_requests(s))
         .children(leader_seat)
         .children(enabled.then(|| l(tr("Workers"), 11., 600., DIM).px(5.)))
         .child(staff)

@@ -61,6 +61,13 @@ metadata targets. Only an unspecified/unknown target selects a free slot automat
 assignment, queue, proof nor operation is transferred. The host can keep the
 same model context; Agent Chat does not restore model inference.
 
+The isolated, stateful HTTP transport now retains idle sessions for up to
+60 minutes rather than RMCP's five-minute default. This is not a longer
+Worker idle deadline, signed authorization, or device/assignment lease.
+Native clients can continue the same validated MCP session while it exists;
+a native host that creates a new session after 404 does not automatically
+prove the identity of the previous Worker.
+
 An in-flight inbox can outlive the assignment that admitted it, for example
 when a final reply releases that assignment. The server returns an empty
 `assignment_changed` event, not a transport failure. Resume polling on the
@@ -94,7 +101,17 @@ Status, activity, and successful signature reports deliver pending inbox items i
   `{"op":"reenter"}` probes status on the retained transport first. Only a
   confirmed lost MCP session (HTTP 404), or the server's exact structured status
   refusal saying the retained transport has no current runtime binding, permits
-  a fresh connect with remembered metadata. The latter reuses the same transport. The response identifies the actual new slot and run.
+  recovery of the retained binding. The adapter retains the previous opaque
+  session privately and presents it on the next validated transport.
+  The server rotates the route capability and preserves the exact run and
+  assignment. A refusal never causes an automatic fresh connection.
+  Native clients without this host mechanism cannot claim continuity by label.
+  If proof is lost, an outstanding owner Restore can authorize an exact
+  replacement transport; original unfinished instructions must be verified again.
+  Where historical signatures are unavailable after restart, a new independently
+  verified current owner instruction can supersede the captured old signed prefix.
+  The response lists the old message IDs in recovery_superseded_messages; they
+  remain in history, unacknowledged and not verified, and never authorize work.
   A timeout or unknown receipt does not prove that the old session is gone.
   Do not replay old operations, messages or proofs. Classic stateful Streamable
   HTTP is required here; a stateless transport without private per-Worker binding fails closed.

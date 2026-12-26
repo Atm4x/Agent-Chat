@@ -2,7 +2,7 @@
 
 Pass an already initialized, authorized MCP client's call(tool, **arguments).
 Keep private transport session state in the trusted host or process memory.
-New transport connections create fresh identities. This module does not open files, log credentials, make unsafe
+New transport connections create fresh identities unless the trusted host proves the previous transport privately. This module does not open files, log credentials, make unsafe
 connection retries, change host permissions, or start/stop a host.
 """
 
@@ -80,7 +80,7 @@ def assignment_id(packet):
 
 
 def connect_runtime(call, *, accept_role="worker", slot_id=None, wait_ms=0, model=None,
-                    agent_name=None, agent_ref=None, restore=False):
+                    agent_name=None, agent_ref=None, restore=False, continuity=False):
     if accept_role not in {"worker","leader"} or type(restore) is not bool or restore != (accept_role=="leader"):
         raise RouteContractError("Only designated Leader uses the separate owner-approved route")
     if restore and agent_ref is None and slot_id is None:
@@ -121,9 +121,12 @@ def connect_runtime(call, *, accept_role="worker", slot_id=None, wait_ms=0, mode
         raise RouteContractError("Obsolete Worker connect response; update the Agent Chat server")
     run_id=packet.get("run_id")
     returned_ref=packet.get("agent_ref")
+    recovered=packet.get("recovery",{}).get("transport_authenticated") is True if isinstance(packet.get("recovery"),dict) else False
+    if recovered!=continuity:
+        raise RouteContractError("Connection did not confirm the requested private transport continuity")
     if (not isinstance(returned_ref,str) or not returned_ref or not isinstance(run_id,str) or not run_id
             or (restore and agent_ref is not None and returned_ref != agent_ref)
-            or (not restore and agent_ref is not None and returned_ref == agent_ref)):
+            or (not restore and agent_ref is not None and ((returned_ref == agent_ref)!=continuity))):
         raise RouteContractError("Connection did not return the correct identity")
     if agent_name is not None and packet.get("agent_name") != agent_name:
         raise RouteContractError("Connection did not record the supplied agent_name")
@@ -431,6 +434,7 @@ class LocalMcp:
         self.endpoint = endpoint
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self.session = None
+        self.previous_session = None
         self.sequence = 0
         self.protocol = PROTOCOL
         self.ready = False
@@ -449,6 +453,8 @@ class LocalMcp:
                    "MCP-Protocol-Version": self.protocol}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
+        if self.previous_session and method=="tools/call" and params.get("name")=="managed_connect":
+            headers["X-Agent-Chat-Previous-MCP-Session"]=self.previous_session
         wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(self.endpoint, data=wire, headers=headers, method="POST")
         trace_id = None
@@ -671,6 +677,15 @@ class OwnerVerifier:
         self.checking.pop(key,None)
         if outcome=="verified":
             self.frontiers[aid] = dict(message_id=message_id, revision=item["revision"])
+            superseded=receipt.get("recovery_superseded_messages",[])
+            if not isinstance(superseded,list) or any(type(mid) is not int or mid<=0 or mid>=message_id for mid in superseded):
+                raise ValueError("Malformed recovery disposition")
+            if superseded:
+                for mid in superseded:
+                    self.messages.pop(mid,None)
+                    delivered.pop(mid,None)
+                self.checking={k:v for k,v in self.checking.items() if not (k[0]==aid and k[1] in superseded)}
+                report={**report,"recovery_superseded_messages":superseded}
         return with_delivery(report)
 
     def _verify_prepared(self, path, auth, aid, message_id, item, scoped):
@@ -730,9 +745,11 @@ def serve_commands(link, auth, aid, verifier=None):
                 if reconnect:
                     if link.connect_unknown:
                         raise RouteContractError("Unknown connect outcome; reconcile before another connection")
-                    # Fresh identity, not old work recovery. A valid but unbound MCP
-                    # transport stays initialized; only a confirmed 404 changes it.
-                    auth=aid=None
+                    # Preserve the previous opaque transport capability in host
+                    # memory only. A refusal must never fall back to a fresh identity.
+                    continuity=auth is not None and link.connect_hints.get("accept_role","worker")=="worker"
+                    previous=link.session if continuity else None
+                    expected_run=auth.get("run_id") if continuity else None
                     if verifier is not None:
                         verifier.frontiers.clear()
                         verifier.checking.clear()
@@ -742,13 +759,19 @@ def serve_commands(link, auth, aid, verifier=None):
                     if new_transport:
                         link.initialize()
                     try:
-                        page,auth,aid=connect_runtime(link.call,**link.connect_hints)
+                        link.previous_session=previous
+                        page,new_auth,new_aid=connect_runtime(link.call,continuity=continuity,**link.connect_hints)
+                        if continuity and new_auth.get("run_id")!=expected_run:
+                            raise ConnectOutcomeUnknown("Authenticated reconnect changed the exact run; stop and reconcile")
+                        auth,aid=new_auth,new_aid
                     except ConnectTargetBlocked:
                         # Known refusal: no new binding was committed. Do not retry automatically.
                         raise
                     except (ConnectOutcomeUnknown,RouteContractError):
                         link.connect_unknown=True
                         raise
+                    finally:
+                        link.previous_session=None
                     link.connect_hints.update(agent_ref=page["agent_ref"],slot_id=page["slot"])
                     if verifier is not None:
                         verifier.route={k:page.get(k) for k in ("device_id","app_instance_id")}

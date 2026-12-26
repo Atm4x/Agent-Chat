@@ -27,7 +27,7 @@ use tower_service::Service;
 // These notes travel in the exported handoff before the first HTTP request,
     // and in MCP welcome for clients already connected.
 pub(crate) const WINDOWS_HTTP_TRANSPORT_NOTE: &str = "Windows HTTP transport: if you use PowerShell for Agent Chat MCP, start each PowerShell process or standalone script with `$ProgressPreference = 'SilentlyContinue'` before its first Invoke-WebRequest. This suppresses only console progress, not HTTP status, response data or errors. No profile changes. Prefer direct MCP when available; otherwise use an awaited non-PTY client (for example Python). For a required persistent PTY, collect output in about 5-second slices while keeping just one MCP inbox poll in flight. Provision credentials privately in memory; never put them in command arguments, output, logs, or plaintext files.";
-pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "A new Worker calls managed_connect(model, slot_id?, wait_ms?) without signed enrollment. Agent Chat binds this authenticated MCP session to its slot; never send run_id, runtime_token or assignment_id as route arguments. A dropped Worker session can connect directly to a free or expired settled Worker slot with optional retained agent_ref/agent_name; fresh binding never inherits old tasks. No owner confirmation or model credential. Labels are not authority. Connect can return the exact addressed first inbox without history. Read managed_read_inbox on the same connection for subsequent messages. Neither connection nor delivery grants coding permissions. For signed input report checking first, independently verify the scoped proof with the pinned verifier and exact returned route metadata, then report the actual verdict. A final does not acknowledge newer steering. Missing receipts are not permission to repeat effects.";
+pub(crate) const MANAGED_WORKER_INBOX_NOTE: &str = "A new Worker calls managed_connect(model, slot_id?, wait_ms?) without signed enrollment. Agent Chat binds this authenticated MCP session to its slot; never send run_id, runtime_token or assignment_id as route arguments. A trusted host retaining the previous private transport can resume the exact Worker assignment without owner confirmation. With proof lost, only an exact owner-requested Restore and confirmed replacement transport can recover an unfinished assignment; independently verify original messages again. Ordinary fresh connections to free or expired settled slots may use agent_ref or slot_id as exact metadata hints and inherit no old tasks. Labels are not authority. Connect can return the exact addressed first inbox without history. Read managed_read_inbox on the same connection for subsequent messages. Neither connection nor delivery grants coding permissions. For signed input report checking first, independently verify the scoped proof with the pinned verifier and exact returned route metadata, then report the actual verdict. A final does not acknowledge newer steering. Missing receipts are not permission to repeat effects.";
 
 pub(crate) const MANAGED_WORKSPACE_NOTE: &str = "After receiving and verifying the current inbox task, use Agent Chat managed tools for repository work and commands. Before the first workspace action, check managed_get_project_context and the available tool schemas for the actual scope and command profile; project selection is optional. If a required shell capability is denied, report the actual result and point the owner to the composer access control > Access level. Do not add an agreement step when the environment permits the operation. Native host execution is not a managed operation and does not satisfy a managed task. Report actual executor blockers without prescribing a folder picker. Ask controlling Dot if the platform actually requires approval.";
 
@@ -162,7 +162,14 @@ impl ServerHandler for ChatService {
                     let a=self.routes.begin(&self.store,session)?;
                     managed::validate_fields(name,&args)?;
                     let restore=args.get("restore").map(|v|v.as_bool().ok_or("Invalid restore")).transpose()?.unwrap_or(false);
-                    if restore {
+                    let continuity=session_route::continuity_key(&ctx)?;
+                    if let Some(previous)=continuity{
+                        if restore{return Err("Use validated previous transport continuity or explicit Restore, not both".into());}
+                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
+                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
+                        let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
+                        resumed=Some(self.store.resume_worker_transport(previous,session,args["slot_id"].as_i64(),optional("agent_ref")?,optional("model")?,optional("agent_name")?)?);
+                    }else if restore {
                         if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
                         if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
                         let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
@@ -217,7 +224,7 @@ impl ServerHandler for ChatService {
                 let a=attempt.take().expect("validated transport connect attempt");
                 if let Err(e)=a.commit(&self.store,v){return Ok(tool_refused(e).into());}
                 let first_binding=self.routes.get(key.expect("validated session"));
-                dispatched=managed::connect_inbox(&self.store,v.clone(),wait_ms.as_ref(),&ctx).await;
+                dispatched=managed::connect_inbox(&self.store,v.clone(),if v["recovery"].is_object(){None}else{wait_ms.as_ref()},&ctx).await;
                 if let (Ok(b),Ok(v))=(first_binding,&dispatched){self.routes.update(key.unwrap(),&b,"managed_read_inbox",v);}
             }
             if let Some(t)=&trace{t.dispatch_end(dispatched.is_ok());}
@@ -405,7 +412,15 @@ async fn local_mcp_usage_counts_real_http_calls_without_payloads(){
 pub async fn serve(store: Store, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     serve_with_status_trace(store,listener,status_trace::Switch::environment()).await
 }
+// RMCP defaults to five minutes of transport idleness, shorter than the
+// application's ordinary Worker wait windows. Keep the opaque transport
+// available for reconnection without extending any Worker or device lease.
+const MCP_TRANSPORT_IDLE:std::time::Duration=std::time::Duration::from_secs(60*60);
 async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,trace_switch:Option<status_trace::Switch>)->std::io::Result<()> {
+    serve_with_transport_idle(store,listener,trace_switch,MCP_TRANSPORT_IDLE).await
+}
+async fn serve_with_transport_idle(store:Store,listener:tokio::net::TcpListener,trace_switch:Option<status_trace::Switch>,idle:std::time::Duration)->std::io::Result<()> {
+    let mut manager=LocalSessionManager::default();manager.session_config.keep_alive=Some(idle);
     let routes=session_route::Routes::default();
     let transport_routes=routes.clone();let transport_store=store.clone();
     let service = StreamableHttpService::new(
@@ -415,7 +430,7 @@ async fn serve_with_status_trace(store:Store,listener:tokio::net::TcpListener,tr
                 routes: routes.clone(),
             })
         },
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(manager),
         StreamableHttpServerConfig::default().with_json_response(true),
     );
     loop {

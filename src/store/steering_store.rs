@@ -13,7 +13,7 @@ pub(crate) struct InboxState {
     pub message_count:i64,
     pub paused:bool,
 }
-impl InboxState { pub fn pending(self)->bool{self.acknowledged_revision<self.inbox_revision} pub fn gate_blocked(self)->bool{self.paused||self.pending()} }
+impl InboxState { pub fn pending(self)->bool{self.message_count>0} pub fn gate_blocked(self)->bool{self.paused||self.pending()} }
 
 impl Store {
     pub(super) fn init_steering(db:&Connection)->Result<()> {
@@ -36,7 +36,7 @@ impl Store {
     pub(super) fn audit(db:&Connection,id:&str,event:&str,mid:Option<i64>,revision:Option<i64>,detail:&str)->Result<()> {db.execute("INSERT INTO steering_audit(agent,event,message_id,revision,detail) VALUES(?1,?2,?3,?4,?5)",params![id,event,mid,revision,detail]).map_err(err)?;Ok(())}
     pub(crate) fn audit_inbox(&self,id:&str,t:&str,event:&str,detail:&str)->Result<()> {let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;let revision=Self::inbox_state(&db,id)?.inbox_revision;Self::audit(&db,id,event,None,Some(revision),detail)}
     pub(super) fn inbox_state(db:&Connection,id:&str)->Result<InboxState>{
-        db.query_row("SELECT coalesce(max(e.revision),0),coalesce(min(CASE WHEN r.message_id IS NULL THEN e.revision END)-1,max(e.revision),0),coalesce(min(CASE WHEN coalesce(r.acknowledged,0)=0 THEN e.revision END)-1,max(e.revision),0),count(CASE WHEN coalesce(r.acknowledged,0)=0 THEN 1 END),EXISTS(SELECT 1 FROM inbox_pauses WHERE agent=?1) FROM inbox_entries e LEFT JOIN agent_receipts r ON r.message_id=e.message_id WHERE e.agent=?1",[id],|r|Ok(InboxState{inbox_revision:r.get(0)?,delivered_revision:r.get(1)?,acknowledged_revision:r.get(2)?,message_count:r.get(3)?,paused:r.get(4)?})).map_err(err)
+        db.query_row("SELECT coalesce(max(e.revision),0),coalesce(min(CASE WHEN r.message_id IS NULL THEN e.revision END)-1,max(e.revision),0),coalesce(min(CASE WHEN coalesce(r.acknowledged,0)=0 THEN e.revision END)-1,max(e.revision),0),count(CASE WHEN (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=e.message_id AND d.superseded_by IS NOT NULL)) THEN 1 END),EXISTS(SELECT 1 FROM inbox_pauses WHERE agent=?1) FROM inbox_entries e LEFT JOIN agent_receipts r ON r.message_id=e.message_id WHERE e.agent=?1",[id],|r|Ok(InboxState{inbox_revision:r.get(0)?,delivered_revision:r.get(1)?,acknowledged_revision:r.get(2)?,message_count:r.get(3)?,paused:r.get(4)?})).map_err(err)
     }
     pub(super) fn require_steering_clear(db:&Connection,id:&str)->Result<i64>{let s=Self::inbox_state(db,id)?;if s.paused{Err("STEERING_REQUIRED: owner paused mutations; wait for explicit resume".into())}else if s.pending(){Err(REQUIRED.into())}else{Ok(s.inbox_revision)}}
     pub(crate) fn authenticated_inbox(&self,id:&str,t:&str)->Result<InboxState>{let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;Self::inbox_state(&db,id)}
@@ -47,7 +47,7 @@ impl Store {
     fn acknowledge_through(db:&Connection,id:&str,through:i64)->Result<()> {
         let s=Self::inbox_state(db,id)?;
         if through<0||through>s.delivered_revision{return Err("Cannot acknowledge an undelivered revision".into())}
-        db.execute("UPDATE agent_receipts SET acknowledged=1 WHERE acknowledged=0 AND message_id IN (SELECT message_id FROM inbox_entries WHERE agent=?1 AND revision<=?2)",params![id,through]).map_err(err)?;Ok(())
+        db.execute("UPDATE agent_receipts SET acknowledged=1 WHERE acknowledged=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=agent_receipts.message_id AND d.superseded_by IS NOT NULL) AND message_id IN (SELECT message_id FROM inbox_entries WHERE agent=?1 AND revision<=?2)",params![id,through]).map_err(err)?;Ok(())
     }
     pub(crate) fn ack_inbox(&self,id:&str,t:&str,through:i64)->Result<Value>{
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;Self::auth(&db,id,t)?;Self::acknowledge_through(&db,id,through)?;let s=Self::inbox_state(&db,id)?;db.commit().map_err(err)?;self.2.notify_waiters();Ok(json!({"status":"success","inbox_revision":s.inbox_revision,"acknowledged_revision":s.acknowledged_revision,"pending":s.pending(),"paused":s.paused,"mutation_gate":if s.gate_blocked(){"blocked"}else{"open"}}))
@@ -64,7 +64,7 @@ impl Store {
         let mut messages=Vec::new();let mut end=cursor;let mut has_more=false;
         if explicit||mode=="inline"{
             let mut size=0;
-            let rows={let mut q=db.prepare("SELECT m.id,m.role,m.text,coalesce(r.acknowledged,0),'final',(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id),e.revision,e.created_at,e.kind FROM inbox_entries e JOIN messages m ON m.id=e.message_id LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE e.agent=?1 AND e.revision>?2 AND coalesce(r.acknowledged,0)=0 ORDER BY e.revision LIMIT ?3").map_err(err)?;
+            let rows={let mut q=db.prepare("SELECT m.id,m.role,m.text,coalesce(r.acknowledged,0),'final',(SELECT info FROM message_images WHERE message_id=m.id),r.message_id IS NOT NULL,(SELECT attachments FROM message_composer WHERE message_id=m.id),(SELECT question_answer FROM message_composer WHERE message_id=m.id),(SELECT strftime('%Y-%m-%d %H:%M',sent_at,'unixepoch','localtime') FROM message_times WHERE message_id=m.id),e.revision,e.created_at,e.kind FROM inbox_entries e JOIN messages m ON m.id=e.message_id LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE e.agent=?1 AND e.revision>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=e.message_id AND d.superseded_by IS NOT NULL)) ORDER BY e.revision LIMIT ?3").map_err(err)?;
                 q.query_map(params![id,cursor,(limit+1) as i64],|r|Ok((r.get::<_,i64>(10)?,Self::message(r)?,r.get::<_,Option<i64>>(11)?,r.get::<_,String>(12)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
             for (revision,m,created,kind) in rows {
                 let item=json!({"revision":revision,"message_id":m.id,"agent_id":id,"sender":if matches!(kind.as_str(),"workspace_change"|"permission_decision"){json!({"kind":"runtime","id":"agent_chat"})}else{json!({"kind":"user","id":"local_user"})},"kind":kind,"created_at_unix":created,"content":[{"type":"text","text":m.text}],"image":m.image,"attachments":m.attachments,"question_answer":m.question_answer});

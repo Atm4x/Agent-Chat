@@ -25,7 +25,48 @@ const STEPS:&[Step]=&[
     Step{version:15,name:"reference-and-owned-artifacts",run:Store::upgrade_artifact_references},
     Step{version:16,name:"persistent-project-catalog",run:persistent_projects},
     Step{version:17,name:"global-command-timeout",run:global_command_timeout},
+    Step{version:18,name:"worker-transport-continuity",run:worker_transport_continuity},
+    Step{version:19,name:"recovery-message-disposition",run:recovery_message_disposition},
 ];
+
+// An unavailable historical signature is neither a verified instruction nor
+// an ordinary pending message once a newer trusted owner instruction supersedes it.
+fn recovery_message_disposition(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pool_recovery_messages(
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES pool_runs(id),
+        assignment_id TEXT NOT NULL REFERENCES pool_assignments(id),
+        revision INTEGER NOT NULL,
+        superseded_by INTEGER,
+        CHECK(superseded_by IS NULL OR superseded_by>message_id));
+        CREATE INDEX IF NOT EXISTS steering_audit_ack_message ON steering_audit(message_id,created_at_ms) WHERE event='inbox.acknowledged';
+        -- Migration of the previous release's exact owner-confirmed handoff.
+        -- Its event has second precision: equality is deliberately excluded.
+        -- Only provably pre-handoff, still-pending signed desktop rows qualify.
+        INSERT OR IGNORE INTO pool_recovery_messages(message_id,run_id,assignment_id,revision)
+        SELECT m.id,o.run_id,o.assignment_id,e.revision
+        FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+        JOIN pool_assignments a ON a.id=o.assignment_id AND a.run_id=o.run_id
+        JOIN inbox_entries e ON e.message_id=m.id
+        LEFT JOIN agent_receipts r ON r.message_id=m.id
+        WHERE o.source='desktop' AND m.role='user' AND m.agent=a.chat_id
+          AND a.ended_at IS NULL AND m.id>a.after_id AND coalesce(r.acknowledged,0)=0
+          AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.message_id=m.id AND sa.revision=e.revision AND sa.event='owner_message.signed')
+          AND EXISTS(SELECT 1 FROM pool_events pe WHERE pe.run_id=o.run_id AND pe.chat_id=a.chat_id
+            AND pe.event='runtime.owner_handoff' AND pe.source='desktop'
+            AND pe.at>=a.started_at AND e.created_at<pe.at);").map_err(err)
+}
+
+fn worker_transport_continuity(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pool_worker_transport_continuity(
+        run_id TEXT PRIMARY KEY REFERENCES pool_runs(id) ON DELETE CASCADE,
+        session_hash BLOB NOT NULL UNIQUE CHECK(length(session_hash)=32),
+        expires_at INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS pool_worker_continuity_terminal AFTER UPDATE OF phase ON pool_runs
+        WHEN NEW.phase IN ('disconnected','declined','cancelled') BEGIN
+            DELETE FROM pool_worker_transport_continuity WHERE run_id=NEW.id;
+        END;").map_err(err)
+}
 
 fn global_command_timeout(db:&Connection)->Result<()> {
     // The existing application preference is now authoritative for every chat.
@@ -472,7 +513,7 @@ mod tests {
         {let db=store.0.lock().unwrap();
             // Exactly reproduce the v16 per-chat rows with conflicting values.
             db.execute_batch("CREATE TABLE pool_chat_shell_timeout(chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
-                    max_seconds INTEGER NOT NULL CHECK(max_seconds IN (0,600,1800,3600,7200,14400))); DELETE FROM schema_migrations WHERE version=17;").unwrap();
+                    max_seconds INTEGER NOT NULL CHECK(max_seconds IN (0,600,1800,3600,7200,14400))); DELETE FROM schema_migrations WHERE version>=17;").unwrap();
             db.execute("INSERT INTO pool_chat_shell_timeout VALUES(?1,600)",[&old]).unwrap();
             db.execute("INSERT INTO pool_chat_shell_timeout VALUES(?1,0)",[&other]).unwrap();
         }
@@ -563,7 +604,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),17);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),19);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -908,7 +949,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),17);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),19);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

@@ -238,7 +238,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         let current=Self::inbox_state(db,chat)?;
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m
               LEFT JOIN agent_receipts r ON r.message_id=m.id
-              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND coalesce(r.acknowledged,0)=0)",
+              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
               params![chat,after],|r|r.get(0)).map_err(err)?;
         if pending||current.paused {return Err("STEERING_REQUIRED: read and acknowledge this assignment's inbox first".into())}
         Ok(current.inbox_revision)

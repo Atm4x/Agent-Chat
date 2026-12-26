@@ -1010,6 +1010,7 @@ fn receipt(m: &Message) -> El {
         Some("verified")=>("Verified","Agent reported successful independent verification.","#b6ed70",Some(Icon::ShieldVerified),false),
         Some("unsigned")=>("Not verified","Not signed","#f68d91",Some(Icon::Shield),false),
         Some("failed")=>("Not verified","Verification failed","#f68d91",Some(Icon::Shield),false),
+        Some("superseded")=>("Superseded","Previous signature unavailable; superseded by a newer verified owner instruction.","#f4ce65",Some(Icon::Shield),false),
         Some("unavailable")=>("Not verified","Verification unavailable","#f68d91",Some(Icon::Shield),false),
         _ if read=>("Read","Returned to the agent. Signature verification and ACK are separate.",ACCENT,None,false),
         _=>("Not delivered","Persisted locally, not yet included in a tool response.",MUTED,None,false),
@@ -2363,6 +2364,7 @@ mod owner_card_tests {
                 (Some("unsigned"),"Not verified","Не проверено"),
                 (Some("failed"),"Not verified","Не проверено"),
                 (Some("unavailable"),"Not verified","Не проверено"),
+                (Some("superseded"),"Superseded","Заменено"),
             ] {
                 let label=if locale==UiLanguage::Russian{ru}else{en};
                 let m=Message{reply_to:None,id:1,role:"user".into(),text:"Fixture".into(),read:false,delivered:true,
@@ -2391,10 +2393,10 @@ mod owner_card_tests {
                     signature_check:state,kind:"final".into(),sent_at_local:Some("2026-12-19 10:00".into()),
                     image:None,attachments:vec![],question_answer:None,origin:None,document:None};
                 col().key("signature-preview").w_full().h_full().padding(16.).gap(8.).fill(c(BG))
-                    .children([None,Some("checking"),Some("verified"),Some("failed")].into_iter().enumerate().map(|(i,state)|
+                    .children([None,Some("checking"),Some("verified"),Some("failed"),Some("superseded")].into_iter().enumerate().map(|(i,state)|
                         user_message_bubble(&fixture(i as i64+1,state.map(str::to_owned)),l("Тестовое сообщение",14.,400.,INK),false)
                             .key(format!("signature-sample-{i}"))))
-            },(430.,280.),rune::Env::new(true,1.));
+            },(430.,340.),rune::Env::new(true,1.));
             rt.frame(0.);
             rt.frame(0.20);
             let mut painter=rune::render::cpu_boot::CpuPainter::new(1);

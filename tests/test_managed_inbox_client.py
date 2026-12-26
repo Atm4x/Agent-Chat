@@ -60,6 +60,24 @@ class SteeringSidecar(unittest.TestCase):
         self.assertEqual([c.kwargs["signature_state"] for c in link.call.call_args_list],["checking","verified"])
 
 
+    def test_recovery_disposition_removes_old_sidecar_and_verifier_cache_without_accepting_it(self):
+        verifier=OwnerVerifier("fixture","digest","pin")
+        current={"id":9,"revision":5,"signature_present":True,"owner_receipt_available":True}
+        old={"id":7,"revision":3,"signature_present":True,"owner_receipt_available":False}
+        verifier.delivered({"messages":[old,current]},"a")
+        verifier.prepare=Mock(return_value=ClientPath("fixture"))
+        verifier._verify_prepared=Mock(return_value=({"origin_verified":True},"verified"))
+        link=Mock()
+        link.call.side_effect=[
+            result(reported=True,proof={"kind":"owner","proof":{}},steering_inbox={"assignment_id":"a","messages":[old]}),
+            result(reported=True,acknowledged=True,recovery_superseded_messages=[7],steering_inbox={"assignment_id":"a","messages":[{"id":10,"revision":6}]})]
+        receipt=verifier.verify(link,{"run_id":"run"},"a",9)
+        self.assertEqual(receipt["recovery_superseded_messages"],[7])
+        self.assertEqual([m["id"] for m in receipt["steering_inbox"]["messages"]],[10])
+        self.assertNotIn(7,verifier.messages)
+        self.assertEqual(verifier.frontiers["a"],{"message_id":9,"revision":5})
+
+
 class SignaturePreparationOrder(unittest.TestCase):
     def test_malformed_runner_result_is_pending_and_retry_publishes_only_real_verdict(self):
         from unittest.mock import patch
@@ -305,14 +323,14 @@ class BootstrapContract(unittest.TestCase):
         request.assert_called_once_with("managed_connect",model="gpt-6.2-sol",wait_ms=0,agent_name=label)
         self.assertEqual(page["agent_ref"],"local-id")
 
-    def test_worker_reenter_keeps_live_transport_or_explicitly_connects_fresh(self):
+    def test_worker_reenter_keeps_live_transport_or_resumes_exact_binding(self):
         from unittest.mock import patch
         from agent_chat_worker import serve_commands, LocalTransportError
         link=Mock()
         link.ready=False;link.session="old-transport";link.connect_unknown=False
         link.connect_hints={"agent_ref":"old-ref","slot_id":2,"agent_name":"/root/example","model":"test"}
         link.rpc.side_effect=[result(run_id="old-run"),LocalTransportError("http_error",404)]
-        link.call.return_value=result(run_id="new-run",agent_ref="fresh",role="worker",slot=2,
+        link.call.return_value=result(run_id="old-run",agent_ref="old-ref",role="worker",slot=2,recovery={"transport_authenticated":True},
             agent_name="/root/example",assignment=None,assignment_id=None,messages=[])
         with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
             serve_commands(link,{"run_id":"old-run"},"old-assignment")
@@ -320,8 +338,8 @@ class BootstrapContract(unittest.TestCase):
         link.initialize.assert_called_once()
         link.call.assert_called_once_with("managed_connect",wait_ms=0,agent_ref="old-ref",slot_id=2,agent_name="/root/example",model="test")
         self.assertEqual(link.connect_hints["slot_id"],2)
-        self.assertEqual(link.connect_hints["agent_ref"],"fresh")
-        self.assertEqual(emit.call_args_list[1].args[0]["result"]["run_id"],"new-run")
+        self.assertEqual(link.connect_hints["agent_ref"],"old-ref")
+        self.assertEqual(emit.call_args_list[1].args[0]["result"]["run_id"],"old-run")
 
     def test_worker_reenter_retired_binding_uses_same_transport(self):
         from unittest.mock import patch
@@ -331,7 +349,7 @@ class BootstrapContract(unittest.TestCase):
             link=Mock();link.ready=True;link.session="same";link.connect_unknown=False
             link.connect_hints={"agent_ref":"old","slot_id":2}
             link.rpc.return_value={"isError":True,**result(error={"code":"request_refused","message":message})}
-            link.call.return_value=result(run_id="new",agent_ref="fresh",role="worker",slot=2,
+            link.call.return_value=result(run_id="old",agent_ref="old",role="worker",slot=2,recovery={"transport_authenticated":True},
                 assignment=None,assignment_id=None,messages=[])
             verifier=Mock()
             with patch("agent_chat_worker.receive_frame",side_effect=[{"op":"reenter"},{"op":"quit"}]),patch("agent_chat_worker.emit") as emit:
@@ -341,7 +359,7 @@ class BootstrapContract(unittest.TestCase):
             self.assertEqual(link.connect_hints["slot_id"],2)
             verifier.frontiers.clear.assert_called_once()
             verifier.checking.clear.assert_called_once()
-            self.assertEqual(emit.call_args_list[0].args[0]["result"]["run_id"],"new")
+            self.assertEqual(emit.call_args_list[0].args[0]["result"]["run_id"],"old")
 
     def test_exact_connect_refusal_preserves_reason_without_unknown_or_fallback(self):
         from unittest.mock import patch

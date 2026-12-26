@@ -33,6 +33,16 @@ pub(super) fn header_key(headers:&http::HeaderMap)->Option<Key>{
     Some(approval::hash(value))
 }
 
+/// A host adapter may retain the prior validated MCP session ID privately
+/// across transport initialization. Never accept this as model arguments.
+pub(super) fn continuity_key(ctx:&RequestContext<RoleServer>)->crate::store::Result<Option<Key>>{
+    let Some(p)=ctx.extensions.get::<http::request::Parts>()else{return Ok(None)};
+    let mut values=p.headers.get_all("x-agent-chat-previous-mcp-session").iter();
+    let Some(value)=values.next()else{return Ok(None)};
+    let bytes=value.as_bytes();if values.next().is_some()||bytes.is_empty()||bytes.len()>256{return Err("Invalid private previous MCP session header".into());}
+    Ok(Some(approval::hash(bytes)))
+}
+
 pub(super) struct Attempt { routes:Routes,key:Key,committed:bool }
 impl Drop for Attempt {
     fn drop(&mut self){
@@ -121,6 +131,7 @@ impl Attempt {
             generation:0,
             expires:v["lease_expires_at"].as_u64().ok_or("Missing runtime expiry")?,
         };
+        if let Err(error)=store.retain_worker_transport(&binding.run,&binding.token,self.key){let _=store.retire_mcp_transport(&binding.run,&binding.token);return Err(error);}
         let mut map=self.routes.0.lock().unwrap();
         if !matches!(map.get(&self.key),Some(Entry::Connecting)){
             drop(map);let _=store.retire_mcp_transport(&binding.run,&binding.token);
