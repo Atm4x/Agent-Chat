@@ -495,6 +495,51 @@ sys.exit(7)
     server.abort();
 }
 
+#[tokio::test(flavor="multi_thread",worker_threads=5)]
+async fn default_slots_separate_shells_and_patches_keep_shared_root_fences_and_accepted_queue(){
+    let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+    let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let root=target.join(format!("slot-shell-scheduling-{}",uuid::Uuid::new_v4()));
+    let a=root.join("a");let b=root.join("b");let nested=a.join("nested");fs::create_dir_all(&nested).unwrap();fs::create_dir(&b).unwrap();s.authorize_synthetic_owner_for_acceptance();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::super::serve(s.clone(),listener));
+    let mut routes=Vec::new();
+    // A and B have independent roots. C is exactly overlapping A; D nested.
+    for (i,p) in [&a,&b,&a,&nested].into_iter().enumerate(){
+        let chat=s.create_pool_chat(&format!("Slot scheduling {i}"),false).unwrap();s.set_project_root(&chat,Some(p)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let mut client=Client::connect_strict(url.clone()).await;let conn=client.call("managed_connect",json!({"slot_id":i+1,"model":"gpt-6.2-sol"})).await;let run=conn["run_id"].as_str().unwrap().to_owned();let ass=s.assign_pool_runtime(&run,&chat).unwrap();let task=s.send_user_composed_to(&chat,Some(&ass.id),"Signed isolated scheduling fixture",&[],None).unwrap();client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":task})).await;routes.push((client,run,chat,task));
+    }
+    let [(mut ca,_,_,ta),(mut cb,_,_,tb),(mut cc,rc,chatc,tc),(mut cd,_,chatd,td)]:[_;4]=routes.try_into().ok().unwrap();
+    let hold=ca.call("managed_exec_command",json!({"cmd":"Write-Output 'A_READY'; [void][Console]::ReadLine(); Write-Output 'A_DONE'","owner_message_id":ta,"pipe_input":true,"wait_until":"output","yield_time_ms":5000})).await;let oa=hold["operation_id"].as_i64().unwrap();assert_eq!(hold["execution_phase"],"running","{hold}");
+    let direct=cb.call("managed_exec_command",json!({"cmd":"Write-Output 'B_DONE'","owner_message_id":tb,"yield_time_ms":5000})).await;assert_eq!(direct["exit_code"],0,"{direct}");assert!(direct.to_string().contains("B_DONE"));
+    let patch=cb.call("managed_apply_patch",json!({"patch":"*** Begin Patch\n*** Add File: b.txt\n+B_PATCH\n*** End Patch","owner_message_id":tb})).await;assert_eq!(patch["status"],"succeeded","{patch}");assert_eq!(fs::read_to_string(b.join("b.txt")).unwrap().trim(),"B_PATCH");
+    assert_eq!(ca.call("managed_get_operation",json!({"operation_id":oa,"yield_time_ms":0})).await["execution_phase"],"running");
+    let queued=cc.call("managed_exec_command",json!({"cmd":"[IO.File]::WriteAllText((Join-Path (Get-Location) 'c.txt'),'C'); Write-Output 'C_DONE'","owner_message_id":tc,"request_id":"aged-c","yield_time_ms":0})).await;let oc=queued["operation_id"].as_i64().unwrap();assert_eq!(queued["status"],"queued","{queued}");assert_eq!(queued["queue_reason"],"conflicting_operation_active");
+    let blocked=cd.call("managed_exec_command",json!({"cmd":"[IO.File]::WriteAllText((Join-Path (Get-Location) 'd.txt'),'NEVER')","owner_message_id":td,"yield_time_ms":0})).await;let od=blocked["operation_id"].as_i64().unwrap();assert_eq!(blocked["status"],"queued","{blocked}");assert!(!nested.join("d.txt").exists());cd.close().await;
+    s.age_demo_pool_contact(&rc).unwrap(); // >90s, no further C RPC before it actually executes.
+    let done=ca.call("managed_write_stdin",json!({"session_id":oa,"chars":"release\n","yield_time_ms":5000})).await;assert!(done.to_string().contains("A_DONE"),"{done}");
+    tokio::time::timeout(Duration::from_secs(10),async{loop{let raw=s.history(&chatc).unwrap().into_iter().find(|r|r.id==oc).unwrap();let call:crate::local_tool::Call=serde_json::from_str(&raw.text).unwrap();if !call.in_flight(){assert_eq!(call.status,"succeeded","{call:?}");break;}tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+    let c=cc.call("managed_get_operation",json!({"operation_id":oc})).await;assert_eq!(c["exit_code"],0);assert!(c.to_string().contains("C_DONE"));assert_eq!(fs::read(a.join("c.txt")).unwrap(),b"C");
+    let raw=s.history(&chatd).unwrap().into_iter().find(|r|r.id==od).unwrap();let call:crate::local_tool::Call=serde_json::from_str(&raw.text).unwrap();assert_eq!(call.status,"expired","{call:?}");assert!(!nested.join("d.txt").exists());
+    server.abort();fs::remove_file(b.join("b.txt")).unwrap();fs::remove_file(a.join("c.txt")).unwrap();fs::remove_dir(&nested).unwrap();fs::remove_dir(&a).unwrap();fs::remove_dir(&b).unwrap();fs::remove_dir(&root).unwrap();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn worker_slot_backlog_limits_are_independent_both_directions_on_same_project(){
+    let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let root=target.join(format!("slot-backlog-{}",uuid::Uuid::new_v4()));fs::create_dir(&root).unwrap();s.authorize_synthetic_owner_for_acceptance();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::super::serve(s.clone(),listener));
+    let mut routes=Vec::new();for i in 0..2{let chat=s.create_pool_chat(&format!("Queue {i}"),false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();let mut client=Client::connect_strict(url.clone()).await;let conn=client.call("managed_connect",json!({"slot_id":i+1})).await;let ass=s.assign_pool_runtime(conn["run_id"].as_str().unwrap(),&chat).unwrap();let mid=s.send_user_composed_to(&chat,Some(&ass.id),"Signed isolated queue capacity",&[],None).unwrap();client.call("managed_read_inbox",json!({})).await;client.accept_fixture(json!({"message_id":mid})).await;routes.push((client,mid));}
+    let [(mut a,ta),(mut b,tb)]:[_;2]=routes.try_into().ok().unwrap();
+    for round in 0..2{let (hot,cold,ht,ct)=if round==0{(&mut a,&mut b,ta,tb)}else{(&mut b,&mut a,tb,ta)};
+        let hold=hot.call("managed_exec_command",json!({"cmd":"Write-Output 'READY'; [void][Console]::ReadLine()","owner_message_id":ht,"pipe_input":true,"wait_until":"output","yield_time_ms":5000})).await;assert_eq!(hold["execution_phase"],"running","{hold}");
+        let mut queued=Vec::new();for n in 0..64{let r=hot.call("managed_exec_command",json!({"cmd":"throw 'queued fixture must not run'","owner_message_id":ht,"request_id":format!("saturation-{round}-{n}"),"yield_time_ms":0})).await;assert_eq!(r["status"],"queued","{r}");queued.push(r["operation_id"].as_i64().unwrap());}
+        let full=hot.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"throw 'over capacity'","owner_message_id":ht,"yield_time_ms":0}}),false).await;assert_eq!(full["isError"],true,"{full}");assert!(full.to_string().contains("LOCAL_QUEUE_FULL"),"{full}");
+        let other=cold.call("managed_exec_command",json!({"cmd":"Write-Output 'OTHER_DONE'","owner_message_id":ct,"request_id":format!("other-{round}"),"yield_time_ms":0})).await;assert_eq!(other["status"],"queued","B has an independent slot budget but same-root conflict {other}");
+        for id in queued{let r=hot.call("managed_cancel_operation",json!({"operation_id":id})).await;assert_eq!(r["status"],"cancelled","{r}");}
+        hot.call("managed_write_stdin",json!({"session_id":hold["session_id"],"chars":"release\n","yield_time_ms":5000})).await;
+        let done=cold.call("managed_get_operation",json!({"operation_id":other["operation_id"],"wait_until":"exit","yield_time_ms":5000})).await;assert_eq!(done["exit_code"],0,"{done}");assert!(done.to_string().contains("OTHER_DONE"));
+    }
+    server.abort();fs::remove_dir(&root).unwrap();
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=6)]
 async fn twenty_distinct_signed_workers_hold_real_parallel_shells_and_an_exclusive_waits() {
     let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();

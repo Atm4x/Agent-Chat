@@ -185,12 +185,12 @@ impl Store {
             let Operation::ApplyPatch{patch}= &operation else {unreachable!()};
             Some(crate::patch::managed_plan_hash(&crate::patch::patch_plan(Path::new(&root),patch)?)?)
         }else{None};
-        let (all,chat):(i64,i64)=db.query_row("SELECT count(*),coalesce(sum(m.agent=?1),0)
-            FROM proxy_calls p JOIN messages m ON m.id=p.message_id
-            WHERE p.status IN ('pending','queued') AND p.expires>?2",
-            params![id,approval::now() as i64],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
-        if all>=proxy_admission::MAX_QUEUED_ALL{return Err("LOCAL_QUEUE_FULL: app backlog full; wait for an existing operation".into());}
-        if chat>=proxy_admission::MAX_QUEUED_CHAT{return Err("LOCAL_QUEUE_FULL: this chat's backlog full; wait for an existing operation".into());}
+        // A Worker run is the durable slot execution context. It survives an
+        // assignment change or authenticated/replacement transport recovery;
+        // never reset its budget on a chat switch. Legacy routes use their chat.
+        let context=scope.map(|s|s.run);
+        let queued:i64=db.query_row("SELECT count(*) FROM proxy_calls p JOIN messages m ON m.id=p.message_id LEFT JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_proxy' WHERE p.status IN ('pending','queued') AND p.expires>?1 AND ( (?2 IS NOT NULL AND o.run_id=?2) OR (?2 IS NULL AND o.run_id IS NULL AND m.agent=?3))",params![approval::now() as i64,context,id],|r|r.get(0)).map_err(err)?;
+        if queued>=proxy_admission::MAX_QUEUED_CONTEXT{return Err("LOCAL_QUEUE_FULL: this Worker context's backlog full; wait for an existing operation".into());}
         let now=approval::now();let expires_at=if let Some(scope)=scope{
             let limit=Self::managed_shell_timeout_seconds(&db)?;
             let lease:i64=db.query_row("SELECT lease_expires_at FROM pool_runs WHERE id=?1",[scope.run],|r|r.get(0)).map_err(err)?;
@@ -397,28 +397,29 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
     pub(super) fn schedule_proxy(&self)->Result<()> {
         let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
         Self::expire_proxy_rows(&db)?;
-        let rows=|status:&str|->Result<Vec<(i64,String,String,String,Option<String>)>>{
-            let mut q=db.prepare("SELECT m.id,m.agent,m.text,p.session_id,a.session FROM proxy_calls p JOIN messages m ON m.id=p.message_id JOIN agents a ON a.id=m.agent WHERE p.status=?1 ORDER BY m.id").map_err(err)?;
-            q.query_map([status],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
+        let rows=|status:&str|->Result<Vec<(i64,String,String,String,Option<String>,String)>>{
+            let mut q=db.prepare("SELECT m.id,m.agent,m.text,p.session_id,a.session,CASE WHEN o.run_id IS NOT NULL THEN 'run:'||o.run_id ELSE 'chat:'||m.agent END FROM proxy_calls p JOIN messages m ON m.id=p.message_id JOIN agents a ON a.id=m.agent LEFT JOIN pool_message_origin o ON o.message_id=m.id AND o.source='managed_proxy' WHERE p.status=?1 ORDER BY m.id").map_err(err)?;
+            q.query_map([status],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
         };
         let effect=|call:&Call,chat:&str,prior:Option<i64>|->Result<Effect>{
             match call.operation {
                 Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}|Operation::Terminal{..}=>{
-                    let parallel=if Self::is_pool_chat(&db,chat)? {
+                    let managed=Self::is_pool_chat(&db,chat)?;
+                    let parallel=if managed {
                         Self::coding_cwd(&db,chat).ok().filter(|w|w.root==call.root)
                             .map(|w|Self::managed_host_schedule_mode(&db,chat,&w))
                             .transpose()?.flatten()==Some("host_parallel")
                     }else{Self::execution_access_db(&db,chat)?.mode=="host_parallel"};
                     let was_parallel=prior.map(|mid|Self::reserved_as_parallel(&db,mid)).transpose()?.unwrap_or(true);
-                    Ok(if parallel&&was_parallel{Effect::ParallelShell}else{Effect::Exclusive})
+                    Ok(if managed && Path::new(&call.root).is_absolute(){Effect::Shell{root:call.root.clone(),parallel:parallel&&was_parallel}}else if parallel&&was_parallel{Effect::ParallelShell}else{Effect::Exclusive})
                 }
                 Operation::ApplyPatch{..}|Operation::RestoreCheckpoint{..} if Path::new(&call.root).is_absolute() =>
                     Ok(Effect::Workspace(call.root.clone())),
                 _=>Ok(Effect::Exclusive),
             }
         };
-        let mut reads=0;let mut effects=Vec::new();let mut per_chat=HashMap::<String,usize>::new();
-        for (mid,agent,raw,_,_) in rows("running")?{let call:Call=from_json(&raw)?;if matches!(call.operation,Operation::CodeMode{..}){continue;}if call.operation.read_only(){reads+=1;*per_chat.entry(agent).or_default()+=1;}else{effects.push(effect(&call,&agent,Some(mid))?);}}
+        let mut effects=Vec::new();let mut per_context=HashMap::<String,usize>::new();
+        for (mid,agent,raw,_,_,context) in rows("running")?{let call:Call=from_json(&raw)?;if matches!(call.operation,Operation::CodeMode{..}){continue;}if call.operation.read_only(){*per_context.entry(context).or_default()+=1;}else{let e=effect(&call,&agent,Some(mid))?;effects.push((context,e));}}
         let mut effects=EffectAdmissions::new(effects);
         let mut read_queue=Vec::new();let mut starts=Vec::new();
         let mut start=|mid:i64,agent:&str,mut call:Call|->Result<()>{
@@ -427,15 +428,15 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             Self::audit(&db,agent,"tool.reserved",Some(mid),Some(Self::inbox_state(&db,agent)?.inbox_revision),"")?;
             starts.push((mid,call));Ok(())
         };
-        for (mid,agent,raw,session,token) in rows("queued")? {
+        for (mid,agent,raw,session,token,context) in rows("queued")? {
             let mut call:Call=from_json(&raw)?;
-            let invalid=if token.as_ref().is_none_or(|t|approval::session_id(t)!=session){Some("Session changed".into())}else if Self::proxy_current_root(&db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){Some("Authorized working directory changed".into())}else if let Err(e)=Self::proxy_operation_epoch(&db,&agent,&call.root,&call.operation).and_then(|epoch|Self::check_proxy_epoch(&db,mid,epoch)).and_then(|_|self.check_managed_proxy_worker(&db,mid,&agent,&call.root,&call.operation)){Some(e)}else if (!call.operation.read_only()||call.trace.is_some())&&!Self::proxy_revision_valid(&db,mid,&agent)?{Some("STEERING_REQUIRED: queued operation is stale".into())}else{None};
+            let invalid=if token.as_ref().is_none_or(|t|approval::session_id(t)!=session){Some("Session changed".into())}else if Self::proxy_current_root(&db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){Some("Authorized working directory changed".into())}else if let Err(e)=Self::proxy_operation_epoch(&db,&agent,&call.root,&call.operation).and_then(|epoch|Self::check_proxy_epoch(&db,mid,epoch)).and_then(|_|self.check_managed_proxy_worker(&db,mid,&agent,&call.root,&call.operation,false)){Some(e)}else if (!call.operation.read_only()||call.trace.is_some())&&!Self::proxy_revision_valid(&db,mid,&agent)?{Some("STEERING_REQUIRED: queued operation is stale".into())}else{None};
             if let Some(reason)=invalid {call.status="expired".into();call.stderr=reason;Self::set_proxy(&db,mid,&call)?;Self::finish_managed_proxy(&db,mid,&call.status)?;continue;}
-            if call.operation.read_only(){read_queue.push((mid,agent,call));}
+            if call.operation.read_only(){read_queue.push((mid,agent,call,context));}
             else{
                 let effect=effect(&call,&agent,None)?;
-                let parallel=matches!(effect,Effect::ParallelShell);
-                match effects.reserve(effect){
+                let parallel=matches!(effect,Effect::ParallelShell|Effect::Shell{parallel:true,..});
+                match effects.reserve(&context,effect){
                     Ok(())=>{
                         if parallel{Self::record_parallel_reservation(&db,mid)?;}
                         start(mid,&agent,call)?;
@@ -445,15 +446,15 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             }
         }
         let capacity=proxy_admission::read_capacity();
-        while reads<capacity {
+        loop {
             let Some(i)=proxy_admission::fair_read_index(
-                read_queue.iter().enumerate().map(|(i,(mid,agent,_))|(i,agent.as_str(),*mid)),&per_chat
+                read_queue.iter().enumerate().filter(|(_,(_,_,_,context))|per_context.get(context).copied().unwrap_or(0)<capacity).map(|(i,(mid,_,_,context))|(i,context.as_str(),*mid)),&per_context
             ) else {break};
-            let (mid,agent,call)=read_queue.swap_remove(i);
-            reads+=1;*per_chat.entry(agent.clone()).or_default()+=1;
+            let (mid,agent,call,context)=read_queue.swap_remove(i);
+            *per_context.entry(context).or_default()+=1;
             start(mid,&agent,call)?;
         }
-        for (mid,_,_) in read_queue{Self::record_process_queue_reason(&db,mid,"local_read_capacity")?;}
+        for (mid,_,_,_) in read_queue{Self::record_process_queue_reason(&db,mid,"local_read_capacity")?;}
         db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();for (mid,call) in starts {self.spawn_proxy(mid,call);}Ok(())
     }
     /// Stop an existing operation, never an arbitrary PID. A running managed
@@ -533,7 +534,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
             if audit{Self::audit(&db,&agent,"tool.blocked",Some(mid),Some(Self::inbox_state(&db,&agent)?.inbox_revision),"worker_revision_or_session")?;}
             return Err("STEERING_REQUIRED: worker admission rejected".into());
         }
-        self.check_managed_proxy_worker(db,mid,&agent,&call.root,&call.operation)?;
+        self.check_managed_proxy_worker(db,mid,&agent,&call.root,&call.operation,analyzer_idle)?;
         let direct:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_access_epoch WHERE message_id=?1)",[mid],|r|r.get(0)).map_err(err)?;
         if !direct && (!cfg!(test)||analyzer_idle){return Err("ACCESS_DENIED: missing operation admission".into());}
         if direct {let epoch=Self::proxy_operation_epoch(db,&agent,&call.root,&call.operation)?;Self::check_proxy_epoch(db,mid,epoch)?;if Self::proxy_current_root(db,&agent).ok().as_deref()!=Some(Path::new(&call.root)){return Err("ACCESS_DENIED: authorized working directory changed".into());}}
@@ -642,7 +643,7 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
 
 #[cfg(test)]
 #[test]
-fn production_read_admission_lends_all_lanes_then_services_another_chat_first(){
+fn production_read_admission_uses_independent_contexts_on_same_root(){
     let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
     let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
     let root=target.join(format!("agent-chat-fair-read-{}",Uuid::new_v4()));
@@ -663,24 +664,20 @@ fn production_read_admission_lends_all_lanes_then_services_another_chat_first(){
     assert!(hot_calls[..n].iter().all(|(_,c)|c.status=="running"));
     let overflow=hot_calls[n].0;
     assert_eq!(hot_calls[n].1.status,"queued");
+    let deadline=Instant::now()+std::time::Duration::from_secs(6);
+    while gate.entered_count()<n {assert!(Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(5));}
     let (fresh,call)=s.request_local_tool(&cold.agent_id,&cold.session_token,"fair-cold",read()).unwrap();
-    assert_eq!(call.status,"queued");
-    gate.release_one();
+    // The other execution context owns its own full read allowance, even on
+    // exactly the same project; it does not borrow from the hot route.
+    assert_eq!(call.status,"running");
     let until=Instant::now()+std::time::Duration::from_secs(6);
     loop{
         let state=s.local_tool_result(&cold.agent_id,&cold.session_token,fresh).unwrap();
         if !state.in_flight(){assert_eq!(state.stdout,"fixture","{state:?}");break;}
-        assert!(Instant::now()<until,"Underrepresented chat did not receive the released permit");
+        assert!(Instant::now()<until,"Independent context was blocked by saturated hot read permits");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    // The older hot backlog cannot claim the one slot before Cold. Cold has
-    // now settled, so Hot can immediately reuse that same loaned slot.
-    let db=s.0.lock().unwrap();
-    let reserved_order=|mid:i64|db.query_row("SELECT min(event_id) FROM steering_audit WHERE message_id=?1 AND event='tool.reserved'",
-        [mid],|r|r.get::<_,Option<i64>>(0)).unwrap();
-    let cold_reservation=reserved_order(fresh).unwrap();
-    assert!(reserved_order(overflow).is_none_or(|id|id>cold_reservation));
-    drop(db);
+    assert_eq!(s.local_tool_result(&hot.agent_id,&hot.session_token,overflow).unwrap().status,"queued");
     gate.release();
     let until=Instant::now()+std::time::Duration::from_secs(6);
     while hot_calls.iter().any(|(mid,_)|s.local_tool_result(&hot.agent_id,&hot.session_token,*mid).unwrap().in_flight()){

@@ -181,10 +181,22 @@ and ConPTY. Use resize or cancel only on the exact tracked operation. Separately
 get_plan and update_plan are conversation metadata, not automation.
 Cargo JSON mode can return structured diagnostics while retaining raw streams.
 
-The owner may opt into **Parallel local commands** in the already-enabled
-chat's Access panel. `managed_shell_schedule` shows `host` or `host_parallel`.
-This does not add permissions or isolate workspaces. Only schedule unrelated
-commands there; shell text cannot prove absence of file or other conflicts.
+Independent canonical workspaces run shell commands and signed patch effects
+concurrently by default. Equal or ancestor/descendant roots share the default
+serial effect lane; an existing explicitly configured `host_parallel` profile
+can still allow shell-shell overlap in that workspace (not patch-shell overlap).
+No per-chat opt-in is needed. `managed_shell_schedule_scope=overlapping_workspace`
+and `managed_shell_independent_workspaces=true` report the policy; the `host`
+versus `host_parallel` mode reports the existing same-workspace override.
+Unknown/unscoped effects retain conservative global exclusion. Each Worker slot/run has its own existing 24 effect and 8–32 read permits, and 64 queued receipts, even if another slot uses the same workspace. The former unrelated global 2048 backlog is removed; the 64 per-slot bound remains.
+Process isolation/OS resources are separate: Full commands can access paths
+outside their starting root, shared caches, system state and devices. Do not
+run conflicting commands against shared resources concurrently. The scheduler
+does not infer effects from shell text or establish a sandbox. Per-process
+execution timeout begins when the command runs; the independently bounded
+queue deadline and exact lease/epoch/signature/steering/stop checks remain.
+A previously accepted queued operation does not expire merely from stale UI
+presence; a closed transport or changed authority still prevents launch.
 
 Check **steering** after every response. A wait can return early without
 canceling admitted work. Where possible, keep a separate authenticated inbox

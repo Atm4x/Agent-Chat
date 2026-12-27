@@ -513,6 +513,7 @@ impl Store{
         let rev=control::hash(&json(&(chat,&title,&root,&profile,parallel,blocked,write_epoch))?);
         Ok(json_macro!({"chat_id":chat,"title":title,"selected_project":root,"command_profile":Self::managed_host_profile_kind(db,chat)?,
             "local_commands_profile_present":profile.is_some(),"local_commands_parallel_configured":parallel,
+            "local_commands_independent_workspaces":true,"local_commands_schedule_scope":"overlapping_workspace","local_commands_budget_scope":"worker_run",
             "selected_project_write_forbidden":blocked,"revision":rev,
             "available_updates":["title","detach_project","project_root","revoke_local_commands"]}))
     }

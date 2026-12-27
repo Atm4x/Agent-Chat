@@ -1577,6 +1577,7 @@ impl Store {
                 "managed_shell_profile":profile,
                 "managed_shell_mode":mode,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
+                "managed_shell_schedule_scope":"overlapping_workspace", "managed_shell_budget_scope":"worker_run", "managed_shell_independent_workspaces":true,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
                 "managed_shell_instruction_authors":["owner"],
                 "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false,
@@ -2037,6 +2038,12 @@ impl Store {
         chat: &str,
         expected: Option<&str>,
     ) -> Result<()> {
+        Self::check_pool_route(db,chat,expected,true)
+    }
+
+    // Presence is for new dispatch, not an already recorded queued operation.
+    // All durable route/lifecycle/lease checks below apply to both.
+    fn check_pool_route(db:&Connection,chat:&str,expected:Option<&str>,require_presence:bool)->Result<()> {
         if !Self::is_pool_chat(db, chat)? {
             return if expected.is_none() {
                 Ok(())
@@ -2065,7 +2072,7 @@ impl Store {
             None => Err(
                 "Recipient changed. Your message was not sent; choose the recipient again.".into(),
             ),
-            Some(last) if last.is_none_or(|t| at - t > pool::HEARTBEAT_SECONDS) => {
+            Some(last) if require_presence && last.is_none_or(|t| at - t > pool::HEARTBEAT_SECONDS) => {
                 Err("No recent signal from this worker. Your message was not sent.".into())
             }
             Some(_) => Ok(()),
@@ -2165,13 +2172,16 @@ pub(super) struct ManagedWorkspace {
 }
 
 fn coding_workspace(db:&Connection,assignment:&str,chat:&str,mutation:bool)->Result<ManagedWorkspace>{
-    Store::check_pool_outbound(db,chat,Some(assignment))?;
+    coding_workspace_admission(db,assignment,chat,mutation,true)
+}
+fn coding_workspace_admission(db:&Connection,assignment:&str,chat:&str,mutation:bool,require_presence:bool)->Result<ManagedWorkspace>{
+    Store::check_pool_route(db,chat,Some(assignment),require_presence)?;
     let live:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
         WHERE a.id=?1 AND a.chat_id=?2 AND a.ended_at IS NULL AND r.phase='connected' AND r.role='worker' AND r.lease_expires_at>?3)",
         params![assignment,chat,now()],|row|row.get(0)).map_err(err)?;
     if !live{return Err("Coding tools require an active worker assignment".into())}
     let workspace=Store::managed_workspace_db(db,chat,Some(assignment))?.ok_or(NO_MANAGED_WORKSPACE)?;
-    check_pool_read(db,assignment,chat,&workspace.root)?;
+    check_pool_read_admission(db,assignment,chat,&workspace.root,require_presence)?;
     if mutation && Store::managed_workspace_write_policy(db,&workspace)?.0 {
         return Err("The owner has disabled writes for this project, including shell commands".into())
     }
@@ -2559,8 +2569,11 @@ impl Store {
 }
 
 fn check_pool_read(db: &Connection, assignment: &str, chat: &str, root: &str) -> Result<()> {
+    check_pool_read_admission(db,assignment,chat,root,true)
+}
+fn check_pool_read_admission(db:&Connection,assignment:&str,chat:&str,root:&str,require_presence:bool)->Result<()> {
     // Scope and exact live Worker route are the read boundary, never Hello.
-    Store::check_pool_outbound(db, chat, Some(assignment))?;
+    Store::check_pool_route(db,chat,Some(assignment),require_presence)?;
     let active=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
                 WHERE a.id=?1 AND a.chat_id=?2 AND a.ended_at IS NULL
@@ -2862,6 +2875,7 @@ impl Store {
         chat: &str,
         root: &str,
         op: &crate::local_tool::Operation,
+        require_presence:bool,
     ) -> Result<()> {
         if !Self::is_pool_chat(db, chat)? {
             return Ok(());
@@ -2873,7 +2887,7 @@ impl Store {
             [mid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional().map_err(err)?.ok_or("Managed proxy operation lacks provenance")?;
         if let crate::local_tool::Operation::Coding{tool}=op {
-            let workspace=coding_workspace(db,&a,chat,!tool.read_only())?;
+            let workspace=coding_workspace_admission(db,&a,chat,!tool.read_only(),require_presence)?;
             if workspace.root!=root{return Err("Working directory changed".into())}
             Self::check_coding_tool_admission(db,chat,&a,&workspace,tool,false)?;
             if tool.requires_signed_owner_task(){
@@ -2882,7 +2896,7 @@ impl Store {
             }
             return Ok(())
         }
-        check_pool_read(db, &a, chat, root)?;
+        check_pool_read_admission(db,&a,chat,root,require_presence)?;
         match op {
             crate::local_tool::Operation::ReadFile{path} => crate::managed_path::relative_source(path)?,
             crate::local_tool::Operation::ApplyPatch{patch} => {
