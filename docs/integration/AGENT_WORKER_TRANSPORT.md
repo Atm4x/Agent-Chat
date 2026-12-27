@@ -107,7 +107,7 @@ Status, activity, and successful signature reports deliver pending inbox items i
   assignment. A refusal never causes an automatic fresh connection.
   Native clients without this host mechanism cannot claim continuity by label.
   If proof is lost, an outstanding owner Restore can authorize an exact
-  replacement transport; original unfinished instructions must be verified again.
+  replacement transport without a second confirmation. The exact owner Restore is consumed atomically; this is a handoff, not proof of previous host continuity. Original unfinished instructions must be verified again.
   Where historical signatures are unavailable after restart, a new independently
   verified current owner instruction can supersede the captured old signed prefix.
   The response lists the old message IDs in recovery_superseded_messages; they

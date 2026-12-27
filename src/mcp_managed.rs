@@ -213,7 +213,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true requests exact transport-bound owner confirmation before any previous message is delivered; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
+        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true consumes that exact one-shot owner authorization without a second confirmation; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
         required: &[],
         optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
@@ -466,7 +466,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "output_window_bytes" => json!({"type":"integer","minimum":1,"maximum":1048576}),
                             "include_document" => json!({"type":"boolean","description":"With prior_chat and message_id, include an eligible public Markdown attachment from the earlier final reply."}),
                             "include_visuals" => json!({"type":"boolean","description":"With prior_chat and message_id, include eligible static visual source published by an earlier agent."}),
-                            "restore" => json!({"type":"boolean","description":"Exceptional owner-requested exact Restore after transport proof loss, or separately enrolled Leader recovery. Not required for ordinary Worker connect or authenticated continuity."}),
+                            "restore" => json!({"type":"boolean","description":"Consumes an existing owner-requested exact Worker Restore after transport proof loss without a second confirmation, or requests separately enrolled Leader recovery. Not required for ordinary Worker connect or authenticated continuity."}),
                             "terminate" => json!({"type":"boolean"}),
                             "max_tokens" => json!({"type":"integer","minimum":1}),
                             "limit" if d.name=="managed_list_operations" => json!({"type":"integer","minimum":1,"maximum":100,"default":50}),
@@ -2246,7 +2246,6 @@ pub(super) mod lifecycle_http_tests {
         let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut legacy=Client::connect_strict(url).await;let restore=json!({"restore":true,"agent_ref":agent,"slot_id":1});
-        let pending=legacy.call("managed_connect",restore.clone()).await;s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
         let handed=legacy.call("managed_connect",restore.clone()).await;
         assert_eq!(handed["assignment_id"],assignment);
         assert_eq!(handed["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),historical);
@@ -2265,7 +2264,7 @@ pub(super) mod lifecycle_http_tests {
         {let db=rusqlite::Connection::open(&path).unwrap();let n:i64=db.query_row("SELECT count(*) FROM pool_recovery_messages WHERE superseded_by IS NULL",[],|r|r.get(0)).unwrap();assert_eq!(n,5,"legacy migration recognizes exactly the old five, not the later accepted instruction");}
         let pin=s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
-        let mut worker=Client::connect_strict(url.clone()).await;let pending=worker.call("managed_connect",restore.clone()).await;s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
+        let mut worker=Client::connect_strict(url.clone()).await;
         let again=worker.call("managed_connect",restore).await;historical.push(fresh);
         assert_eq!(again["assignment_id"],assignment);assert_eq!(again["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),historical);
         assert!(again["messages"].as_array().unwrap().iter().all(|m|m["owner_receipt_available"]==false));
@@ -2449,12 +2448,35 @@ print("Adapter exact continuity passed")
         // capability is lost: confirmation is bound to the exact new transport,
         // and original unfinished acceptance must be established again.
         resumed.close().await;let second_restore=s.queue_pool_replacement(run,"restore").unwrap();assert_ne!(restore,second_restore);
-        let mut claimant=Client::connect_strict(url.clone()).await;let args=json!({"restore":true,"agent_ref":agent,"slot_id":1});let pending=claimant.call("managed_connect",args.clone()).await;assert_eq!(pending["state"],"pending_owner");assert!(pending.get("messages").is_none());s.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
-        let other_pending=foreign.call("managed_connect",args.clone()).await;assert_eq!(other_pending["state"],"pending_owner");assert_ne!(other_pending["recovery_request_id"],pending["recovery_request_id"]);
-        let handed=claimant.call("managed_connect",args).await;assert_eq!(handed["run_id"],run);assert_eq!(handed["assignment_id"],assignment);assert_eq!(handed["recovery"]["owner_confirmed_handoff"],true);assert_eq!(handed["recovery"]["requires_reverification"],true);assert!(handed["recovery"]["recent_operations"].as_array().unwrap().iter().any(|o|o["operation_id"]==op&&o["status"]=="succeeded"));assert_eq!(handed["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![first,second]);assert!(handed["messages"].as_array().unwrap().iter().all(|m|m["signature_present"]==true));
+        let mut claimant=Client::connect_strict(url.clone()).await;let args=json!({"restore":true,"agent_ref":agent,"slot_id":1});
+        let handed=claimant.call("managed_connect",args.clone()).await;assert_eq!(handed["state"],"connected");assert_eq!(handed["recovery"]["second_owner_confirmation_required"],false);assert!(s.pool_snapshot().unwrap().recovery_requests.is_empty());
+        assert_eq!(foreign.rpc("tools/call",json!({"name":"managed_connect","arguments":args}),false).await["isError"],true);assert_eq!(handed["run_id"],run);assert_eq!(handed["assignment_id"],assignment);assert_eq!(handed["recovery"]["owner_confirmed_handoff"],true);assert_eq!(handed["recovery"]["requires_reverification"],true);assert!(handed["recovery"]["recent_operations"].as_array().unwrap().iter().any(|o|o["operation_id"]==op&&o["status"]=="succeeded"));assert_eq!(handed["messages"].as_array().unwrap().iter().map(|m|m["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![first,second]);assert!(handed["messages"].as_array().unwrap().iter().all(|m|m["signature_present"]==true));
         let denied=claimant.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"python -c \"print('must not run')\"","owner_message_id":first,"request_id":"no-old-proof"}}),false).await;assert_eq!(denied["isError"],true);
         assert_eq!(claimant.call("managed_get_operation",json!({"operation_id":op})).await["exit_code"],0);
         server.abort();std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn worker_owner_restore_consumes_once_after_native_delete_and_running_operation_settles(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let chat=s.create_pool_chat("Native restore running operation",false).unwrap();
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let root=target.join(format!("worker-owner-restore-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut old=Client::connect_strict(url.clone()).await;let conn=old.call("managed_connect",json!({"slot_id":1,"model":"gpt-6.2-sol"})).await;let run=conn["run_id"].as_str().unwrap();let agent=conn["agent_ref"].as_str().unwrap();let aid=s.assign_pool_runtime(run,&chat).unwrap().id;
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&aid)),"Execute exactly once",&[],None).unwrap();old.call("managed_read_inbox",json!({})).await;assert_eq!(old.accept_fixture(json!({"message_id":mid})).await["acknowledged"],true);
+        let op_args=json!({"cmd":"[IO.File]::AppendAllText((Join-Path (Get-Location) 'once.txt'),'once'); $limit=(Get-Date).AddSeconds(30); while (!(Test-Path release.txt)) { if ((Get-Date) -gt $limit) { throw 'fixture gate timeout' }; Start-Sleep -Milliseconds 50 }; Write-Output 'terminal'","owner_message_id":mid,"request_id":"owner-restore-once","yield_time_ms":0});
+        let initial=old.call("managed_exec_command",op_args.clone()).await;let op=initial["operation_id"].as_i64().unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async{while !root.join("once.txt").is_file(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        old.close().await;let mut replacement=Client::connect_strict(url.clone()).await;let args=json!({"restore":true,"slot_id":1,"agent_ref":agent,"model":"gpt-6.2-sol"});
+        let denied=replacement.rpc("tools/call",json!({"name":"managed_connect","arguments":args.clone()}),false).await;assert_eq!(denied["isError"],true,"{denied}");assert!(denied.to_string().contains("exact owner-requested Restore"));
+        let restore=s.queue_pool_replacement(run,"restore").unwrap();let blocked=replacement.rpc("tools/call",json!({"name":"managed_connect","arguments":args.clone()}),false).await;assert_eq!(blocked["isError"],true,"{blocked}");assert!(blocked.to_string().contains("Pending operations"),"{blocked}");
+        let mut foreign=Client::connect_strict(url.clone()).await;let wrong=foreign.rpc("tools/call",json!({"name":"managed_connect","arguments":{"restore":true,"slot_id":2,"agent_ref":agent}}),false).await;assert_eq!(wrong["isError"],true,"{wrong}");
+        std::fs::write(root.join("release.txt"),b"release").unwrap();
+        let handed=tokio::time::timeout(Duration::from_secs(15),async{loop{let r=replacement.rpc("tools/call",json!({"name":"managed_connect","arguments":args.clone()}),false).await;if r["isError"]!=true{break r["structuredContent"].clone();}assert!(r.to_string().contains("Pending operations"),"{r}");tokio::time::sleep(Duration::from_millis(100)).await;}}).await.unwrap();
+        assert_eq!(handed["state"],"connected","{handed}");assert_eq!(handed["run_id"],run);assert_eq!(handed["assignment_id"],aid);assert_eq!(handed["recovery"]["transport_authenticated"],false);assert_eq!(handed["recovery"]["second_owner_confirmation_required"],false);assert!(s.pool_snapshot().unwrap().recovery_requests.is_empty());assert!(s.pool_snapshot().unwrap().control.iter().any(|e|e.id==restore&&e.state=="confirmed"));
+        assert_eq!(foreign.rpc("tools/call",json!({"name":"managed_connect","arguments":args}),false).await["isError"],true);
+        let receipt=replacement.call("managed_get_operation",json!({"operation_id":op})).await;assert_eq!(receipt["exit_code"],0);assert_eq!(receipt["operation_id"],op);assert_eq!(std::fs::read(root.join("once.txt")).unwrap(),b"once");
+        server.abort();std::fs::remove_file(root.join("once.txt")).unwrap();std::fs::remove_file(root.join("release.txt")).unwrap();std::fs::remove_dir(&root).unwrap();
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]

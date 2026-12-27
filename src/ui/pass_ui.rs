@@ -527,9 +527,8 @@ mod tests{
         assert!(exists(&rt,format!("entry-{first}")));capture(&mut rt,"recovery-pass-before.png",&mut gpu);
         drop(rt);store.retire_mcp_transport(&run,auth).unwrap();store.finish_exit().unwrap();drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();store.authorize_synthetic_owner_for_acceptance();store.queue_pool_replacement(&run,"restore").unwrap();
-        let transport=[27u8;32];let pending=store.request_agent_recovery(transport,Some(&identity),Some(1),None,None).unwrap();
-        store.approve_agent_recovery(pending["recovery_request_id"].as_str().unwrap()).unwrap();
-        let restored=store.request_agent_recovery(transport,Some(&identity),Some(1),None,None).unwrap();
+        let transport=[27u8;32];let restored=store.request_agent_recovery(transport,Some(&identity),Some(1),None,None).unwrap();
+        assert_eq!(restored["state"],"connected");assert_eq!(restored["recovery"]["second_owner_confirmation_required"],false);assert!(store.pool_snapshot().unwrap().recovery_requests.is_empty());
         assert_eq!(restored["assignment_id"],a.id);let token=restored["runtime_token"].as_str().unwrap();
         let messages=store.managed_inbox(&run,token,&a.id).unwrap();assert_eq!(messages.len(),5);
         let projected=store.agent_passes_for_rows(&chat,&steering).unwrap();

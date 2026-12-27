@@ -124,7 +124,8 @@ impl Store {
         };
         let assignment=run.as_deref().map(|r|pool_assignment(db,r)).transpose()?.flatten();
         if let Some(a)=&assignment{
-            if control::operations_pending(db,&a.id)? || db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending') OR EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived<>0) OR EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=?1)",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Pending operations or closed conversation require explicit settlement before recovery".into());}
+            if control::operations_pending(db,&a.id)?{return Err("Pending operations are still running or queued; wait for settlement and retry this exact Restore".into());}
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending') OR EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived<>0) OR EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=?1)",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("An unanswered question or closed conversation requires settlement before recovery".into());}
             let unfinished:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts rec ON rec.message_id=m.id AND rec.acknowledged=1 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0))",params![a.chat_id,a.after_id,run],|r|r.get(0)).map_err(err)?;
             let foreign:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(rec.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id AND o.run_id=?3 AND o.assignment_id=?4 AND o.source IN ('desktop','dot')))",params![a.chat_id,a.after_id,run,a.id],|r|r.get(0)).map_err(err)?;
             if foreign{return Err("The unaccepted queue contains another route; recovery cannot forward it".into());}
@@ -154,6 +155,13 @@ impl Store {
         tx.execute("DELETE FROM pool_agent_recovery WHERE expires_at<=?1",[now()]).map_err(err)?;
         let target=Self::recovery_target(&tx,agent,slot)?;
         if model.is_some_and(|m|m!=target.model){return Err("Recovery model differs from retained route; connect as a new Worker instead".into());}
+        if Self::identity_meta(&tx,&target.agent)?.0==pool::WORKER {
+            // The desktop Restore is the owner's one-shot authority to hand
+            // this exact assignment to a new transport. No pending claim or
+            // second owner interaction; this is NOT identity continuity.
+            let result=self.consume_owner_worker_restore(&tx,&target)?;
+            tx.commit().map_err(err)?;self.2.notify_waiters();return Ok(result);
+        }
         let existing=tx.query_row("SELECT id FROM pool_agent_recovery WHERE transport=?1",[session.as_slice()],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         let row=if let Some(id)=existing{
             let row=Self::recovery_row(&tx,&id)?;
@@ -165,40 +173,7 @@ impl Store {
             tx.execute("INSERT INTO pool_agent_recovery(id,transport,agent_ref,run_id,assignment_id,slot,model,agent_name,expires_at,state,prior_run_id,route_fence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10,?11)",params![id,session.as_slice(),target.agent,target.run,target.assignment,target.slot,target.model,agent_name,expires,target.prior_run,target.fence]).map_err(err)?;
             Self::recovery_row(&tx,&id)?
         };
-        let result=if row.state=="approved"&&Self::identity_meta(&tx,&row.target.agent)?.0==pool::WORKER{
-            let run=row.target.run.as_deref().ok_or("Worker recovery lost its previous run")?;
-            let a=pool_assignment(&tx,run)?.filter(|a|Some(a.id.as_str())==row.target.assignment.as_deref()).ok_or("Worker recovery lost its exact assignment")?;
-            let restore=tx.query_row("SELECT c.id FROM pool_controls c JOIN pool_change_targets t ON t.request_id=c.id WHERE c.run_id=?1 AND c.kind='restore' AND c.state IN ('pending','accepted') AND c.owner_cancelled=0 AND c.replacement IS NULL AND t.assignment_id=?2",params![run,a.id],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("Owner Restore changed")?;
-            // This claimant has no proof of the old transport. The owner has
-            // approved this exact new session, not the old model context.
-            // Preserve operation/history rows, and require a fresh independent
-            // check of the ORIGINAL message (never sign or reissue it here).
-            Self::revoke_proxy(&tx,&a.chat_id)?;Self::revoke_agent(&tx,&a.chat_id,"Owner confirmed replacement transport")?;Self::revoke_managed_assignment_execution(&tx,&a.chat_id)?;
-            tx.execute("DELETE FROM pool_project_access WHERE assignment_id=?1",[&a.id]).map_err(err)?;
-            let finished:i64=tx.query_row("SELECT coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?1),0)",[run],|r|r.get(0)).map_err(err)?;
-            // Freeze the exact historical signed prefix before any fresh message can arrive.
-            // A marker alone has no authority and does not settle a receipt.
-            tx.execute("INSERT OR IGNORE INTO pool_recovery_messages(message_id,run_id,assignment_id,revision)
-                SELECT m.id,o.run_id,o.assignment_id,e.revision FROM messages m
-                JOIN pool_message_origin o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
-                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND o.run_id=?3 AND o.assignment_id=?4 AND o.source='desktop'
-                AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.message_id=m.id AND sa.revision=e.revision AND sa.event='owner_message.signed')",
-                params![a.chat_id,finished.max(a.after_id),run,a.id]).map_err(err)?;
-            tx.execute("UPDATE managed_signature_checks SET state=NULL WHERE run_id=?1 AND assignment_id=?2 AND message_id>?3 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=managed_signature_checks.message_id AND d.superseded_by IS NOT NULL)",params![run,a.id,finished.max(a.after_id)]).map_err(err)?;
-            tx.execute("UPDATE agent_receipts SET acknowledged=0 WHERE message_id IN (SELECT m.id FROM messages m JOIN pool_message_origin o ON o.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND o.run_id=?3 AND o.assignment_id=?4 AND o.source IN ('desktop','dot'))",params![a.chat_id,finished.max(a.after_id),run,a.id]).map_err(err)?;
-            tx.execute("UPDATE pool_worker_idle SET claimed_through=finished_through,state='working',deadline=NULL WHERE run_id=?1",[run]).map_err(err)?;
-            tx.execute("UPDATE agents SET session=?2 WHERE id=?1",params![a.chat_id,secret()]).map_err(err)?;
-            let token=approval::nonce()?;let expires=now()+pool::SESSION_SECONDS;
-            if tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3,lease_expires_at=?4 WHERE id=?1 AND phase IN ('connected','reconcile','disconnected')",params![run,hashed(&token),now(),expires]).map_err(err)?!=1{return Err("Previous runtime changed during owner handoff".into());}
-            // Any old private session capability is revoked by the explicit owner handoff.
-            tx.execute("DELETE FROM pool_worker_transport_continuity WHERE run_id=?1",[run]).map_err(err)?;
-            control::transition(&tx,&restore,"confirmed","managed_mcp","Owner confirmed this exact replacement Worker transport; unfinished original instructions require independent verification")?;
-            event(&tx,run,"runtime.owner_handoff","desktop",Some(&a.chat_id),"Owner confirmed a different transport; existing operation results retained, original unfinished messages require re-verification; host context not attested")?;
-            tx.execute("DELETE FROM pool_agent_recovery WHERE id=?1",[&row.id]).map_err(err)?;
-            let operations=recent_operations(&tx,run,&a.id)?;
-            let mut out=serde_json::to_value(RuntimeCredentials{run_id:run.into(),role:pool::WORKER.into(),slot:row.target.slot,runtime_token:token,lease_expires_at:expires,assignment:Some(a)}).map_err(|e|e.to_string())?;
-            out["agent_ref"]=json!(row.target.agent);out["assignment_id"]=out["assignment"]["id"].clone();out["device_id"]=json!(self.device_id());out["app_instance_id"]=json!(self.instance_id());out["recovery_request_id"]=json!(row.id);out["state"]=json!("connected");out["recovery"]=json!({"transport_authenticated":false,"owner_confirmed_handoff":true,"host_context_attested":false,"requires_reverification":true,"recent_operations":operations,"next_action":"Verify original unfinished messages and inspect recorded operation IDs; never replay uncertain work"});out
-        }else if row.state=="approved"{
+        let result=if row.state=="approved"{
             // The same exact target is revalidated in this transaction; no label is trusted.
             if let Some(prior)=&row.target.prior_run{
                 tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[prior]).map_err(err)?;
@@ -231,6 +206,41 @@ impl Store {
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(result)
+    }
+
+    fn consume_owner_worker_restore(&self,tx:&Connection,target:&Target)->Result<Value>{
+            let run=target.run.as_deref().ok_or("Worker recovery lost its previous run")?;
+            let a=pool_assignment(&tx,run)?.filter(|a|Some(a.id.as_str())==target.assignment.as_deref()).ok_or("Worker recovery lost its exact assignment")?;
+            let restore=tx.query_row("SELECT c.id FROM pool_controls c JOIN pool_change_targets t ON t.request_id=c.id WHERE c.run_id=?1 AND c.kind='restore' AND c.state IN ('pending','accepted') AND c.owner_cancelled=0 AND c.replacement IS NULL AND t.assignment_id=?2",params![run,a.id],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("Owner Restore changed")?;
+            // This claimant has no proof of the old transport. The owner has
+            // explicitly authorized the exact assignment handoff, not continuity.
+            // Preserve operation/history rows, and require a fresh independent
+            // check of the ORIGINAL message (never sign or reissue it here).
+            Self::revoke_proxy(&tx,&a.chat_id)?;Self::revoke_agent(&tx,&a.chat_id,"Owner-requested replacement transport")?;Self::revoke_managed_assignment_execution(&tx,&a.chat_id)?;
+            tx.execute("DELETE FROM pool_project_access WHERE assignment_id=?1",[&a.id]).map_err(err)?;
+            let finished:i64=tx.query_row("SELECT coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?1),0)",[run],|r|r.get(0)).map_err(err)?;
+            // Freeze the exact historical signed prefix before any fresh message can arrive.
+            // A marker alone has no authority and does not settle a receipt.
+            tx.execute("INSERT OR IGNORE INTO pool_recovery_messages(message_id,run_id,assignment_id,revision)
+                SELECT m.id,o.run_id,o.assignment_id,e.revision FROM messages m
+                JOIN pool_message_origin o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id
+                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND o.run_id=?3 AND o.assignment_id=?4 AND o.source='desktop'
+                AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.message_id=m.id AND sa.revision=e.revision AND sa.event='owner_message.signed')",
+                params![a.chat_id,finished.max(a.after_id),run,a.id]).map_err(err)?;
+            tx.execute("UPDATE managed_signature_checks SET state=NULL WHERE run_id=?1 AND assignment_id=?2 AND message_id>?3 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=managed_signature_checks.message_id AND d.superseded_by IS NOT NULL)",params![run,a.id,finished.max(a.after_id)]).map_err(err)?;
+            tx.execute("UPDATE agent_receipts SET acknowledged=0 WHERE message_id IN (SELECT m.id FROM messages m JOIN pool_message_origin o ON o.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND o.run_id=?3 AND o.assignment_id=?4 AND o.source IN ('desktop','dot'))",params![a.chat_id,finished.max(a.after_id),run,a.id]).map_err(err)?;
+            tx.execute("UPDATE pool_worker_idle SET claimed_through=finished_through,state='working',deadline=NULL WHERE run_id=?1",[run]).map_err(err)?;
+            tx.execute("UPDATE agents SET session=?2 WHERE id=?1",params![a.chat_id,secret()]).map_err(err)?;
+            let token=approval::nonce()?;let expires=now()+pool::SESSION_SECONDS;
+            if tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3,lease_expires_at=?4 WHERE id=?1 AND phase IN ('connected','reconcile','disconnected')",params![run,hashed(&token),now(),expires]).map_err(err)?!=1{return Err("Previous runtime changed during owner handoff".into());}
+            // Any old private session capability is revoked by the explicit owner handoff.
+            tx.execute("DELETE FROM pool_worker_transport_continuity WHERE run_id=?1",[run]).map_err(err)?;
+            control::transition(&tx,&restore,"confirmed","managed_mcp","Owner-requested Restore consumed by replacement Worker transport; unfinished original instructions require independent verification")?;
+            event(&tx,run,"runtime.owner_handoff","desktop",Some(&a.chat_id),"Owner-requested Restore consumed; existing operation results retained, original unfinished messages require re-verification; host context not attested")?;
+            tx.execute("DELETE FROM pool_agent_recovery WHERE run_id=?1",[run]).map_err(err)?;
+            let operations=recent_operations(&tx,run,&a.id)?;
+            let mut out=serde_json::to_value(RuntimeCredentials{run_id:run.into(),role:pool::WORKER.into(),slot:target.slot,runtime_token:token,lease_expires_at:expires,assignment:Some(a)}).map_err(|e|e.to_string())?;
+            out["agent_ref"]=json!(target.agent);out["assignment_id"]=out["assignment"]["id"].clone();out["device_id"]=json!(self.device_id());out["app_instance_id"]=json!(self.instance_id());out["recovery_request_id"]=json!(restore);out["state"]=json!("connected");out["recovery"]=json!({"transport_authenticated":false,"owner_confirmed_handoff":true,"second_owner_confirmation_required":false,"host_context_attested":false,"requires_reverification":true,"recent_operations":operations,"next_action":"Verify original unfinished messages and inspect recorded operation IDs; never replay uncertain work"});Ok(out)
     }
 
     pub(crate) fn approve_agent_recovery(&self,id:&str)->Result<()> {
