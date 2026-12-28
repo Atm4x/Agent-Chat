@@ -102,7 +102,45 @@ impl Store {
             ORDER BY r.rowid DESC LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)
     }
 
-    pub(in crate::store) fn prepare_offline_identity_run_in(db:&Connection,id:&str,chat:&str)->Result<String>{
+    pub(in crate::store) fn prepare_offline_identity_run_in(db:&Connection,id:&str,chat:&str)->Result<Option<String>>{
+        let slot:Option<i64>=db.query_row("SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 AND r.role='worker' ORDER BY r.rowid DESC LIMIT 1",[id],|r|r.get(0)).optional().map_err(err)?;
+        let slot=if let Some(slot)=slot{slot}else if let Some(slot)=db.query_row("SELECT r.slot FROM pool_agent_pending_addresses p JOIN pool_runs r ON r.id=p.previous_run_id WHERE p.agent_ref=?1 AND r.role='worker'",[id],|r|r.get(0)).optional().map_err(err)?{slot}else{
+            if Self::identity_meta(db,id)?.0!=pool::WORKER{return Err("Unknown Worker slot address".into());}
+            if let Some(slot)=db.query_row("SELECT slot FROM pool_slot_reservations WHERE anchor_agent_ref=?1 OR chat_id=?2 ORDER BY anchor_agent_ref=?1 DESC LIMIT 1",params![id,chat],|r|r.get(0)).optional().map_err(err)?{slot}else{
+                let open=free_worker_slots(db)?;let mut selected=None;for (i,free) in open.iter().enumerate(){if *free && !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE slot=?1)",[i as i64+1],|r|r.get::<_,bool>(0)).map_err(err)?{selected=Some(i as i64+1);break;}}
+                selected.ok_or("No unreserved Worker slot")?
+            }
+        };
+        if Self::pool_leader_chat_id(db)?.as_deref()==Some(chat){return Err("Use the designated Leader".into());}
+        Self::reserve_worker_slot(db,slot,chat)?;
+        db.execute("UPDATE pool_slot_reservations SET anchor_agent_ref=coalesce(anchor_agent_ref,?2) WHERE chat_id=?1",params![chat,id]).map_err(err)?;
+        let current:Option<(String,String,bool)>=db.query_row("SELECT id,phase,coalesce(phase='connected' AND lease_expires_at>unixepoch() AND last_seen>=unixepoch()-?2,0) FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile','pending','accepted')",params![slot,pool::HEARTBEAT_SECONDS],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+        if let Some((run,phase,live))=current{
+            if live{
+                let a=if let Some(a)=pool_assignment(db,&run)?{a}else{Self::bind_reserved_slot(db,&run,slot)?.ok_or("Slot reservation changed")?};
+                if a.chat_id!=chat{return Err("Worker slot is already assigned to another conversation".into());}
+                return Self::continue_worker_for_owner_send(db,&run,chat,&a.id).map(Some);
+            }
+            // An existing exact generation can still receive a signed message
+            // for authenticated same-generation recovery. Never fabricate one.
+            if matches!(phase.as_str(),"connected"|"reconcile") && let Some(a)=pool_assignment(db,&run)?{
+                if a.chat_id!=chat{return Err("Worker slot is reserved by another conversation".into());}
+                let blocked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_stop_requests WHERE run_id=?1 AND phase IN ('pending','accepted')) OR EXISTS(SELECT 1 FROM pool_controls WHERE run_id=?1 AND kind IN ('restore','reset') AND state IN ('pending','accepted'))",[&run],|r|r.get(0)).map_err(err)?;
+                if blocked{return Err("Worker session change is pending".into());}
+                db.execute("UPDATE agents SET session=?2 WHERE id=?1 AND session IS NULL",params![chat,secret()]).map_err(err)?;
+                return Ok(Some(a.id));
+            }
+        }
+        if let Some(old)=db.query_row("SELECT a.run_id FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=?1 AND a.ended_at IS NULL AND r.phase='disconnected' AND r.slot=?2",params![chat,slot],|r|r.get::<_,String>(0)).optional().map_err(err)?{if let Some(a)=pool_assignment(db,&old)?{Self::retire_slot_assignment(db,&old,&a)?;}}
+        // Offline context lives in the chat reservation, not in a synthetic
+        // disconnected run. Until a new instruction is signed, it is context.
+        Ok(None)
+    }
+
+    // Legacy persisted fixtures only: exercise the exact prior queue format
+    // without reintroducing a production path that fabricates disconnected runs.
+    #[cfg(test)]
+    fn fixture_legacy_prepare_offline_identity_run_in(db:&Connection,id:&str,chat:&str)->Result<String>{
         let pending=db.query_row("SELECT r.role,r.model,r.slot,p.queue_run_id FROM pool_agent_pending_addresses p JOIN pool_runs r ON r.id=p.previous_run_id WHERE p.agent_ref=?1",[id],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(err)?;
         let (role,model)=if let Some((role,model,_,_))=&pending {(role.clone(),model.clone())}else{
@@ -160,12 +198,27 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_legacy_offline_message(&self,chat:&str,agent:&str,text:&str)->Result<i64>{
+        let mut db=self.0.lock().unwrap();let tx=db.transaction().map_err(err)?;
+        let a=Self::fixture_legacy_prepare_offline_identity_run_in(&tx,agent,chat)?;
+        let session:Option<String>=tx.query_row("SELECT session FROM agents WHERE id=?1",[chat],|r|r.get(0)).map_err(err)?;
+        let mid=Self::append(&tx,chat,"user",text,&Uuid::new_v4().to_string())?;Self::record_pool_outbound(&tx,mid,&a)?;
+        self.commit_local_message(tx,chat,session.as_deref(),mid,text)?;Ok(mid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_slot_counts(&self,slot:i64)->Result<(i64,i64,Option<String>)>{
+        let db=self.0.lock().unwrap();let runs=db.query_row("SELECT count(*) FROM pool_runs WHERE slot=?1",[slot],|r|r.get(0)).map_err(err)?;let active=db.query_row("SELECT count(*) FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE r.slot=?1 AND a.ended_at IS NULL",[slot],|r|r.get(0)).map_err(err)?;let chat=db.query_row("SELECT chat_id FROM pool_slot_reservations WHERE slot=?1",[slot],|r|r.get(0)).optional().map_err(err)?;Ok((runs,active,chat))
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture_connect_identity(&self,id:&str,slot_hint:Option<i64>)->Result<RuntimeCredentials>{
         // Direct Store-only setup, never an externally reachable auth route.
         let mut db=self.0.lock().unwrap();
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let previous=tx.query_row("SELECT run_id FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1",[id],|r|r.get::<_,String>(0)).optional().map_err(err)?;
-        let runtime=Self::connect_identity_in(&tx,id,slot_hint,None,previous.as_deref())?;
+        let mut runtime=Self::connect_identity_in(&tx,id,slot_hint,None,previous.as_deref())?;
+        if runtime.assignment.is_none()&&tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE slot=?1 AND anchor_agent_ref=?2)",params![runtime.slot,id],|r|r.get::<_,bool>(0)).map_err(err)?{runtime.assignment=Self::bind_reserved_slot(&tx,&runtime.run_id,runtime.slot)?;}
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         Ok(runtime)
@@ -224,7 +277,7 @@ impl Store {
             tx.execute("INSERT INTO pool_host_session_refs(agent_ref,host_session_ref) VALUES(?1,?2)",params![id,host_ref]).map_err(err)?;
         }
         let ref_slot=if slot_hint.is_none(){if let Some(hint)=reference_hint{
-            tx.query_row("SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1",[hint],|r|r.get::<_,i64>(0)).optional().map_err(err)?
+            tx.query_row("SELECT coalesce((SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1),(SELECT slot FROM pool_slot_reservations WHERE anchor_agent_ref=?1))",[hint],|r|r.get::<_,Option<i64>>(0)).map_err(err)?
         }else{None}}else{None};
         let named_slot=if slot_hint.is_none()&&ref_slot.is_none(){if let Some(name)=host_session_ref{
             tx.query_row("SELECT r.slot FROM pool_host_session_refs h JOIN pool_agent_runs ar ON ar.agent_ref=h.agent_ref JOIN pool_runs r ON r.id=ar.run_id WHERE h.host_session_ref=?1 AND r.connected_at IS NOT NULL ORDER BY (SELECT max(e.id) FROM pool_events e WHERE e.run_id=r.id AND e.event='runtime.connected') DESC,r.connected_at DESC,r.rowid DESC LIMIT 1",[name],|r|r.get::<_,i64>(0)).optional().map_err(err)?
@@ -236,7 +289,8 @@ impl Store {
         if let Some(seat)=preferred{
             if !free_worker_slots(&tx)?[(seat-1) as usize]{return Err(format!("Cannot connect to slot {seat:02}: Slot is reserved or occupied. No other slot was selected."));}
         }
-        let runtime=Self::connect_identity_in(&tx,&id,preferred,None,None)?;
+        let seat=if let Some(seat)=preferred{seat}else{let open=free_worker_slots(&tx)?;let mut selected=None;for (i,free) in open.iter().enumerate(){if *free && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE slot=?1)",[i as i64+1],|r|r.get::<_,bool>(0)).map_err(err)?{selected=Some(i as i64+1);break;}}selected.ok_or("No unreserved free Worker slot; choose an exact reserved slot")?};
+        let mut runtime=Self::connect_identity_in(&tx,&id,Some(seat),None,None)?;
         if preferred.is_some_and(|seat|seat!=runtime.slot){return Err("Selected slot changed; no other slot was selected".into());}
         // Existing explicit Reset/Stop lifecycle may already have settled an old
         // host. A matching local seat connection can close that local observation,
@@ -246,6 +300,7 @@ impl Store {
                 q.query_map(params![hint,runtime.slot],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
             for change in changes{control::transition(&tx,&change,"confirmed","managed_mcp","Fresh local Worker connected at the preferred seat; previous identity/host context not attested and no old assignment transferred")?;}
         }
+        if runtime.assignment.is_none(){runtime.assignment=Self::bind_reserved_slot(&tx,&runtime.run_id,runtime.slot)?;}
         tx.commit().map_err(err)?;
         self.2.notify_waiters();
         if reclaimed{self.bump_agent_pass_generation();}
@@ -288,7 +343,7 @@ impl Store {
                 AND NOT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=a.run_id AND t.phase IN ('pending','accepted')))",[run],|r|r.get::<_,bool>(0)).map_err(err)?;
             if !eligible{return Err("Offline assignment is no longer available".into());}
         }
-        let open=if role==pool::LEADER {free_slots(&tx)?}else{free_worker_slots(&tx)?};
+        let open=if role==pool::LEADER {free_leader_slots(&tx)?}else{free_worker_slots(&tx)?};
         if slot_hint.is_some_and(|s|!(1..=pool::SLOT_COUNT).contains(&s)){return Err("Invalid slot preference".into());}
         let is_open=|s:i64|(1..=pool::SLOT_COUNT).contains(&s)&&open[(s-1) as usize];
         let previous=if slot_hint.is_some(){None}else if let Some(host_ref)=fresh_host_ref{
@@ -402,7 +457,11 @@ mod historical_address_tests {
         store.authorize_synthetic_owner_for_acceptance();
         let id=store.agent_ref_for_run(&prior).unwrap().unwrap();
         store.select_chat_recipient(&chat,&id).unwrap();
-        let mid=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Synthetic durable offline hello",&[],None).unwrap();
+        let mid=store.fixture_legacy_offline_message(&chat,&id,"Synthetic durable offline hello").unwrap();
+        // This scenario deliberately writes the v21 format via a test-only
+        // helper after startup. Rewind the new layer so reopening actually
+        // exercises the versioned migration, not an impossible v22 write.
+        {let db=store.0.lock().unwrap();db.execute_batch("DROP TABLE pool_slot_context; DROP TABLE pool_slot_reservations; DELETE FROM schema_migrations WHERE version=22;").unwrap();}
         drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
         assert_eq!(store.pending_historical_agent_ref(&prior).unwrap(),Some(id.clone()));
@@ -417,9 +476,7 @@ mod historical_address_tests {
         let actual=store.fixture_connect_identity(&id,None).unwrap();
         let assignment=actual.assignment.unwrap();
         let rows=store.managed_inbox(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();
-        assert_eq!(rows.len(),1);assert_eq!(rows[0].id,mid);
-        assert_eq!(rows[0].signature_present,Some(true));
-        assert!(!rows[0].owner_receipt_available,"restart cannot silently resurrect the previous app-process signing lease");
+        assert!(rows.is_empty());let context=store.reserved_historical_context(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["effective_authority"],false);
         drop(store);
         let _=std::fs::remove_file(path);
     }
@@ -439,7 +496,7 @@ mod historical_address_tests {
         store.select_chat_recipient(&chat,&id).unwrap();
         assert_eq!(store.agent_ref_for_run(&prior).unwrap().as_deref(),Some(id.as_str()));
         store.select_chat_recipient(&chat,&id).unwrap();
-        let mid=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Synthetic offline hello",&[],None).unwrap();
+        let mid=store.fixture_legacy_offline_message(&chat,&id,"Synthetic offline hello").unwrap();
         assert!(!store.history(&chat).unwrap()[0].delivered);
         let other=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
         assert!(store.fixture_connect_identity(&other,None).unwrap().assignment.is_none());

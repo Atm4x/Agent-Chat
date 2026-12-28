@@ -29,7 +29,38 @@ const STEPS:&[Step]=&[
     Step{version:19,name:"recovery-message-disposition",run:recovery_message_disposition},
     Step{version:20,name:"streamed-checkpoint-objects",run:streamed_checkpoint_objects},
     Step{version:21,name:"code-source-wire-budget",run:code_source_wire_budget},
+    Step{version:22,name:"slot-chat-reservations",run:slot_chat_reservations},
 ];
+
+// A reservation is a conversation-to-seat relationship, not an execution grant.
+// Historical owner messages are retained without rewriting their signed origin.
+fn slot_chat_reservations(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pool_slot_reservations(
+        slot INTEGER PRIMARY KEY,chat_id TEXT NOT NULL UNIQUE REFERENCES pool_chats(id),anchor_agent_ref TEXT);
+        CREATE TABLE IF NOT EXISTS pool_slot_context(
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL REFERENCES pool_chats(id),slot INTEGER NOT NULL,
+        reason TEXT NOT NULL CHECK(reason IN ('offline','retired_generation')));
+        CREATE INDEX IF NOT EXISTS pool_slot_context_chat ON pool_slot_context(chat_id,message_id);
+        INSERT OR IGNORE INTO pool_slot_reservations(slot,chat_id,anchor_agent_ref)
+        SELECT r.slot,a.chat_id,coalesce((SELECT agent_ref FROM pool_agent_runs WHERE run_id=r.id),(SELECT agent_ref FROM pool_agent_pending_addresses WHERE queue_run_id=r.id)) FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
+        WHERE a.ended_at IS NULL AND r.role='worker'
+        ORDER BY CASE WHEN r.phase IN ('connected','reconcile','pending','accepted') THEN 0 ELSE 1 END,a.started_at DESC,a.rowid DESC;
+        INSERT OR IGNORE INTO pool_slot_context(message_id,chat_id,slot,reason)
+        SELECT m.id,a.chat_id,r.slot,'retired_generation' FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id
+        JOIN messages m ON m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
+        JOIN pool_message_origin o ON o.message_id=m.id AND o.assignment_id=a.id AND o.run_id=r.id
+        LEFT JOIN agent_receipts rec ON rec.message_id=m.id
+        WHERE a.ended_at IS NULL AND r.role='worker' AND r.phase='disconnected'
+          AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_task_leases WHERE assignment_id=a.id),0));
+        INSERT INTO pool_events(run_id,assignment_id,chat_id,event,source,detail,at)
+        SELECT r.id,a.id,a.chat_id,'assignment.released','migration','Terminal generation retired; original owner queue retained as historical context',unixepoch()
+        FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.ended_at IS NULL AND r.role='worker' AND r.phase='disconnected';
+        UPDATE agents SET session=NULL WHERE EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=agents.id AND a.ended_at IS NULL AND r.role='worker' AND r.phase='disconnected');
+        UPDATE pool_assignments SET ended_at=unixepoch() WHERE ended_at IS NULL AND EXISTS(
+          SELECT 1 FROM pool_runs r WHERE r.id=pool_assignments.run_id AND r.role='worker' AND r.phase='disconnected');
+    ").map_err(err)
+}
 
 // Preserve legacy checkpoint BLOBs; new rows reference immutable file images.
 fn streamed_checkpoint_objects(db:&Connection)->Result<()> {
@@ -449,6 +480,9 @@ fn synthetic_fixture(db:&Connection)->Result<()> {
 }
 #[cfg(test)]
 impl Store {
+    pub(crate) fn fixture_refresh_slot_reservations(&self)->Result<()> {
+        let db=self.0.lock().unwrap();synthetic_fixture(&db)?;slot_chat_reservations(&db)
+    }
     pub(crate) fn fixture_rewind_offline_migration(&self)->Result<()> {
         let mut db=self.0.lock().unwrap();
         synthetic_fixture(&db)?;
@@ -490,7 +524,7 @@ mod tests {
         let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
         let chat=s.create_pool_chat("Migration v10 queue fixture",true).unwrap();
         let id=s.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Migration queue",&[],None).unwrap();
+        let mid=s.fixture_legacy_offline_message(&chat,&id,"Migration queue").unwrap();
         {let db=s.0.lock().unwrap();owner_chat_shell_timeout(&db).unwrap();db.execute_batch("ALTER TABLE pool_agent_identities ADD COLUMN credential_hash TEXT NOT NULL DEFAULT 'synthetic-old-retired-hash'; DROP TABLE proxy_code_sources; DELETE FROM schema_migrations WHERE version>=10").unwrap();}
         drop(s);
         for _ in 0..2{
@@ -593,8 +627,7 @@ mod tests {
                     params![chat,agent]).unwrap();
             }
         }
-        let mid=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&orphan_ref)),
-            "Synthetic detached queue", &[],None).unwrap();
+        let mid=store.fixture_legacy_offline_message(&chat,&orphan_ref,"Synthetic detached queue").unwrap();
         let provenance=|s:&Store|s.0.lock().unwrap().query_row(
             "SELECT run_id,assignment_id,source FROM pool_message_origin WHERE message_id=?1",[mid],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap();
@@ -625,7 +658,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),21);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),22);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -637,10 +670,11 @@ mod tests {
             tx.commit().unwrap();
         }
         let exact=store.fixture_connect_identity(&orphan_ref,None).unwrap();
-        assert_eq!(exact.run_id,original.0);
+        assert_ne!(exact.run_id,original.0);
         let assignment=exact.assignment.unwrap();
-        assert_eq!(assignment.id,original.1);
-        assert_eq!(store.managed_inbox(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap()[0].id,mid);
+        assert_ne!(assignment.id,original.1);assert_eq!(provenance(&store),original);
+        assert!(store.managed_inbox(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap().is_empty());
+        let context=store.reserved_historical_context(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["effective_authority"],false);
     }
 
     #[test]
@@ -770,8 +804,8 @@ mod tests {
         store.authorize_synthetic_owner_for_acceptance();
         let chat=store.create_pool_chat("Legacy Dot history",true).unwrap();
         let agent_ref=store.fixture_enroll_identity("gpt-6.2-sol","worker").unwrap();
-        let first=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message one",&[],None).unwrap();
-        let second=store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent_ref)),"Legacy Dot message two",&[],None).unwrap();
+        let first=store.fixture_legacy_offline_message(&chat,&agent_ref,"Legacy Dot message one").unwrap();
+        let second=store.fixture_legacy_offline_message(&chat,&agent_ref,"Legacy Dot message two").unwrap();
         let grant="legacy-access-grant";
         let restore_request=Uuid::new_v4().to_string();
         let host_session_ref="legacy-host-session-ref";
@@ -970,7 +1004,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),21);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),22);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

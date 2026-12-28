@@ -288,3 +288,7 @@ and MCP HTTP request are bounded independently; do not upload large file
 bytes through either. The returned artifact ID can be attached through
 `send` with `artifact_ids`. Original reads use bounded pages and
 `next_byte_offset`; metadata-only preview does not load an opaque original.
+
+### Slot reservation and generations
+
+A chat reserves a Worker slot independently of the transport/run. On a fresh generation, terminal old assignments are retired and pending messages remain immutable historical context; original provenance and receipts are never rewritten. `historical_pending_context` is bounded, non-actionable text; old receipt verification or commands using its message ID are refused. No offline synthetic run is created for a chat lacking an actual generation. Such offline messages are saved as context, not signed executor instructions; a fresh independently verified owner message authorizes work. To support future preconnection executable queues, a v2 signing protocol would have to bind owner intent to stable chat/reservation identity and scope, and separately validate the current generation at execution. The existing v1 verifier/pins and cryptographic run/assignment scope remain unchanged.

@@ -1,6 +1,6 @@
 //! The local controller publishes typed requests and receipts only. This module
 //! owns no external network client and never interprets conversation text.
-use super::pool_store::{self, check_runtime, free_slots, has_active_leader, pool_assignment};
+use super::pool_store::{self, check_runtime, free_slots, free_leader_slots, has_active_leader, pool_assignment};
 use super::*;
 use crate::pool::{self, ControlEvent, OwnerSessionChangeHandoff};
 use serde_json::{Value, json};
@@ -745,7 +745,7 @@ impl Store {
         if !enabled && leader {
             return Err(pool::ORCHESTRATOR_LEADER_OCCUPIED.into());
         }
-        if enabled && !leader && !free_slots(db)?.contains(&true) {
+        if enabled && !leader && !free_leader_slots(db)?.contains(&true) {
             return Err(pool::ORCHESTRATOR_NEEDS_OPEN_SLOT.into());
         }
         db.execute(
@@ -880,7 +880,7 @@ impl Store {
         if orchestrator_preference(tx)? != Some(true) {
             return Err("The owner disabled new orchestration requests".into());
         }
-        let slot = free_slots(tx)?.iter().enumerate().rev()
+        let slot = free_leader_slots(tx)?.iter().enumerate().rev()
             .find(|(i, free)| **free && slot_hint.is_none_or(|slot| slot == *i as i64 + 1))
             .map(|(i, _)| i as i64 + 1)
             .ok_or("No free agent slot for the optional Leader")?;
@@ -1111,8 +1111,7 @@ impl Store {
             return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());
         }
         if let Some(a)=pool_assignment(db,&change.run)? {
-            Self::release_pool_db(db,&change.run,&a.id,
-                "Reported settlement of the exact old host; reserving a fresh connection",actor)?;
+            if change.role==pool::WORKER{Self::retire_slot_assignment(db,&change.run,&a)?;}else{Self::release_pool_db(db,&change.run,&a.id,"Reported settlement of the exact old host; reserving a fresh connection",actor)?;}
         }
         if let Some(chat)=change.chat.as_deref() { Self::available_chat(db,chat,Some(&change.run))?; }
         let retired=db.execute(
@@ -1308,7 +1307,7 @@ impl Store {
             return Err("The old local runtime contacted Agent Chat again; verify its exact host disposition before retrying".into());
         }
         if let Some(a)=pool_assignment(&tx,&change.run)? {
-            Self::release_pool_db(&tx,&change.run,&a.id,"Reported exact old host settlement; local route revoked","owner_export_handoff")?;
+            if change.role==pool::WORKER{Self::retire_slot_assignment(&tx,&change.run,&a)?;}else{Self::release_pool_db(&tx,&change.run,&a.id,"Reported exact old host settlement; local route revoked","owner_export_handoff")?;}
         }
         let retired=tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL
              WHERE id=?1 AND phase IN ('connected','reconcile')",[old_run]).map_err(err)?;
@@ -1419,6 +1418,7 @@ impl Store {
             tx.execute("INSERT INTO pool_chats(id,is_main) VALUES(?1,1)",[&replacement]).map_err(err)?;
             Self::install_new_chat_access_defaults(&tx,&replacement)?;
         }
+        tx.execute("DELETE FROM pool_slot_reservations WHERE chat_id=?1",[chat]).map_err(err)?;
         Self::revoke_agent(&tx, chat, "Conversation explicitly deleted by owner")?;
         Self::revoke_proxy(&tx, chat)?;
         Self::revoke_execution_for_project(&tx, chat)?;

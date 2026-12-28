@@ -46,6 +46,7 @@ impl Store {
         if tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3 WHERE id=?1 AND phase IN ('connected','reconcile')",params![run,hashed(&token),now()]).map_err(err)?!=1{return Err("Previous runtime changed during recovery".into());}
         if tx.execute("UPDATE pool_worker_transport_continuity SET session_hash=?2 WHERE run_id=?1 AND session_hash=?3",params![run,session.as_slice(),previous.as_slice()]).map_err(err)?!=1{return Err("Previous transport changed during recovery".into());}
         control::confirm_worker_restore_contact(&tx,&run,true)?;
+        let assignment=if assignment.is_some(){assignment}else{Self::bind_reserved_slot(&tx,&run,seat)?};
         let operations=if let Some(a)=&assignment{recent_operations(&tx,&run,&a.id)?}else{vec![]};
         event(&tx,&run,"runtime.transport_resumed","managed_mcp",assignment.as_ref().map(|a|a.chat_id.as_str()),"Previous opaque MCP session authenticated; same assignment retained, provider context not attested")?;
         tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();
@@ -119,7 +120,7 @@ impl Store {
             }
             seat
         }else{
-            let open=if role==pool::LEADER{free_slots(db)?}else{free_worker_slots(db)?};
+            let open=if role==pool::LEADER{free_leader_slots(db)?}else{free_worker_slots(db)?};
             match slot{Some(seat) if open[(seat-1)as usize]=>seat,Some(_)=>return Err("Requested recovery slot is occupied".into()),None=>open.iter().position(|v|*v).map(|p|p as i64+1).ok_or("No free slot for the enrolled identity")?}
         };
         let assignment=run.as_deref().map(|r|pool_assignment(db,r)).transpose()?.flatten();

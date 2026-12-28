@@ -279,6 +279,7 @@ impl Store {
                         WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id AND (coalesce(rec.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
                         AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND o.source IN ('desktop','dot'))));
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
+            DELETE FROM pool_slot_reservations WHERE NOT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=pool_slot_reservations.chat_id AND r.slot=pool_slot_reservations.slot AND a.ended_at IS NULL) AND NOT EXISTS(SELECT 1 FROM pool_slot_context c WHERE c.chat_id=pool_slot_reservations.chat_id);
             CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pool_enrolled_workspaces(
                 chat TEXT PRIMARY KEY NOT NULL REFERENCES pool_chats(id) ON DELETE CASCADE,
@@ -451,6 +452,7 @@ impl Store {
         if wrote == 0 {
             return Err("Chat cannot be archived".into());
         }
+        if archive {db.execute("DELETE FROM pool_slot_reservations WHERE chat_id=?1",[id]).map_err(err)?;}
         Ok(())
     }
 
@@ -539,13 +541,17 @@ impl Store {
             }
             Self::available_chat(&tx, chat, None)?;
         }
-        let open = free_worker_slots(&tx)?;
-        let slot = if let Some(s) = slot_hint {
+        let reserved=if let Some(chat)=chat{tx.query_row("SELECT slot FROM pool_slot_reservations WHERE chat_id=?1",[chat],|r|r.get::<_,i64>(0)).optional().map_err(err)?}else{None};
+        if reserved.is_some()&&slot_hint.is_some()&&reserved!=slot_hint{return Err("Conversation is reserved to a different slot".into());}
+        let mut open = free_worker_slots(&tx)?;
+        if slot_hint.is_none()&&reserved.is_none(){let mut q=tx.prepare("SELECT slot FROM pool_slot_reservations").map_err(err)?;for row in q.query_map([],|r|r.get::<_,i64>(0)).map_err(err)?{let s=row.map_err(err)?;if (1..=pool::SLOT_COUNT).contains(&s){open[(s-1)as usize]=false;}}}
+        let slot = if let Some(s) = slot_hint.or(reserved) {
             open[(s - 1) as usize].then_some(s)
         } else {
             open.iter().position(|v| *v).map(|p| p as i64 + 1)
         }
         .ok_or("No free agent slot")?;
+        if let Some(chat)=chat{if tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE slot=?1 AND chat_id<>?2)",params![slot,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Selected slot is reserved by another conversation".into());}}
         tx.execute(
             "INSERT INTO pool_runs(id,slot,model,role,minutes,phase,requested_chat,requested_at)
               VALUES (?1,?2,?3,?4,?5,'pending',?6,?7)",
@@ -743,8 +749,9 @@ impl Store {
         } else if seed_bound_fixture {
             chat.as_deref().map(|chat| Self::assign_pool_db(&tx,id,chat,pool::WORKER)).transpose()?
         } else {
-            // A launch hint is not a capability or an inbox binding.
-            None
+            // Only a pre-existing owner reservation binds a fresh generation;
+            // an unbound launch hint remains metadata.
+            Self::bind_reserved_slot(&tx,id,slot)?
         };
         let assignment=if assignment.is_some(){assignment}else{pool_assignment(&tx,id)?};
         tx.commit().map_err(err)?;
@@ -759,12 +766,47 @@ impl Store {
         })
     }
 
+    pub(super) fn reserve_worker_slot(db:&Connection,slot:i64,chat:&str)->Result<()> {
+        if !(1..=pool::SLOT_COUNT).contains(&slot){return Err("Invalid Worker slot".into());}
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Choose an unarchived managed conversation".into());}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE (slot=?1 AND chat_id<>?2) OR (chat_id=?2 AND slot<>?1))",params![slot,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Worker slot or conversation is reserved by another conversation or slot".into());}
+        db.execute("INSERT OR IGNORE INTO pool_slot_reservations(slot,chat_id) VALUES(?1,?2)",params![slot,chat]).map_err(err)?;Ok(())
+    }
+
+    /// Close only a terminal generation; preserve immutable signed origin and
+    /// contextual queue. Nothing here acknowledges or transfers authority.
+    pub(super) fn retire_slot_assignment(db:&Connection,run:&str,a:&Assignment)->Result<()> {
+        let slot:i64=db.query_row("SELECT slot FROM pool_runs WHERE id=?1 AND role='worker'",[run],|r|r.get(0)).map_err(err)?;
+        if control::operations_pending(db,&a.id)?{return Err("Previous operation is still pending or running".into());}
+        db.execute("INSERT OR IGNORE INTO pool_slot_context(message_id,chat_id,slot,reason)
+            SELECT m.id,a.chat_id,?2,'retired_generation' FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
+            JOIN pool_message_origin o ON o.message_id=m.id AND o.assignment_id=a.id AND o.run_id=a.run_id
+            LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE a.id=?1 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=a.run_id),0))
+            AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)",params![a.id,slot]).map_err(err)?;
+        Self::release_pool_db(db,run,&a.id,"Generation retired; pending messages preserved as historical context", "managed_mcp")?;
+        Self::reserve_worker_slot(db,slot,&a.chat_id)
+    }
+
+    pub(super) fn bind_reserved_slot(db:&Connection,run:&str,slot:i64)->Result<Option<Assignment>> {
+        let chat:Option<String>=db.query_row("SELECT chat_id FROM pool_slot_reservations WHERE slot=?1",[slot],|r|r.get(0)).optional().map_err(err)?;
+        let Some(chat)=chat else{return Ok(None)};
+        let old:Option<String>=db.query_row("SELECT a.run_id FROM pool_assignments a WHERE a.chat_id=?1 AND a.ended_at IS NULL",[&chat],|r|r.get(0)).optional().map_err(err)?;
+        if let Some(old)=old {
+            if old==run{return pool_assignment(db,run)}
+            let terminal:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='disconnected' AND slot=?2 AND NOT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=?1 AND t.phase IN ('pending','accepted')) AND NOT EXISTS(SELECT 1 FROM pool_controls x WHERE x.run_id=?1 AND x.kind IN ('restore','reset') AND x.state IN ('pending','accepted')))",params![old,slot],|r|r.get(0)).map_err(err)?;
+            if !terminal{return Err("Reserved conversation still has a nonterminal generation".into());}
+            if let Some(a)=pool_assignment(db,&old)?{Self::retire_slot_assignment(db,&old,&a)?;}
+        }
+        Self::assign_pool_db(db,run,&chat,pool::WORKER).map(Some)
+    }
+
     fn assign_pool_db(db: &Connection, run: &str, chat: &str, role: &str) -> Result<Assignment> {
         let leader_chat = Self::pool_leader_chat_id(db)?;
         if (role == pool::LEADER) != (leader_chat.as_deref() == Some(chat)) {
             return Err("The Leader conversation cannot be assigned to a Worker".into());
         }
         Self::available_chat(db, chat, Some(run))?;
+        if role==pool::WORKER {let slot:i64=db.query_row("SELECT slot FROM pool_runs WHERE id=?1",[run],|r|r.get(0)).map_err(err)?;Self::reserve_worker_slot(db,slot,chat)?;}
         let (live,busy):(bool,bool) = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='connected' AND role=?4 AND lease_expires_at>?2
                          AND last_seen>=?2-?3
@@ -923,6 +965,8 @@ impl Store {
             params![assignment, now()],
         )
         .map_err(err)?;
+        let preserve_context=(reason.starts_with("Runtime ended local")||reason.starts_with("Idle local route"))&&db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_context WHERE chat_id=?1)",[&chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !preserve_context {db.execute("DELETE FROM pool_slot_reservations WHERE chat_id=?1 AND slot=(SELECT slot FROM pool_runs WHERE id=?2 AND role='worker')",params![chat,run]).map_err(err)?;}
         db.execute("UPDATE agents SET session=NULL WHERE id=?1", [&chat])
             .map_err(err)?;
         db.execute("UPDATE pool_worker_idle SET state=CASE state WHEN 'first' THEN state ELSE 'between' END,
@@ -1654,6 +1698,14 @@ impl Store {
         Ok(WaitGuard{waiting:self.1.clone(),token:key,notify:self.2.clone()})
     }
 
+    pub(crate) fn reserved_historical_context(&self,run:&str,token:&str,assignment:&str)->Result<Value>{
+        let db=self.0.lock().unwrap();let r=check_runtime(&db,run,token)?;let a=check_assignment(&db,&r,assignment)?;
+        let mut q=db.prepare("SELECT m.id,m.text,c.reason FROM pool_slot_context c JOIN messages m ON m.id=c.message_id WHERE c.chat_id=?1 AND m.id<=?2 AND EXISTS(SELECT 1 FROM pool_slot_reservations q JOIN pool_runs r ON r.slot=q.slot WHERE q.chat_id=c.chat_id AND r.id=?3) ORDER BY m.id DESC LIMIT 8").map_err(err)?;
+        let mut rows=Vec::new();let mut bytes=0;
+        for row in q.query_map(params![a.chat_id,a.after_id,run],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(err)?{let (id,text,reason)=row.map_err(err)?;bytes+=text.len();if !rows.is_empty()&&bytes>192*1024{break;}rows.push(serde_json::json!({"message_id":id,"text":text,"reason":reason,"effective_authority":false}));}
+        rows.reverse();Ok(serde_json::json!(rows))
+    }
+
     pub(crate) fn managed_inbox(
         &self,
         run: &str,
@@ -1678,7 +1730,7 @@ impl Store {
                  LEFT JOIN message_images i ON i.message_id=m.id
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
-                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
+                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND NOT EXISTS(SELECT 1 FROM pool_slot_context c WHERE c.message_id=m.id AND c.reason='offline') AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
@@ -4427,10 +4479,14 @@ pub(super) fn has_active_leader(db: &Connection) -> Result<bool> {
 
 /// Reserve the highest vacant physical slot only while orchestration is on.
 /// Once a Leader occupies a seat, its own run already counts against capacity.
+pub(super) fn free_leader_slots(db:&Connection)->Result<[bool;pool::SLOT_COUNT as usize]>{
+    let mut open=free_slots(db)?;let mut q=db.prepare("SELECT slot FROM pool_slot_reservations").map_err(err)?;for row in q.query_map([],|r|r.get::<_,i64>(0)).map_err(err)?{let slot=row.map_err(err)?;if (1..=pool::SLOT_COUNT).contains(&slot){open[(slot-1)as usize]=false;}}Ok(open)
+}
+
 pub(super) fn free_worker_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as usize]> {
     let mut open = free_slots(db)?;
     if control::orchestrator_preference(db)? == Some(true) && !has_active_leader(db)? {
-        if let Some(reserved) = open.iter().rposition(|v| *v) {
+        if let Some(reserved) = free_leader_slots(db)?.iter().rposition(|v| *v) {
             open[reserved] = false;
         }
     }

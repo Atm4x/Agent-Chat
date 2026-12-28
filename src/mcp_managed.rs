@@ -213,7 +213,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A new MCP runtime/identity receives no previous assignment or authority. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true consumes that exact one-shot owner authorization without a second confirmation; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
+        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A fresh runtime gets a new identity and no previous execution authority; an owner-reserved slot binds its chat with a fresh assignment and read-only historical_pending_context. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true consumes that exact one-shot owner authorization without a second confirmation; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
         required: &[],
         optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
@@ -1130,13 +1130,17 @@ pub(super) async fn dispatch(
 pub(super) async fn connect_inbox(
     s:&Store,mut reply:Value,wait_ms:Option<&Value>,ctx:&RequestContext<RoleServer>,
 )->crate::store::Result<Value>{
-    let run=reply["run_id"].as_str().ok_or("Missing runtime binding")?;
-    let token=reply["runtime_token"].as_str().ok_or("Missing private runtime credential")?;
-    let page=match managed_inbox_poll(s,run,token,reply["assignment_id"].as_str(),wait_ms,ctx).await {
+    let run=reply["run_id"].as_str().ok_or("Missing runtime binding")?.to_owned();
+    let token=reply["runtime_token"].as_str().ok_or("Missing private runtime credential")?.to_owned();
+    let immediate=json!(0);
+    let context_before=reply["assignment_id"].as_str().map(|a|s.reserved_historical_context(&run,&token,a)).transpose()?.unwrap_or(json!([]));
+    let wait_ms=if context_before.as_array().is_some_and(|x|!x.is_empty()){Some(&immediate)}else{wait_ms};
+    let page=match managed_inbox_poll(s,&run,&token,reply["assignment_id"].as_str(),wait_ms,ctx).await {
         Ok(page)=>page,
         Err(_)=>json!({"inbox_outcome":"unknown","messages":[],"assignment_id":reply["assignment_id"],"next_action":"managed_read_inbox"}),
     };
     if let Some(fields)=page.as_object(){for (k,v) in fields{reply[k]=v.clone();}}
+    if let Some(a)=reply["assignment_id"].as_str(){let context=s.reserved_historical_context(&run,&token,a)?;if context.as_array().is_some_and(|x|!x.is_empty()){reply["historical_pending_context"]=context;reply["historical_context_authority"]=json!("read-only; fresh independently verified owner instruction required before effects");}}
     if let Some(host_ref)=reply["agent_ref"].as_str().map(|id|s.host_session_ref(id)).transpose()?.flatten(){
         reply["agent_name"]=json!(host_ref);
     }
@@ -1167,7 +1171,8 @@ async fn managed_inbox_poll(
                 // managed_inbox independently rechecks token and the same assignment
                 // in the delivery transaction; a raced release cannot route old content.
                 let messages=s.managed_inbox(run,token,exact)?;
-                return Ok(json!({"assignment":status["assignment"],"assignment_id":exact,"messages":messages,
+                let context=s.reserved_historical_context(run,token,exact)?;
+                return Ok(json!({"assignment":status["assignment"],"assignment_id":exact,"messages":messages,"historical_pending_context":context,"historical_context_authority":"read-only; fresh independently verified owner instruction required before effects",
                     "time_out":false,"next_action":"continue_inbox_while_host_permits"}));
             }
         }
@@ -1837,8 +1842,8 @@ pub(super) mod lifecycle_http_tests {
             let live=next.call("managed_connect",json!({"model":"gpt-6.2-sol","agent_ref":agent_ref,"wait_ms":0})).await;
             assert_ne!(live["agent_ref"],agent_ref);
             assert_ne!(live["run_id"],run);
-            assert!(live["assignment"].is_null());
-            assert!(live["assignment_id"].is_null());
+            assert_eq!(live["assignment"]["chat_id"],chat);
+            assert_ne!(live["assignment_id"],a.id);assert_eq!(live["historical_pending_context"][0]["effective_authority"],false);
             let free=json!({});
             let (routing,mid)=tokio::join!(
                 next.call("managed_read_inbox",with(&free,json!({"wait_ms":4000}))),
@@ -1855,7 +1860,7 @@ pub(super) mod lifecycle_http_tests {
             let tools=next.rpc("tools/list",json!({}),false).await;
             let inbox=tools["tools"].as_array().unwrap().iter().find(|t|t["name"]=="managed_read_inbox").unwrap();
             assert!(inbox["inputSchema"]["properties"].get("bind_on_assignment").is_none());
-            let exact=routing["assignment"]["id"].as_str().unwrap();
+            let exact=live["assignment_id"].as_str().unwrap();
             assert_ne!(a.id,exact);
             let bound=json!({});
             assert_eq!(routing["next_action"],"continue_inbox_while_host_permits");
@@ -2002,7 +2007,7 @@ pub(super) mod lifecycle_http_tests {
         let id=s.agent_ref_for_run(&old_run).unwrap().unwrap();
         s.select_chat_recipient(&chat,&id).unwrap();
         s.authorize_synthetic_owner_for_acceptance();
-        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&id)),"Historical offline hello",&[],None).unwrap();
+        let mid=s.fixture_legacy_offline_message(&chat,&id,"Historical offline hello").unwrap();
         assert!(!s.history(&chat).unwrap().iter().find(|m|m.id==mid).unwrap().delivered);
         let snap=admin.call("managed_admin_action",admin_args("snapshot",json!({}))).await;
         assert!(snap["agent_identities"].as_array().unwrap().iter().any(|a|a["agent_ref"]==id&&a["active_run"]==old_run&&a["enrolled"]==false));
@@ -2709,6 +2714,31 @@ print("Adapter exact continuity passed")
         server.abort();
     }
 
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn stable_slot_reservation_rebinds_exact_legacy_orphan_and_new_offline_chat_without_authority_transfer(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let folder=target.join(format!("slot-reservation-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&folder).unwrap();
+        let chat=s.create_pool_chat("Legacy orphan slot02",false).unwrap();s.set_project_root(&chat,Some(&folder)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut old=Client::connect_strict(url.clone()).await;let before=old.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;let old_agent=before["agent_ref"].as_str().unwrap();old.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        let legacy=s.fixture_legacy_offline_message(&chat,old_agent,"OLD signed pending").unwrap();
+        let mut fresh=Client::connect_strict(url.clone()).await;let new=fresh.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.3-astra"})).await;assert!(new["assignment"].is_null());assert_ne!(new["run_id"],before["run_id"]);
+        // Exact reported topology: fresh live generation at slot02 while an
+        // earlier terminal generation still has a disconnected assignment.
+        s.fixture_refresh_slot_reservations().unwrap();assert_eq!(s.fixture_slot_counts(2).unwrap().1,0);s.select_chat_recipient(&chat,new["agent_ref"].as_str().unwrap()).unwrap();
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::SelectedIdentity(new["agent_ref"].as_str().unwrap())),"Fresh authorized command",&[],None).unwrap();
+        let page=fresh.call("managed_read_inbox",json!({"wait_ms":0})).await;assert_eq!(page["assignment"]["chat_id"],chat);assert_eq!(page["messages"][0]["id"],mid);assert_eq!(page["historical_pending_context"][0]["message_id"],legacy);assert_eq!(page["historical_pending_context"][0]["effective_authority"],false);assert!(!s.history(&chat).unwrap().iter().find(|m|m.id==legacy).unwrap().delivered);
+        let denied=fresh.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":legacy,"expected_revision":1,"signature_state":"checking"}}),false).await;assert_eq!(denied["isError"],true);
+        assert_eq!(fresh.accept_fixture(json!({"message_id":mid})).await["acknowledged"],true);
+        let op=fresh.call("managed_exec_command",json!({"cmd":"Write-Output 'NEW_GENERATION'","owner_message_id":mid,"yield_time_ms":5000})).await;assert_eq!(op["exit_code"],0,"{op}");
+        let denied=fresh.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"Write-Output 'MUST_NOT_RUN'","owner_message_id":legacy}}),false).await;assert_eq!(denied["isError"],true);
+        let rev=page["messages"][0]["revision"].as_i64().unwrap();let final_=fresh.call("managed_send_message",json!({"kind":"final","jsx":"<Document><Text>Done</Text></Document>","request_id":"slot-context-final","reply_to":{"message_id":mid,"revision":rev},"finish_through_message_id":mid})).await;assert_eq!(final_["assignment_released"],true);
+        fresh.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        let second=s.create_pool_chat("Offline slot02 queue",false).unwrap();let runs_before=s.fixture_slot_counts(2).unwrap().0;let offline=s.send_user_to_recipient(&second,Some(crate::store::OutboundRecipient::Identity(new["agent_ref"].as_str().unwrap())),"Saved without synthetic generation",&[],None).unwrap();assert_eq!(s.fixture_slot_counts(2).unwrap(),(runs_before,0,Some(second.clone())));
+        let mut next=Client::connect_strict(url.clone()).await;let next_conn=next.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;assert_eq!(next_conn["assignment"]["chat_id"],second);assert_eq!(next_conn["messages"],json!([]));assert_eq!(next_conn["historical_pending_context"][0]["message_id"],offline);assert_eq!(next_conn["historical_pending_context"][0]["effective_authority"],false);
+        let mut foreign=Client::connect_strict(url).await;let other=foreign.call("managed_connect",json!({"slot_id":3})).await;assert!(other["assignment"].is_null());assert!(other.get("historical_pending_context").is_none());server.abort();std::fs::remove_dir(&folder).unwrap();
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn fresh_named_worker_prefers_last_vacant_slot_without_inheriting_offline_mail(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
@@ -2729,7 +2759,7 @@ print("Adapter exact continuity passed")
         let b_conn=b.call("managed_connect",json!({"model":"gpt-6.3-astra","agent_name":host_name})).await;
         assert_eq!(b_conn["slot"],7);
         assert_ne!(b_conn["agent_ref"],agent);
-        assert!(b_conn["assignment_id"].is_null());
+        assert_eq!(b_conn["assignment"]["chat_id"],chat);assert_eq!(b_conn["historical_pending_context"][0]["message_id"],mid);assert_eq!(b_conn["historical_pending_context"][0]["effective_authority"],false);
         assert_eq!(b_conn["messages"],json!([]));
         assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         // A known historical target is exact, even when its current occupant differs.
@@ -2745,7 +2775,7 @@ print("Adapter exact continuity passed")
         })).await;
         assert_eq!(restored["slot"],7,"prefer the explicitly referenced historical seat");
         assert_ne!(restored["agent_ref"],agent);
-        assert_eq!(restored["messages"],json!([]));
+        assert_eq!(restored["messages"],json!([]));assert_eq!(restored["assignment"]["chat_id"],chat);assert_eq!(restored["historical_pending_context"][0]["message_id"],mid);
         assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         let mut another=Client::connect_strict(url).await;
         let denied=another.rpc("tools/call",json!({"name":"managed_connect","arguments":{"model":"gpt-6.3-astra","agent_name":host_name}}),false).await;
@@ -2858,15 +2888,14 @@ print("Adapter exact continuity passed")
         other.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
         let conn=worker.call("managed_connect",json!({"model":"fixture","agent_ref":agent,"wait_ms":0})).await;
         assert_ne!(conn["agent_ref"],agent);
-        assert!(conn["assignment"].is_null());
+        assert_eq!(conn["assignment"]["chat_id"],chat);assert_eq!(conn["historical_pending_context"][0]["message_id"],mid);assert_eq!(conn["historical_pending_context"][0]["effective_authority"],false);
         assert_eq!(conn["messages"],json!([]));
         assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         let rejected=worker.rpc("tools/call",json!({"name":"managed_connect","arguments":{"agent_ref":agent,"agent_credential":"retired fixture"}}),false).await;
         assert_eq!(rejected["isError"],true);
         let fresh_id=conn["agent_ref"].as_str().unwrap();
-        let old_chat=chat;
+        let old_chat=chat.clone();
         let old_mid=mid;
-        let chat=s.create_pool_chat("Synthetic owner-routed new recipient",false).unwrap();
         let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(fresh_id)),"New explicitly routed hello",&[],None).unwrap();
         let page=worker.call("managed_read_inbox",json!({})).await;
         assert_eq!(page["messages"][0]["id"],mid);

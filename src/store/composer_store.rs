@@ -58,6 +58,7 @@ impl Store {
          JOIN pool_runs current ON current.id=l.run_id AND current.role='worker'
          JOIN pool_agent_runs new_ar ON new_ar.run_id=current.id
          WHERE l.slot=coalesce(
+           (SELECT slot FROM pool_slot_reservations q WHERE q.chat_id=s.chat_id),
            (SELECT old.slot FROM pool_agent_runs old_ar JOIN pool_runs old ON old.id=old_ar.run_id
             WHERE old_ar.agent_ref=s.agent_ref AND old.connected_at IS NOT NULL ORDER BY old.rowid DESC LIMIT 1),
            (SELECT old.slot FROM pool_agent_pending_addresses p JOIN pool_runs old ON old.id=p.previous_run_id WHERE p.agent_ref=s.agent_ref))),
@@ -77,13 +78,15 @@ impl Store {
         if !self.list_agent_identities()?.iter().any(|a|a.agent_ref==agent_ref&&a.role==crate::pool::WORKER){
             return Err("Choose an authorized Worker.".into());
         }
-        let db=self.0.lock().unwrap();
+        let mut conn=self.0.lock().unwrap();let db=conn.transaction().map_err(err)?;
         if !Self::is_pool_chat(&db,chat)? || Self::pool_leader_chat_id(&db)?.as_deref()==Some(chat){
             return Err("Choose a regular managed chat for this Worker.".into());
         }
+        let selected_slot:Option<i64>=db.query_row("SELECT r.slot FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id WHERE ar.agent_ref=?1 ORDER BY r.rowid DESC LIMIT 1",[agent_ref],|r|r.get(0)).optional().map_err(err)?;
+        if let Some(slot)=selected_slot {db.execute("DELETE FROM pool_slot_reservations WHERE chat_id=?1 AND slot<>?2 AND NOT EXISTS(SELECT 1 FROM pool_assignments a WHERE a.chat_id=?1 AND a.ended_at IS NULL)",params![chat,slot]).map_err(err)?;}
         db.execute("INSERT INTO chat_recipient_selection(chat_id,agent_ref) VALUES(?1,?2)
             ON CONFLICT(chat_id) DO UPDATE SET agent_ref=excluded.agent_ref",params![chat,agent_ref]).map_err(err)?;
-        Ok(())
+        db.commit().map_err(err)?;Ok(())
     }
     pub(super) fn expire_questions(db: &Connection, agent: &str) -> Result<()> {
         db.execute(
@@ -278,11 +281,11 @@ impl Store {
             }
         }
         let assigned=match recipient {
-            Some(OutboundRecipient::Identity(agent_ref))=>Some(Self::prepare_offline_identity_run_in(&db,agent_ref,id)?),
+            Some(OutboundRecipient::Identity(agent_ref))=>Self::prepare_offline_identity_run_in(&db,agent_ref,id)?,
             Some(OutboundRecipient::SelectedIdentity(agent_ref))=>{
                 let selected:Option<String>=Self::selected_recipient_in(&db,id)?;
                 if selected.as_deref()!=Some(agent_ref){return Err("Selected slot changed while sending; draft was kept. Retry after the recipient refreshes.".into());}
-                Some(Self::prepare_offline_identity_run_in(&db,agent_ref,id)?)
+                Self::prepare_offline_identity_run_in(&db,agent_ref,id)?
             },
             Some(OutboundRecipient::AvailableWorker(run))=>Some(Self::claim_worker_for_owner_send(&db,run,id)?),
             Some(OutboundRecipient::Assignment(id))=>Some(id.to_owned()),
@@ -303,6 +306,9 @@ impl Store {
         .map_err(err)?;
         let mid = db.last_insert_rowid();
         if let Some(assignment)=assignment{Self::record_pool_outbound(&db,mid,assignment)?;}
+        else if matches!(recipient,Some(OutboundRecipient::Identity(_)|OutboundRecipient::SelectedIdentity(_))){
+            db.execute("INSERT INTO pool_slot_context(message_id,chat_id,slot,reason) SELECT ?1,chat_id,slot,'offline' FROM pool_slot_reservations WHERE chat_id=?2",params![mid,id]).map_err(err)?;
+        }
         db.execute(
             "INSERT INTO message_composer(message_id,attachments) VALUES(?1,?2)",
             params![mid, json(&paths)?],
@@ -314,7 +320,7 @@ impl Store {
             Self::insert_chat_artifact(&db,id,record,draft,None)?;
         }
         Self::invalidate_steered_mutations(&db, id)?;
-        self.commit_local_message(db, id, session.as_deref(), mid, text)?;
+        self.commit_local_message(db, id, if assignment.is_none()&&matches!(recipient,Some(OutboundRecipient::Identity(_)|OutboundRecipient::SelectedIdentity(_))){None}else{session.as_deref()}, mid, text)?;
         Ok(mid)
     }
 }

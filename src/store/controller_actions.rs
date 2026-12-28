@@ -97,7 +97,8 @@ impl Store{
                 for (index,free) in free.iter().enumerate(){
                     let seat=(index+1) as i64;
                     let blocker=Self::worker_connect_blocker(&tx,seat)?;
-                    directory.push(json_macro!({"slot_id":seat,"available":free,"worker_connect_ready":blocker.is_none(),
+                    let reserved:Option<String>=tx.query_row("SELECT chat_id FROM pool_slot_reservations WHERE slot=?1",[seat],|r|r.get(0)).optional().map_err(err)?;
+                    directory.push(json_macro!({"slot_id":seat,"reserved_chat_id":reserved,"available":free,"worker_connect_ready":blocker.is_none(),
                         "worker_connect_blocker":blocker,"runtime":routes.get(&seat),"last_binding":previous.get(&seat)}));
                 }
                 view["slot_directory"]=json_macro!(directory);
