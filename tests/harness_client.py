@@ -223,7 +223,7 @@ def main():
                 scope=dict(message_id=cmd["message_id"],expected_revision=item["revision"] or 0)
                 begin=receive_sidecar(client.call("managed_report_signature_check",**scope,signature_state="checking"),"managed_report_signature_check")
                 bundle=begin["proof"]["proof"]
-                verified = managed_verifier.verify_message(cmd["message_id"],cmd["text"].encode(),bundle)
+                verified = managed_verifier.verify_message(cmd["message_id"],cmd["text"].encode(),bundle,attachments=item["attachments"],question_answer=item.get("question_answer"),image=item.get("image"),reservation_scope=item.get("owner_reservation_scope"),expected_revision=item["revision"])
                 verdict=receive_sidecar(client.call("managed_report_signature_check",**scope,signature_state="verified"),"managed_report_signature_check")
                 assert verdict["acknowledged"]
                 emit({"verified":True, "current_owner_message":bundle["current_owner_message"],

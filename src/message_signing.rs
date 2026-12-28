@@ -59,6 +59,7 @@ pub struct Receipt {
 // One genuine owner presence, one process-local signing key. Neither the key
 // nor a particular message can grant an execution capability.
 const DEVICE_DOMAIN: &[u8] = b"agent-chat/managed-owner-message/v1\0";
+const RESERVATION_DOMAIN: &[u8] = b"agent-chat/managed-owner-message/v2\0";
 const DEVICE_RECEIPTS: usize = 6 * RETAINED_MESSAGES;
 
 #[derive(Clone, Debug, Serialize)]
@@ -68,22 +69,30 @@ pub(crate) struct DeviceSigningProof {
     pub assertion: approval::Assertion,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(crate) struct DeviceMessageScope {
     pub chat_id: String,
+    #[serde(default,skip_serializing_if="String::is_empty")]
     pub run_id: String,
     pub recipient_role: String,
+    #[serde(default,skip_serializing_if="String::is_empty")]
     pub assignment_id: String,
     pub message_id: i64,
     pub revision: i64,
     pub project_sha256: Option<String>,
     pub execution_epoch: i64,
     pub project_write_epoch: i64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub reservation_id: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub slot: Option<i64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub profile_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct DeviceSignedBody {
-    version: u8,
+    pub(crate) version: u8,
     owner: &'static str,
     device_id: String,
     app_instance_id: String,
@@ -91,7 +100,7 @@ pub(crate) struct DeviceSignedBody {
     pub scope: DeviceMessageScope,
     message_sha256: String,
     signed_at: u64,
-    expires_at: i64,
+    pub(crate) expires_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,7 +115,7 @@ impl DeviceReceipt {
         if self.body.message_sha256!=approval::b64(&approval::hash(&wire)) {
             return Err("Signed owner message payload changed".into());
         }
-        let mut signed=DEVICE_DOMAIN.to_vec();
+        let mut signed=if self.body.version==2 {RESERVATION_DOMAIN}else{DEVICE_DOMAIN}.to_vec();
         signed.extend(serde_json::to_vec(&self.body).map_err(|e|e.to_string())?);
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519,approval::decode(public_key)?)
             .verify(&signed,&approval::decode(&self.signature)?)
@@ -183,7 +192,7 @@ impl Signing {
     pub(crate) fn device_receipt(&self, epoch: &str, assignment: &str, id: i64, now: u64) -> Option<&DeviceReceipt> {
         self.device_proof(epoch, now)?;
         self.active_device.as_ref()?.receipts.iter().rev()
-            .find(|r| r.body.scope.assignment_id == assignment && r.body.scope.message_id == id)
+            .find(|r| r.body.scope.message_id == id && (r.body.scope.assignment_id == assignment || r.body.version==2))
     }
 
     pub(crate) fn sign_device(
@@ -194,12 +203,12 @@ impl Signing {
         let p = &g.proof.authorization;
         let payload = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         let body = DeviceSignedBody {
-            version: 1, owner: "owner", device_id: p.device_id.clone(),
+            version: if scope.reservation_id.is_some(){2}else{1}, owner: "owner", device_id: p.device_id.clone(),
             app_instance_id: p.instance_id.clone(), authorization_id: epoch.into(),
             scope, message_sha256: approval::b64(&approval::hash(&payload)), signed_at: now,
             expires_at: p.lease_expires_at,
         };
-        let mut signed = DEVICE_DOMAIN.to_vec();
+        let mut signed = if body.version==2 {RESERVATION_DOMAIN}else{DEVICE_DOMAIN}.to_vec();
         signed.extend(serde_json::to_vec(&body).map_err(|e| e.to_string())?);
         Ok(DeviceReceipt { signature: approval::b64(g.key.key.sign(&signed).as_ref()), body })
     }

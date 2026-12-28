@@ -50,3 +50,14 @@ const cross=structuredClone(original);
 cross.proof.delegation.assertion.signature=rsaInput.proof.delegation.assertion.signature;
 assert.equal(verifyOwner(pin,cross,now),false);
 console.log('Native V8 owner verifier: valid ES256 and RS256 accepted; alteration, missing/wrong role, revision, binding, replay, missing proof, wrong pin, expiry and cross-algorithm attempts rejected.');
+
+const [v2pin,v2,now2]=JSON.parse(execFileSync(python,['-B','-c','import sys,json,time;sys.path.insert(0,"tests");from managed_verifier_cli import fixture;p,i=fixture(stable=True);print(json.dumps([p,i,int(time.time())]))'],{encoding:'utf8'}));
+assert.equal(verifyOwner(v2pin,v2,now2),true);
+const replacement=structuredClone(v2);replacement.route.run_id='new-generation';replacement.route.assignment_id='new-assignment';
+assert.equal(verifyOwner(v2pin,replacement,now2),true);
+for(const key of ['chat_id','reservation_id','slot','profile_sha256','project_sha256','execution_epoch','project_write_epoch','recipient_role']) {
+ const wrong=structuredClone(v2);wrong.route[key]='changed';assert.equal(verifyOwner(v2pin,wrong,now2),false,key);
+}
+const bad=structuredClone(v2);bad.payload.text+='tampered';assert.equal(verifyOwner(v2pin,bad,now2),false);
+assert.equal(verifyOwner(v2pin,v2,now2+3600),false);
+console.log('Stable v2 receipt: replacement route accepted only with the same reservation, scope, revision and grant; wrong scope/tamper/expiry rejected.');

@@ -591,26 +591,31 @@ impl Store {
         let binding=session.map(approval::session_id);
         let mut receipt=None;
         let mut used_legacy=false;
-        if let Some(binding)=binding.as_deref() {
-            let scope=if managed && lease.is_some() {
-                Some(Self::managed_owner_message_scope(&db,id,mid)?
-                    .ok_or("Managed message has no current recipient provenance")?)
-            } else {None};
-            let legacy=!managed && signer.remaining(id,binding,now)>0;
-            if scope.is_some() || legacy {
-                let (paths,answer,image):(String,Option<String>,Option<String>)=db.query_row("SELECT coalesce((SELECT attachments FROM message_composer WHERE message_id=?1),'[]'),(SELECT question_answer FROM message_composer WHERE message_id=?1),(SELECT info FROM message_images WHERE message_id=?1)",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(err)?;
-                let attachments:Vec<String>=from_json(&paths)?;
-                let question_answer:Option<QuestionAnswer>=answer.as_deref().map(from_json).transpose()?;
-                let image:Option<crate::attachments::ImageInfo>=image.as_deref().map(from_json).transpose()?;
-                let payload=crate::message_signing::MessagePayload{text,attachments:&attachments,question_answer:question_answer.as_ref(),image:image.as_ref()};
-                if let (Some(scope),Some((epoch,_)))=(scope,&lease) {
-                    let signed=signer.sign_device(epoch,scope,&payload,now)?;
-                    Self::audit(&db,id,"owner_message.signed",Some(mid),Some(signed.body.scope.revision),"device_message_authorization")?;
-                    receipt=Some(signed);
-                } else if legacy {
-                    signer.sign(id,binding,mid,&payload,now)?;
-                    used_legacy=true;
+        let scope=if managed && lease.is_some() {
+            let stable=Self::reservation_message_scope(&db,id,mid)?;
+            // Legacy migration fixtures must issue real v1 signatures, not
+            // erase v2 metadata and claim that the resulting DB is old-format.
+            #[cfg(test)]
+            let stable=if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='table' AND name='fixture_owner_v1')",[],|r|r.get::<_,bool>(0)).map_err(err)?{None}else{stable};
+            if stable.is_some(){stable}else if binding.is_some(){Some(Self::managed_owner_message_scope(&db,id,mid)?.ok_or("Managed message has no current recipient provenance")?)}else{None}
+        }else{None};
+        let legacy=!managed && binding.as_deref().is_some_and(|b|signer.remaining(id,b,now)>0);
+        if scope.is_some() || legacy {
+            let (paths,answer,image):(String,Option<String>,Option<String>)=db.query_row("SELECT coalesce((SELECT attachments FROM message_composer WHERE message_id=?1),'[]'),(SELECT question_answer FROM message_composer WHERE message_id=?1),(SELECT info FROM message_images WHERE message_id=?1)",[mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(err)?;
+            let attachments:Vec<String>=from_json(&paths)?;
+            let question_answer:Option<QuestionAnswer>=answer.as_deref().map(from_json).transpose()?;
+            let image:Option<crate::attachments::ImageInfo>=image.as_deref().map(from_json).transpose()?;
+            let payload=crate::message_signing::MessagePayload{text,attachments:&attachments,question_answer:question_answer.as_ref(),image:image.as_ref()};
+            if let (Some(scope),Some((epoch,expires)))=(scope,&lease) {
+                let signed=signer.sign_device(epoch,scope,&payload,now)?;
+                if let Some(reservation)=signed.body.scope.reservation_id.as_ref(){
+                    db.execute("INSERT INTO pool_reservation_owner_tasks(message_id,reservation_id,chat_id,revision,authorization_epoch,expires_at,scope,run_id,assignment_id) VALUES(?1,?2,?3,?4,?5,?6,?7,(SELECT run_id FROM pool_message_origin WHERE message_id=?1),(SELECT assignment_id FROM pool_message_origin WHERE message_id=?1))",params![mid,reservation,id,signed.body.scope.revision,epoch,expires,json(&signed.body.scope)?]).map_err(err)?;
                 }
+                Self::audit(&db,id,"owner_message.signed",Some(mid),Some(signed.body.scope.revision),"device_message_authorization")?;
+                receipt=Some(signed);
+            } else if legacy {
+                signer.sign(id,binding.as_deref().expect("legacy binding"),mid,&payload,now)?;
+                used_legacy=true;
             }
         }
         if managed && receipt.is_none(){Self::audit(&db,id,"owner_message.unsigned",Some(mid),None,"no_signature_created")?;}

@@ -9,7 +9,7 @@ pub struct PermissionRequest { pub request_id:String,pub root:String,pub mode:St
 fn rank(mode:&str)->u8{match mode{"read"=>1,"project"=>2,"host"=>3,"host_parallel"=>4,_=>0}}
 impl Store {
     pub(super) fn init_execution_access(db:&Connection)->Result<()> {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS execution_access(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,root TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('disabled','read','project','host','host_parallel')),epoch INTEGER NOT NULL,native_shell INTEGER NOT NULL DEFAULT 0 CHECK(native_shell IN (0,1))); CREATE TABLE IF NOT EXISTS proxy_access_epoch(message_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE,epoch INTEGER NOT NULL);").map_err(err)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS execution_access(agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,root TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('disabled','read','project','host','host_parallel')),epoch INTEGER NOT NULL,native_shell INTEGER NOT NULL DEFAULT 0 CHECK(native_shell IN (0,1))); CREATE TABLE IF NOT EXISTS pool_owner_policy_epoch(chat TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,epoch INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS proxy_access_epoch(message_id INTEGER PRIMARY KEY REFERENCES proxy_calls(message_id) ON DELETE CASCADE,epoch INTEGER NOT NULL);").map_err(err)?;
         let has_native_shell:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_access') WHERE name='native_shell')",[],|r|r.get(0)).map_err(err)?;
         if !has_native_shell {db.execute_batch("ALTER TABLE execution_access ADD COLUMN native_shell INTEGER NOT NULL DEFAULT 0 CHECK(native_shell IN (0,1));").map_err(err)?;}
         let ddl="CREATE TABLE IF NOT EXISTS operation_permissions(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,request_id TEXT NOT NULL,session_id TEXT NOT NULL,root TEXT NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('read','project','host','sensitive')),title TEXT NOT NULL,reason TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','active','declined','revoked','expired')),lifetime TEXT CHECK(lifetime IN ('connection','persistent')),created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(agent,request_id));";
@@ -131,6 +131,10 @@ impl Store {
         Self::audit(&db,id,"access.changed",None,None,mode)?;db.commit().map_err(err)?;drop(conn);self.2.notify_waiters();Ok(())
     }
     pub(super) fn advance_managed_execution_epoch(db:&Connection,id:&str)->Result<()> {
+        db.execute("INSERT INTO pool_owner_policy_epoch(chat,epoch) VALUES(?1,1) ON CONFLICT(chat) DO UPDATE SET epoch=epoch+1",[id]).map_err(err)?;
+        Self::advance_generation_execution_epoch(db,id)
+    }
+    fn advance_generation_execution_epoch(db:&Connection,id:&str)->Result<()> {
         // This baseline is only a revision fence for managed chats. Actual
         // native command authority is the separate explicit chat profile.
         db.execute("INSERT INTO execution_access(agent,root,mode,epoch,native_shell) VALUES(?1,'','disabled',1,0)
@@ -139,7 +143,7 @@ impl Store {
         Ok(())
     }
     pub(super) fn revoke_managed_assignment_execution(db:&Connection,id:&str)->Result<()> {
-        Self::advance_managed_execution_epoch(db,id)?;
+        Self::advance_generation_execution_epoch(db,id)?;
         db.execute("UPDATE operation_permissions SET status='revoked' WHERE agent=?1 AND status IN ('pending','active')",[id]).map_err(err)?;
         Ok(())
     }

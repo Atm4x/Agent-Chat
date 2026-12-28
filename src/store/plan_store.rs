@@ -142,7 +142,7 @@ impl Store {
             Self::decorate_plan(&db,&a.chat_id,&mut receipt)?;
             return Ok(receipt);
         }
-        Self::pool_mutation_revision(&db, &a.chat_id, a.after_id)?;
+        Self::pool_mutation_revision(&db, &a.chat_id, &a.id)?;
         let current:Option<i64>=db.query_row(
             "SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
              JOIN agent_receipts r ON r.message_id=m.id

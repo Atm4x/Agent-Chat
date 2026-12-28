@@ -695,7 +695,10 @@ class OwnerVerifier:
         if not isinstance(scoped,dict) or scoped.get("kind")!="owner":
             return {**refused,"dependency":"owner_proof"}, "unavailable"
         proof = scoped.get("proof")
-        route = {**self.route,"run_id":auth["run_id"],"assignment_id":aid}
+        scope=item.get("owner_reservation_scope") or {}
+        if not isinstance(scope,dict) or any(k in self.route and self.route[k]!=v for k,v in scope.items()):
+            return {**refused,"dependency":"reservation_scope"}, "unavailable"
+        route = {**scope,**self.route,"run_id":auth["run_id"],"assignment_id":aid}
         if not all(route.get(k) for k in ("device_id","app_instance_id","chat_id","recipient_role")):
             return {**refused,"dependency":"exact_route"}, "unavailable"
         payload = {k:item[k] for k in ("text","attachments","question_answer","image")}

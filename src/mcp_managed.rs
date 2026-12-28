@@ -213,7 +213,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_connect", effects: ToolEffects::A("Connects a new unassigned Worker or authenticates an existing identity. Never replaces another agent or changes authorization policy."),
-        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A fresh runtime gets a new identity and no previous execution authority; an owner-reserved slot binds its chat with a fresh assignment and read-only historical_pending_context. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true consumes that exact one-shot owner authorization without a second confirmation; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
+        description: "Worker connects directly; all metadata optional. An explicit slot_id or known slot resolved from agent_ref/agent_name is an exact target: if occupied or unsettled, returns a specific error without selecting another slot. Omitting all known targets selects a free slot. Identity metadata never authenticates. A fresh runtime gets a new identity and no previous execution authority; an owner-reserved slot binds its chat with a fresh assignment. Never-accepted v2 owner tasks for the exact still-current reservation and Hello grant can appear in messages with owner_reservation_scope for independent verification. Legacy or unavailable context stays read-only historical_pending_context. A trusted host retaining its opaque previous MCP transport can privately authenticate continuity; no model credential is required. Only if that proof is lost and the owner explicitly requested Restore on an unfinished Worker route, restore=true consumes that exact one-shot owner authorization without a second confirmation; original unfinished instructions must be independently verified again. The separate Leader restore also requires owner confirmation. Returns first addressed inbox, not history or host attestation.",
         required: &[],
         optional: &["model","agent_ref","slot_id","wait_ms","agent_name","restore"],
     },
@@ -2230,7 +2230,7 @@ pub(super) mod lifecycle_http_tests {
         let root=target.join(format!("worker-supersession-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
         let path=root.join("isolated.sqlite3");
         assert!(std::process::Command::new("git").args(["init","--quiet"]).current_dir(&root).status().unwrap().success());
-        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let s=Store::open_with_desktop(&path,true).unwrap();s.fixture_use_legacy_owner_v1().unwrap();s.authorize_synthetic_owner_for_acceptance();
         let chat=s.create_pool_chat("Recovered CFMD fixture",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut admin=Client::connect_strict(url.clone()).await;
@@ -2240,7 +2240,7 @@ pub(super) mod lifecycle_http_tests {
         admin.close().await;
         let mut old=Client::connect_strict(url).await;let conn=old.call("managed_connect",json!({"model":"gpt-6.2-sol","slot_id":1})).await;let run=conn["run_id"].as_str().unwrap();let agent=conn["agent_ref"].as_str().unwrap();let assignment=s.assign_pool_runtime(run,&chat).unwrap().id;
         let send=|store:&Store,text:&str|store.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Assignment(&assignment)),text,&[],None).unwrap();
-        let mut historical=vec![send(&s,"Old signed instruction one")];old.call("managed_read_inbox",json!({})).await;old.accept_fixture(json!({"message_id":historical[0]})).await;
+        let mut historical=vec![send(&s,"Old signed instruction one")];old.call("managed_read_inbox",json!({})).await;old.accept_fixture(json!({"message_id":historical[0]})).await;assert_eq!(old.fixture_proofs[&historical[0]]["receipt"]["body"]["version"],1);
         let receipt=old.call("managed_exec_command",json!({"cmd":r#"python -c "print('original receipt')""#,"owner_message_id":historical[0],"request_id":"recovery-old-operation"})).await;
         let op=receipt["operation_id"].as_i64().unwrap();assert_eq!(receipt["exit_code"],0);
         for text in ["Old signed instruction two","Old signed instruction three","Old signed instruction four","Old signed instruction five"]{historical.push(send(&s,text));}
@@ -2248,7 +2248,7 @@ pub(super) mod lifecycle_http_tests {
         // The v18 handoff event had only whole-second timestamps. Make the
         // old prefix provably earlier than the event without changing clocks.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
+        let s=Store::open_with_desktop(&path,true).unwrap();s.fixture_use_legacy_owner_v1().unwrap();s.authorize_synthetic_owner_for_acceptance();s.queue_pool_replacement(run,"restore").unwrap();
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
         let mut legacy=Client::connect_strict(url).await;let restore=json!({"restore":true,"agent_ref":agent,"slot_id":1});
         let handed=legacy.call("managed_connect",restore.clone()).await;
@@ -2289,7 +2289,7 @@ pub(super) mod lifecycle_http_tests {
         assert_eq!(initial["proof"]["proof"]["current_owner_message"],true);
         if let Some(bundle)=std::env::var_os("AGENT_CHAT_TEST_REVIEWED_VERIFIER"){
             use std::{io::Write,process::{Command,Stdio}};
-            let packet=json!({"pin":pin,"packet":{"route":{"device_id":s.device_id(),"app_instance_id":s.instance_id(),"chat_id":chat,"run_id":run,"assignment_id":assignment,"recipient_role":"worker"},"message_id":current,"revision":rev,"replay_after":{"message_id":0,"revision":0},"payload":{"text":item["text"],"attachments":item["attachments"],"question_answer":item["question_answer"],"image":item["image"]},"proof":initial["proof"]["proof"]}});
+            let mut route=json!({"device_id":s.device_id(),"app_instance_id":s.instance_id(),"chat_id":chat,"run_id":run,"assignment_id":assignment,"recipient_role":"worker"});if let Some(sc)=item["owner_reservation_scope"].as_object(){route.as_object_mut().unwrap().extend(sc.clone());}let packet=json!({"pin":pin,"packet":{"route":route,"message_id":current,"revision":rev,"replay_after":{"message_id":0,"revision":0},"payload":{"text":item["text"],"attachments":item["attachments"],"question_answer":item["question_answer"],"image":item["image"]},"proof":initial["proof"]["proof"]}});
             let mut independent=Command::new("node").arg("-e").arg("const fs=require('node:fs'),vm=require('node:vm');const {pin,packet}=JSON.parse(fs.readFileSync(0,'utf8'));const c=vm.createContext({});vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c);const verify=vm.runInContext('Verifier.verifyOwner',c);process.exit(verify(pin,packet,Math.floor(Date.now()/1000))===true?0:2);").arg(bundle).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
             independent.stdin.take().unwrap().write_all(packet.to_string().as_bytes()).unwrap();assert!(independent.wait().unwrap().success());
         }
@@ -2566,14 +2566,14 @@ print("Adapter exact continuity passed")
         let check=|state|json!({"message_id":mid,"expected_revision":revision,"signature_state":state});
         let begin=worker.call("managed_report_signature_check",check("checking")).await;
         assert_eq!(begin["proof"]["kind"],"owner");
-        assert_eq!(begin["proof"]["proof"]["receipt"]["body"]["scope"]["run_id"],conn["run_id"]);
+        assert_eq!(begin["proof"]["proof"]["receipt"]["body"]["version"],2);assert_eq!(begin["proof"]["proof"]["receipt"]["body"]["scope"]["reservation_id"],conn["messages"][0]["owner_reservation_scope"]["reservation_id"]);
         assert_eq!(begin["proof"]["proof"]["receipt"]["body"]["scope"]["recipient_role"],"worker");
         if let Some(bundle)=std::env::var_os("AGENT_CHAT_TEST_REVIEWED_VERIFIER") {
             use std::{io::Write,process::{Command,Stdio}};
             let m=&conn["messages"][0];
+            let mut route=json!({"device_id":s.device_id(),"app_instance_id":s.instance_id(),"chat_id":chat,"run_id":conn["run_id"],"assignment_id":conn["assignment_id"],"recipient_role":"worker"});route.as_object_mut().unwrap().extend(m["owner_reservation_scope"].as_object().unwrap().clone());
             let input=json!({"pin":independent_owner_pin,"packet":{
-                "route":{"device_id":s.device_id(),"app_instance_id":s.instance_id(),
-                         "chat_id":chat,"run_id":conn["run_id"],"assignment_id":conn["assignment_id"],"recipient_role":"worker"},
+                "route":route,
                 "message_id":mid,"revision":revision,"replay_after":{"message_id":0,"revision":0},
                 "payload":{"text":m["text"],"attachments":m["attachments"],"question_answer":m["question_answer"],"image":m["image"]},
                 "proof":begin["proof"]["proof"]
@@ -2715,6 +2715,120 @@ print("Adapter exact continuity passed")
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn reservation_v2_offline_signed_task_is_verified_and_executed_without_resend(){
+        use std::{io::Write,process::{Command,Stdio}};
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let pin=s.authorize_synthetic_owner_for_acceptance();
+        let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let folder=target.join(format!("reservation-v2-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&folder).unwrap();
+        let chat=s.create_pool_chat("V2 offline signed task",false).unwrap();s.set_project_root(&chat,Some(&folder)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut previous=Client::connect_strict(url.clone()).await;let old=previous.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;previous.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        let runs=s.fixture_slot_counts(2).unwrap().0;
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(old["agent_ref"].as_str().unwrap())),"Write the exact fixture",&[],None).unwrap();
+        assert_eq!(s.fixture_slot_counts(2).unwrap(),(runs,0,Some(chat.clone())));
+        let mut other=Client::connect_strict(url.clone()).await;let unrelated=other.call("managed_connect",json!({"slot_id":3})).await;assert!(unrelated["assignment"].is_null());
+        let mut first=Client::connect_strict(url.clone()).await;let first_conn=first.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;
+        assert_eq!(first_conn["assignment"]["chat_id"],chat);let first_item=&first_conn["messages"][0];assert_eq!(first_item["id"],mid);assert_eq!(first_item["owner_receipt_available"],true);
+        let rev=first_item["revision"].as_i64().unwrap();let check=|state|json!({"message_id":mid,"expected_revision":rev,"signature_state":state});
+        let original=first.call("managed_report_signature_check",check("checking")).await["proof"]["proof"]["receipt"].clone();assert_eq!(original["body"]["version"],2);
+        let previous_transport=first.retained_transport_fixture();first.close().await;
+        let mut continued=Client::connect_strict(url.clone()).await;let same=continued.resume_transport_fixture(previous_transport,json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;
+        assert_eq!(same["run_id"],first_conn["run_id"]);assert_eq!(same["assignment_id"],first_conn["assignment_id"]);
+        assert_eq!(continued.call("managed_report_signature_check",check("checking")).await["proof"]["proof"]["receipt"],original);
+        let dead=continued.retained_transport_fixture();continued.close().await;
+        // Actual DELETE has revoked the local route. No accepted instruction
+        // or pending/unknown effect exists, so no extra owner Restore is needed.
+        let mut a=Client::connect_strict(url.clone()).await;let mut b=Client::connect_strict(url.clone()).await;
+        let open=json!({"name":"managed_connect","arguments":{"slot_id":2,"model":"gpt-6.3-astra"}});
+        let (ar,br)=tokio::join!(a.rpc("tools/call",open.clone(),false),b.rpc("tools/call",open,false));
+        let (mut next,conn,mut contender)=match (ar["isError"].as_bool().unwrap_or(false),br["isError"].as_bool().unwrap_or(false)){
+            (false,true)=>(a,ar["structuredContent"].clone(),b),(true,false)=>(b,br["structuredContent"].clone(),a),x=>panic!("single replacement winner: {x:?}")};
+        assert_ne!(first_conn["run_id"],conn["run_id"]);assert_ne!(first_conn["assignment_id"],conn["assignment_id"]);assert_eq!(conn["assignment"]["chat_id"],chat);let item=&conn["messages"][0];assert_eq!(item["id"],mid);assert_eq!(item["owner_receipt_available"],true);assert_eq!(item["signature_present"],true);assert!(conn["historical_pending_context"].as_array().is_none_or(|a|a.is_empty()));
+        assert_eq!(item["owner_reservation_scope"],first_item["owner_reservation_scope"]);
+        assert_eq!(contender.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":2}}),false).await["isError"],true);
+        contender.previous_session=Some(dead);assert_eq!(contender.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":2}}),false).await["isError"],true);contender.previous_session=None;
+        assert_eq!(other.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check("checking")}),false).await["isError"],true);
+        let begin=next.call("managed_report_signature_check",check("checking")).await;
+        assert_eq!(begin["proof"]["proof"]["receipt"],original);
+        let mut route=json!({"device_id":s.device_id(),"app_instance_id":s.instance_id(),"chat_id":chat,"run_id":conn["run_id"],"assignment_id":conn["assignment_id"],"recipient_role":"worker"});route.as_object_mut().unwrap().extend(item["owner_reservation_scope"].as_object().unwrap().clone());
+        let packet=json!({"pin":pin,"packet":{"route":route,"message_id":mid,"revision":rev,"replay_after":{"message_id":0,"revision":0},"payload":{"text":item["text"],"attachments":item["attachments"],"question_answer":item["question_answer"],"image":item["image"]},"proof":begin["proof"]["proof"]}});
+        if let Some(bundle)=std::env::var_os("AGENT_CHAT_TEST_REVIEWED_VERIFIER") {
+            let mut independent=Command::new("node").arg("-e").arg("const fs=require('node:fs'),vm=require('node:vm');const {pin,packet}=JSON.parse(fs.readFileSync(0,'utf8'));const c=vm.createContext({});vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c);const v=vm.runInContext('Verifier.verifyOwner',c),n=Math.floor(Date.now()/1000);process.exit(v(pin,packet,n)&&!v(pin,{...packet,route:{...packet.route,reservation_id:'different'}},n)&&!v(pin,{...packet,payload:{...packet.payload,text:'tampered'}},n)&&!v(pin,{...packet,replay_after:{message_id:packet.message_id,revision:packet.revision}},n)?0:2)").arg(bundle).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            independent.stdin.take().unwrap().write_all(packet.to_string().as_bytes()).unwrap();assert!(independent.wait().unwrap().success());
+        }
+        let args=json!({"request_id":"reservation-v2-patch","owner_message_id":mid,"patch":"*** Begin Patch\n*** Add File: output.txt\n+v2 exact bytes\n*** End Patch"});
+        assert_eq!(next.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":args}),false).await["isError"],true);
+        assert_eq!(next.call("managed_report_signature_check",check("verified")).await["acknowledged"],true);
+        let op=next.call("managed_apply_patch",args.clone()).await;assert_eq!(op["status"],"succeeded","{op}");assert_eq!(std::fs::read(folder.join("output.txt")).unwrap(),b"v2 exact bytes\n");
+        let same=next.call("managed_apply_patch",args).await;assert_eq!(same["operation_id"],op["operation_id"]);
+        let accepted_transport=next.retained_transport_fixture();next.close().await;
+        let mut rejected=Client::connect_strict(url.clone()).await;assert_eq!(rejected.rpc("tools/call",json!({"name":"managed_connect","arguments":{"slot_id":2}}),false).await["isError"],true);
+        let mut next=Client::connect_strict(url.clone()).await;let current=next.resume_transport_fixture(accepted_transport,json!({"slot_id":2,"model":"gpt-6.3-astra"})).await;assert_eq!(current["assignment_id"],conn["assignment_id"]);
+        let receipt=next.call("managed_get_operation",json!({"operation_id":op["operation_id"]})).await;assert_eq!(receipt["operation_id"],op["operation_id"]);assert_eq!(receipt["status"],"succeeded");
+        let final_=next.call("managed_send_message",json!({"kind":"final","jsx":"<Document><Text>Done</Text></Document>","request_id":"v2-final","reply_to":{"message_id":mid,"revision":rev},"finish_through_message_id":mid})).await;assert_eq!(final_["assignment_released"],true);
+        assert_eq!(next.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check("verified")}),false).await["isError"],true);
+        server.abort();std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn reservation_v2_invalidated_scope_expiry_and_reselection_are_context_only(){
+        for mode in ["scope","expiry","reselection"] {
+            let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+            let base=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let folder=base.join(format!("reservation-v2-negative-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&folder).unwrap();let other=folder.join("other");std::fs::create_dir(&other).unwrap();
+            let chat=s.create_pool_chat("V2 changed scope",false).unwrap();s.set_project_root(&chat,Some(&folder)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+            let mut first=Client::connect_strict(url.clone()).await;let old=first.call("managed_connect",json!({"slot_id":2})).await;first.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+            let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(old["agent_ref"].as_str().unwrap())),"Must not gain renewed authority",&[],None).unwrap();
+            let (seat,agent)=if mode=="scope"{s.set_project_root(&chat,Some(&other)).unwrap();s.set_project_root(&chat,Some(&folder)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();(2,old["agent_ref"].as_str().unwrap().to_owned())}else if mode=="expiry"{s.expire_synthetic_device_for_acceptance();(2,old["agent_ref"].as_str().unwrap().to_owned())}else{
+                let mut other=Client::connect_strict(url.clone()).await;let c=other.call("managed_connect",json!({"slot_id":3})).await;let agent=c["agent_ref"].as_str().unwrap().to_owned();other.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;s.select_chat_recipient(&chat,&agent).unwrap();(3,agent)
+            };
+            if mode=="reselection" {s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Fresh task for new reservation",&[],None).unwrap();}
+            let mut next=Client::connect_strict(url.clone()).await;let conn=next.call("managed_connect",json!({"slot_id":seat})).await;assert_eq!(conn["assignment"]["chat_id"],chat);assert!(conn["messages"].as_array().unwrap().iter().all(|m|m["id"]!=mid),"{mode}");assert!(conn["historical_pending_context"].as_array().unwrap().iter().any(|m|m["message_id"]==mid&&m["effective_authority"]==false),"{mode}");
+            assert_eq!(next.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":mid,"expected_revision":1,"signature_state":"checking"}}),false).await["isError"],true);
+            assert_eq!(next.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":{"owner_message_id":mid,"patch":"*** Begin Patch\n*** Add File: forbidden.txt\n+must not exist\n*** End Patch"}}),false).await["isError"],true);assert!(!folder.join("forbidden.txt").exists());
+            server.abort();std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn reservation_v2_live_scope_change_requires_new_verified_instruction(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap().join(format!("reservation-v2-live-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();
+        let chat=s.create_pool_chat("V2 owner policy change",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();s.fixture_grant_managed_host(&chat,"host").unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut worker=Client::connect_strict(url).await;let conn=worker.call("managed_connect",json!({"slot_id":2})).await;let agent=conn["agent_ref"].as_str().unwrap();
+        let old=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent)),"Original policy",&[],None).unwrap();let page=worker.call("managed_read_inbox",json!({})).await;let rev=page["messages"][0]["revision"].as_i64().unwrap();let check=|state|json!({"message_id":old,"expected_revision":rev,"signature_state":state});
+        worker.call("managed_report_signature_check",check("checking")).await;s.fixture_grant_managed_host(&chat,"host_parallel").unwrap();
+        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":check("verified")}),false).await["isError"],true);
+        let patch=|mid|json!({"owner_message_id":mid,"request_id":format!("policy-exact-{mid}"),"patch":"*** Begin Patch\n*** Add File: policy.txt\n+new authority\n*** End Patch"});
+        assert_eq!(worker.rpc("tools/call",json!({"name":"managed_apply_patch","arguments":patch(old)}),false).await["isError"],true);
+        let current=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(agent)),"New policy instruction",&[],None).unwrap();worker.call("managed_read_inbox",json!({})).await;
+        let accepted=worker.accept_fixture(json!({"message_id":current})).await;assert_eq!(accepted["acknowledged"],true);assert_eq!(accepted["recovery_superseded_messages"],json!([old]));
+        let result=worker.call("managed_apply_patch",patch(current)).await;assert_eq!(result["status"],"succeeded");assert_eq!(std::fs::read(root.join("policy.txt")).unwrap(),b"new authority\n");
+        let old_row=s.history_page(&chat,crate::store::HistoryRequest::Latest,&[]).unwrap().0.into_iter().find(|m|m.id==old).unwrap();assert!(!old_row.read);assert_eq!(old_row.signature_check.as_deref(),Some("superseded"));
+        server.abort();std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn reservation_v2_restart_preserves_queue_without_reviving_old_device_grant(){
+        let folder=std::env::current_dir().unwrap().join("target").join(format!("reservation-v2-restart-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&folder).unwrap();let path=folder.join("fixture.sqlite3");
+        let (chat,mid,instance)={
+            let s=Store::open_with_desktop(&path,true).unwrap();s.authorize_synthetic_owner_for_acceptance();
+            let chat=s.create_pool_chat("V2 queued before restart",false).unwrap();
+            let (_,old)=s.connect_fresh_worker("gpt-6.2-sol",Some(2),None,None).unwrap();let agent=s.agent_ref_for_run(&old.run_id).unwrap().unwrap();s.disconnect_managed_runtime(&old.run_id,&old.runtime_token,None,"host_ending").unwrap();
+            let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Do not recreate the expired key",&[],None).unwrap();assert_eq!(s.fixture_slot_counts(2).unwrap().1,0);
+            (chat,mid,s.instance_id().to_owned())
+        };
+        let s=Store::open_with_desktop(&path,true).unwrap();assert_ne!(instance,s.instance_id());assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut next=Client::connect_strict(url).await;let conn=next.call("managed_connect",json!({"slot_id":2})).await;assert_eq!(conn["assignment"]["chat_id"],chat);assert_eq!(conn["messages"],json!([]));assert_eq!(conn["historical_pending_context"][0]["message_id"],mid);
+        assert_eq!(next.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":mid,"expected_revision":1,"signature_state":"checking"}}),false).await["isError"],true);
+        s.authorize_synthetic_owner_for_acceptance();let current=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(conn["agent_ref"].as_str().unwrap())),"New authorized instruction",&[],None).unwrap();let page=next.call("managed_read_inbox",json!({})).await;
+        assert_eq!(page["messages"].as_array().unwrap().len(),1);assert_eq!(page["messages"][0]["id"],current);assert_eq!(next.accept_fixture(json!({"message_id":current})).await["acknowledged"],true);server.abort();let _=server.await;drop(next);drop(s);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
     async fn stable_slot_reservation_rebinds_exact_legacy_orphan_and_new_offline_chat_without_authority_transfer(){
         let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();s.authorize_synthetic_owner_for_acceptance();
         let target=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();let folder=target.join(format!("slot-reservation-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&folder).unwrap();
@@ -2734,6 +2848,7 @@ print("Adapter exact continuity passed")
         let denied=fresh.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"Write-Output 'MUST_NOT_RUN'","owner_message_id":legacy}}),false).await;assert_eq!(denied["isError"],true);
         let rev=page["messages"][0]["revision"].as_i64().unwrap();let final_=fresh.call("managed_send_message",json!({"kind":"final","jsx":"<Document><Text>Done</Text></Document>","request_id":"slot-context-final","reply_to":{"message_id":mid,"revision":rev},"finish_through_message_id":mid})).await;assert_eq!(final_["assignment_released"],true);
         fresh.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        s.expire_synthetic_device_for_acceptance();
         let second=s.create_pool_chat("Offline slot02 queue",false).unwrap();let runs_before=s.fixture_slot_counts(2).unwrap().0;let offline=s.send_user_to_recipient(&second,Some(crate::store::OutboundRecipient::Identity(new["agent_ref"].as_str().unwrap())),"Saved without synthetic generation",&[],None).unwrap();assert_eq!(s.fixture_slot_counts(2).unwrap(),(runs_before,0,Some(second.clone())));
         let mut next=Client::connect_strict(url.clone()).await;let next_conn=next.call("managed_connect",json!({"slot_id":2,"model":"gpt-6.2-sol"})).await;assert_eq!(next_conn["assignment"]["chat_id"],second);assert_eq!(next_conn["messages"],json!([]));assert_eq!(next_conn["historical_pending_context"][0]["message_id"],offline);assert_eq!(next_conn["historical_pending_context"][0]["effective_authority"],false);
         let mut foreign=Client::connect_strict(url).await;let other=foreign.call("managed_connect",json!({"slot_id":3})).await;assert!(other["assignment"].is_null());assert!(other.get("historical_pending_context").is_none());server.abort();std::fs::remove_dir(&folder).unwrap();
@@ -2875,7 +2990,6 @@ print("Adapter exact continuity passed")
         }
         let old_denied=admin.rpc("tools/call",json!({"name":"managed_dot_access_action","arguments":{}}),false).await;
         assert_eq!(old_denied["isError"],true,"retired signed Dot tools are not exposed");
-        let _=s.authorize_synthetic_owner_for_acceptance();
         let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Hello",&[],None).unwrap();
         let row=s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap();
         assert!(!row.delivered);
@@ -2896,6 +3010,7 @@ print("Adapter exact continuity passed")
         let fresh_id=conn["agent_ref"].as_str().unwrap();
         let old_chat=chat.clone();
         let old_mid=mid;
+        s.authorize_synthetic_owner_for_acceptance();
         let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(fresh_id)),"New explicitly routed hello",&[],None).unwrap();
         let page=worker.call("managed_read_inbox",json!({})).await;
         assert_eq!(page["messages"][0]["id"],mid);

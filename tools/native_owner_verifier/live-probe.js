@@ -42,7 +42,9 @@ async function verifyLiveOwner(prepare, auth, expected, replayAfter, page, {fina
       if(scoped?.kind!=="owner") throw Error("owner_proof_unavailable");
       const proof=scoped.proof;
       const payload=Object.fromEntries(["text","attachments","question_answer","image"].map(k=>[k,m[k]]));
-      const packet={route:expected,message_id:m.id,revision:m.revision,replay_after:replayAfter,payload,proof};
+      const scope=m.owner_reservation_scope??{};
+      if(Object.entries(scope).some(([k,v])=>Object.hasOwn(expected,k)&&expected[k]!==v))throw Error("reservation_scope_changed");
+      const packet={route:{...scope,...expected},message_id:m.id,revision:m.revision,replay_after:replayAfter,payload,proof};
       const now=Math.floor(Date.now()/1000);
       const actual=Verifier.verifyOwnerResult(pin,packet,now);
       if(actual==="failed") {

@@ -127,6 +127,17 @@ fn rebuild_slot_table(db: &Connection, table: &str, from: i64, to: i64) -> Resul
         stmt.query_map([table], |r| r.get::<_, String>(0)).map_err(err)?
             .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
     };
+    // Existing v2 routing views are derived schema, not stored authority.
+    // SQLite validates view dependencies during ALTER TABLE, so retain their
+    // exact definitions across the parent table rebuild.
+    let mut views=Vec::new();
+    if table=="pool_runs" {
+        for name in ["pool_assignment_inbox_members","pool_historical_owner_routes","pool_effective_owner_routes"] {
+            if let Some(sql)=db.query_row("SELECT sql FROM sqlite_schema WHERE type='view' AND name=?1",[name],|r|r.get::<_,String>(0)).optional().map_err(err)? {
+                db.execute_batch(&format!("DROP VIEW {name}")).map_err(err)?;views.push(sql);
+            }
+        }
+    }
     db.execute_batch(&format!(
         "CREATE TABLE {shadow}{body};
          INSERT INTO {shadow} SELECT * FROM {table};
@@ -136,6 +147,7 @@ fn rebuild_slot_table(db: &Connection, table: &str, from: i64, to: i64) -> Resul
     for ddl in attached {
         db.execute_batch(&ddl).map_err(err)?;
     }
+    for ddl in views.into_iter().rev(){db.execute_batch(&ddl).map_err(err)?;}
     Ok(())
 }
 
@@ -270,14 +282,14 @@ impl Store {
                         AND e.consumed_at IS NULL)
                 AND NOT EXISTS(SELECT 1 FROM pool_runs r JOIN pool_agent_runs ar ON ar.run_id=r.id
                     WHERE r.id=pool_assignments.run_id AND r.role='worker' AND r.phase IN ('connected','reconcile','disconnected')
-                    AND EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+                    AND EXISTS(SELECT 1 FROM messages m JOIN pool_effective_owner_routes o ON o.message_id=m.id
                         LEFT JOIN agent_receipts rec ON rec.message_id=m.id
-                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id
+                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=pool_assignments.id AND b.message_id=m.id)
                         AND o.run_id=r.id AND o.assignment_id=pool_assignments.id
                         AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=r.id),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
                     AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id
-                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND m.id>pool_assignments.after_id AND (coalesce(rec.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
-                        AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND o.source IN ('desktop','dot'))));
+                        WHERE m.agent=pool_assignments.chat_id AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=pool_assignments.id AND b.message_id=m.id) AND (coalesce(rec.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))
+                        AND NOT EXISTS(SELECT 1 FROM pool_effective_owner_routes o WHERE o.message_id=m.id AND o.run_id=r.id AND o.assignment_id=pool_assignments.id AND o.source IN ('desktop','dot'))));
             UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE phase='connected';
             DELETE FROM pool_slot_reservations WHERE NOT EXISTS(SELECT 1 FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=pool_slot_reservations.chat_id AND r.slot=pool_slot_reservations.slot AND a.ended_at IS NULL) AND NOT EXISTS(SELECT 1 FROM pool_slot_context c WHERE c.chat_id=pool_slot_reservations.chat_id);
             CREATE TABLE IF NOT EXISTS pool_shared_workspace(singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL);
@@ -417,8 +429,8 @@ impl Store {
             if prior!=title{return Err("Chat title request_id collision".into());}
             return Ok(serde_json::json!({"chat_id":a.chat_id,"title":prior,"replayed":true}));
         }
-        Self::pool_mutation_revision(&tx,&a.chat_id,a.after_id)?;
-        let accepted:Option<i64>=tx.query_row("SELECT max(m.id) FROM messages m JOIN pool_message_origin o ON o.message_id=m.id JOIN agent_receipts r ON r.message_id=m.id WHERE m.agent=?1 AND o.assignment_id=?2 AND o.source='desktop' AND m.role='user' AND r.acknowledged=1",params![a.chat_id,a.id],|r|r.get(0)).map_err(err)?;
+        Self::pool_mutation_revision(&tx,&a.chat_id,&a.id)?;
+        let accepted:Option<i64>=tx.query_row("SELECT max(m.id) FROM messages m JOIN pool_effective_owner_routes o ON o.message_id=m.id JOIN agent_receipts r ON r.message_id=m.id WHERE m.agent=?1 AND o.assignment_id=?2 AND o.source='desktop' AND m.role='user' AND r.acknowledged=1",params![a.chat_id,a.id],|r|r.get(0)).map_err(err)?;
         let accepted=accepted.ok_or("Read and accept an owner message before naming the chat")?;
         let finished:Option<i64>=tx.query_row("SELECT finished_through FROM pool_worker_idle WHERE run_id=?1",[run],|r|r.get(0)).optional().map_err(err)?.flatten();
         if finished.is_some_and(|id|id>=accepted){return Err("Wait for the next owner message before renaming this chat".into());}
@@ -770,7 +782,7 @@ impl Store {
         if !(1..=pool::SLOT_COUNT).contains(&slot){return Err("Invalid Worker slot".into());}
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Choose an unarchived managed conversation".into());}
         if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE (slot=?1 AND chat_id<>?2) OR (chat_id=?2 AND slot<>?1))",params![slot,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Worker slot or conversation is reserved by another conversation or slot".into());}
-        db.execute("INSERT OR IGNORE INTO pool_slot_reservations(slot,chat_id) VALUES(?1,?2)",params![slot,chat]).map_err(err)?;Ok(())
+        db.execute("INSERT OR IGNORE INTO pool_slot_reservations(slot,chat_id,reservation_id) VALUES(?1,?2,?3)",params![slot,chat,Uuid::new_v4().to_string()]).map_err(err)?;Ok(())
     }
 
     /// Close only a terminal generation; preserve immutable signed origin and
@@ -779,11 +791,11 @@ impl Store {
         let slot:i64=db.query_row("SELECT slot FROM pool_runs WHERE id=?1 AND role='worker'",[run],|r|r.get(0)).map_err(err)?;
         if control::operations_pending(db,&a.id)?{return Err("Previous operation is still pending or running".into());}
         db.execute("INSERT OR IGNORE INTO pool_slot_context(message_id,chat_id,slot,reason)
-            SELECT m.id,a.chat_id,?2,'retired_generation' FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
-            JOIN pool_message_origin o ON o.message_id=m.id AND o.assignment_id=a.id AND o.run_id=a.run_id
+            SELECT m.id,a.chat_id,?2,'retired_generation' FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id AND m.role='user'
+            JOIN pool_effective_owner_routes o ON o.message_id=m.id AND o.assignment_id=a.id AND o.run_id=a.run_id
             LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE a.id=?1 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=a.run_id),0))
             AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)",params![a.id,slot]).map_err(err)?;
-        Self::release_pool_db(db,run,&a.id,"Generation retired; pending messages preserved as historical context", "managed_mcp")?;
+        Self::release_pool_db_inner(db,run,&a.id,"Generation retired; pending messages preserved as historical context", "managed_mcp",true)?;
         Self::reserve_worker_slot(db,slot,&a.chat_id)
     }
 
@@ -850,6 +862,7 @@ impl Store {
                 detail: "New assignment; previous messages are not delivered",
             },
         )?;
+        if role==pool::WORKER {Self::bind_pending_reservation_tasks(db,chat,run,&id)?;}
         Ok(Assignment {
             id,
             chat_id: chat.into(),
@@ -946,6 +959,10 @@ impl Store {
         reason: &str,
         source: &str,
     ) -> Result<()> {
+        Self::release_pool_db_inner(db,run,assignment,reason,source,false)
+    }
+
+    fn release_pool_db_inner(db:&Connection,run:&str,assignment:&str,reason:&str,source:&str,retain_reservation:bool)->Result<()> {
         let chat: String = db.query_row(
             "SELECT chat_id FROM pool_assignments WHERE id=?1 AND run_id=?2 AND ended_at IS NULL",
             params![assignment,run], |r| r.get(0),
@@ -965,7 +982,7 @@ impl Store {
             params![assignment, now()],
         )
         .map_err(err)?;
-        let preserve_context=(reason.starts_with("Runtime ended local")||reason.starts_with("Idle local route"))&&db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_context WHERE chat_id=?1)",[&chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        let preserve_context=retain_reservation||(reason.starts_with("Runtime ended local")||reason.starts_with("Idle local route"))&&db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_context WHERE chat_id=?1)",[&chat],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !preserve_context {db.execute("DELETE FROM pool_slot_reservations WHERE chat_id=?1 AND slot=(SELECT slot FROM pool_runs WHERE id=?2 AND role='worker')",params![chat,run]).map_err(err)?;}
         db.execute("UPDATE agents SET session=NULL WHERE id=?1", [&chat])
             .map_err(err)?;
@@ -1247,7 +1264,7 @@ impl Store {
                THEN (SELECT CASE WHEN max(ar.message_id IS NOT NULL)=1 THEN 'unread'
                                  WHEN count(*)>0 THEN 'queued' END
                  FROM messages m LEFT JOIN agent_receipts ar ON ar.message_id=m.id
-                 WHERE m.agent=a.chat_id AND m.role='user' AND m.id>a.after_id
+                 WHERE m.agent=a.chat_id AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=a.id AND b.message_id=m.id)
                     AND m.id>coalesce(w.finished_through,0) AND m.id<=w.latest_message
                     AND (coalesce(ar.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
                END,
@@ -1523,9 +1540,9 @@ impl Store {
                  WHERE w.run_id=?1", [run],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))
                 .optional().map_err(err)?.unwrap_or_default();
             let bound=|mid:Option<i64>|->Result<Option<i64>> {
-                let Some(mid)=mid.filter(|mid|*mid>a.after_id) else{return Ok(None);};
+                let Some(mid)=mid else{return Ok(None);};
                 let valid=db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pool_message_origin o JOIN agent_receipts r ON r.message_id=o.message_id
+                    "SELECT EXISTS(SELECT 1 FROM pool_effective_owner_routes o JOIN agent_receipts r ON r.message_id=o.message_id
                      WHERE o.run_id=?1 AND o.assignment_id=?2 AND o.message_id=?3 AND r.acknowledged=1
                      AND o.source='desktop')",
                     params![run,a.id,mid],|r|r.get::<_,bool>(0)).map_err(err)?;
@@ -1700,7 +1717,7 @@ impl Store {
 
     pub(crate) fn reserved_historical_context(&self,run:&str,token:&str,assignment:&str)->Result<Value>{
         let db=self.0.lock().unwrap();let r=check_runtime(&db,run,token)?;let a=check_assignment(&db,&r,assignment)?;
-        let mut q=db.prepare("SELECT m.id,m.text,c.reason FROM pool_slot_context c JOIN messages m ON m.id=c.message_id WHERE c.chat_id=?1 AND m.id<=?2 AND EXISTS(SELECT 1 FROM pool_slot_reservations q JOIN pool_runs r ON r.slot=q.slot WHERE q.chat_id=c.chat_id AND r.id=?3) ORDER BY m.id DESC LIMIT 8").map_err(err)?;
+        let mut q=db.prepare("SELECT m.id,m.text,c.reason FROM pool_slot_context c JOIN messages m ON m.id=c.message_id WHERE c.chat_id=?1 AND m.id<=?2 AND NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id AND t.finished_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.message_id=m.id AND b.run_id=?3) AND EXISTS(SELECT 1 FROM pool_slot_reservations q JOIN pool_runs r ON r.slot=q.slot WHERE q.chat_id=c.chat_id AND r.id=?3) ORDER BY m.id DESC LIMIT 8").map_err(err)?;
         let mut rows=Vec::new();let mut bytes=0;
         for row in q.query_map(params![a.chat_id,a.after_id,run],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(err)?{let (id,text,reason)=row.map_err(err)?;bytes+=text.len();if !rows.is_empty()&&bytes>192*1024{break;}rows.push(serde_json::json!({"message_id":id,"text":text,"reason":reason,"effective_authority":false}));}
         rows.reverse();Ok(serde_json::json!(rows))
@@ -1730,11 +1747,11 @@ impl Store {
                  LEFT JOIN message_images i ON i.message_id=m.id
                  LEFT JOIN inbox_entries e ON e.message_id=m.id
                  LEFT JOIN agent_receipts r ON r.message_id=m.id
-                 WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND NOT EXISTS(SELECT 1 FROM pool_slot_context c WHERE c.message_id=m.id AND c.reason='offline') AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
+                 WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
                  ORDER BY m.id LIMIT 8",
                 )
                 .map_err(err)?;
-            rows.query_map(params![a.chat_id, a.after_id,exclude_message], |row| {
+            rows.query_map(params![a.chat_id, a.id,exclude_message], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -1764,12 +1781,14 @@ impl Store {
             if !out.is_empty() && bytes > 192 * 1024 {
                 break;
             }
+            let stable=Self::owner_message_scope_for_route(&tx,&a.chat_id,run,assignment,id)?.filter(|s|s.reservation_id.is_some());
             let entry=InboxEntry {
+                owner_reservation_scope:stable.as_ref().map(|s|serde_json::json!({"reservation_id":s.reservation_id,"slot":s.slot,"profile_sha256":s.profile_sha256,"project_sha256":s.project_sha256,"execution_epoch":s.execution_epoch,"project_write_epoch":s.project_write_epoch})),
                 chat_title_suggestion:(title_hint==Some(id)&&kind=="message").then_some("After accepting this first user message, set an informative short chat title with managed_set_chat_title; do not alter the signed message."),
                 sender:match kind.as_str(){"message"=>"user","dot"=>"dot",_=>"runtime"},
                 kind,
                 owner_receipt_available: lease.as_ref().is_some_and(|(epoch,_)|
-                    signer.device_receipt(epoch,assignment,id,now).is_some()),
+                    signer.device_receipt(epoch,assignment,id,now).is_some_and(|receipt| receipt.body.version==1 || stable.as_ref()==Some(&receipt.body.scope))),
                 signature_present: Self::managed_signature_presence(&tx,id,revision.unwrap_or(0))?,
                 id,
                 revision,
@@ -1816,13 +1835,18 @@ impl Store {
             JOIN messages m ON m.id=c.message_id JOIN agent_receipts receipt ON receipt.message_id=m.id
             LEFT JOIN inbox_entries e ON e.message_id=m.id
             WHERE c.message_id=?1 AND c.run_id=?2 AND c.assignment_id=?3 AND c.revision=?4
-              AND coalesce(e.revision,0)=c.revision AND m.role='user' AND m.agent=?5 AND m.id>?6
+              AND coalesce(e.revision,0)=c.revision AND m.role='user' AND m.agent=?5 AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=m.id AND b.run_id=?2)
               AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)
-              AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
+              AND NOT EXISTS(SELECT 1 FROM pool_effective_owner_routes o WHERE o.message_id=m.id
                 AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
               ",
-            params![mid,run,a.id,revision,a.chat_id,a.after_id],|row|row.get::<_,Option<String>>(0))
+            params![mid,run,a.id,revision,a.chat_id],|row|row.get::<_,Option<String>>(0))
             .optional().map_err(err)?.ok_or("Signature check requires the exact delivered message and revision")?;
+        if next=="verified"&&tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks WHERE message_id=?1)",[mid],|r|r.get::<_,bool>(0)).map_err(err)? {
+            let scope=Self::owner_message_scope_for_route(&tx,&a.chat_id,run,assignment,mid)?.ok_or("Reservation scope changed; owner receipt is no longer current")?;
+            let available=current_device_lease(&tx)?.is_some_and(|(epoch,_)|self.3.signing.lock().unwrap().device_receipt(&epoch,assignment,mid,approval::now()).is_some_and(|r|r.body.version==2&&r.body.scope==scope));
+            if !available{return Err("Reservation owner receipt is unavailable or expired".into());}
+        }
         if current.as_deref()==Some(next) {
             if matches!(next,"verified"|"unsigned") {
                 let accepted=tx.query_row("SELECT acknowledged FROM agent_receipts WHERE message_id=?1",[mid],|row|row.get::<_,bool>(0)).map_err(err)?;
@@ -1880,17 +1904,18 @@ impl Store {
         let n = tx
             .execute(
                 "UPDATE agent_receipts SET acknowledged=1 WHERE message_id=?1 AND EXISTS(
-                 SELECT 1 FROM messages WHERE id=?1 AND agent=?2 AND role='user' AND id>?3)",
-                params![mid, a.chat_id, a.after_id],
+                 SELECT 1 FROM pool_assignment_inbox_members WHERE message_id=?1 AND chat_id=?2 AND assignment_id=?3)",
+                params![mid, a.chat_id, a.id],
             )
             .map_err(err)?;
         if n == 0 {
             return Err("Message was not delivered to this assignment".into());
         }
-        let from_owner=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_message_origin
+        let from_owner=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_effective_owner_routes
             WHERE message_id=?1 AND assignment_id=?2 AND run_id=?3 AND source='desktop')",
             params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
         if from_owner {
+            tx.execute("UPDATE pool_reservation_owner_tasks SET first_accepted_assignment=coalesce(first_accepted_assignment,?2) WHERE message_id=?1 AND assignment_id=?2",params![mid,a.id]).map_err(err)?;
             if r.role==pool::WORKER {control::claim_task(tx,run,mid)?;}
             Self::claim_agent_pass(tx,a,run,mid)?;
         }
@@ -1992,12 +2017,12 @@ impl Store {
                 JOIN agent_receipts receipt ON receipt.message_id=m.id
                 JOIN managed_signature_checks c ON c.message_id=m.id AND c.run_id=?2 AND c.assignment_id=?3
                 LEFT JOIN inbox_entries e ON e.message_id=m.id
-                WHERE m.id=?1 AND m.agent=?4 AND m.role='user' AND m.id>?5
-                  AND c.revision=?6 AND coalesce(e.revision,0)=c.revision
-                  AND NOT EXISTS(SELECT 1 FROM pool_message_origin o WHERE o.message_id=m.id
+                WHERE m.id=?1 AND m.agent=?4 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=m.id AND b.run_id=?2)
+                  AND c.revision=?5 AND coalesce(e.revision,0)=c.revision
+                  AND NOT EXISTS(SELECT 1 FROM pool_effective_owner_routes o WHERE o.message_id=m.id
                     AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
                   )",
-                params![target,run,a.id,a.chat_id,a.after_id,revision],|r|r.get(0)).map_err(err)?;
+                params![target,run,a.id,a.chat_id,revision],|r|r.get(0)).map_err(err)?;
             if !visible{return Err("Reply reference requires an exact delivered message and revision in this assignment".into());}
         }
         let mid = Self::append(&tx, &a.chat_id, "agent", text, &key)?;
@@ -2185,9 +2210,10 @@ impl Store {
         let row: (String, String) = db
             .query_row(
                 "SELECT i.info,i.object_digest FROM message_images i JOIN messages m ON m.id=i.message_id
-             WHERE m.id=?1 AND m.agent=?2 AND m.id>?3 AND m.role='user'
-               AND EXISTS(SELECT 1 FROM agent_receipts a WHERE a.message_id=m.id)",
-                params![mid, a.chat_id, a.after_id],
+             WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=m.id)
+               AND EXISTS(SELECT 1 FROM agent_receipts a WHERE a.message_id=m.id)
+               AND (NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id) OR EXISTS(SELECT 1 FROM managed_signature_checks sc JOIN inbox_entries e ON e.message_id=sc.message_id AND e.revision=sc.revision WHERE sc.message_id=m.id AND sc.assignment_id=?3))",
+                params![mid, a.chat_id, a.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -2488,7 +2514,7 @@ impl Store {
         if self.3.harness.get().is_some_and(|(root,_,_)| Path::new(&workspace.root)!=root) {
             return Err("Code Mode is limited to this fixture workspace".into());
         }
-        Ok((Self::pool_mutation_revision(db,&a.chat_id,a.after_id)?,Self::execution_access_db(db,&a.chat_id)?.epoch,workspace.root))
+        Ok((Self::pool_mutation_revision(db,&a.chat_id,&a.id)?,Self::execution_access_db(db,&a.chat_id)?.epoch,workspace.root))
     }
     pub(crate) fn code_scope(&self,run:&str,token:&str,assignment:&str)->Result<(i64,i64,String)>{
         self.require_app_running()?;
@@ -2581,9 +2607,9 @@ impl Store {
         let a=check_assignment(&db,&r,assignment)?;
         let state=Self::inbox_state(&db,&a.chat_id)?;
         let pending:Option<i64>=db.query_row("SELECT min(m.id) FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-            WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
+            WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)) AND (?3 IS NULL OR m.id<>?3)
                  ",
-            params![a.chat_id,a.after_id,exclude_message],|row|row.get(0)).map_err(err)?;
+            params![a.chat_id,a.id,exclude_message],|row|row.get(0)).map_err(err)?;
         Ok((pending.is_some()||state.paused).then(||serde_json::json!({"pending_message_id":pending,
             "paused":state.paused,"revision":state.inbox_revision,"next_action":"Read managed_read_inbox, process and acknowledge the new instruction before further changes. Do not retry stale work."})))
     }
@@ -2648,12 +2674,23 @@ fn check_pool_read_admission(db:&Connection,assignment:&str,chat:&str,root:&str,
 impl Store {
     pub(super) fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-                        JOIN pool_message_origin o ON o.message_id=m.id
-                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop')",
+                        JOIN pool_effective_owner_routes o ON o.message_id=m.id
+                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop'
+                        AND (NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id) OR EXISTS(SELECT 1 FROM managed_signature_checks sc JOIN inbox_entries e ON e.message_id=sc.message_id AND e.revision=sc.revision WHERE sc.message_id=m.id AND sc.assignment_id=o.assignment_id AND sc.run_id=o.run_id)))",
             params![chat,assignment],|q|q.get(0)).map_err(err)
     }
     /// Managed bridge never inherits the desktop process CWD or legacy env
     /// settings. A native platform executor owns its own independent scope.
+    /// Resolve the owner's selected workspace even with no runtime. This is a
+    /// signing snapshot only; no file/command capability is granted by it.
+    pub(super) fn reservation_workspace_db(db:&Connection,chat:&str)->Result<Option<ManagedWorkspace>>{
+        if let Some(root)=Self::project_binding(db,chat)? {return Ok(Some(ManagedWorkspace{root,source:"selected_project"}));}
+        let enrolled:Option<String>=db.query_row("SELECT coalesce((SELECT root FROM pool_enrolled_workspaces WHERE chat=?1),(SELECT root FROM pool_shared_workspace WHERE singleton=1))",[chat],|r|r.get(0)).map_err(err)?;
+        if let Some(root)=enrolled {Self::validate_enrolled_workspace(Path::new(&root))?;return Ok(Some(ManagedWorkspace{root,source:"owner_workspace"}));}
+        let root=db.query_row("SELECT root FROM temp.pool_default_workspace WHERE singleton=1",[],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        Ok(root.map(|root|ManagedWorkspace{root,source:"default_workspace"}))
+    }
+
     pub(super) fn managed_workspace_db(
         db:&Connection, chat:&str, assignment:Option<&str>,
     )->Result<Option<ManagedWorkspace>> {
@@ -2915,7 +2952,7 @@ impl Store {
             check_pool_read(db,&a.id,chat,&workspace.root)?;
             workspace
         };
-        crate::code_mode::check_parent(|| Ok((Self::pool_mutation_revision(db,chat,a.after_id)?,
+        crate::code_mode::check_parent(|| Ok((Self::pool_mutation_revision(db,chat,&a.id)?,
             Self::execution_access_db(db,chat)?.epoch,workspace.root.clone())))?;
         Ok((r,a,workspace))
     }
@@ -3213,6 +3250,26 @@ mod tests {
         let invite = handoff["invitation"].as_str().unwrap();
         assert_eq!(s.ack_pool_launch(&run, invite, true).unwrap(), "accepted");
         s.connect_pool_runtime_fixture(&run, invite).unwrap()
+    }
+
+    #[test]
+    fn reservation_v2_new_generation_requires_new_delivery_before_workspace_discovery() {
+        let s=store();s.authorize_synthetic_owner_for_acceptance();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
+        let chat=s.create_pool_chat("Exact v2 delivery generation",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();
+        let (agent,old)=s.connect_fresh_worker("gpt-6.2-sol",Some(2),None,None).unwrap();
+        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Read this project",&[],None).unwrap();
+        let old_a=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.run_id==old.run_id).unwrap().assignment_id.unwrap();
+        assert_eq!(s.managed_inbox(&old.run_id,&old.runtime_token,&old_a).unwrap()[0].id,mid);
+        assert!(s.pool_project_context_after_delivery(&old.run_id,&old.runtime_token,&old_a).is_ok());
+        s.retire_mcp_transport(&old.run_id,&old.runtime_token).unwrap();
+        // Observe the exact gap between the fresh connection transaction and
+        // the HTTP connect-inbox sidecar, before the new generation receives it.
+        let (_,fresh)=s.connect_fresh_worker("gpt-6.3-astra",Some(2),None,None).unwrap();let a=fresh.assignment.as_ref().unwrap();assert_ne!(a.id,old_a);
+        assert!(s.pool_project_context_after_delivery(&fresh.run_id,&fresh.runtime_token,&a.id).is_err());
+        assert!(s.pool_project_context_after_delivery(&old.run_id,&old.runtime_token,&old_a).is_err());
+        assert_eq!(s.managed_inbox(&fresh.run_id,&fresh.runtime_token,&a.id).unwrap()[0].id,mid);
+        assert!(s.pool_project_context_after_delivery(&fresh.run_id,&fresh.runtime_token,&a.id).is_ok());
     }
 
     #[test]
@@ -3675,7 +3732,7 @@ mod tests {
         assert_eq!(receipt["receipt"]["body"]["owner"],"owner");
         assert_eq!(receipt["receipt"]["body"]["scope"]["chat_id"],chat);
         assert_eq!(receipt["receipt"]["body"]["scope"]["recipient_role"],"worker");
-        assert_eq!(receipt["receipt"]["body"]["scope"]["assignment_id"],a.id);
+        assert_eq!(receipt["receipt"]["body"]["version"],2);assert!(receipt["receipt"]["body"]["scope"]["reservation_id"].is_string());
         let payload=crate::message_signing::MessagePayload{text:owner_text,attachments:&[],question_answer:None,image:None};
         let hash=approval::b64(&approval::hash(&serde_json::to_vec(&payload).unwrap()));
         assert_eq!(receipt["receipt"]["body"]["message_sha256"],hash);
@@ -3683,7 +3740,7 @@ mod tests {
         {
             let lock=s.3.signing.lock().unwrap();
             let typed=lock.device_receipt(&proof.challenge_nonce,&a.id,signed,approval::now()).unwrap();
-            let mut canonical=b"agent-chat/managed-owner-message/v1\0".to_vec();
+            let mut canonical=b"agent-chat/managed-owner-message/v2\0".to_vec();
             canonical.extend(serde_json::to_vec(&typed.body).unwrap());
             let signature=approval::decode(&typed.signature).unwrap();
             let verifier=UnparsedPublicKey::new(&ED25519,&signing_key);
@@ -3781,9 +3838,9 @@ mod tests {
         assert_eq!(state["assignment"]["chat_id"],winner.as_str());
         let signed=s.managed_owner_message_authentication(&run,&w.runtime_token,assignment,first).unwrap();
         assert_eq!(signed["verification"],"signed");
-        assert_eq!(signed["receipt"]["body"]["scope"]["assignment_id"],assignment);
+        assert_eq!(signed["receipt"]["body"]["version"],2);assert!(signed["receipt"]["body"]["scope"]["reservation_id"].is_string());
         assert_eq!(signed["receipt"]["body"]["scope"]["chat_id"],winner.as_str());
-        assert_eq!(signed["receipt"]["body"]["scope"]["run_id"],run);
+        assert!(signed["receipt"]["body"]["scope"]["run_id"].is_null());
         assert_eq!(signed["receipt"]["body"]["scope"]["revision"],2);
         assert_eq!(signed["delegation"]["authorization"]["fingerprint"],proof.fingerprint);
         let inbox=s.managed_inbox(&run,&w.runtime_token,assignment).unwrap();

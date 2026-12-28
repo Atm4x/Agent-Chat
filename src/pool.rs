@@ -198,6 +198,9 @@ pub struct InboxEntry {
     pub kind: String,
     pub sender: &'static str,
     pub owner_receipt_available: bool,
+    /// Current reservation scope from the authenticated route, never from the proof.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub owner_reservation_scope: Option<serde_json::Value>,
     /// Signature-at-send metadata only; never a verifier verdict or permission.
     pub signature_present: Option<bool>,
     pub id: i64,

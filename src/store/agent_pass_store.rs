@@ -102,9 +102,10 @@ impl Store {
         // A public output is evidence of activity only when an exact owner
         // message was actually delivered on that assignment.
         if id.is_none(){
-            let delivered=db.query_row("SELECT max(o.message_id) FROM pool_message_origin o
+            let delivered=db.query_row("SELECT max(o.message_id) FROM pool_effective_owner_routes o
                 JOIN agent_receipts r ON r.message_id=o.message_id WHERE o.assignment_id=?1
-                AND o.run_id=?2 AND o.source='desktop'",
+                AND o.run_id=?2 AND o.source='desktop'
+                AND (NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=o.message_id) OR EXISTS(SELECT 1 FROM managed_signature_checks sc JOIN inbox_entries e ON e.message_id=sc.message_id AND e.revision=sc.revision WHERE sc.message_id=o.message_id AND sc.run_id=o.run_id AND sc.assignment_id=o.assignment_id))",
                 params![a.id,run],|r|r.get::<_,Option<i64>>(0)).map_err(err)?;
             if let Some(owner)=delivered{
                 Self::claim_agent_pass(db,a,run,owner)?;
@@ -130,7 +131,7 @@ impl Store {
         // An explicitly settled older prefix can leave newer, already-ACKed work.
         // Begin a fresh pass for the next exact acknowledged owner message.
         if claimed>through {
-            let next=db.query_row("SELECT min(o.message_id) FROM pool_message_origin o
+            let next=db.query_row("SELECT min(o.message_id) FROM pool_effective_owner_routes o
                 JOIN agent_receipts r ON r.message_id=o.message_id
                 WHERE o.assignment_id=?1 AND o.run_id=?2 AND o.source='desktop'
                 AND r.acknowledged=1 AND o.message_id>?3 AND o.message_id<=?4",
@@ -192,7 +193,7 @@ impl Store {
                 JOIN agent_pass_members b ON b.message_id=j.value JOIN agent_passes p ON p.id=b.pass_id
                 WHERE p.chat=?1
                 UNION ALL SELECT j.value,p.id FROM json_each(?2) j
-                JOIN messages m ON m.id=j.value JOIN pool_message_origin o ON o.message_id=m.id
+                JOIN messages m ON m.id=j.value JOIN pool_historical_owner_routes o ON o.message_id=m.id
                 JOIN inbox_entries e ON e.message_id=m.id
                 JOIN agent_passes p ON p.assignment=o.assignment_id WHERE p.chat=?1 AND {steering}")
         };
@@ -202,7 +203,7 @@ impl Store {
             stats AS MATERIALIZED (SELECT p.id AS pid,count(*) AS cnt,max(m.id) AS last
                 FROM wanted w JOIN agent_passes p ON p.id=w.pid
                 JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
-                JOIN pool_message_origin o ON o.message_id=m.id
+                JOIN pool_historical_owner_routes o ON o.message_id=m.id
                 JOIN inbox_entries e ON e.message_id=m.id
                 WHERE {steering} GROUP BY p.id),
             member_stats AS MATERIALIZED (SELECT b.pass_id AS pid,count(*) AS n,sum(m.role='tool') AS tools FROM wanted w JOIN agent_pass_members b ON b.pass_id=w.pid JOIN messages m ON m.id=b.message_id GROUP BY b.pass_id)

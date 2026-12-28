@@ -72,10 +72,13 @@ export function verifyOwnerResult(pin,i,now) {
     const helloSignature=decode(d.assertion.signature);
     if(helloSignature.length===0) return "retry";
     const b=ordered(i.proof.receipt.body,['version','owner','device_id','app_instance_id','authorization_id','scope','message_sha256','signed_at','expires_at']);
-    const s=b.scope=ordered(b.scope,['chat_id','run_id','recipient_role','assignment_id','message_id','revision','project_sha256','execution_epoch','project_write_epoch']);
-    if(b.version!==1||b.owner!=='owner'||b.device_id!==r.device_id||b.app_instance_id!==r.app_instance_id||b.authorization_id!==a.challenge_nonce||
+    if(![1,2].includes(b.version))return "retry";
+    const stable=b.version===2;
+    const s=b.scope=ordered(b.scope,stable?['chat_id','recipient_role','message_id','revision','project_sha256','execution_epoch','project_write_epoch','reservation_id','slot','profile_sha256']:['chat_id','run_id','recipient_role','assignment_id','message_id','revision','project_sha256','execution_epoch','project_write_epoch']);
+    if(stable && (r.recipient_role!=='worker'||!/^([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(s.reservation_id)||!Number.isSafeInteger(s.slot)||s.slot<1||s.slot>33||decode(s.profile_sha256).length!==32||['reservation_id','slot','profile_sha256','project_sha256','execution_epoch','project_write_epoch'].some(k=>r[k]!==s[k]))) return "retry";
+    if(b.owner!=='owner'||b.device_id!==r.device_id||b.app_instance_id!==r.app_instance_id||b.authorization_id!==a.challenge_nonce||
        !Number.isSafeInteger(b.signed_at)||b.signed_at<issued||b.signed_at>now||b.expires_at!==a.lease_expires_at||
-       ['chat_id','run_id','recipient_role','assignment_id'].some(k=>r[k]!==s[k])||s.message_id!==i.message_id||s.revision!==i.revision||
+       (stable?['chat_id','recipient_role']:['chat_id','run_id','recipient_role','assignment_id']).some(k=>r[k]!==s[k])||s.message_id!==i.message_id||s.revision!==i.revision||
        !Number.isSafeInteger(s.execution_epoch)||s.execution_epoch<0||!Number.isSafeInteger(s.project_write_epoch)||s.project_write_epoch<0||
        (s.project_sha256!==null&&decode(s.project_sha256).length!==32))return "retry";
     const p=ordered(i.payload,['text','attachments','question_answer','image']);
@@ -86,7 +89,7 @@ export function verifyOwnerResult(pin,i,now) {
     if(signature.length!==64||key.length!==32) return "retry";
     if(!verifyHello(k.public_key,helloSignature,sha256(concat(ad,sha256(client))))) return "failed";
     if(hash(json(p))!==b.message_sha256) return "failed";
-    return ed25519.verify(signature,concat(utf8('agent-chat/managed-owner-message/v1\0'),json(b)),key,{zip215:false}) ? 'verified' : 'failed';
+    return ed25519.verify(signature,concat(utf8(stable?'agent-chat/managed-owner-message/v2\0':'agent-chat/managed-owner-message/v1\0'),json(b)),key,{zip215:false}) ? 'verified' : 'failed';
   } catch {return "retry";}
 }
 

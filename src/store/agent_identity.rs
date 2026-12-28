@@ -224,6 +224,23 @@ impl Store {
         Ok(runtime)
     }
 
+    /// Replacing a revoked local transport is not host authentication. Only an
+    /// entirely never-accepted v2 prefix may move to a new slot generation.
+    /// A stale heartbeat alone cannot satisfy this predicate, and any accepted
+    /// work or uncertain effect forces the existing reconciliation path.
+    fn can_rebind_unaccepted_reservation(db:&Connection,run:&str,a:&Assignment)->Result<bool>{
+        let Some((epoch,expires))=current_device_lease(db)? else{return Ok(false)};
+        let pending="SELECT m.id FROM pool_assignment_inbox_members b JOIN messages m ON m.id=b.message_id LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE b.assignment_id=?2 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?1),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)";
+        let sql=format!("WITH pending AS MATERIALIZED ({pending}) SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='reconcile' AND runtime_hash IS NULL)
+            AND EXISTS(SELECT 1 FROM pending)
+            AND NOT EXISTS(SELECT 1 FROM pending p WHERE NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t JOIN pool_slot_reservations s ON s.reservation_id=t.reservation_id AND s.chat_id=t.chat_id JOIN pool_runs r ON r.slot=s.slot AND r.id=?1 WHERE t.message_id=p.id AND t.run_id=?1 AND t.assignment_id=?2 AND t.first_accepted_assignment IS NULL AND t.finished_at IS NULL AND t.authorization_epoch=?3 AND t.expires_at=?4 AND NOT EXISTS(SELECT 1 FROM pool_proxy_owner_tasks x WHERE x.owner_message_id=t.message_id)))");
+        if !db.query_row(&sql,params![run,a.id,epoch,expires],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(false);}
+        let mut q=db.prepare(&format!("SELECT t.message_id,t.scope FROM ({pending}) p JOIN pool_reservation_owner_tasks t ON t.message_id=p.id")).map_err(err)?;
+        let rows=q.query_map(params![run,a.id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(err)?;
+        for row in rows{let (mid,scope)=row.map_err(err)?;let original:crate::message_signing::DeviceMessageScope=from_json(&scope)?;if Self::reservation_message_scope(db,&a.chat_id,mid).ok().flatten().as_ref()!=Some(&original){return Ok(false);}}
+        Ok(true)
+    }
+
     // A seat is not authority. An ordinary new Worker may reuse a seat whose
     // previous local Worker route is demonstrably inactive and settled. Never
     // infer that the external provider stopped, reuse old runtime credentials,
@@ -244,9 +261,9 @@ impl Store {
         if let Some(a)=pool_assignment(db,&run)?{
             if control::operations_pending(db,&a.id)?{return Ok(Some("Previous operation is still pending or running"));}
             if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending')",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment has an unanswered question"));}
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))",params![a.chat_id,a.after_id,run],|r|r.get::<_,bool>(0)).map_err(err)?{
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))",params![a.chat_id,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?{
                 if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status='unknown')",[&a.id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment is unfinished and an operation outcome is unknown"));}
-                return Ok(Some("Previous assignment has unfinished owner messages"));
+                if !Self::can_rebind_unaccepted_reservation(db,&run,&a)?{return Ok(Some("Previous assignment has unfinished owner messages"));}
             }
         }
         // Releasing this seat must still preserve the existing Leader reservation.
@@ -259,9 +276,11 @@ impl Store {
         let old=db.query_row("SELECT id FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         let Some(run)=old else{return Ok(false)};
         if let Some(a)=pool_assignment(db,&run)?{
-            Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;
+            if Self::can_rebind_unaccepted_reservation(db,&run,&a)?{Self::retire_slot_assignment(db,&run,&a)?;}
+            else{Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;}
         }
         if db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1 AND phase IN ('connected','reconcile')",[&run]).map_err(err)?!=1{return Err("Inactive slot changed during connection".into());}
+        db.execute("DELETE FROM pool_worker_transport_continuity WHERE run_id=?1",[&run]).map_err(err)?;
         event(db,&run,"runtime.seat_reused","managed_mcp",None,"Expired settled local Worker route retired; external host not stopped or verified")?;
         Ok(true)
     }
@@ -461,7 +480,7 @@ mod historical_address_tests {
         // This scenario deliberately writes the v21 format via a test-only
         // helper after startup. Rewind the new layer so reopening actually
         // exercises the versioned migration, not an impossible v22 write.
-        {let db=store.0.lock().unwrap();db.execute_batch("DROP TABLE pool_slot_context; DROP TABLE pool_slot_reservations; DELETE FROM schema_migrations WHERE version=22;").unwrap();}
+        {let db=store.0.lock().unwrap();db.execute_batch("DROP VIEW pool_assignment_inbox_members; DROP VIEW pool_historical_owner_routes; DROP VIEW pool_effective_owner_routes; DROP TABLE pool_reservation_owner_tasks; DROP TABLE pool_slot_context; DROP TABLE pool_slot_reservations; DELETE FROM schema_migrations WHERE version>=22;").unwrap();}
         drop(store);
         let store=Store::open_with_desktop(&path,true).unwrap();
         assert_eq!(store.pending_historical_agent_ref(&prior).unwrap(),Some(id.clone()));

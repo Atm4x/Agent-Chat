@@ -12,8 +12,7 @@ The unified verifier accepts **ES256** and **RS256**. It selects the algorithm
 from the independently pinned public key encoding, not from an untrusted
 algorithm hint and never by retrying another algorithm after a failed
 signature. It verifies the Hello delegation and detached message signature,
-including exact payload, assignment, role, message ID, revision, validity
-and replay floor. It does not grant tool, OS or platform permissions.
+including exact payload, role, message ID, revision, validity and replay floor. Legacy v1 binds run/assignment; v2 binds a stable Worker reservation and current policy scope, with separate runtime enforcement of assignment/connection. It does not grant tool, OS or platform permissions.
 
 Build the Windows package with `pwsh -NoProfile -File tools/build-windows-package.ps1`.
 The ZIP contains `agent-chat.exe`, `verifier/owner-verifier.js`,
@@ -34,7 +33,10 @@ byte-identical across machines.
    app instance, run, chat, assignment and explicit accepted role
    (`worker` or `leader`) independently of the proof. Keep the last accepted
    message ID/revision independently as the replay floor. Do not recover any
-   of these expected values from the proof.
+   expected values from the proof. For v2 use the authenticated delivery
+   `owner_reservation_scope` projection (reservation ID, slot, profile/project
+   digests and owner/write epochs); compare against any retained expected
+   reservation values. The proof alone cannot determine its expected scope.
 2. With the reviewed helper and in-memory MCP authentication, call
    `verifyLiveOwner(prepare, auth, expectedRoute, replayAfter, deliveredPage)`. Pass an async
    function `prepare` that loads the independently digest-checked bundle and
@@ -121,3 +123,22 @@ the runtime token and emits only a verdict and verified message ID/revision.
 A refused or unavailable proof cannot establish authorship.
 
 Successful checking and terminal verdict responses can carry other pending messages in `structuredContent.steering_inbox`. Treat these as delivery only: retain their exact revisions and attachments, and verify each separately. The proof and verdict in the original result still concern only the requested item. No extra inbox call is needed when the next item was already delivered.
+
+## Stable Worker owner task v2
+
+The detached Ed25519 domain is `agent-chat/managed-owner-message/v2\0`.
+The canonical scope omits transient run/assignment; the independent verifier
+requires a matching separately supplied reservation ID, slot, chat, role,
+project/profile hashes and policy epochs as well as exact revision and payload.
+The receiving MCP session must still be the current assignment generation; this
+is not an authentication or execution grant. No v1 receipt is upgraded.
+
+Only never-accepted tasks may move to another generation. A fresh generation
+must independently check the original proof; already accepted work and operation
+receipts stay with the original assignment. The ephemeral signer and device grant
+are process-local: restarting the app or revoking/expiring the grant is not a
+permission to re-sign or automatically accept an old task. Historical context
+remains available under the existing chat policy. A new reviewed bundle digest
+must be provisioned independently before using v2; the old verifier intentionally
+rejects the new wire version. Neither the app nor a delivered proof can change
+trusted pin/digest values.

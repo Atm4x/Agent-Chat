@@ -51,11 +51,11 @@ pub(crate) struct DesktopPassSpec {
 
 // The historical steering predicate is shared with the durable pass metadata
 // reader. A current authorization ACK is deliberately not a display boundary.
-fn is_outer()->String { format!("NOT EXISTS(SELECT 1 FROM agent_pass_members b WHERE b.message_id=m.id) AND NOT (m.role='user' AND EXISTS(SELECT 1 FROM pool_message_origin o JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE o.message_id=m.id AND {HISTORICAL_STEERING}))") }
+fn is_outer()->String { format!("NOT EXISTS(SELECT 1 FROM agent_pass_members b WHERE b.message_id=m.id) AND NOT (m.role='user' AND EXISTS(SELECT 1 FROM pool_historical_owner_routes o JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE o.message_id=m.id AND {HISTORICAL_STEERING}))") }
 fn exact_pass_owner(db:&Connection,chat:&str,mid:i64)->Result<Option<(i64,i64,bool)>>{
     let direct=db.query_row("SELECT p.id,p.first_owner_message_id,p.ended_ms IS NOT NULL FROM agent_pass_members b JOIN agent_passes p ON p.id=b.pass_id WHERE b.message_id=?2 AND p.chat=?1",params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
     if direct.is_some(){return Ok(direct);}
-    db.query_row(&format!("SELECT p.id,p.first_owner_message_id,p.ended_ms IS NOT NULL FROM messages m JOIN pool_message_origin o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE m.agent=?1 AND m.id=?2 AND {HISTORICAL_STEERING}"),params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
+    db.query_row(&format!("SELECT p.id,p.first_owner_message_id,p.ended_ms IS NOT NULL FROM messages m JOIN pool_historical_owner_routes o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE m.agent=?1 AND m.id=?2 AND {HISTORICAL_STEERING}"),params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
 }
 impl Store {
     pub(crate) fn desktop_pass_for_inner(&self,chat:&str,mid:i64)->Result<Option<(i64,i64,bool)>>{
@@ -111,14 +111,14 @@ fn outer_bounds(db:&Connection,chat:&str,request:HistoryRequest,spec:&DesktopPas
     Ok(HistoryBounds{first,last,has_older,has_newer})
 }
 
-fn members_sql()->String{format!("SELECT b.message_id AS id FROM agent_pass_members b JOIN agent_passes p ON p.id=b.pass_id WHERE p.id=?1 AND p.chat=?2 AND b.message_id<=?3 AND b.message_id IS NOT p.final_message_id UNION ALL SELECT m.id FROM agent_passes p JOIN pool_message_origin o ON o.assignment_id=p.assignment JOIN messages m ON m.id=o.message_id JOIN inbox_entries e ON e.message_id=m.id WHERE p.id=?1 AND p.chat=?2 AND m.id<=?3 AND {HISTORICAL_STEERING}")}
+fn members_sql()->String{format!("SELECT b.message_id AS id FROM agent_pass_members b JOIN agent_passes p ON p.id=b.pass_id WHERE p.id=?1 AND p.chat=?2 AND b.message_id<=?3 AND b.message_id IS NOT p.final_message_id UNION ALL SELECT m.id FROM agent_passes p JOIN pool_historical_owner_routes o ON o.assignment_id=p.assignment JOIN messages m ON m.id=o.message_id JOIN inbox_entries e ON e.message_id=m.id WHERE p.id=?1 AND p.chat=?2 AND m.id<=?3 AND {HISTORICAL_STEERING}")}
 #[derive(Debug)]
 struct MemberMeta {id:i64,tool:bool,bytes:u64,lines:u64,foldable:bool,assignment:Option<String>,status:String,source:Option<String>}
 fn member_metadata(db:&Connection,chat:&str,pass:i64,last:i64)->Result<Vec<MemberMeta>>{
     // Ordinary message weight comes from derived line/byte metrics, not
     // hidden text. Tool status uses the narrow receipt ledger; fallback is
     // only for legacy/synthetic records lacking a receipt.
-    let sql=format!("SELECT m.id,m.role='tool',coalesce(l.byte_count,0),o.assignment_id,CASE WHEN m.role='tool' THEN coalesce(pc.status,json_extract(v.preview,'$.status'),'invalid') ELSE '' END,o.source,coalesce(l.line_count,0),({FOLDABLE_USER}) FROM ({}) j JOIN messages m ON m.id=j.id LEFT JOIN history_visual_metrics l ON l.message_id=m.id LEFT JOIN pool_message_origin o ON o.message_id=m.id LEFT JOIN proxy_calls pc ON pc.message_id=m.id LEFT JOIN history_tool_previews v ON v.message_id=m.id ORDER BY m.id",members_sql());
+    let sql=format!("SELECT m.id,m.role='tool',coalesce(l.byte_count,0),o.assignment_id,CASE WHEN m.role='tool' THEN coalesce(pc.status,json_extract(v.preview,'$.status'),'invalid') ELSE '' END,o.source,coalesce(l.line_count,0),({FOLDABLE_USER}) FROM ({}) j JOIN messages m ON m.id=j.id LEFT JOIN history_visual_metrics l ON l.message_id=m.id LEFT JOIN pool_historical_owner_routes o ON o.message_id=m.id LEFT JOIN proxy_calls pc ON pc.message_id=m.id LEFT JOIN history_tool_previews v ON v.message_id=m.id ORDER BY m.id",members_sql());
     let mut q=db.prepare(&sql).map_err(err)?;q.query_map(params![pass,chat,last],|r|Ok(MemberMeta{id:r.get(0)?,tool:r.get(1)?,bytes:r.get::<_,i64>(2)?.max(0) as u64,lines:r.get::<_,i64>(6)?.max(0) as u64,foldable:r.get(7)?,assignment:r.get(3)?,status:r.get(4)?,source:r.get(5)?})).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
 }
 fn tool_end(rows:&[MemberMeta],i:usize)->usize{let mut end=i+1;while end<rows.len()&&rows[end].tool&&rows[end].assignment==rows[i].assignment{end+=1;}end}

@@ -356,8 +356,7 @@ impl Store {
         let r=check_runtime(&tx,run,token)?;
         let a=check_assignment(&tx,&r,assignment)?;
         Self::check_pool_outbound(&tx,&a.chat_id,Some(assignment))?;
-        let scope=Self::managed_owner_message_scope(&tx,&a.chat_id,mid)?
-            .filter(|s|s.run_id==run&&s.assignment_id==assignment)
+        let scope=Self::owner_message_scope_for_route(&tx,&a.chat_id,run,assignment,mid)?
             .ok_or("No such owner message for this assignment")?;
         if let Some((old,expires,dismissed))=tx.query_row(
             "SELECT owner_message_id,expires_at,dismissed FROM pool_hello_requests WHERE assignment_id=?1 AND request_id=?2",
@@ -543,8 +542,8 @@ impl Store {
              LEFT JOIN message_kinds k ON k.message_id=m.id
              LEFT JOIN pool_chat_documents d ON d.message_id=m.id
              LEFT JOIN agent_receipts ar ON ar.message_id=m.id
-             WHERE m.agent=?1 AND m.id>?2 AND m.id<?3
-               AND ((m.role='user' AND coalesce(o.source,'')<>'dot') OR (m.role='agent' AND o.assignment_id=?4))
+             WHERE m.agent=?1 AND m.id<?3
+               AND ((m.role='user' AND coalesce(o.source,'')<>'dot' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?4 AND b.message_id=m.id)) OR (m.role='agent' AND m.id>?2 AND o.assignment_id=?4))
              ORDER BY m.id DESC LIMIT ?5"
         ).map_err(err)?;
         let rows = q
@@ -614,9 +613,9 @@ impl Store {
         }
         Self::check_pool_outbound(&db,&a.chat_id,Some(&a.id))?;
         let mid=Self::latest_managed_owner_message(&db,&a.id)?
-            .filter(|mid|*mid>a.after_id).ok_or("Read and acknowledge the current instruction first")?;
+            .ok_or("Read and acknowledge the current instruction first")?;
         let read=db.query_row("SELECT EXISTS(
-            SELECT 1 FROM pool_message_origin o JOIN agent_receipts r ON r.message_id=o.message_id
+            SELECT 1 FROM pool_effective_owner_routes o JOIN agent_receipts r ON r.message_id=o.message_id
              WHERE o.message_id=?1 AND o.assignment_id=?2 AND o.run_id=?3 AND r.acknowledged=1
                AND NOT EXISTS(SELECT 1 FROM pool_task_leases t WHERE t.assignment_id=o.assignment_id
                  AND t.finished_through>=o.message_id))",params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
@@ -628,10 +627,11 @@ impl Store {
             LEFT JOIN message_kinds k ON k.message_id=m.id LEFT JOIN inbox_entries e ON e.message_id=m.id
           WHERE m.agent=?1 AND m.id<=?2 AND m.id<?3 AND (?7 IS NULL OR m.id=?7) AND m.role IN ('user','agent')
             AND (e.kind IS NULL OR e.kind IN ('message','dot'))
+            AND NOT EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?8 AND b.message_id=m.id)
             AND NOT EXISTS(SELECT 1 FROM message_images i WHERE i.message_id=m.id)
           ORDER BY m.id DESC LIMIT ?4").map_err(err)?;
         let mut rows=stmt.query(params![a.chat_id,a.after_id,before.unwrap_or(i64::MAX),(limit+1) as i64,
-            (byte_limit+4) as i64,byte_limit as i64,exact]).map_err(err)?;
+            (byte_limit+4) as i64,byte_limit as i64,exact,a.id]).map_err(err)?;
         let mut messages=Vec::new();
         let mut cursor=None;
         let mut more=false;

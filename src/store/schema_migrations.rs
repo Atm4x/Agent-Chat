@@ -30,7 +30,47 @@ const STEPS:&[Step]=&[
     Step{version:20,name:"streamed-checkpoint-objects",run:streamed_checkpoint_objects},
     Step{version:21,name:"code-source-wire-budget",run:code_source_wire_budget},
     Step{version:22,name:"slot-chat-reservations",run:slot_chat_reservations},
+    Step{version:23,name:"reservation-owner-message-v2",run:reservation_owner_message_v2},
 ];
+
+/// A signed reservation has a unique lifetime independent of its reusable slot.
+/// Do not upgrade any legacy receipt; a v2 row can only come from a new owner send.
+fn reservation_owner_message_v2(db:&Connection)->Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_slot_reservations') WHERE name='reservation_id')",[],|r|r.get::<_,bool>(0)).map_err(err)? {
+        db.execute_batch("ALTER TABLE pool_slot_reservations ADD COLUMN reservation_id TEXT;
+            UPDATE pool_slot_reservations SET reservation_id=lower(hex(randomblob(16))) WHERE reservation_id IS NULL;").map_err(err)?;
+    }
+    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS pool_reservation_identity ON pool_slot_reservations(reservation_id);
+        CREATE TRIGGER IF NOT EXISTS pool_reservation_identity_insert AFTER INSERT ON pool_slot_reservations WHEN NEW.reservation_id IS NULL BEGIN
+            UPDATE pool_slot_reservations SET reservation_id=lower(hex(randomblob(16))) WHERE slot=NEW.slot; END;
+        CREATE TABLE IF NOT EXISTS pool_reservation_owner_tasks(
+          message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+          reservation_id TEXT NOT NULL, chat_id TEXT NOT NULL REFERENCES pool_chats(id),
+          revision INTEGER NOT NULL, authorization_epoch TEXT NOT NULL,
+          expires_at INTEGER NOT NULL, scope TEXT NOT NULL,
+          run_id TEXT, assignment_id TEXT, first_accepted_assignment TEXT, finished_at INTEGER,
+          CHECK((run_id IS NULL)=(assignment_id IS NULL)));
+        CREATE INDEX IF NOT EXISTS pool_reservation_task_scope ON pool_reservation_owner_tasks(reservation_id,message_id);
+        CREATE INDEX IF NOT EXISTS pool_reservation_task_delivery ON pool_reservation_owner_tasks(assignment_id,message_id);
+        CREATE VIEW IF NOT EXISTS pool_effective_owner_routes AS
+          SELECT o.message_id,o.run_id,o.assignment_id,o.model,o.role,o.source FROM pool_message_origin o
+          WHERE NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=o.message_id)
+          UNION ALL SELECT t.message_id,t.run_id,t.assignment_id,r.model,r.role,'desktop' FROM pool_reservation_owner_tasks t
+          JOIN pool_runs r ON r.id=t.run_id JOIN pool_assignments a ON a.id=t.assignment_id AND a.run_id=r.id AND a.chat_id=t.chat_id
+          JOIN pool_slot_reservations s ON s.reservation_id=t.reservation_id AND s.chat_id=t.chat_id AND s.slot=r.slot
+          WHERE a.ended_at IS NULL;
+        CREATE VIEW IF NOT EXISTS pool_historical_owner_routes AS
+          SELECT o.message_id,o.run_id,o.assignment_id,o.model,o.role,o.source FROM pool_message_origin o
+          WHERE NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=o.message_id AND t.first_accepted_assignment IS NOT NULL)
+          UNION ALL SELECT t.message_id,a.run_id,a.id,r.model,r.role,'desktop' FROM pool_reservation_owner_tasks t
+          JOIN pool_assignments a ON a.id=t.first_accepted_assignment JOIN pool_runs r ON r.id=a.run_id;
+        CREATE VIEW IF NOT EXISTS pool_assignment_inbox_members AS
+          SELECT a.id AS assignment_id,a.run_id,m.id AS message_id,a.chat_id FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id AND m.role='user'
+          WHERE a.ended_at IS NULL AND ((m.id>a.after_id AND NOT EXISTS(SELECT 1 FROM pool_slot_context c WHERE c.message_id=m.id AND c.reason='offline')
+            AND NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id))
+            OR EXISTS(SELECT 1 FROM pool_effective_owner_routes o JOIN pool_reservation_owner_tasks t ON t.message_id=o.message_id WHERE o.message_id=m.id AND o.assignment_id=a.id AND o.run_id=a.run_id));
+    ").map_err(err)
+}
 
 // A reservation is a conversation-to-seat relationship, not an execution grant.
 // Historical owner messages are retained without rewriting their signed origin.
@@ -480,6 +520,10 @@ fn synthetic_fixture(db:&Connection)->Result<()> {
 }
 #[cfg(test)]
 impl Store {
+    pub(crate) fn fixture_use_legacy_owner_v1(&self)->Result<()> {
+        let db=self.0.lock().unwrap();synthetic_fixture(&db)?;
+        db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS fixture_owner_v1 (fixture_only INTEGER)").map_err(err)
+    }
     pub(crate) fn fixture_refresh_slot_reservations(&self)->Result<()> {
         let db=self.0.lock().unwrap();synthetic_fixture(&db)?;slot_chat_reservations(&db)
     }
@@ -658,7 +702,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),22);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),23);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -1004,7 +1048,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),22);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),23);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

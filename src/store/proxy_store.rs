@@ -179,7 +179,7 @@ impl Store {
         if let Operation::RestoreCheckpoint{checkpoint_id}=operation {Self::validate_restore(&db,id,checkpoint_id,Path::new(&root))?;}
         let session=approval::session_id(t);
         let revision=if operation.read_only(){Self::inbox_state(&db,id)?.inbox_revision}
-            else if let Some((_,a,_))=&managed_origin{Self::pool_mutation_revision(&db,id,a.after_id)?}
+            else if let Some((_,a,_))=&managed_origin{Self::pool_mutation_revision(&db,id,&a.id)?}
             else{Self::require_steering_clear(&db,id)?};
         let signed_plan=if managed_patch {
             let Operation::ApplyPatch{patch}= &operation else {unreachable!()};
@@ -246,12 +246,13 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
         Self::check_execution_access(db,chat,root,op)
     }
 
-    pub(super) fn pool_mutation_revision(db:&Connection,chat:&str,after:i64)->Result<i64>{
+    pub(super) fn pool_mutation_revision(db:&Connection,chat:&str,assignment:&str)->Result<i64>{
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments WHERE id=?1 AND chat_id=?2 AND ended_at IS NULL)",params![assignment,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("ASSIGNMENT_MISMATCH: current execution generation changed".into());}
         let current=Self::inbox_state(db,chat)?;
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m
               LEFT JOIN agent_receipts r ON r.message_id=m.id
-              WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
-              params![chat,after],|r|r.get(0)).map_err(err)?;
+              WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.message_id=m.id AND b.chat_id=?1 AND b.assignment_id=?2) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
+              params![chat,assignment],|r|r.get(0)).map_err(err)?;
         if pending||current.paused {return Err("STEERING_REQUIRED: read and acknowledge this assignment's inbox first".into())}
         Ok(current.inbox_revision)
     }
@@ -507,10 +508,10 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
     fn proxy_revision_valid(db:&Connection,mid:i64,agent:&str)->Result<bool>{
         let revision:Option<i64>=db.query_row("SELECT revision FROM proxy_steering WHERE message_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
         if Self::is_pool_chat(db,agent)? {
-            let after:Option<i64>=db.query_row("SELECT a.after_id FROM pool_message_origin o
+            let assignment:Option<String>=db.query_row("SELECT a.id FROM pool_message_origin o
                 JOIN pool_assignments a ON a.id=o.assignment_id WHERE o.message_id=?1 AND a.ended_at IS NULL",
                 [mid],|r|r.get(0)).optional().map_err(err)?;
-            return Ok(after.and_then(|a|Self::pool_mutation_revision(db,agent,a).ok())==revision && revision.is_some());
+            return Ok(assignment.as_deref().and_then(|a|Self::pool_mutation_revision(db,agent,a).ok())==revision && revision.is_some());
         }
         let current=Self::inbox_state(db,agent)?;Ok(!current.gate_blocked()&&revision==Some(current.inbox_revision))
     }

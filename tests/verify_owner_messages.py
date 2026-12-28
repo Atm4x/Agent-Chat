@@ -73,6 +73,8 @@ DEVICE_SCOPE = ('chat_id','run_id','recipient_role','assignment_id','message_id'
                 'revision','project_sha256','execution_epoch','project_write_epoch')
 DEVICE_DOMAIN = b'agent-chat/pool/device-message-authorization/v2\0'
 MANAGED_DOMAIN = b'agent-chat/managed-owner-message/v1\0'
+RESERVATION_DOMAIN = b'agent-chat/managed-owner-message/v2\0'
+RESERVATION_SCOPE = ('chat_id','recipient_role','message_id','revision','project_sha256','execution_epoch','project_write_epoch','reservation_id','slot','profile_sha256')
 
 class VerifiedManagedOwner:
     """Verify one exact live route; does not launch, grant or execute anything."""
@@ -87,7 +89,7 @@ class VerifiedManagedOwner:
         self.last = (0,0)
 
     def verify_message(self, message_id, text, response, *,
-                       attachments=(), question_answer=None, image=None, now=None):
+                       attachments=(), question_answer=None, image=None, now=None, reservation_scope=None, expected_revision=None):
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
         from verify_external_identity import PIN, ASSERTION, ORIGIN, RP
@@ -117,14 +119,24 @@ class VerifiedManagedOwner:
 
         receipt = ordered(response['receipt'], ('body','signature'))
         body = ordered(receipt['body'], DEVICE_BODY)
-        scope = body['scope'] = ordered(body['scope'], DEVICE_SCOPE)
-        require(type(body['version']) is int and body['version']==1 and body['owner']=='owner',
+        stable = body['version']==2
+        scope = body['scope'] = ordered(body['scope'], RESERVATION_SCOPE if stable else DEVICE_SCOPE)
+        require(type(body['version']) is int and body['version'] in (1,2) and body['owner']=='owner',
                 'Not a signed owner envelope')
         require(body['device_id']==self.device and body['app_instance_id']==self.instance
                 and body['authorization_id']==auth['challenge_nonce']
                 and body['expires_at']==auth['lease_expires_at']
                 and issued <= body['signed_at'] <= now, 'Wrong owner or lease binding')
-        require(all(scope[k]==v for k,v in self.route.items()) and scope['message_id']==message_id,
+        if stable:
+            require(self.route['recipient_role']=='worker' and reservation_scope is not None, 'Missing current reservation scope')
+            keys=('reservation_id','slot','profile_sha256','project_sha256','execution_epoch','project_write_epoch')
+            require(all(k in reservation_scope and reservation_scope[k]==scope[k] for k in keys), 'Wrong reservation scope')
+            decode(scope['profile_sha256'],32)
+            require(type(scope['slot']) is int and 1<=scope['slot']<=33, 'Invalid slot')
+            route_keys=('chat_id','recipient_role')
+        else:
+            route_keys=self.route.keys()
+        require(all(scope[k]==self.route[k] for k in route_keys) and scope['message_id']==message_id and (expected_revision is None or expected_revision==scope['revision']),
                 'Wrong conversation route')
         require(type(scope['revision']) is int and scope['revision']>self.last[1] and message_id>self.last[0],
                 'Replayed or reordered message')
@@ -133,6 +145,6 @@ class VerifiedManagedOwner:
         require(body['message_sha256']==b64(sha(message_payload(text,attachments,question_answer,image))),
                 'Wrong message payload')
         ephemeral_key = Ed25519PublicKey.from_public_bytes(decode(auth['message_public_key'],32))
-        ephemeral_key.verify(decode(receipt['signature'],64), MANAGED_DOMAIN + compact(body))
+        ephemeral_key.verify(decode(receipt['signature'],64), (RESERVATION_DOMAIN if stable else MANAGED_DOMAIN) + compact(body))
         self.last = (message_id,scope['revision'])
         return scope

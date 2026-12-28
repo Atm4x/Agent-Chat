@@ -299,7 +299,7 @@ const CATALOG_SCHEMA:&str="CREATE VIEW IF NOT EXISTS artifact_catalog AS
 // Sender-side reads remain limited to the exact live assignment. Historic
 // owner files become visible on actual delivery; a neighbouring assignment
 // or a guessed artifact ID cannot make the byte data visible.
-const MANAGED_VISIBLE:&str="(a.message_id IS NULL OR a.message_id>(SELECT after_id FROM pool_assignments WHERE id=?3))
+const MANAGED_VISIBLE:&str="(a.message_id IS NULL OR a.message_id>(SELECT after_id FROM pool_assignments WHERE id=?3) OR EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=a.message_id))
  AND ((a.author='agent' AND a.publisher_run=?2 AND a.publisher_assignment=?3)
  OR (a.author='user' AND EXISTS (SELECT 1 FROM managed_signature_checks r
     WHERE r.message_id=a.message_id AND r.run_id=?2 AND r.assignment_id=?3)))";
@@ -307,7 +307,7 @@ const MANAGED_VISIBLE:&str="(a.message_id IS NULL OR a.message_id>(SELECT after_
 const INBOX_MESSAGE_CURRENT:&str="EXISTS (
     SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
     LEFT JOIN inbox_entries e ON e.message_id=m.id WHERE m.id=?4 AND m.agent=?1 AND m.role='user'
-    AND e.revision IS ?5 AND r.acknowledged=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)
+    AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=m.id AND b.run_id=?2) AND e.revision IS ?5 AND r.acknowledged=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)
     AND EXISTS (SELECT 1 FROM managed_signature_checks sc WHERE sc.message_id=m.id
         AND sc.run_id=?2 AND sc.assignment_id=?3 AND sc.revision=coalesce(?5,0)))";
 
@@ -706,7 +706,6 @@ impl Store {
         let db=self.0.lock().unwrap();
         let runtime=pool_store::check_runtime(&db,run,token)?;
         let bound=pool_store::check_assignment(&db,&runtime,assignment)?;
-        if mid<=bound.after_id{return Ok(None);}
         let data=db.query_row(&format!("SELECT {FIELDS}
             FROM artifact_catalog a WHERE a.chat=?1 AND a.author='user' AND a.message_id=?4 AND a.id=?6
             AND {INBOX_MESSAGE_CURRENT}"),
@@ -726,7 +725,7 @@ impl Store {
         let bound=pool_store::check_assignment(&db,&runtime,assignment)?;
         let mut stmt=db.prepare(&format!("SELECT {INBOX_MESSAGE_CURRENT}")).map_err(err)?;
         for &(mid,revision) in entries {
-            if mid<=bound.after_id || !stmt.query_row(params![bound.chat_id,run,assignment,mid,revision],|r|r.get::<_,bool>(0)).map_err(err)? {
+            if !stmt.query_row(params![bound.chat_id,run,assignment,mid,revision],|r|r.get::<_,bool>(0)).map_err(err)? {
                 return Ok(false);
             }
         }

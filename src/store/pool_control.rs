@@ -230,7 +230,7 @@ pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>>
     db.query_row("SELECT w.state,w.deadline,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0))
                  OR EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
                     LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE a.run_id=w.run_id AND a.ended_at IS NULL
-                    AND m.id>a.after_id AND m.role='user' AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
+                    AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=a.id AND b.message_id=m.id) AND m.role='user' AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
                  FROM pool_worker_idle w WHERE w.run_id=?1",
         [run],|r|{
             let state:String=r.get(0)?;
@@ -264,23 +264,23 @@ pub(super) fn finish_through(
         let Some(mid)=claimed.filter(|m|*m>finished) else{return Ok(None);};
         let count:i64=db.query_row(
             "SELECT count(*) FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-             JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
-             WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND m.id<=?3 AND r.acknowledged=1",
-            params![a.chat_id,finished.max(a.after_id),mid],|r|r.get(0),
+             JOIN pool_effective_owner_routes o ON o.message_id=m.id AND o.source='desktop'
+             WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?4 AND m.id>?2 AND m.id<=?3 AND r.acknowledged=1",
+            params![a.chat_id,finished,mid,a.id],|r|r.get(0),
         ).map_err(err)?;
         if count!=1 {return Ok(None);}
         mid
     };
-    if through<=a.after_id || through<finished {
+    if through<finished {
         return Err("This completed message is not current for the assignment".into());
     }
     let valid=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
-               JOIN pool_message_origin o ON o.message_id=m.id AND o.source='desktop'
-               WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1)
+               JOIN pool_effective_owner_routes o ON o.message_id=m.id AND o.source='desktop'
+               WHERE m.id=?1 AND m.agent=?2 AND m.role='user' AND r.acknowledged=1 AND o.assignment_id=?4 AND o.run_id=?5)
            AND NOT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
-        params![through,a.chat_id,finished.max(a.after_id)],|r|r.get::<_,bool>(0),
+               WHERE m.agent=?2 AND m.role='user' AND m.id>?3 AND m.id<=?1 AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?4 AND b.message_id=m.id) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
+        params![through,a.chat_id,finished,a.id,run],|r|r.get::<_,bool>(0),
     ).map_err(err)?;
     if !valid {
         return if compatibility {Ok(None)}else{Err("Receive and acknowledge the exact task message and its preceding inbox first".into())};
@@ -301,9 +301,10 @@ pub(super) fn finish_through(
         params![a.chat_id,a.id,through]).map_err(err)?;
     pool_store::event(db,run,"task.finished","managed_mcp",Some(&a.chat_id),
         "Acknowledged task prefix finished; subsequent messages retained")?;
+    db.execute("UPDATE pool_reservation_owner_tasks SET finished_at=coalesce(finished_at,unixepoch()) WHERE assignment_id=?1 AND first_accepted_assignment=?1 AND message_id<=?2",params![a.id,through]).map_err(err)?;
     Store::finish_agent_pass(db,a,run,Some(through),final_id)?;
     let followup=db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_message_origin o ON o.message_id=m.id
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN pool_effective_owner_routes o ON o.message_id=m.id
                         WHERE o.assignment_id=?1 AND o.source='desktop' AND m.role='user' AND m.id>?2)",
         params![a.id,through], |r|r.get::<_,bool>(0),
     ).map_err(err)?;
@@ -450,8 +451,8 @@ impl Store {
         let idle=idle_view(&tx,run,t)?;
         let unacknowledged=if let Some(a)=&current{
             tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts r ON r.message_id=m.id
-                WHERE m.agent=?1 AND m.role='user' AND m.id>?2 AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
-                params![a.chat_id,a.after_id],|r|r.get::<_,bool>(0)).map_err(err)?
+                WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
+                params![a.chat_id,a.id],|r|r.get::<_,bool>(0)).map_err(err)?
         }else{false};
         if unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished)
             || current.as_ref().map(|a|operations_pending(&tx,&a.id)).transpose()?.unwrap_or(false) {
@@ -490,7 +491,7 @@ impl Store {
                    AND coalesce(w.latest_message,0)<=coalesce(w.finished_through,0)
                    AND NOT EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
                        LEFT JOIN agent_receipts ar ON ar.message_id=m.id WHERE a.run_id=r.id AND a.ended_at IS NULL
-                       AND m.id>a.after_id AND m.role='user' AND (coalesce(ar.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
+                       AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=a.id AND b.message_id=m.id) AND m.role='user' AND (coalesce(ar.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
                    AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=r.id AND s.phase IN ('pending','accepted'))
                    AND NOT EXISTS(SELECT 1 FROM pool_controls c WHERE c.run_id=r.id
                        AND c.kind IN ('restore','reset') AND c.state IN ('pending','accepted'))
