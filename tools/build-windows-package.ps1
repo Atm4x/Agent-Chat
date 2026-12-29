@@ -158,6 +158,8 @@ if ($Test) {
     Assert-Native 'Server-side Hello verification tests'
     python -B tests/test_managed_inbox_client.py
     Assert-Native 'Worker signature state and inbox contract'
+    node --test tests/operation_receipt_template.mjs
+    Assert-Native 'Emitted coding receipt capture template'
 }
 Copy-Item -LiteralPath (Join-Path $build 'debug/agent-chat.exe') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $tools 'live-probe.js') -Destination $proof

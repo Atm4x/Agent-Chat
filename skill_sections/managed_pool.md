@@ -201,6 +201,75 @@ Prefer Agent Chat's native JSX for substantial reports where structure improves 
 - Use `managed_list_operations(tool_name?,status?,since_unix?,until_unix?,assignment_filter?,project_root?,before_id?,limit?)` (1–100, default 50) to find your recorded operation IDs and aggregate statuses/elapsed time in the current authorized conversation, including your own prior assignments in that chat. `next_before_id` continues descending pages. Metadata only; prior-assignment IDs do not authorize `managed_get_operation` for raw output. Available in Code Mode as `tools.list_operations`; a host with a stale catalog must refresh it through its supported mechanism.
 - RU: `managed_list_operations` — журнал метаданных своих операций в текущем чате (включая прежние назначения той же подтверждённой идентичности). Фильтры: тип, статус, UTC-интервал, назначение, точный путь проекта; до 100 строк на страницу, `next_before_id`. Агрегаты по всем совпадениям; команды, аргументы и вывод не возвращаются. Старые ID не расширяют полномочия `managed_get_operation`. В Code Mode — `tools.list_operations` после штатного обновления каталога.
 - Check `approved_roots` for typed paths and `shell_execution` for the actual command profile; Full shell does not expand typed root search. Within Agent Chat’s managed workspace, read with managed_read_file, managed_list_dir and managed_view_image. Read several files in one managed_read_file(files=[{path,start_line?,end_line?,start_byte?}]) call. Use next_start_line and next_start_byte together to continue a long UTF-8 line; directory pages carry next_offset. Inspect a recorded operation with managed_get_operation(operation_id). Edit with managed_apply_patch(patch, owner_message_id, request_id?). The tool schema and response identify the current signed-task inputs and any rejected workspace or write operation. A project-file rename uses a patch Move to directive, with both paths explicitly declared in the signed task: Move project file: source -> destination. It never overwrites an existing destination.
+
+### Preserve the original operation receipt / Сохраняй первичный receipt
+
+For every direct managed coding effect (especially `managed_apply_patch`), choose the explicit stable `request_id` **before** dispatch. In host JavaScript wrappers such as `functions.exec`, the outer SDK may return no `structuredContent`, a text/content-only error, or throw after dispatch. Never put `r.structuredContent` directly into `store`: undefined is not JSON and can hide the actual response. Always expose a small receipt/error observation **before** storing; retain the explicit request ID even if the operation ID is missing. This is a client-side pattern, not a feature or change to the host's runtime. Use it for coding operation responses, not inbox, connect, authorization or verification results (those contain private routing/proof material). Do not publish receipt contents or private diagnostics outside the authorized task. The allowlisted fields and private-label suppression below are not a general secret detector; omit any free-form diagnostic known to contain private data.
+
+<!-- direct-operation-receipt-template -->
+```js
+function retainCodingReceipt(raw, requestId, key, emit = text, save = store) {
+    // Capture only known coding receipt fields. Do not retain whole MCP envelopes,
+    // _meta, inbox/steering payloads, private keys, credentials or signature proofs.
+    const obj = v => v !== null && typeof v === "object" && !Array.isArray(v);
+    const safeText = v => typeof v === "string"
+        ? (/(?:credential|proof|signature|runtime_token|session_token|authorization|owner_pin|private_key|secret|password|token)\b["']?\s*[:=]|\bBearer\s+|-----BEGIN [^-]+ KEY-----/i.test(v)
+            ? "[private diagnostic omitted; inspect original only in authorized context]"
+            : v.slice(0, 2000))
+        : null;
+    const validId = v => Number.isSafeInteger(v) && v > 0;
+    let q = obj(raw?.structuredContent) ? raw.structuredContent : null;
+    let source = q ? "structuredContent" : "missing";
+    let fallback = null;
+    if (!q) {
+        const first = Array.isArray(raw?.content) ? raw.content[0] : null;
+        if (first?.type === "text" && typeof first.text === "string") {
+            try {
+                const parsed = JSON.parse(first.text);
+                if (obj(parsed)) { q = parsed; source = "content_json"; }
+            } catch (_) { /* plain text is still diagnostic evidence */ }
+            // Only the coding receipt's plain-text fallback, never an arbitrary JSON envelope
+            // or output/attachment bytes. Keep this diagnostic private.
+            if (!q && !/^[\s]*[\[{"]/.test(first.text)) {
+                fallback = safeText(first.text);
+                source = "content_text";
+            } else if (!q) {
+                fallback = "[non-JSON content; inspect original privately]";
+                source = "content_text";
+            }
+        }
+    }
+    const error = obj(q?.error) ? {
+        code: safeText(q.error.code), message: safeText(q.error.message)
+    } : typeof q?.error === "string" ? {code: null, message: safeText(q.error)} : null;
+    const operationId = validId(q?.operation_id) ? q.operation_id : null;
+    const isError = typeof raw?.isError === "boolean" ? raw.isError : null;
+    const receipt = {
+        request_id: typeof requestId === "string" && requestId ? requestId : null, operation_id: operationId, source, isError,
+        status: typeof q?.status === "string" ? safeText(q.status) : null,
+        finished: typeof q?.finished === "boolean" ? q.finished : null,
+        exit_code: Number.isSafeInteger(q?.exit_code) ? q.exit_code : null,
+        next_action: typeof q?.next_action === "string" ? safeText(q.next_action) : null,
+        error, fallback,
+        steering_present: Boolean(q?.steering || q?.steering_inbox),
+        outcome: operationId !== null ? "receipt_observed"
+            : isError === true && source === "structuredContent" && error?.code === "request_refused"
+                ? "explicit_refusal" : "unknown"
+    };
+    // These are JSON-safe scalars or null; no undefined or host objects.
+    const plain = JSON.parse(JSON.stringify(receipt));
+    emit(plain); // FIRST: the original diagnostic survives even if storage fails.
+    try { save(key, plain); }
+    catch (_) { emit({request_id: plain.request_id, receipt_storage_failed: true}); }
+    return plain;
+}
+```
+<!-- /direct-operation-receipt-template -->
+
+Use in the outer host cell: `const raw = await tools.mcp__agent_chat__managed_apply_patch(args); const observed = retainCodingReceipt(raw, args.request_id, "patch_receipt");` (where `args` is the actual already-authorized patch call with a nonempty explicit request_id). If the awaited call itself throws, emit the original safe error and request ID, mark outcome unknown and reconcile. The compact snapshot is not the complete result: handle the same original response's steering and authorized output separately; do not dump private proofs, credentials, or arbitrary output into storage. In Agent Chat's own `managed_exec`, nested calls return the operation payload directly rather than an outer MCP envelope: publish its receipt first, guard the value and only store plain JSON; handle thrown/absent results in the same way. An observed operation ID is not a successful or terminal effect. Follow `next_action` / `finished` and the actual status. When the receipt is incomplete, a wrapper throws, or the outcome is unknown, stop effects and use read-only `managed_get_operation(operation_id=...)` **or** `managed_get_operation(request_id=...)` within the exact assignment. A missing lookup is not evidence that the effect never happened. No automatic replay, rephrasing, alternate tool/route, or bypass of refusal/authorization; reconcile the original operation and exact state first.
+
+Для каждой изменяющей операции (особенно патча) задай явный стабильный `request_id` заранее. Внешний JavaScript-хост может не вернуть `structuredContent` либо бросить ошибку уже после передачи запроса. Шаблон выше сначала показывает первичный receipt/ошибку/fallback, и только потом сохраняет небольшой plain JSON; `null` заменяет отсутствующие поля. Не используй `store` с undefined и не сохраняй целиком inbox, подписи, credentials или приватные данные. Обрабатывай steering и вывод из исходного ответа отдельно. Наличие operation_id не означает успех или завершение. Если receipt отсутствует или исход неизвестен, останови эффекты и сверяй исходный operation_id либо request_id через read-only `managed_get_operation` в том же назначении. Отсутствие результата поиска не доказывает отсутствия эффекта. Не повторяй, не переформулируй и не заменяй инструмент/маршрут ради обхода отказа или неизвестного исхода.
+
 - Check steering in every result, including errors. If present, immediately read managed_read_inbox and verify and accept the exact instructions by reporting their actual verdict before continuing. A notification never acknowledges a message. Replan stale work. Commands and patches check pending instructions before starting. An early return does not cancel a running process.
 - For ordinary code search in an authorized shell prefer `rg` (when available); use `Get-Content -LiteralPath ... -Encoding UTF8` with bounded ranges for reading, and Git log/diff/show for repository history. Use the existing typed search/read tools when a shell is inappropriate or unavailable, respecting the declared workspace scope. Search the actual local tree, including relevant untracked sources or explicitly state omissions. Independent read-only checks can run concurrently; keep dependent steps ordered, and verify individual exit codes.
 - For semantic navigation use `managed_lsp(server="rust-analyzer"|"clangd", owner_message_id, queries=[...], project?)` under the exact verified signed task and owner-selected Full profile. Choose the supported server for the language. Supply `project` as an explicit local directory, or omit it to use the selected chat project. With no selected project and an existing authorized Full host profile, pass the exact absolute directory of the task project; do not require a separate chat selection. If a selected or owner-enrolled workspace limits the task, an explicit project must stay inside it. If neither explicit nor selected project exists, the call explains the missing project. For definition, references, implementation, hover, incoming_calls and outgoing_calls supply `path`, `line`, `column_utf16` (zero-based line and UTF-16 code units, never `column` or UTF-8 byte offsets), e.g. `{kind:'definition',path:'src/lib.rs',line:12,column_utf16:7}`. For workspace_symbols use `query` only besides kind; for diagnostics use `path` only besides kind. Group up to eight queries. For capped references, set optional `path_prefix` (exact project-relative file/directory, case-sensitive, no glob) and `limit` (1–64). Pass returned `next_cursor` as `cursor` on a new request_id with the same query/filter/limit until page_complete; stale_cursor means restart without cursor. Each page reruns and verifies the available results; do not treat clangd open-document results or omissions as exhaustive.  The same authorization applies in nested managed_exec. Observe unfinished operation IDs with managed_get_operation; the structured payload is `lsp`. Unavailable or partial backend results are not exhaustive semantic answers; no edits are applied. Use normal rg for text search.
