@@ -53,9 +53,6 @@ pub enum Tool {
     },
 }
 impl Tool {
-    pub fn requires_signed_owner_task(&self)->bool {
-        matches!(self,Self::ExecCommand{..}|Self::Lsp{..}|Self::Dap{..})||matches!(self,Self::Mcp{request} if !request.read_only())
-    }
     pub fn read_only(&self) -> bool {
         if let Self::Mcp{request}=self{return request.read_only()}
         matches!(

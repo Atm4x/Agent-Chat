@@ -114,6 +114,28 @@ pub(super) fn send_button(enabled: bool) -> El {
         .on_press(|s: &mut State,tx:&mut rune::Tx| s.send_from_ui(tx))
 }
 
+pub(super) fn interrupt_button() -> El {
+    col()
+        .key("interrupt-turn")
+        .size(action_style::COMPOSER_CONTROL,action_style::COMPOSER_CONTROL)
+        .shrink_by(0.)
+        .radius(action_style::COMPOSER_CONTROL/2.)
+        .fill(c(ACCENT))
+        .hover(c("#f5f5f5"))
+        .press(c(MUTED))
+        .cursor(rune::Cursor::Pointer)
+        .focus_ring(1.,-1.,c(INK))
+        .items_center()
+        .justify_center()
+        .chrome_button()
+        .focusable(true)
+        .label(tr("Stop active work turn"))
+        .help(tr("Stop active work turn"))
+        .help_above()
+        .child(Icon::Stop.composer_glyph(18., BG).key("composer-stop-glyph"))
+        .on_press(|s: &mut State,_tx:&mut rune::Tx| s.interrupt_active_turn())
+}
+
 pub(super) fn question(s: &State, agent: &str, q: &crate::store::QuestionRequest) -> El {
     let qid = q.question_id.clone();
     let id = agent.to_owned();

@@ -257,41 +257,21 @@ impl Store {
     // or move an outstanding assignment or operation to the new identity.
     /// One read-only eligibility decision shared by the snapshot, UI and admission.
     /// A disconnected/expired route is not proof of completion of pending work.
-    pub(in crate::store) fn worker_connect_blocker(db:&Connection,seat:i64)->Result<Option<&'static str>>{
+    pub(in crate::store) fn worker_connect_blocker(_db:&Connection,seat:i64)->Result<Option<&'static str>>{
         if !(1..=pool::SLOT_COUNT).contains(&seat){return Ok(Some("Invalid slot preference"));}
-        let old=db.query_row("SELECT id,role,phase,last_seen,lease_expires_at FROM pool_runs WHERE slot=?1 AND phase IN ('pending','accepted','connected','reconcile')",[seat],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?))).optional().map_err(err)?;
-        let Some((run,role,phase,seen,lease))=old else{
-            return Ok((!free_worker_slots(db)?[(seat-1) as usize]).then_some("Slot is reserved or occupied"));
-        };
-        if role!=pool::WORKER{return Ok(Some("Slot belongs to the Leader"));}
-        if matches!(phase.as_str(),"pending"|"accepted"){return Ok(Some("Slot has an outstanding launch"));}
-        if phase=="connected"&&seen.is_some_and(|s|s>=now()-pool::HEARTBEAT_SECONDS)&&lease.is_some_and(|t|t>now()){return Ok(Some("Slot has a live Worker"));}
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=?1 AND t.phase IN ('pending','accepted')) OR EXISTS(SELECT 1 FROM pool_controls x WHERE (x.run_id=?1 OR x.replacement=?1) AND x.kind IN ('restore','reset') AND (x.state IN ('pending','accepted') OR x.replacement IS NOT NULL AND x.state<>'confirmed'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous session change or stop is unresolved"));}
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.run_id=?1 AND pc.status IN ('pending','queued','running'))",[&run],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous operation is still pending or running"));}
-        if let Some(a)=pool_assignment(db,&run)?{
-            if control::operations_pending(db,&a.id)?{return Ok(Some("Previous operation is still pending or running"));}
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending')",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment has an unanswered question"));}
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))",params![a.chat_id,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?{
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status='unknown')",[&a.id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment is unfinished and an operation outcome is unknown"));}
-                if !Self::can_rebind_unaccepted_reservation(db,&run,&a)?&&!Self::generation_voluntarily_stopped(db,&run,&a)?{return Ok(Some("Previous assignment has unfinished owner messages"));}
-            }
-        }
-        // Releasing this seat must still preserve the existing Leader reservation.
-        if control::orchestrator_preference(db)?==Some(true) && !has_active_leader(db)? && !free_slots(db)?.iter().enumerate().any(|(i,free)|*free && (i as i64+1)>seat){return Ok(Some("Slot is reserved or occupied"));}
+        // A slot is only an attachment point. Any local process may take it.
         Ok(None)
     }
 
     fn reclaim_settled_worker_seat(db:&Connection,seat:i64)->Result<bool>{
-        if let Some(reason)=Self::worker_connect_blocker(db,seat)?{return Err(format!("Cannot connect to slot {seat:02}: {reason}. No other slot was selected."));}
-        let old=db.query_row("SELECT id FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|r.get::<_,String>(0)).optional().map_err(err)?;
+        let old=db.query_row("SELECT id FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('pending','accepted','connected','reconcile')",[seat],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         let Some(run)=old else{return Ok(false)};
         if let Some(a)=pool_assignment(db,&run)?{
-            if Self::can_rebind_unaccepted_reservation(db,&run,&a)?||Self::generation_voluntarily_stopped(db,&run,&a)?{Self::retire_slot_assignment(db,&run,&a)?;}
-            else{Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;}
+            Self::release_pool_db(db,&run,&a.id,"Slot taken by a new connection","managed_mcp")?;
         }
-        if db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1 AND phase IN ('connected','reconcile')",[&run]).map_err(err)?!=1{return Err("Inactive slot changed during connection".into());}
+        db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[&run]).map_err(err)?;
         db.execute("DELETE FROM pool_worker_transport_continuity WHERE run_id=?1",[&run]).map_err(err)?;
-        event(db,&run,"runtime.seat_reused","managed_mcp",None,"Expired settled local Worker route retired; external host not stopped or verified")?;
+        event(db,&run,"runtime.seat_taken","managed_mcp",None,"Slot taken over by a new MCP connection; previous transport fenced")?;
         Ok(true)
     }
 
@@ -312,15 +292,31 @@ impl Store {
             tx.query_row("SELECT r.slot FROM pool_host_session_refs h JOIN pool_agent_runs ar ON ar.agent_ref=h.agent_ref JOIN pool_runs r ON r.id=ar.run_id WHERE h.host_session_ref=?1 AND r.connected_at IS NOT NULL ORDER BY (SELECT max(e.id) FROM pool_events e WHERE e.run_id=r.id AND e.event='runtime.connected') DESC,r.connected_at DESC,r.rowid DESC LIMIT 1",[name],|r|r.get::<_,i64>(0)).optional().map_err(err)?
         }else{None}}else{None};
         let preferred=slot_hint.or(ref_slot).or(named_slot);
-        let reclaimed=if let Some(seat)=preferred{Self::reclaim_settled_worker_seat(&tx,seat)?}else{false};
-        // An explicit or resolved historical seat is an exact target. Never fall
-        // through to another chat, even if capacity changes after retiring the old row.
-        if let Some(seat)=preferred{
-            if !free_worker_slots(&tx)?[(seat-1) as usize]{return Err(format!("Cannot connect to slot {seat:02}: Slot is reserved or occupied. No other slot was selected."));}
-        }
-        let seat=if let Some(seat)=preferred{seat}else{let open=free_worker_slots(&tx)?;let mut selected=None;for (i,free) in open.iter().enumerate(){if *free && !tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE slot=?1)",[i as i64+1],|r|r.get::<_,bool>(0)).map_err(err)?{selected=Some(i as i64+1);break;}}selected.ok_or("No unreserved free Worker slot; choose an exact reserved slot")?};
+        let (seat,reclaimed)=if let Some(seat)=preferred{
+            if !(1..=pool::SLOT_COUNT).contains(&seat){return Err("Invalid slot preference".into());}
+            let reclaimed=Self::reclaim_settled_worker_seat(&tx,seat)?;
+            (seat,reclaimed)
+        }else{
+            let open=free_worker_slots(&tx)?;
+            let mut selected=None;let mut took=false;
+            for (index,free) in open.iter().enumerate(){
+                if *free{
+                    let candidate=index as i64+1;
+                    let leader=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE slot=?1 AND role='leader' AND phase IN ('pending','accepted','connected','reconcile'))",[candidate],|r|r.get::<_,bool>(0)).map_err(err)?;
+                    if !leader{selected=Some(candidate);break;}
+                }
+            }
+            if selected.is_none(){
+                for candidate in 1..=pool::SLOT_COUNT{
+                    let leader=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE slot=?1 AND role='leader' AND phase IN ('pending','accepted','connected','reconcile'))",[candidate],|r|r.get::<_,bool>(0)).map_err(err)?;
+                    if leader{continue;}
+                    took=Self::reclaim_settled_worker_seat(&tx,candidate)?;selected=Some(candidate);break;
+                }
+            }
+            (selected.ok_or("No available Worker slot")?,took)
+        };
         let mut runtime=Self::connect_identity_in(&tx,&id,Some(seat),None,None)?;
-        if preferred.is_some_and(|seat|seat!=runtime.slot){return Err("Selected slot changed; no other slot was selected".into());}
+        if runtime.slot!=seat{return Err("Selected slot changed; no other slot was selected".into());}
         // Existing explicit Reset/Stop lifecycle may already have settled an old
         // host. A matching local seat connection can close that local observation,
         // never authenticate the new host as the previous identity.
@@ -397,8 +393,10 @@ impl Store {
                 ORDER BY (SELECT max(e.id) FROM pool_events e WHERE e.run_id=r.id AND e.event='runtime.connected') DESC,
                          r.connected_at DESC,r.rowid DESC LIMIT 1",[id],|r|r.get::<_,i64>(0)).optional().map_err(err)?
         };
-        let slot=slot_hint.or(previous).filter(|s|is_open(*s))
-            .or_else(||open.iter().position(|v|*v).map(|p|p as i64+1)).ok_or("No free agent slot")?;
+        let slot=if let Some(s)=slot_hint{
+            if !(1..=pool::SLOT_COUNT).contains(&s){return Err("Invalid slot preference".into());}
+            s
+        }else{previous.filter(|s|is_open(*s)).or_else(||open.iter().position(|v|*v).map(|p|p as i64+1)).ok_or("No free agent slot")?};
         let token=approval::nonce()?;
         let at=now();let expires=at+pool::SESSION_SECONDS;
         let run=if let Some((run,_))=current {

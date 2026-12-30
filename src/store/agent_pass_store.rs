@@ -147,14 +147,66 @@ impl Store {
         };
         Ok(id)
     }
-    pub(crate) fn start_managed_work(&self,run:&str,token:&str,assignment:&str)->Result<Value>{
+    /// Owner UI action: stop the active work turn in a chat and leave a
+    /// harness notice that the user interrupted it.
+    pub fn cancel_active_work_turn(&self,chat:&str)->Result<Value>{
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let row:Option<(String,String)>=tx.query_row("SELECT id,run_id FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL",[chat],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+        let Some((assignment,run))=row else{return Err("No active work turn in this chat".into());};
+        let interrupted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL)",params![assignment,run],|r|r.get(0)).map_err(err)?;
+        if !interrupted{return Err("No active work turn in this chat".into());}
+        Self::stop_agent_pass(&tx,&assignment,&run)?;
+        Self::revoke_proxy(&tx,chat)?;
+        let key=format!("interrupt:{}",Uuid::new_v4());
+        let mid=Self::append(&tx,chat,"user","[Agent Chat harness] The user interrupted the active work turn. Stop the current work and wait for the next instruction.",&key)?;
+        tx.execute("INSERT OR IGNORE INTO message_kinds(message_id,kind) VALUES(?1,'intermediate')",[mid]).map_err(err)?;
+        Self::audit(&tx,chat,"work.turn.interrupted",Some(mid),None,"user")?;
+        tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
+        Ok(json!({"chat_id":chat,"interrupted":true,"message_id":mid}))
+    }
+    pub(crate) fn active_work_turn(&self,run:&str,token:&str,assignment:&str)->Result<bool>{
+        let db=self.0.lock().unwrap();let r=super::pool_store::check_runtime(&db,run,token)?;let a=super::pool_store::check_assignment(&db,&r,assignment)?;
+        db.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL)",params![a.id,run],|q|q.get(0)).map_err(err)
+    }
+    pub(crate) fn start_managed_work_optional(&self,run:&str,token:&str,assignment:Option<&str>,target_chat:Option<&str>)->Result<Value>{
+        if let Some(assignment)=assignment{return self.start_managed_work(run,token,assignment,target_chat);}
         self.require_app_running()?;
         let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let r=super::pool_store::check_runtime(&tx,run,token)?;
-        let a=super::pool_store::check_assignment(&tx,&r,assignment)?;
+        let slot:i64=tx.query_row("SELECT slot FROM pool_runs WHERE id=?1",[run],|q|q.get(0)).map_err(err)?;
+        let chat=if let Some(chat)=target_chat{chat.to_owned()}else{
+            tx.query_row("SELECT chat_id FROM pool_slot_reservations WHERE slot=?1",[slot],|q|q.get::<_,String>(0)).optional().map_err(err)?.ok_or("No chat selected for this slot; pass chat_id to managed_start_work")?
+        };
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[&chat],|q|q.get(0)).map_err(err)?;
+        if !exists{return Err("Target chat is unavailable".into());}
+        let other:Option<(String,String)>=tx.query_row("SELECT id,run_id FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL AND run_id<>?2",params![chat,run],|q|Ok((q.get(0)?,q.get(1)?))).optional().map_err(err)?;
+        if let Some((old_assignment,old_run))=other{Self::release_pool_db(&tx,&old_run,&old_assignment,"Chat taken over by another active session","managed_mcp")?;}
+        let a=Self::assign_pool_db(&tx,run,&chat,crate::pool::WORKER)?;
         let id=Self::start_agent_pass_in(&tx,&a,run)?;
         tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
-        Ok(json!({"logical_turn_id":id,"state":"active","execution_authority":false}))
+        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","execution_authority":false}))
+    }
+    pub(crate) fn start_managed_work(&self,run:&str,token:&str,assignment:&str,target_chat:Option<&str>)->Result<Value>{
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let r=super::pool_store::check_runtime(&tx,run,token)?;
+        let mut a=super::pool_store::check_assignment(&tx,&r,assignment)?;
+        if let Some(chat)=target_chat.filter(|chat|*chat!=a.chat_id){
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|q|q.get(0)).map_err(err)?;
+            if !exists{return Err("Target chat is unavailable".into());}
+            // Switching the slot's active chat ends the old assignment and
+            // starts a fresh one so the work turn inherits the new chat profile.
+            let other:Option<(String,String)>=tx.query_row("SELECT id,run_id FROM pool_assignments WHERE chat_id=?1 AND ended_at IS NULL AND run_id<>?2",params![chat,run],|q|Ok((q.get(0)?,q.get(1)?))).optional().map_err(err)?;
+            if let Some((old_assignment,old_run))=other{
+                Self::release_pool_db(&tx,&old_run,&old_assignment,"Chat taken over by another active session","managed_mcp")?;
+            }
+            Self::release_pool_db(&tx,run,&a.id,"Switched active work chat","managed_mcp")?;
+            a=Self::assign_pool_db(&tx,run,chat,crate::pool::WORKER)?;
+        }
+        let id=Self::start_agent_pass_in(&tx,&a,run)?;
+        tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
+        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","execution_authority":false}))
     }
 
     pub(super) fn finish_standalone_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,mid:i64)->Result<()> {
@@ -373,6 +425,51 @@ mod tests{
         assert_eq!(after[&p].final_message_id,Some(final_id));
         assert_eq!(after[&p].last_row_id,Some(final_id));
         assert!(s.agent_passes_for_rows(&separate,&[p,second,final_id]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn harness_start_work_switches_chat_and_cancel_notifies(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Harness chat A",true).unwrap();
+        let other=s.create_pool_chat("Harness chat B",false).unwrap();
+        let w=worker(&s,&chat);
+        let a=w.assignment.as_ref().unwrap();
+        let first=s.start_managed_work(&w.run_id,&w.runtime_token,&a.id,None).unwrap();
+        assert_eq!(first["chat_id"],chat);
+        assert!(s.active_work_turn(&w.run_id,&w.runtime_token,&a.id).unwrap());
+        let switched=s.start_managed_work(&w.run_id,&w.runtime_token,&a.id,Some(&other)).unwrap();
+        assert_eq!(switched["chat_id"],other);
+        s.cancel_active_work_turn(&other).unwrap();
+        assert!(!s.active_work_turn(&w.run_id,&w.runtime_token,switched["assignment_id"].as_str().unwrap()).unwrap());
+        assert!(s.history(&other).unwrap().iter().any(|m|m.text.contains("interrupted the active work turn")));
+    }
+
+    #[test]
+    fn harness_send_and_history_any_chat(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Harness own chat",true).unwrap();
+        let other=s.create_pool_chat("Harness other chat",false).unwrap();
+        let w=worker(&s,&chat);
+        let a=w.assignment.as_ref().unwrap();
+        let (mid,finished,target)=s.send_pool_message_to_chat(&w.run_id,&w.runtime_token,&a.id,Some(&other),"<Document><Text>hello other</Text></Document>","any-chat-1","final",None,None,None,&[]).unwrap();
+        assert!(mid>0);assert!(finished.is_none());assert_eq!(target,other);
+        let hist=s.managed_chat_history(&w.run_id,&w.runtime_token,&a.id,&other,None,8,"all").unwrap();
+        assert!(hist["messages"].as_array().unwrap().iter().any(|m|m["id"]==mid));
+    }
+
+    #[test]
+    fn harness_reconnect_reattaches_same_active_session(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let chat=s.create_pool_chat("Harness reconnect",true).unwrap();
+        let w=worker(&s,&chat);
+        let a=w.assignment.as_ref().unwrap();
+        s.start_managed_work(&w.run_id,&w.runtime_token,&a.id,None).unwrap();
+        s.retire_mcp_transport(&w.run_id,&w.runtime_token).unwrap();
+        let re=s.reconnect_worker_slot(Some(w.slot),None,None).unwrap();
+        assert_eq!(re["run_id"],w.run_id);
+        assert_eq!(re["assignment_id"],a.id);
+        assert_eq!(re["recovery"]["slot_reattached"],true);
+        assert!(s.reconnect_worker_slot(Some(w.slot),None,None).is_ok());
     }
 
     #[test]

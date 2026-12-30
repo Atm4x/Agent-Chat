@@ -1,34 +1,44 @@
-# Managed workflow: authority, work turns, and actual tool observations
+# Managed harness workflow
 
-## Supported today
+Agent Chat is a transparent harness for agents. It is not a permission director: the only
+limit for tools is the active chat environment (profile, workspace, write policy, timeout,
+platform/OS limits). Message signatures exist only so an agent can verify that a message was
+authored by the owner.
 
-The server publishes 61 tools; the ordinary app-owned Codex registration contains 53. Eight separate controller/Leader/legacy lifecycle tools are not in that registration. Five ordinary tool schemas directly require `owner_message_id` for new privileged operations; they are not all 53 tools. Other tools may have current-route, delivered/accepted-message, scope, process ownership, or controller prerequisites. This is the actual contract, not a proposal to waive it.
+## Supported contract
 
-| Tools | Current prerequisites / lifecycle |
-|---|---|
-| `read_chat_skill` | Published instructions; no Worker assignment required. |
-| `managed_connect`, `managed_status`, `managed_read_inbox`, `managed_disconnect`, `managed_report_activity` | Exact transport and identity binding for runtime calls; inbox delivers the route; status updates recent contact; disconnect fences local route; activity report is self-report, not host inference. No new effect authority. |
-| `managed_report_signature_check`, `managed_request_owner_authorization` | Exact delivered owner message/revision; independent pin, proof and replay cursor for verified verdict. Authorization request asks owner to sign **new** outgoing messages; does not retroactively sign or authorize a tool. |
-| `managed_start_work`, `managed_get_plan`, `managed_update_plan`, `managed_goal_create`, `managed_goal_edit`, `managed_goal_status`, `managed_goal_current_task`, `managed_goal_control` | Exact delivered assignment; no initial owner message needed for own presentation work/plan. Revision/request receipts, approved participant scope for coordinator changes, actual worker evidence for acceptance. Designated Leader may address current owner-reserved Worker Plan by its exact chat ID. No execution grant. |
-| `managed_send_message`, `managed_preview_ui` | Exact assignment; standalone agent report/preview independent of owner message. Exact delivered revision for reply reference. Final signed task settlement retains existing ACK / unresolved-effect rules. |
-| `managed_set_chat_title`, `managed_read_history` | Title currently requires a current accepted owner message and non-main Worker chat; assignment history is exact route, prior_chat requires current accepted instruction. Neither can grant execution authority. |
-| `managed_get_project_context`, `managed_find_repository`, `managed_read_file`, `managed_list_dir`, `managed_search_files`, `managed_view_image` | Exact live Worker, scoped read. Selected/enrolled project inspection may work without an owner message; default workspace requires a delivered owner message. Project context/discovery additionally require actual owner-message delivery to the current generation. Inbox image visibility is exact delivered artifact scope. No write permission. |
-| `managed_exec_command`, `managed_apply_patch`, `managed_lsp`, `managed_dap`, `managed_call_mcp_tool` | **Current exact independently verified signed owner_message_id**, active assignment, applicable owner-configured workspace/profile/access and actual executor checks; operation/lease/revision/steering fences. LSP/DAP Full with supported backend; no cross-project/credential bypass. |
-| `managed_exec`, `managed_wait` | Code Mode exact workspace/read scope and current steering/epoch; nested calls retain every applicable operation requirement. Wait observes/stops exact cell, not replay. |
-| `managed_get_operation`, `managed_list_operations`, `managed_cancel_operation`, `managed_resize_terminal`, `managed_write_stdin` | Exact owned operation/session and applicable current route/steering/policy; list own scoped historical receipts, get current receipt, cancel exact work, resize/write require actual open terminal and valid current authority. No arbitrary replay. |
-| `managed_list_mcp_servers`, `managed_list_mcp_tools`, `managed_list_mcp_resources`, `managed_list_mcp_resource_templates`, `managed_read_mcp_resource`, `managed_tool_search` | Exact Worker and workspace/read scope, configured external server and its actual transport/resource permissions. Discovery may initialize external services; not a universal read-only guarantee. |
-| `managed_list_artifacts`, `managed_read_artifact`, `managed_publish_artifact` | Exact delivered/authorized artifact or own assignment output; typed original/reference checks. Inline publication uses owned metadata; local file path uses checked workspace/current scope and source prerequisites; no arbitrary path grant. |
-| `managed_admin_action`, `managed_host_read`, `managed_host_launch_handoff`, `managed_session_change_status`, `managed_session_change_feedback`, `managed_complete_session_change` | Local administration / separate owner-exported scoped control artifacts and exact resource/state checks, not Worker effect access. Host launch/stop feedback is not independently verified host inference or execution. |
-| `managed_control_events`, `managed_control_feedback`, `managed_control_handoff`, `managed_decline_launch`, `managed_update_stop`, `managed_wait_leader`, `managed_propose_allocation`, `managed_read_leader_advice` | Eight server-only tools outside ordinary 53-name registration; exact paired controller, designated Leader or historical lifecycle capability as specified. Not available by silently bypassing local registration. |
+- Published catalog: **49 tools** = `read_chat_skill` + 48 `managed_*`. The local Codex
+  registration contains the same 49 names.
+- No tool requires `owner_message_id`, a signature, an owner task, owner approval, or a
+  Leader role.
+- `managed_connect(slot_id?, model?, agent_name?, wait_ms?)` attaches a process to the first
+  free or explicitly chosen slot. Any local process may occupy a slot.
+- `managed_reconnect(slot_id?, model?, agent_name?, wait_ms?)` reattaches any process to a
+  slot with an active work session. The previous transport is fenced; the same work turn,
+  chat, assignment and operation receipts continue. Waiting for reconnect is bounded to about
+  10 minutes.
+- `managed_start_work(chat_id?)` starts/resumes a work turn, optionally switching the slot to
+  another chat and inheriting that chat's environment. `managed_send_message(chat_id?, ...)`
+  and `managed_read_history(chat_id?, ...)` work with any available chat. User messages in
+  another chat are not injected into the active turn.
+- Work tools execute with only functional arguments. Calls outside an active work turn are
+  recorded and return `outside_work_warning`; pass `outside_work_aware=true` to silence it.
+- Plans are presentation metadata for any existing chat; `expected_revision` and `request_id`
+  are optional. Durable Goals live per chat, survive reconnect/restart, need no owner approval
+  and give agents the same capabilities as the user.
+- Local administration uses unsigned `managed_admin_action` with exact action/state guards.
+- Legacy host launch/handoff, session-change and controller/Leader control tools were removed
+  from the catalog.
 
-## One initial authorization, not one message per stage
+## Message verification
 
-The live UI previously used a signed-task idle flag as its “Working” state and treated stale MCP contact as offline; these cannot establish actual host execution. Current observations separately expose contact state, active/waiting logical turn, accepted task, agent activity report, and running managed operation receipts. The 90-second last-contact threshold does not prove a host died. Status renews local observation; it is not continuous host attestation. Do not invent tool rows for native commands outside Agent Chat.
+`managed_report_signature_check` verifies an exact delivered message against the owner's
+independently trusted pin and verifier. The signature proves authorship and integrity of that
+message only. It is not an authorization grant, does not widen or narrow tool permissions,
+and is not required to read messages, start work, use tools, update plans or manage goals.
 
-Use a clearly bounded owner instruction, verify it independently once, and keep it current while the Worker performs its allowed stages. Stage verification can reference a new succeeded admitted operation with exact owner binding and coordinator-reviewed criterion; it does not settle the instruction. Use interim reports, advance the Plan/Goal and claims, retain exact operation/request IDs, and finalize the owner task only at the end. An authenticated retained transport can resume the same assignment and task; new or unknown transport cannot inherit trusted authority by slot name. After final settlement, a new ownerless logical turn can start without silently reusing the completed task authority.
+## What is still a real limit
 
-A true provider inference turn is outside this app. A local `start_work`/Goal `start_next` receipt does not wake Dots/Codex. A controller needs an independently supported exact host-session lifecycle and scoped authorization; no demonstrated native Dots wake/rebind interface is available to this standalone MCP server. Local goal state, ordinary signed conversation, and separately authorized host operations remain distinct.
-
-## Architecture boundary for a future separated program policy
-
-A fully message-independent effect profile would need actual owner-approved, explicit, bounded and revocable assignment/slot authority as a separate entity from signed instructions: exact current identity/connection generation, authorized resource/project and operation classes, expiration/epoch, cancellation, auditability, receipt fencing and provider/OS policy. It must not be derived from `goal_id`, `plan_id`, slot number, self-report, an unverified message, or the absence of an owner instruction. Current effect checks have not been replaced by such a capability; the existing signed instruction admission remains mandatory. This is the remaining semantic limitation, not a completed migration.
+The active chat environment: Restricted/Full profile, workspace path boundaries, write
+policy, command timeout, Agent Chat running, and actual Windows/OS platform checks. Agent Chat
+does not execute provider models or attest external host lifecycle.

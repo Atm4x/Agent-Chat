@@ -6,9 +6,10 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 53] = [
+pub(crate) const TOOLS: [&str; 49] = [
     "read_chat_skill",
     "managed_connect",
+    "managed_reconnect",
     "managed_status",
     "managed_read_inbox",
     "managed_report_signature_check",
@@ -51,11 +52,6 @@ pub(crate) const TOOLS: [&str; 53] = [
     "managed_goal_control",
     // The same server can take a private code for one exact Restore/Reset.
     // These are not pairing, shared controller or Leader privileges.
-    "managed_session_change_status",
-    "managed_session_change_feedback",
-    "managed_complete_session_change",
-    "managed_host_launch_handoff",
-    "managed_host_read",
     "managed_admin_action",
     "managed_find_repository",
     "managed_preview_ui",

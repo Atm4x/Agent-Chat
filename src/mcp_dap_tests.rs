@@ -113,7 +113,7 @@ async fn dap_http_actual_rust_pdb_and_four_cli_comparisons() {
             + 1
     };
     let launch = |case: &str| json!({"kind":"launch","program":"fixture.exe","args":[case],"breakpoints":[{"path":"main.rs","line":line(case)}]});
-    let raw = |task, action| json!({"owner_message_id":task,"action":action,"yield_time_ms":1000,"wait_ms":5000});
+    let raw = |task, action| json!({"action":action,"yield_time_ms":1000,"wait_ms":5000});
     let denied = client
         .rpc(
             "tools/call",

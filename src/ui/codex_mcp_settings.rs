@@ -177,25 +177,12 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_goal_control"=>(Icon::Stop,"Control goal lifecycle and receipts","Управлять состоянием цели и результатами"),
         "managed_get_plan"=>(Icon::Plan,"Read the chat's current plan","Прочитать текущий план чата"),
         "managed_update_plan"=>(Icon::Plan,"Update the task checklist","Обновить чеклист выполнения задачи"),
-        "managed_session_change_status"=>(Icon::Info,"Inspect an exact session-change request","Проверить конкретный запрос смены сессии"),
-        "managed_session_change_feedback"=>(Icon::Chat,"Report a decision on a session change","Сообщить решение по смене сессии"),
-        "managed_complete_session_change"=>(Icon::Restore,"Complete the validated session change","Завершить проверенную смену сессии"),
-        "managed_host_launch_handoff"=>(Icon::Go,"Coordinate an exported host launch request","Согласовать переданный запрос запуска хоста"),
-        "managed_host_read"=>(Icon::FileText,"Read a scoped snapshot or history","Прочитать ограниченный снимок или историю"),
         "managed_admin_action"=>(Icon::Gear,"Manage local app state, chats and slots","Управлять состоянием приложения, чатами и слотами"),
         "managed_find_repository"=>(Icon::Search,"Find a repository in the authorized workspace","Найти репозиторий в доступной рабочей области"),
         "managed_preview_ui"=>(Icon::FileImage,"Render a JSX preview without sending it","Отобразить предпросмотр JSX без отправки"),
         "managed_search_files"=>(Icon::Search,"Search paths or text without a shell","Искать текст или пути без оболочки"),
         "managed_dap"=>(Icon::Search,"Debug an owned diagnostic process","Диагностика тестового процесса"),
         "managed_lsp"=>(Icon::Search,"Navigate source through a language server","Навигация по коду через языковой сервер"),
-        "managed_control_events"=>(Icon::Info,"Read structured Leader control events","Прочитать структурированные события управления"),
-        "managed_control_feedback"=>(Icon::Chat,"Report the exact control request outcome","Сообщить результат конкретного запроса управления"),
-        "managed_control_handoff"=>(Icon::Link,"Export authorization for an exact stop request","Передать разрешение конкретного запроса остановки"),
-        "managed_decline_launch"=>(Icon::Close,"Decline a pending launch","Отклонить ожидающий запрос запуска"),
-        "managed_update_stop"=>(Icon::Stop,"Report the stop request disposition","Сообщить состояние запроса остановки"),
-        "managed_wait_leader"=>(Icon::Leader,"Wait for Leader inbox or control events","Ожидать входящие и события управления Leader"),
-        "managed_propose_allocation"=>(Icon::Plan,"Propose a task allocation","Предложить распределение задач"),
-        "managed_read_leader_advice"=>(Icon::Leader,"Read Leader advice","Прочитать рекомендацию Leader"),
         _=>(Icon::Plug,"Published MCP tool","Опубликованный MCP-инструмент"),
     }
 }
@@ -212,8 +199,8 @@ fn usage_icon(tint:&str)->El{
 fn tool_line(s:&State,index:usize,name:&str,description:Option<&str>)->El{
     let Some(full)=description else{
         return col().key(format!("codex-config-tool-{index}")).w_full().min_w(0.).gap(3.).py(5.)
-            .child(l(name,12.5,650.,INK).wrap().min_w(0.))
-            .child(l(tr("This tool is not recognized"),11.5,450.,MUTED).wrap().min_w(0.));
+            .child(l(name,12.5,650.,INK).wrap().min_w(0.).key(format!("codex-tool-name-{index}")))
+            .child(l(tr("This tool is not recognized"),11.5,450.,MUTED).wrap().min_w(0.).key(format!("codex-tool-brief-{index}")));
     };
     let (icon,en,ru)=short_tool(name);
     let expanded=s.codex_mcp.open_tool.as_ref().is_some_and(|(i,n)|*i==index&&n==name);
@@ -226,14 +213,14 @@ fn tool_line(s:&State,index:usize,name:&str,description:Option<&str>)->El{
         else if let Some(usage)=usage{format!("{} {}",local(s,"Recorded calls:","Записано вызовов:"),usage.calls)}
         else{local(s,"No recorded calls","Нет записанных вызовов").to_owned()};
     let count=if stats.is_none(){"—".to_owned()}else{usage.map_or(0,|u|u.calls).to_string()};
-    let content=col().grow(1.).min_w(0.).gap(3.)
+    let content=col().key(format!("codex-tool-content-{index}")).grow(1.).min_w(0.).gap(3.)
         .child(l(name,12.5,650.,INK).truncate().min_w(0.).help(name).key(format!("codex-tool-name-{index}")))
         .child(l(local(s,en,ru),11.5,450.,MUTED).truncate().min_w(0.).help(local(s,en,ru)).key(format!("codex-tool-brief-{index}")));
     let mut card=col().key(format!("codex-config-tool-{index}")).w_full().min_w(0.).gap(8.).padding(9.).radius(9.).fill(c(BG))
-        .child(row().w_full().min_w(0.).gap(9.).items_center()
-            .child(col().size(34.,34.).shrink().radius(8.).fill(c(super::action_style::ACTION_TILE)).items_center().justify_center().child(icon.draw(18.,INK)))
+        .child(row().key(format!("codex-tool-summary-{index}")).w_full().min_w(0.).gap(9.).items_center()
+            .child(col().key(format!("codex-tool-icon-{index}")).size(34.,34.).shrink().radius(8.).fill(c(super::action_style::ACTION_TILE)).items_center().justify_center().child(icon.draw(18.,INK)))
             .child(content)
-            .child(row().items_center().gap(4.).shrink().help(&usage_text)
+            .child(row().key(format!("codex-tool-usage-box-{index}")).items_center().gap(4.).shrink().help(&usage_text)
                 .child(usage_icon(MUTED)).child(l(count,11.5,550.,MUTED).shrink().key(format!("codex-tool-usage-{index}"))))
             .child(super::action_style::text_button(if expanded{local(s,"Hide","\u{0421}\u{043a}\u{0440}\u{044b}\u{0442}\u{044c}")}else{local(s,"Details","\u{041f}\u{043e}\u{0434}\u{0440}\u{043e}\u{0431}\u{043d}\u{0435}\u{0435}")},false)
                 .shrink().label(label.clone()).help(&label).key(format!("codex-tool-detail-toggle-{index}")).press_on_return().expanded(expanded)
@@ -243,9 +230,9 @@ fn tool_line(s:&State,index:usize,name:&str,description:Option<&str>)->El{
                 })));
     if expanded{
         let mut detail=col().w_full().min_w(0.).radius(7.).fill(c(PANEL)).padding(10.).gap(5.).key(format!("codex-tool-detail-{index}"))
-            .child(l(local(s,"Original MCP instruction","Оригинальная инструкция MCP"),11.5,650.,INK).wrap().min_w(0.))
+            .child(l(local(s,"Original MCP instruction","Оригинальная инструкция MCP"),11.5,650.,INK).wrap().min_w(0.).key(format!("codex-tool-detail-heading-{index}")))
             .child(l(full,12.,450.,INK).wrap().min_w(0.).key(format!("codex-tool-full-text-{index}")));
-        detail=detail.child(row().items_center().gap(5.).child(usage_icon(MUTED))
+        detail=detail.child(row().key(format!("codex-tool-usage-row-{index}")).items_center().gap(5.).child(usage_icon(MUTED))
             .child(l(usage_text,11.,550.,MUTED).wrap().min_w(0.).key(format!("codex-tool-usage-detail-{index}"))));
         if let Some(record)=usage{
             let counts=format!("{} {} · {} {}",local(s,"Direct:","Прямые:"),record.calls.saturating_sub(record.nested_calls),
@@ -255,8 +242,8 @@ fn tool_line(s:&State,index:usize,name:&str,description:Option<&str>)->El{
             let age=crate::approval::now().saturating_sub(record.last_used_at.max(0) as u64);
             let (n,unit)=if age<60{(age,local(s,"s","с"))}else if age<3600{(age/60,local(s,"min","мин"))}else if age<86400{(age/3600,local(s,"h","ч"))}else{(age/86400,local(s,"d","дн"))};
             let last=if s.language==UiLanguage::Russian{format!("Последний вызов: {n} {unit} назад")}else{format!("Last call: {n} {unit} ago")};
-            detail=detail.child(l(counts,11.,450.,MUTED).wrap().min_w(0.))
-                .child(l(result,11.,450.,MUTED).wrap().min_w(0.))
+            detail=detail.child(l(counts,11.,450.,MUTED).wrap().min_w(0.).key(format!("codex-tool-counts-{index}")))
+                .child(l(result,11.,450.,MUTED).wrap().min_w(0.).key(format!("codex-tool-results-{index}")))
                 .child(l(last,11.,450.,MUTED).wrap().min_w(0.).key(format!("codex-tool-last-used-{index}")));
         }
         card=card.child(detail);

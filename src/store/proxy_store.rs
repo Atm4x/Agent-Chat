@@ -123,20 +123,15 @@ impl Store {
         let link=scope.and_then(|scope|scope.patch_link);
         if let (Some(scope),Some(link))=(scope,link){Self::verify_patch_link_db(&db,scope.run,scope.token,scope.assignment,link)?;}
         let managed_patch=managed_origin.is_some() && matches!(operation,Operation::ApplyPatch{..});
-        // Read admission is independent of signing (older clients may still
-        // supply an owner_message_id for a read). Every write must bind one.
-        let managed_host_write=managed_origin.is_some()&&matches!(&operation,Operation::Coding{tool} if tool.requires_signed_owner_task());
-        let owner_message=scope.and_then(|s|s.owner_message).filter(|_|managed_patch||managed_host_write);
         // A request ID identifies an already recorded attempt, not a fresh
         // grant. Replay of its outcome is read-only, even across a resumed
         // logical chat or a changed project. Never requeue the old command.
         let previous:Option<(i64,String)>=db.query_row("SELECT m.id,m.text FROM messages m JOIN proxy_calls p ON p.message_id=m.id WHERE m.agent=?1 AND m.role='tool' AND m.request_id=?2",params![id,key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
         if let Some((mid,raw))=previous{
             let call:Call=from_json(&raw)?;
-            let previous_task:Option<i64>=db.query_row("SELECT owner_message_id FROM pool_proxy_owner_tasks WHERE operation_id=?1",[mid],|r|r.get(0)).optional().map_err(err)?;
             let requested_root=managed_origin.as_ref().map(|(_,_,w)|&w.root).or(root.as_ref());
             if call.trace!=crate::code_mode::invocation_trace()||call.operation!=operation||requested_root.is_some_and(|r|r!=&call.root)
-                || previous_task!=owner_message || Self::stored_patch_link(&db,mid)?.as_ref()!=link {
+                || Self::stored_patch_link(&db,mid)?.as_ref()!=link {
                 return Err("Local tool request_id collision".into());
             }
             db.commit().map_err(err)?;
@@ -150,17 +145,6 @@ impl Store {
         #[cfg(all(debug_assertions,feature="desktop"))]
         if managed_origin.is_some() && self.3.harness.get().is_some_and(|(workspace,writer,_)|matches!(operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}|crate::coding::Tool::Mcp{..}|crate::coding::Tool::ApplyPatch{..}|crate::coding::Tool::Lsp{..}|crate::coding::Tool::Dap{..}})||Path::new(&root)!=workspace||managed_patch&&writer!=id) {
             return Err("Debug harness access is limited to its fixture and writer assignment".into());
-        }
-        if managed_patch {
-            let task=owner_message.ok_or("A current signed owner task is required for a managed write")?;
-            let (_,assigned,_)=managed_origin.as_ref().expect("checked managed route");
-            let Operation::ApplyPatch{patch}=&operation else {unreachable!()};
-            self.check_signed_managed_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root,patch)?;
-        }
-        if managed_host_write{
-            let task=owner_message.ok_or("A current signed owner task is required for this host operation")?;
-            let (_,assigned,_)=managed_origin.as_ref().expect("checked managed route");
-            self.check_signed_host_task(&db,id,scope.expect("checked managed route").run,&assigned.id,task,&root)?;
         }
         #[cfg(all(windows,feature="desktop"))]
         let configured_isolation=if let (Some((_,_,work)),Operation::Coding{tool:crate::coding::Tool::ExecCommand{terminal_size,..}})=(&managed_origin,&operation){
@@ -201,10 +185,7 @@ impl Store {
         let mid=Self::append(&db,id,"tool",&json(&call)?,key)?;db.execute("INSERT INTO proxy_calls(message_id,session_id,status,expires) VALUES(?1,?2,?3,?4)",params![mid,session,call.status,call.expires_at as i64]).map_err(err)?;
         if let Some(link)=link{Self::record_patch_link(&db,mid,link)?;}
         if matches!(call.operation,Operation::Coding{..}|Operation::ApplyPatch{..}){Self::record_process_request(&db,mid)?;}
-        db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(task)=owner_message{
-            db.execute("INSERT INTO pool_proxy_owner_tasks(operation_id,owner_message_id) VALUES(?1,?2)",params![mid,task]).map_err(err)?;
-            Self::audit(&db,id,"tool.signed_task",Some(mid),Some(revision),&format!("owner message #{task}"))?;
-        }if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;
+        db.execute("INSERT INTO proxy_steering(message_id,revision) VALUES(?1,?2)",params![mid,revision]).map_err(err)?;if let Some(epoch)=epoch{db.execute("INSERT INTO proxy_access_epoch(message_id,epoch) VALUES(?1,?2)",params![mid,epoch]).map_err(err)?;}Self::audit(&db,id,"tool.queued",Some(mid),Some(revision),"")?;if let Some((r,a,_))=managed_origin{Self::record_managed_proxy(&db,mid,&r,&a,&call.operation)?;}if let Some(plan)=signed_plan{db.execute("INSERT INTO pool_signed_patch_plans(operation_id,plan_hash) VALUES(?1,?2)",params![mid,plan]).map_err(err)?;}db.commit().map_err(err)?;
         #[cfg(all(windows,feature="desktop"))]
         if let Some(identity)=configured_isolation {identity.retain();}
 if matches!(call.operation,Operation::Coding{tool:crate::coding::Tool::ExecCommand{..}}) {
@@ -248,13 +229,10 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
 
     pub(super) fn pool_mutation_revision(db:&Connection,chat:&str,assignment:&str)->Result<i64>{
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_assignments WHERE id=?1 AND chat_id=?2 AND ended_at IS NULL)",params![assignment,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("ASSIGNMENT_MISMATCH: current execution generation changed".into());}
-        let current=Self::inbox_state(db,chat)?;
-        let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM messages m
-              LEFT JOIN agent_receipts r ON r.message_id=m.id
-              WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.message_id=m.id AND b.chat_id=?1 AND b.assignment_id=?2) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
-              params![chat,assignment],|r|r.get(0)).map_err(err)?;
-        if pending||current.paused {return Err("STEERING_REQUIRED: read and acknowledge this assignment's inbox first".into())}
-        Ok(current.inbox_revision)
+        // Inbox delivery and steering are informational; the chat environment
+        // profile is the only limiter for tools. Calls still record the
+        // current inbox revision for audit and replay checks.
+        Ok(Self::inbox_state(db,chat)?.inbox_revision)
     }
 
     pub fn local_tool_result(&self,id:&str,t:&str,mid:i64)->Result<Call>{
@@ -548,39 +526,33 @@ drop(conn);self.2.notify_waiters();if !fixture{self.schedule_proxy()?;return Ok(
     pub(super) fn lsp_lease_key(&self,mid:i64)->Result<String>{
         let db=self.0.lock().unwrap();
         let (chat,session,call)=self.check_proxy_worker_fence(&db,mid,true,false)?;
-        let (run,assignment,task,runtime,revision,epoch,profile):(String,String,i64,String,i64,i64,String)=db.query_row(
-            "SELECT o.run_id,o.assignment_id,t.owner_message_id,r.runtime_hash,s.revision,e.epoch,h.profile_id
-             FROM pool_message_origin o JOIN pool_proxy_owner_tasks t ON t.operation_id=o.message_id
+        let (run,assignment,runtime,revision,epoch,profile):(String,String,String,i64,i64,String)=db.query_row(
+            "SELECT o.run_id,o.assignment_id,r.runtime_hash,s.revision,e.epoch,h.profile_id
+             FROM pool_message_origin o
              JOIN pool_runs r ON r.id=o.run_id JOIN proxy_steering s ON s.message_id=o.message_id
              JOIN proxy_access_epoch e ON e.message_id=o.message_id JOIN pool_host_profiles h ON h.chat=?2
              WHERE o.message_id=?1 AND o.source='managed_proxy' AND r.phase='connected' AND r.runtime_hash IS NOT NULL",
-            params![mid,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(err)?.ok_or("Analyzer lease provenance unavailable")?;
+            params![mid,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(err)?.ok_or("Analyzer lease provenance unavailable")?;
         let Operation::Coding{tool:crate::coding::Tool::Lsp{server,project:Some(project),..}}=&call.operation else {
             return Err("LSP lease lacks its exact admitted project and server".into());
         };
-        let material=json(&("agent-chat/lsp-lease/v2",chat,session,call.root,project,server,run,assignment,task,runtime,revision,epoch,profile))?;
+        let material=json(&("agent-chat/lsp-lease/v2",chat,session,call.root,project,server,run,assignment,runtime,revision,epoch,profile))?;
         Ok(approval::b64(&approval::hash(material.as_bytes())))
     }
     pub(super) fn dap_lease_key(&self,mid:i64)->Result<String>{
         let db=self.0.lock().unwrap();
         let (chat,session,call)=self.check_proxy_worker_fence(&db,mid,true,false)?;
-        let (run,assignment,task,runtime,revision,epoch,profile):(String,String,i64,String,i64,i64,String)=db.query_row(
-            "SELECT o.run_id,o.assignment_id,t.owner_message_id,r.runtime_hash,s.revision,e.epoch,h.profile_id
-             FROM pool_message_origin o JOIN pool_proxy_owner_tasks t ON t.operation_id=o.message_id
+        let (run,assignment,runtime,revision,epoch,profile):(String,String,String,i64,i64,String)=db.query_row(
+            "SELECT o.run_id,o.assignment_id,r.runtime_hash,s.revision,e.epoch,h.profile_id
+             FROM pool_message_origin o
              JOIN pool_runs r ON r.id=o.run_id JOIN proxy_steering s ON s.message_id=o.message_id
              JOIN proxy_access_epoch e ON e.message_id=o.message_id JOIN pool_host_profiles h ON h.chat=?2
              WHERE o.message_id=?1 AND o.source='managed_proxy' AND r.phase='connected' AND r.runtime_hash IS NOT NULL",
-            params![mid,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(err)?.ok_or("DAP lease provenance unavailable")?;
+            params![mid,chat],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(err)?.ok_or("DAP lease provenance unavailable")?;
         let Operation::Coding{tool:crate::coding::Tool::Dap{project:Some(project),..}}=&call.operation else {
             return Err("DAP lease lacks its exact admitted project".into());
         };
-        // An explicitly assigned worker may remain connected/assigned after
-        // final settlement. A paused debugger belongs to the task, not that
-        // lingering seat. Do not retain or spawn it for an already finished
-        // owner instruction, even when assignment_released=false.
-        let finished:Option<i64>=db.query_row("SELECT finished_through FROM pool_worker_idle WHERE run_id=?1",[&run],|r|r.get(0)).optional().map_err(err)?.flatten();
-        if finished.is_some_and(|through|through>=task){return Err("STEERING_REQUIRED: DAP owner task is already finished".into());}
-        let material=json(&("agent-chat/dap-lease/v1",chat,session,call.root,project,run,assignment,task,runtime,revision,epoch,profile))?;
+        let material=json(&("agent-chat/dap-lease/v2",chat,session,call.root,project,run,assignment,runtime,revision,epoch,profile))?;
         Ok(approval::b64(&approval::hash(material.as_bytes())))
     }
     #[cfg(all(test,windows))]

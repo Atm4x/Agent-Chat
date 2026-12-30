@@ -18,8 +18,7 @@ async fn signed_http_windows_encoding_and_raw_clixml(){
     client.call("managed_read_inbox",json!({})).await;
     client.accept_fixture(with(&base,json!({"message_id":signed}))).await;
     let reply=client.call("managed_exec_command",with(&base,json!({
-        "cmd":"Get-Content -LiteralPath 'UTF8 [file].txt' -Encoding UTF8; Write-Error 'Ошибка 🙂'; exit 7",
-        "owner_message_id":signed,"request_id":"encoding-clixml","wait_until":"exit","yield_time_ms":10000,
+        "cmd":"Get-Content -LiteralPath 'UTF8 [file].txt' -Encoding UTF8; Write-Error 'Ошибка 🙂'; exit 7","request_id":"encoding-clixml","wait_until":"exit","yield_time_ms":10000,
         "output_cursor":{"stdout":0,"stderr":0}}))).await;
     assert_eq!(reply["exit_code"],7,"{reply}");
     assert_eq!(reply["output_delta"]["stdout"]["data"].as_str().unwrap().trim(),source);
@@ -80,7 +79,7 @@ async fn signed_http_global_shell_timeout_limit_across_chats(){
     client.accept_fixture(with(&base,json!({"message_id":signed}))).await;
     let context=client.call("managed_get_project_context",json!({})).await;
     assert_eq!(context["shell_execution"]["max_timeout_ms"],1800000);
-    let command=|key:&str,cmd:&str|with(&base,json!({"cmd":cmd,"owner_message_id":signed,"request_id":key,"wait_until":"exit","yield_time_ms":10000}));
+    let command=|key:&str,cmd:&str|with(&base,json!({"cmd":cmd,"request_id":key,"wait_until":"exit","yield_time_ms":10000}));
     let mut excessive=command("long-timeout-denied","echo synthetic-timeout");excessive["timeout_ms"]=json!(1801000);
     let denied=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":excessive}),false).await;
     assert_eq!(denied["isError"],true,"{denied}");assert!(denied.to_string().contains("owner-set limit"));
@@ -124,13 +123,13 @@ async fn signed_http_global_shell_timeout_limit_across_chats(){
     let task=s.send_user_composed_to(&other,Some(&second),"Signed second chat",&[],None).unwrap();
     second_client.call("managed_read_inbox",json!({})).await;second_client.accept_fixture(json!({"message_id":task})).await;
     let ctx=second_client.call("managed_get_project_context",json!({})).await;assert_eq!(ctx["shell_execution"]["max_timeout_ms"],600000);
-    let over=second_client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"echo denied","owner_message_id":task,"timeout_ms":601000}}),false).await;
+    let over=second_client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":{"cmd":"echo denied","timeout_ms":601000}}),false).await;
     assert_eq!(over["isError"],true,"{over}");assert!(over.to_string().contains("owner-set limit"));
     s.set_global_shell_timeout(0).unwrap();
     for ctx in [client.call("managed_get_project_context",json!({})).await,second_client.call("managed_get_project_context",json!({})).await]{
         assert!(ctx["shell_execution"]["max_timeout_ms"].is_null());assert_eq!(ctx["shell_execution"]["timeout_unlimited"],true);
     }
-    let second_result=second_client.call("managed_exec_command",json!({"cmd":"Write-Output 'second chat'","owner_message_id":task,"wait_until":"exit"})).await;
+    let second_result=second_client.call("managed_exec_command",json!({"cmd":"Write-Output 'second chat'","wait_until":"exit"})).await;
     assert_eq!(second_result["exit_code"],0,"{second_result}");
     second_client.close().await;
     server.abort();

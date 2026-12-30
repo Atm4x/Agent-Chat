@@ -390,46 +390,13 @@ fn chat_menu_entries(mut menu: Menu, s: &State, a: &Agent, header: bool) -> Menu
         let mut section = menu
             .separator_keyed("chat-session-start")
             .group_label(tr("Agent session"));
-        let enabled = matches!(slot.phase.as_str(), "connected" | "reconcile")
-            && slot.stop_phase.is_none()
-            && !slot.replacement_in_progress;
         let scope = SessionScope {
             chat: chat.clone(),
             assignment,
         };
-        for (icon, label, key, kind) in [
-            (
-                Icon::Restore,
-                tr("Restore session…"),
-                "chat-restore-session",
-                "restore",
-            ),
-            (
-                Icon::Reset,
-                tr("Reset session…"),
-                "chat-reset-session",
-                "reset",
-            ),
-        ] {
-            if kind == "restore" && !slot.stale && slot.phase != "reconcile" {
-                continue;
-            }
-            let run = slot.run_id.clone();
-            let scope = scope.clone();
-            section = section.item(action_row(icon, label, key).disabled(!enabled || kind=="restore" && slot.role==crate::pool::WORKER && slot.worker_connect_blocker.is_some()).on_select(
-                move |s: &mut State| {
-                    s.open_pool_form(Form::SessionChange {
-                        run: run.clone(),
-                        kind,
-                        scope: Some(scope.clone()),
-                    })
-                },
-            ));
-        }
         let run = slot.run_id.clone();
         menu = section.item(if slot.stop_phase.is_none() {
-            action_row(Icon::Stop, tr("Request stop via Dot…"), "chat-stop-session")
-                .disabled(slot.replacement_in_progress)
+            action_row(Icon::Stop, tr("Request local stop…"), "chat-stop-session")
                 .on_select(move |s: &mut State| {
                     s.open_pool_form(Form::Stop {
                         run: run.clone(),

@@ -426,43 +426,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn existing_owner_host_profile_projectless_absolute_effect_needs_current_signature() {
-        use serde_json::json;
-        let (s,scratch,root,chat,mut client,auth,server)=workspace_ui_fixture(false).await;
-        let path=scratch.join("outside-cwd.txt");
-        fs::write(&path,"before").unwrap();
-        let path_text=path.to_str().unwrap().trim_start_matches(r"\\?\");
-        let command=format!("[IO.File]::WriteAllText('{}','updated')",path_text.replace(char::from(39),"''"));
-        let unsigned=fixture_http_followup(&s,&mut client,&chat,&auth,"Unsigned fixture command.").await;
-        let rpc=|mid|json!({"name":"managed_exec_command","arguments":extras(&auth,json!({
-            "cmd":command,"owner_message_id":mid,"yield_time_ms":5000
-        }))});
-        assert_eq!(client.rpc("tools/call",rpc(unsigned),false).await["isError"],true);
-        let mut ui=fixture_access_runtime(&s,&chat);
-        click(&mut ui,"managed-host-enable-owner-full");
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"enabled","{:?}",ui.state.error);
-        assert!(s.local_managed_host_access(&chat).unwrap().owner_full);
-        assert_eq!(client.rpc("tools/call",rpc(unsigned),false).await["isError"],true);
-        assert_eq!(fs::read_to_string(&path).unwrap(),"before");
-        s.authorize_synthetic_owner_for_acceptance();
-        let signed=fixture_http_followup(&s,&mut client,&chat,&auth,"Signed isolated absolute-path fixture command.").await;
-        let context=client.call("managed_get_project_context",serde_json::json!({})).await;
-        assert_eq!(context["project_selected"],false);
-        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
-        let result=client.call("managed_exec_command",rpc(signed)["arguments"].clone()).await;
-        assert_eq!(result["exit_code"],0,"{result}");
-        assert_eq!(fs::read_to_string(&path).unwrap(),"updated");
-        click(&mut ui,"composer-access");
-        click(&mut ui,"managed-host-enable-restricted");
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
-        assert_eq!(client.rpc("tools/call",rpc(signed),false).await["isError"],true);
-        drop(ui);client.close().await;server.abort();
-        fs::remove_file(path).unwrap();
-        clear_workspace(&scratch,&root);
-    }
-
-    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires isolated registered AppContainer MCP fixture"]
     async fn registered_appcontainer_projectless_managed_exec_command() {
@@ -508,19 +471,19 @@ mod tests {
             assert_eq!(ctx["managed_shell_profile"],"isolation_pending");
             let existing=root.join("existing.txt");
             fs::write(&existing,"preserve").unwrap();
-            let refused=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd,"owner_message_id":mid}))}),false).await;
+            let refused=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd}))}),false).await;
             assert_eq!(refused["isError"],true,"{refused}");
             assert!(refused.to_string().contains("already contains files"),"{refused}");
             assert!(!allowed.exists());
             fs::remove_file(existing).unwrap();
         }
-        let ok=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
+        let ok=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"yield_time_ms":5000}))).await;
         assert_eq!(ok["exit_code"],0,"{ok}");
         assert_eq!(fs::read_to_string(&allowed).unwrap().trim(),"bounded");
         assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell_profile"],"enabled");
         let path=denied.to_str().unwrap().trim_start_matches(r"\\?\");
         let cmd=format!("[IO.File]::WriteAllText('{}','outside')",path.replace(char::from(39),"''"));
-        let refused=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":mid,"yield_time_ms":5000}))).await;
+        let refused=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"yield_time_ms":5000}))).await;
         assert!(refused["exit_code"].as_i64().is_some_and(|code|code!=0),"{refused}");
         assert_eq!(fs::read_to_string(&denied).unwrap(),"before");
         if automatic {
@@ -531,242 +494,25 @@ mod tests {
             click(&mut ui,"managed-host-enable-owner-full");
             let view=s.local_managed_host_access(&chat).unwrap();
             assert!(view.owner_full&&view.state=="enabled","owner full selection failed: {:?}",ui.state.error);
-            let old=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd,"owner_message_id":mid}))}),false).await;
+            let old=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd}))}),false).await;
             assert_eq!(old["isError"],true,"a profile transition must not reuse a prior grant");
             let next=fixture_http_followup(&s,&mut client,&chat,&auth,"Signed exact outer fixture comparison.").await;
-            let full=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"owner_message_id":next,"yield_time_ms":5000}))).await;
+            let full=client.call("managed_exec_command",extras(&auth,json!({"cmd":cmd,"yield_time_ms":5000}))).await;
             assert_eq!(full["exit_code"],0,"{full}");
             assert_eq!(fs::read_to_string(&denied).unwrap(),"outside");
             click(&mut ui,"composer-access");
             click(&mut ui,"managed-host-enable-restricted");
             assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
-            let stale=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd,"owner_message_id":next}))}),false).await;
+            let stale=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":extras(&auth,json!({"cmd":cmd}))}),false).await;
             assert_eq!(stale["isError"],true,"{stale}");
             let current=fixture_http_followup(&s,&mut client,&chat,&auth,"Use restricted workspace again.").await;
-            let bounded=client.call("managed_exec_command",extras(&auth,json!({"cmd":"[IO.File]::WriteAllText('allowed-mcp.txt','bounded-again')","owner_message_id":current,"yield_time_ms":5000}))).await;
+            let bounded=client.call("managed_exec_command",extras(&auth,json!({"cmd":"[IO.File]::WriteAllText('allowed-mcp.txt','bounded-again')","yield_time_ms":5000}))).await;
             assert_eq!(bounded["exit_code"],0,"{bounded}");
             assert_eq!(fs::read_to_string(&allowed).unwrap(),"bounded-again");
             assert_eq!(fs::read_to_string(&denied).unwrap(),"outside");
         }
         drop(cleanup);
         client.close().await;server.abort();
-    }
-
-    #[tokio::test(flavor="multi_thread",worker_threads=3)]
-    async fn native_workspace_persistent_chat_profile_cold_mcp_reassignment_and_revocation() {
-        use serde_json::json;
-        let (s,scratch,root,chat,mut client,auth,server)=workspace_ui_fixture(true).await;
-        let db_path=scratch.join("chat-profile-test.sqlite3");
-        let unprepared=root.join("existing-work.txt");
-        fs::write(&unprepared,"Synthetic existing file").unwrap();
-        s.authorize_synthetic_owner_for_acceptance();
-        let mid=fixture_http_followup(&s,&mut client,&chat,&auth,"Run the first harmless local fixture command.").await;
-        let command=if cfg!(windows){r#"Write-Output 'host-output'; [Console]::Error.WriteLine('host-error'); exit 7"#}
-            else{"printf 'host-output\\n'; printf 'host-error\\n' >&2; exit 7"};
-        let args=extras(&auth,json!({"cmd":command,"owner_message_id":mid}));
-        let invoke=|arguments:serde_json::Value| json!({"name":"managed_exec_command","arguments":arguments});
-        for tty in [false,true] {
-            let off=client.rpc("tools/call",invoke(extras(&args,json!({"tty":tty}))),false).await;
-            assert!(off["isError"]==true&&(off.to_string().contains("isolation")||off.to_string().contains("use pipes")),"{off}");
-        }
-        let mut rt=fixture_access_runtime(&s,&chat);
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
-        #[cfg(windows)]
-        s.enable_owner_full_default_commands(&chat,root.to_str().unwrap(),None).unwrap();
-        #[cfg(not(windows))]
-        s.fixture_grant_managed_host(&chat,"host").unwrap();
-        let mid=fixture_http_followup(&s,&mut client,&chat,&auth,"Run under the explicitly selected profile.").await;
-        let args=extras(&auth,json!({"cmd":command,"owner_message_id":mid}));
-        rt.update(|st,_|{st.refresh();});
-        settle(&mut rt);
-        let profile=s.local_managed_host_access(&chat).unwrap();
-        assert_eq!(profile.state,"enabled");
-        let profile_id=profile.profile_id.unwrap();
-        assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some("managed-host-confirm")&&!e.exiting));
-        capture(&mut rt,"rune-managed-chat-profile-enabled.png",1120,930);
-
-        let ctx=client.call("managed_get_project_context",serde_json::json!({})).await;
-        assert_eq!(ctx["managed_shell"],true);
-        assert_eq!(ctx["project_selected"],false);
-        assert_eq!(ctx["workspace_source"],"default_workspace");
-        assert!(s.local_managed_workspace_root(&chat).unwrap().is_none());
-        assert_eq!(ctx["managed_shell_grant_scope"],"current_chat");
-        assert_eq!(ctx["managed_read_only_shell"],false);
-        let receipt=client.proof_fixture(extras(&auth,json!({"message_id":mid}))).await;
-        assert_eq!(receipt["current_owner_message"],true);
-        assert!(receipt["receipt"].is_object());
-        let out=client.call("managed_exec_command",args).await;
-        assert_eq!(out["exit_code"],7,"{out}");
-        assert_eq!(out["output_mode"],"separate_pipes");
-        let copy:serde_json::Value=serde_json::from_str(&s.local_copy_tool_result(&chat,out["operation_id"].as_i64().unwrap()).unwrap()).unwrap();
-        assert_eq!(copy["source"],"capture");
-        assert_eq!(copy["stdout"]["data"].as_str().unwrap().trim_end(),"host-output");
-        assert_eq!(copy["stderr"]["data"].as_str().unwrap().trim_end(),"host-error");
-        let operation=out["operation_id"].as_i64().unwrap();
-        let std=s.owner_tool_output_page(&chat,operation,"stdout",0).unwrap().unwrap();
-        let err=s.owner_tool_output_page(&chat,operation,"stderr",0).unwrap().unwrap();
-        assert_eq!(std.text.trim_end(),"host-output");
-        assert_eq!(err.text.trim_end(),"host-error");
-        assert!(!std.more&&!err.more);
-        assert!(s.owner_tool_output_page("different-chat",operation,"stdout",0).is_err());
-        let noisy=if cfg!(windows) { r#"[Console]::Write(('x' * 17000) + 'PAGE_END')"# }
-            else { r#"printf '%017000dPAGE_END' 0"# };
-        let long=client.call("managed_exec_command",extras(&auth,json!({"cmd":noisy,"owner_message_id":mid}))).await;
-        assert_eq!(long["exit_code"],0,"{long}");
-        let long=long["operation_id"].as_i64().unwrap();
-        let first=s.owner_tool_output_page(&chat,long,"stdout",0).unwrap().unwrap();
-        let second=s.owner_tool_output_page(&chat,long,"stdout",first.next).unwrap().unwrap();
-        let last=s.owner_tool_output_page(&chat,long,"stdout",second.next).unwrap().unwrap();
-        assert_eq!((first.text.len(),second.text.len()),(8192,8192));
-        assert!(first.more&&second.more&&!last.more&&last.text.ends_with("PAGE_END"));
-        let exact=s.local_copy_tool_result(&chat,long).unwrap();
-        assert_eq!(exact,[first.text,second.text,last.text].concat());
-        fixture_finish(&mut client,&auth,mid).await;
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(profile_id.as_str()));
-
-        // The same owned runtime in a different chat does not carry the
-        // profile, even though its working folder and signer are identical.
-        let other=s.create_pool_chat("Other synthetic chat",false).unwrap();
-        let first=serde_json::json!({"run_id":auth["run_id"]});
-        let (other_auth,other_mid)=fixture_http_task(&s,&mut client,&other,&first,"Inspect another chat.").await;
-        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],false);
-        for tty in [false,true] {
-            let denied=client.rpc("tools/call",invoke(extras(&other_auth,json!({"cmd":command,"owner_message_id":other_mid,"tty":tty}))),false).await;
-            assert!(denied["isError"]==true&&(denied.to_string().contains("isolation")||denied.to_string().contains("use pipes")),"{denied}");
-        }
-        assert!(s.revoke_managed_host_profile(&other,&profile_id).is_err());
-        fixture_finish(&mut client,&other_auth,other_mid).await;
-
-        // A different Worker receives a second signed task in the first
-        // chat. No second button click or synthetic Hello renewal.
-        client.call("managed_disconnect",serde_json::json!({"disconnect_reason":"host_ending"})).await;
-        client.close().await;
-        server.abort(); let _=server.await;
-        let (mut client,server)=fixture_http_client(&s).await;
-        let new_worker=fixture_http_worker(&s,&mut client).await;
-        let (second,second_mid)=fixture_http_task(&s,&mut client,&chat,&new_worker,"Run a separate signed command.").await;
-        assert_ne!(auth["run_id"],second["run_id"]);assert_ne!(auth["assignment_id"],second["assignment_id"]);
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().profile_id.as_deref(),Some(profile_id.as_str()));
-        let stale=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":mid}))),false).await;
-        assert_eq!(stale["isError"],true,"the saved profile is not a replay permission");
-        let receipt=client.proof_fixture(extras(&second,json!({"message_id":second_mid}))).await;
-        assert_eq!(receipt["current_owner_message"],true);
-        let out=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":cfg!(windows),"wait_until":"exit","yield_time_ms":10000}))).await;
-        assert_eq!(out["exit_code"],7,"{out}");
-        assert_eq!(out["output_mode"],if cfg!(windows){"terminal_combined"}else{"separate_pipes"});
-        assert!(crate::local_tool::vt_preview(out["output_delta"]["stdout"]["data"].as_str().unwrap_or("")).contains("host-output"));
-
-        // Revocation also fences new effects in an existing terminal. Poll
-        // is observation only, and the owner can still stop the exact Job.
-        #[cfg(windows)]
-        let running={
-            fs::write(root.join("hold.py"),"import time\nprint('HOLD',flush=True)\ntime.sleep(25)\n").unwrap();
-            let live=client.call("managed_exec_command",extras(&second,json!({"cmd":"python -u hold.py","owner_message_id":second_mid,"tty":true,"yield_time_ms":25}))).await;
-            let sid=live["session_id"].as_i64().unwrap_or_else(||panic!("{live}"));
-            let limit=tokio::time::Instant::now()+Duration::from_secs(8);
-            loop {
-                let v=client.call("managed_get_operation",extras(&second,json!({"operation_id":sid,"yield_time_ms":100}))).await;
-                if v["output_delta"]["stdout"]["data"].as_str().unwrap_or("").contains("HOLD"){break;}
-                assert!(v["finished"]!=true&&tokio::time::Instant::now()<limit,"{v}");
-            }
-            sid
-        };
-        #[cfg(windows)]
-        let queued={
-            let v=client.call("managed_exec_command",extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"yield_time_ms":0}))).await;
-            assert_eq!(v["status"],"queued","{v}");
-            v["operation_id"].as_i64().unwrap()
-        };
-        rt.update(|st,_|{st.refresh();});
-        settle(&mut rt);
-        if rt.state.controls!=Some(super::super::conversation_controls::Tab::Access){click(&mut rt,"composer-access");}
-        let hit=rt.elements().iter().find(|e|!e.exiting&&e.key.as_deref()==Some("managed-host-enable-restricted")).unwrap().rect;
-        click(&mut rt,"managed-host-enable-restricted");
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending",
-            "Rune revoke did not settle: rect={hit:?}, error={:?}, active_exact={}, overlay_open={}",
-            rt.state.error,rt.state.active.as_deref()==Some(chat.as_str()),rt.state.controls.is_some());
-        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],false);
-        #[cfg(windows)] {
-            let removed=client.call("managed_get_operation",extras(&second,json!({"operation_id":queued,"yield_time_ms":0}))).await;
-            assert_eq!(removed["status"],"expired","{removed}");
-            assert!(removed["error"]["message"].as_str().unwrap_or("").contains("profile changed"));
-            for (name,v) in [
-                ("managed_write_stdin",json!({"session_id":running,"chars":"fixture-not-sent\r","yield_time_ms":10})),
-                ("managed_resize_terminal",json!({"session_id":running,"cols":110,"rows":35}))
-            ] {
-                let blocked=client.rpc("tools/call",json!({"name":name,"arguments":extras(&second,v)}),false).await;
-                assert!(blocked["isError"]==true,"{blocked}");
-            }
-            s.cancel_local_tool_owner(running).unwrap();
-            let done=client.call("managed_get_operation",extras(&second,json!({"operation_id":running,"yield_time_ms":4000}))).await;
-            assert_eq!(done["status"],"cancelled","{done}");
-            fs::remove_file(root.join("hold.py")).unwrap();
-        }
-        for tty in [false,true] {
-            let denied=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":second_mid,"tty":tty}))),false).await;
-            assert_eq!(denied["isError"],true);
-        }
-        #[cfg(windows)]
-        s.enable_owner_full_default_commands(&chat,root.to_str().unwrap(),None).unwrap();
-        #[cfg(not(windows))]
-        s.fixture_grant_managed_host(&chat,"host").unwrap();
-        rt.update(|st,_|{st.refresh();});
-        settle(&mut rt);
-        let profile_id=s.local_managed_host_access(&chat).unwrap().profile_id.unwrap();
-        let revoked_owner_epoch=client.rpc("tools/call",invoke(extras(&second,json!({"cmd":command,"owner_message_id":second_mid}))),false).await;
-        assert_eq!(revoked_owner_epoch["isError"],true,"re-enabling cannot revive a revoked instruction");
-        fixture_finish(&mut client,&second,second_mid).await;
-        drop(rt);
-        s.drain_app_shutdown().await;
-        s.finish_exit().unwrap();
-        client.close().await;
-        server.abort();let _=server.await;drop(s);
-
-        // A cold Store open on the same isolated database keeps the explicit
-        // chat profile but neither a live Worker route nor the device lease.
-        let s=Store::open_with_desktop(&db_path,true).unwrap();
-        s.install_default_pool_workspace(&root).unwrap();
-        let profile=s.local_managed_host_access(&chat).unwrap();
-        assert_eq!(profile.state,"enabled");
-        assert_eq!(profile.profile_id.as_deref(),Some(profile_id.as_str()));
-        assert_eq!(s.local_managed_host_access(&other).unwrap().state,"isolation_pending");
-        assert_eq!(s.local_message_signing_remaining(&chat),0);
-        let (mut client,server)=fixture_http_client(&s).await;
-        let rejected=client.rpc("tools/call",json!({"name":"managed_status","arguments":serde_json::json!({})}),false).await;
-        assert_eq!(rejected["isError"],true);
-        let worker=fixture_http_worker(&s,&mut client).await;
-        let (cold,unsigned)=fixture_http_task(&s,&mut client,&chat,&worker,"This new cold message is unsigned.").await;
-        assert_eq!(client.call("managed_get_project_context",serde_json::json!({})).await["managed_shell"],true);
-        let no_lease=client.rpc("tools/call",invoke(extras(&cold,json!({"cmd":command,"owner_message_id":unsigned}))),false).await;
-        assert_eq!(no_lease["isError"],true,"persistent profile must not persist identity proof");
-        s.authorize_synthetic_owner_for_acceptance();
-        let signed=fixture_http_followup(&s,&mut client,&chat,&cold,"Now run the cold-start fixture command.").await;
-        let out=client.call("managed_exec_command",extras(&cold,json!({"cmd":command,"owner_message_id":signed}))).await;
-        assert_eq!(out["exit_code"],7);
-        let mut rt=fixture_access_runtime(&s,&chat);
-        click(&mut rt,"managed-host-enable-restricted");
-        drop(rt);
-        s.drain_app_shutdown().await;
-        s.finish_exit().unwrap();
-        client.close().await;
-        server.abort();let _=server.await;drop(s);
-        let s=Store::open_with_desktop(&db_path,true).unwrap();
-        s.install_default_pool_workspace(&root).unwrap();
-        assert_eq!(s.local_managed_host_access(&chat).unwrap().state,"isolation_pending");
-        drop(s);
-        for name in ["chat-profile-test.sqlite3","chat-profile-test.sqlite3-wal","chat-profile-test.sqlite3-shm"]{
-            let file=scratch.join(name);let deadline=tokio::time::Instant::now()+Duration::from_secs(3);
-            loop {match fs::remove_file(&file){
-                Ok(())=>break,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>break,
-                Err(e) if e.raw_os_error()==Some(32)&&tokio::time::Instant::now()<deadline=>{
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Err(e)=>panic!("isolated test database handle did not close: {e}"),
-            }}
-        }
-        fs::remove_file(unprepared).unwrap();
-        fs::remove_dir(scratch.join("chat-profile-test.sqlite3.artifacts")).unwrap();
-        clear_workspace(&scratch,&root);
     }
 
     #[test]

@@ -30,7 +30,6 @@ fn require_live_chat(db:&Connection,chat:&str)->Result<()>{
         Err("This chat no longer exists.".into())
     }
 }
-const HOST_TERMINAL:&[&str]=&["completed","stopped","absent"];
 
 impl Store{
     pub(super) fn init_controller_actions(db:&Connection)->Result<()>{
@@ -197,8 +196,6 @@ impl Store{
             "request_local_stop"=>&["request_id","run_id"],
             "free_slot"=>&["request_id","run_id","confirm_local_only"],
             "release_assignment"=>&["request_id","run_id","assignment_id"],
-            "cancel_session_change"=>&["request_id","change_id","revision"],
-            "request_session_change"=>&["request_id","run_id","kind"],
             "create_chat"=>&["request_id","title"],
             "archive_chat"=>&["chat_id","request_id","archived"],
             "set_orchestrator"=>&["request_id","enabled"],
@@ -207,8 +204,6 @@ impl Store{
             "update_settings"=>&["chat_id","request_id","expected_revision","title","detach_project","project_root","revoke_local_commands","command_profile","forbid_project_writes"],
             "delete_chat"=>&["chat_id","request_id","confirm_delete"],
             "select_recipient"=>&["chat_id","request_id","run_id"],
-            "record_host"|"stop"|"restore"=>&["chat_id","request_id","run_id","host_ref"],
-            "settle"=>&["chat_id","request_id","run_id","host_ref","host_state"],
             _=>return Err("Unknown administration action".into()),
         };
         limit_keys(v,keys)?;
@@ -226,13 +221,6 @@ impl Store{
         let chat_hint=v.get("chat_id").map(|value|value.as_str().ok_or("Invalid chat_id")).transpose()?;
         let chat_required=matches!(action,"archive_chat"|"delete_chat"|"select_recipient"|"update_settings");
         if chat_required && chat_hint.is_none(){return Err("Provide chat_id".into());}
-        let lifecycle=matches!(action,"record_host"|"stop"|"settle"|"restore");
-        if lifecycle && chat_hint.is_some(){
-            let run=string(v,"run_id")?;
-            let requested:Option<String>=tx.query_row("SELECT requested_chat FROM pool_runs WHERE id=?1",[run],|r|r.get(0))
-                .optional().map_err(err)?.flatten();
-            if requested.as_deref()!=chat_hint{return Err("Lifecycle chat hint does not match the exact run reservation.".into());}
-        }
         let result=match action{
             "adopt_agent"=>Self::adopt_pending_agent_metadata_in(&tx,string(v,"agent_ref")?,string(v,"previous_run_id")?,string(v,"previous")?)?,
             "enroll_agent"=>Self::create_agent_identity_in(&tx,string(v,"agent_ref")?,string(v,"role")?,string(v,"model")?)?,
@@ -242,19 +230,6 @@ impl Store{
                 let changed=Self::forget_pool_runtime_in(&tx,run,confirm,"admin_action")?;
                 json_macro!({"run_id":run,"slot_freed_locally":changed,"host_stopped":false,
                     "host_state_verified":false,"host_started":false})
-            }
-            "request_session_change"=>{
-                let run=string(v,"run_id")?;
-                let kind=string(v,"kind")?;
-                if !matches!(kind,"restore"|"reset"){return Err("Choose restore or reset".into());}
-                let id=Self::queue_pool_replacement_in(&tx,run,kind,Some("admin_action"))?;
-                json_macro!({"run_id":run,"change_id":id,"kind":kind,"host_stopped":false,"host_started":false})
-            }
-            "cancel_session_change"=>{
-                let id=string(v,"change_id")?;
-                let rev=v.get("revision").and_then(Value::as_i64).ok_or("Provide the exact session-change revision")?;
-                let retained=Self::cancel_pool_session_change_in(&tx,id,rev,"admin_action")?;
-                json_macro!({"change_id":id,"cancelled":true,"replacement_needs_reconciliation":retained,"host_stopped":false})
             }
             "release_assignment"=>{
                 let run=string(v,"run_id")?;
@@ -323,7 +298,6 @@ impl Store{
                 #[cfg(not(feature="desktop"))]
                 {return Err("Desktop settings are unavailable".into());}
             }
-            "record_host"|"stop"|"settle"|"restore"=>self.admin_host_lifecycle(&tx,action,v)?,
             _=>unreachable!(),
         };
         tx.execute("INSERT INTO pool_controller_action_requests(request_id,digest,receipt,created_at) VALUES(?1,?2,?3,unixepoch())",
@@ -423,86 +397,6 @@ impl Store{
         let rev=tx.query_row("SELECT coalesce(max(revision),0)+1 FROM inbox_entries WHERE agent=?1",
             [chat],|r|r.get::<_,i64>(0)).map_err(err)?;
         Ok(json_macro!({"run_id":run,"chat_id":chat,"assignment_id":assignment,"next_revision":rev,"selected":true,"host_claimed":false}))
-    }
-
-    fn admin_host_lifecycle(&self,tx:&Connection,action:&str,v:&Value)->Result<Value>{
-        let run=string(v,"run_id")?;
-        let reference=string(v,"host_ref")?;
-        if reference.is_empty()||reference.len()>192||!reference.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-:/".contains(&b)){
-            return Err("Use only the exact opaque host route, never credentials".into());
-        }
-        let hash=control::hash(reference);
-        let (phase,model,slot,run_chat,role):(String,String,i64,Option<String>,String)=tx.query_row(
-            "SELECT phase,model,slot,requested_chat,role FROM pool_runs WHERE id=?1",[run],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(err)?
-            .ok_or("This exact Worker run is not controllable")?;
-        if v.get("chat_id").is_some_and(|c|c.as_str()!=run_chat.as_deref()){
-            return Err("Lifecycle chat hint does not match the exact run reservation.".into());
-        }
-        let report=tx.query_row("SELECT host_hash,host_state FROM pool_run_host_reports WHERE run=?1",[run],
-            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(err)?;
-        match action{
-            "record_host"=>{
-                if let Some((prior,state))=&report{
-                    if prior!=&hash{return Err("The host reference does not match the recorded exact run".into());}
-                    if state!="launch_reported"{return Err("This host already has a recorded lifecycle phase".into());}
-                }
-                let conflict=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_run_host_reports h WHERE h.run<>?1 AND h.host_hash=?2
-                    AND h.host_state NOT IN ('completed','stopped','absent'))",params![run,hash],|r|r.get::<_,bool>(0)).map_err(err)?;
-                if conflict{return Err("This host reference already belongs to a different or unsettled operation".into());}
-                tx.execute("INSERT INTO pool_run_host_reports(run,host_hash,host_state) VALUES(?1,?2,'launch_reported')
-                    ON CONFLICT(run) DO UPDATE SET host_hash=excluded.host_hash,host_state='launch_reported'",params![run,hash]).map_err(err)?;
-                Ok(json_macro!({"run_id":run,"host_state":"launch_reported","local_phase":phase,"host_report_independently_verified":false}))
-            }
-            "stop"=>{
-                let Some((prior,state))=&report else{return Err("Record the exact run host reference before requesting stop".into());};
-                if prior!=&hash{return Err("The host reference does not match the recorded exact run".into());}
-                if !matches!(state.as_str(),"launch_reported"|"stop_requested"){return Err("This host already has a terminal observation".into());}
-                if matches!(phase.as_str(),"connected"|"accepted"|"reconcile"){
-                    control::queue_stop(tx,run,"admin_action","Administration requested graceful stop for exact host; terminal state unverified")?;
-                }
-                tx.execute("UPDATE pool_run_host_reports SET host_state='stop_requested' WHERE run=?1",[run]).map_err(err)?;
-                Ok(json_macro!({"run_id":run,"stop_requested":true,"host_stopped":false}))
-            }
-            "settle"=>{
-                let Some((prior,state))=&report else{return Err("Record the exact run host reference before settlement".into());};
-                if prior!=&hash{return Err("The host reference does not match the recorded exact run".into());}
-                let terminal=string(v,"host_state")?;
-                if !HOST_TERMINAL.contains(&terminal)||state!="stop_requested"{
-                    return Err("Use a verified terminal observation of the exact host after requesting stop".into());
-                }
-                if !matches!(phase.as_str(),"disconnected"|"reconcile") || pool_store::pool_assignment(tx,run)?.is_some(){
-                    return Err("Settlement requires the exact run to have disconnected without an active assignment".into());
-                }
-                let fresh=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND phase='connected' AND
-                    lease_expires_at>unixepoch() AND last_seen>=unixepoch()-?2)",params![run,pool::HEARTBEAT_SECONDS],|r|r.get::<_,bool>(0)).map_err(err)?;
-                if fresh{return Err("Worker still contacts Agent Chat: wait for graceful disconnect before reporting terminal".into());}
-                if let Some(stop)=control::stop_id(tx,run)?{
-                    control::transition(tx,&stop,"confirmed","admin_action","Reported exact host terminal state; app did not stop host")?;
-                }
-                tx.execute("UPDATE pool_stop_requests SET phase='reported_stopped',invitation_hash=NULL WHERE run_id=?1",[run]).map_err(err)?;
-                tx.execute("UPDATE pool_runs SET phase='disconnected',invitation_hash=NULL,runtime_hash=NULL WHERE id=?1",[run]).map_err(err)?;
-                tx.execute("UPDATE pool_run_host_reports SET host_state=?2 WHERE run=?1",params![run,terminal]).map_err(err)?;
-                Ok(json_macro!({"run_id":run,"local_phase":"disconnected","host_state_reported":terminal,"host_report_independently_verified":false}))
-            }
-            "restore"=>{
-                let Some((prior,state))=&report else{return Err("Reconcile the exact old host before reserving a replacement".into());};
-                if prior!=&hash{return Err("The host reference does not match the recorded exact run".into());}
-                if !HOST_TERMINAL.contains(&state.as_str())||phase!="disconnected"{
-                    return Err("Reconcile the exact old host before reserving a replacement".into());
-                }
-                let identity=tx.query_row("SELECT ar.agent_ref FROM pool_agent_runs ar JOIN pool_agent_identities i ON i.agent_ref=ar.agent_ref
-                    WHERE ar.run_id=?1",[run],|r|r.get::<_,String>(0)).optional().map_err(err)?
-                    .ok_or("This historical run has no enrolled identity; enrollment is required before a new runtime")?;
-                let already=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_agent_runs ar JOIN pool_runs r ON r.id=ar.run_id
-                    WHERE ar.agent_ref=?1 AND r.phase IN ('connected','reconcile','pending','accepted'))",[&identity],|r|r.get::<_,bool>(0)).map_err(err)?;
-                if already{return Err("This agent already has an active or unreconciled local runtime".into());}
-                Ok(json_macro!({"agent_ref":identity,"previous_run_id":run,"preferred_slot_id":slot,"model":model,"role":role,
-                    "host_state_reported":state,"host_started":false,"host_report_independently_verified":false,
-                    "next_action":if role==pool::LEADER{"request_owner_confirmed_transport_recovery"}else{"connect_new_worker"}}))
-            }
-            _=>unreachable!(),
-        }
     }
 
     fn controller_chat_settings(db:&Connection,chat:&str)->Result<Value>{

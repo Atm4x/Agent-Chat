@@ -162,20 +162,30 @@ impl ServerHandler for ChatService {
                     let session=key.ok_or("A confirmed MCP transport session is required")?;
                     let a=self.routes.begin(&self.store,session)?;
                     managed::validate_fields(name,&args)?;
-                    let restore=args.get("restore").map(|v|v.as_bool().ok_or("Invalid restore")).transpose()?.unwrap_or(false);
-                    let continuity=session_route::continuity_key(&ctx)?;
-                    if let Some(previous)=continuity{
-                        if restore{return Err("Use validated previous transport continuity or explicit Restore, not both".into());}
-                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
-                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
-                        let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
-                        resumed=Some(self.store.resume_worker_transport(previous,session,args["slot_id"].as_i64(),optional("agent_ref")?,optional("model")?,optional("agent_name")?)?);
-                    }else if restore {
-                        if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
-                        if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
-                        let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
-                        resumed=Some(self.store.request_agent_recovery(session,optional("agent_ref")?,args["slot_id"].as_i64(),optional("agent_name")?,optional("model")?)?);
-                    }
+                    if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
+                    if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
+                    let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
+                    let slot=args["slot_id"].as_i64();
+                    let model=optional("model")?.unwrap_or("unknown");
+                    let (id,auth)=self.store.connect_fresh_worker(model,slot,optional("agent_name")?,None)?;
+                    let mut reply=serde_json::to_value(&auth).map_err(|e|e.to_string())?;
+                    reply["assignment_id"]=reply["assignment"]["id"].clone();
+                    reply["agent_ref"]=json!(id);
+                    reply["state"]=json!("connected");
+                    reply["device_id"]=json!(self.store.device_id());
+                    reply["app_instance_id"]=json!(self.store.instance_id());
+                    resumed=Some(reply);
+                    attempt=Some(a);
+                }
+                if name=="managed_reconnect" {
+                    let session=key.ok_or("A confirmed MCP transport session is required")?;
+                    let a=self.routes.begin(&self.store,session)?;
+                    managed::validate_fields(name,&args)?;
+                    if args.get("slot_id").is_some_and(|x|x.as_i64().is_none_or(|n|!(1..=crate::pool::SLOT_COUNT).contains(&n))){return Err("Invalid slot_id".into());}
+                    if args.get("wait_ms").is_some_and(|x|x.as_u64().is_none_or(|n|n>60_000)){return Err("Invalid wait_ms".into());}
+                    let optional=|field|args.get(field).map(|v|v.as_str().ok_or("Invalid metadata")).transpose();
+                    let value=self.store.reconnect_worker_slot(args["slot_id"].as_i64(),optional("model")?,optional("agent_name")?)?;
+                    resumed=Some(value);
                     attempt=Some(a);
                 }
                 if let Some((assignment,required))=managed::session_route(name){
@@ -212,6 +222,11 @@ impl ServerHandler for ChatService {
             let checking_message=(name=="managed_report_signature_check")
                 .then(||args.get("message_id").and_then(Value::as_i64)).flatten();
             let wait_ms=args.get("wait_ms").cloned();
+            let outside_work_meta=if args.get("outside_work_aware").and_then(Value::as_bool).unwrap_or(false){None}else{
+                match (args.get("run_id").and_then(Value::as_str),args.get("runtime_token").and_then(Value::as_str),args.get("assignment_id").and_then(Value::as_str)){
+                    (Some(run),Some(token),Some(assignment))=>Some((run.to_owned(),token.to_owned(),assignment.to_owned())),_=>None
+                }
+            };
             let mut dispatched=if let Some(value)=resumed{
                 Ok(value)
             }else{
@@ -222,12 +237,20 @@ impl ServerHandler for ChatService {
             };
             // Commit the server-owned binding before the first potentially long inbox wait.
             // Cancellation/lost HTTP result must not leave a phantom unbound Worker.
-            if name=="managed_connect" && let Ok(v)=&dispatched && v["state"]=="connected" {
+            if matches!(name,"managed_connect"|"managed_reconnect") && let Ok(v)=&dispatched && v["state"]=="connected" {
                 let a=attempt.take().expect("validated transport connect attempt");
                 if let Err(e)=a.commit(&self.store,v){return Ok(tool_refused(e).into());}
                 let first_binding=self.routes.get(key.expect("validated session"));
                 dispatched=managed::connect_inbox(&self.store,v.clone(),if v["recovery"].is_object(){None}else{wait_ms.as_ref()},&ctx).await;
                 if let (Ok(b),Ok(v))=(first_binding,&dispatched){self.routes.update(key.unwrap(),&b,"managed_read_inbox",v);}
+            }
+            if let Ok(v)=&mut dispatched && let Some(obj)=v.as_object_mut(){
+                let work_tool=matches!(name,"managed_exec_command"|"managed_apply_patch"|"managed_exec"|"managed_wait"|"managed_lsp"|"managed_dap"|"managed_call_mcp_tool"|"managed_write_stdin"|"managed_cancel_operation"|"managed_read_file"|"managed_list_dir"|"managed_search_files"|"managed_view_image"|"managed_publish_artifact"|"managed_read_artifact"|"managed_send_message");
+                if work_tool&&let Some((run,token,assignment))=&outside_work_meta{
+                    if !self.store.active_work_turn(run,token,assignment).unwrap_or(true){
+                        obj.insert("outside_work_warning".into(),json!({"code":"outside_work_turn","message":"This call ran outside an active work turn, so the user may not see it as part of a live turn. The call is recorded. Start or resume a turn with managed_start_work(chat_id?) if this was unintentional; pass outside_work_aware=true to silence this notice.","recorded":true}));
+                    }
+                }
             }
             if let Some(t)=&trace{t.dispatch_end(dispatched.is_ok());}
             if let Some(t)=&trace {
@@ -235,9 +258,9 @@ impl ServerHandler for ChatService {
             }
             let mut result=match dispatched {
                 Ok(v) if name=="managed_connect" && matches!(v["state"].as_str(),Some("pending_owner"|"declined"))=>CallToolResult::structured(v),
-                Ok(mut v) if matches!(name,"managed_read_inbox"|"managed_connect")=>{
-                    let auth=if name=="managed_connect"{inbox_attachments::Auth::from_args(&v)}else{inbox_auth};
-                    if name=="managed_connect"{v.as_object_mut().unwrap().remove("runtime_token");}
+                Ok(mut v) if matches!(name,"managed_read_inbox"|"managed_connect"|"managed_reconnect")=>{
+                    let auth=if matches!(name,"managed_connect"|"managed_reconnect"){inbox_attachments::Auth::from_args(&v)}else{inbox_auth};
+                    if matches!(name,"managed_connect"|"managed_reconnect"){v.as_object_mut().unwrap().remove("runtime_token");}
                     if let (Some(key),Some(binding))=(key,binding.as_ref()){
                         self.routes.update(key,binding,name,&v);
                     }
@@ -492,36 +515,6 @@ async fn serve_with_transport_idle(store:Store,listener:tokio::net::TcpListener,
                 .await;
         });
     }
-}
-
-#[cfg(test)]
-#[test]
-fn managed_welcome_preserves_optional_workspace_and_actual_status(){
-    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap(),routes:Default::default()};
-    let info=service.get_info().instructions.unwrap();
-    assert!(info.contains("read_chat_skill(section=managed_pool)")&&!info.contains("fixed chat"));
-    let skill=include_str!("../skill_sections/managed_pool.md");
-    assert!(skill.contains("Project selection is optional")&&skill.contains("managed_get_project_context"));
-    assert!(skill.contains("Required host approvals still apply"));
-}
-#[cfg(test)]
-#[test]
-fn shipped_mcp_guidance_keeps_windows_transport_and_exact_assignment_contract() {
-    let service=ChatService{store:Store::open(std::path::Path::new(":memory:")).unwrap(),routes:Default::default()};
-    let info=service.get_info().instructions.unwrap();
-    assert!(!info.contains("Invoke-WebRequest"));
-    let worker=format!("{WINDOWS_HTTP_TRANSPORT_NOTE} {MANAGED_WORKER_INBOX_NOTE}");
-    let skill=include_str!("../skill_sections/managed_pool.md");
-    for guidance in [worker.as_str(),skill]{
-        assert!(guidance.contains("$ProgressPreference = 'SilentlyContinue'"));
-        assert!(guidance.contains("Invoke-WebRequest"));
-    }
-    assert!(worker.contains("without signed enrollment"));
-    assert!(worker.contains("never send run_id, runtime_token or assignment_id"));
-    assert!(worker.contains("agent_ref")&&!worker.contains("agent_credential"));
-    assert!(skill.contains("do not supply assignment_id"));
-    assert!(skill.contains("derive the exact current route from the authenticated MCP session"));
-    assert!(skill.contains("First connect can return the exact assignment"));
 }
 
 #[cfg(test)]

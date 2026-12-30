@@ -190,7 +190,7 @@ mod tests{
         let handoff=store.pool_handoff(&run).unwrap();let invitation=handoff["invitation"].as_str().unwrap();
         store.ack_pool_launch(&run,invitation,true).unwrap();let worker=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
         let a=worker.assignment.as_ref().unwrap();let auth=&worker.runtime_token;
-        let id=store.start_managed_work(&run,auth,&a.id).unwrap()["logical_turn_id"].as_i64().unwrap();
+        let id=store.start_managed_work(&run,auth,&a.id,None).unwrap()["logical_turn_id"].as_i64().unwrap();
         let progress=store.send_pool_message(&run,auth,&a.id,"Self progress","self-progress","intermediate").unwrap();
         let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());state.active=Some(chat.clone());state.refresh();
         let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
@@ -549,73 +549,6 @@ mod tests{
         let subsequent=store.send_pool_message(run,auth,a,"New progress at live tail","active-page-next","intermediate").unwrap();poll(&mut rt);
         assert_eq!(rt.state.history.inner_pages[&pass].ids.last(),Some(&subsequent));assert!(rt.find(&format!("entry-{subsequent}")).is_some());
         assert!((rt.scroll_max_f64(&key).unwrap().1-rt.scroll_offset_f64(&key).unwrap().1).abs()<=1.0);
-    }
-
-    #[test]
-    fn native_pass_recovery_preserves_four_accepted_clarifications(){
-        use crate::store::{Store,OutboundRecipient};
-        use rune::render::{Gpu,OFFSCREEN_FORMAT,Offscreen,Renderer};
-        let root=std::env::current_dir().unwrap().join("target").join(format!("pass-recovery-{}",uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();let path=root.join("fixture.sqlite3");
-        let store=Store::open_with_desktop(&path,true).unwrap();store.authorize_synthetic_owner_for_acceptance();
-        let chat=store.create_pool_chat("Recovery history fixture",false).unwrap();
-        let other=store.create_pool_chat("Other history",false).unwrap();
-        let (identity,worker)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
-        let run=worker.run_id.clone();let a=store.assign_pool_runtime(&run,&chat).unwrap();let auth=&worker.runtime_token;
-        let owner=|text:&str|{
-            let mid=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Assignment(&a.id)),text,&[],None).unwrap();
-            store.managed_inbox(&run,auth,&a.id).unwrap();store.ack_managed_message(&run,auth,&a.id,mid).unwrap();mid
-        };
-        let first=owner("Initial task");
-        let progress=store.send_pool_message(&run,auth,&a.id,"Work started","recovery-progress","intermediate").unwrap();
-        let steering:Vec<_>=(1..=4).map(|i|owner(&format!("Clarification {i}"))).collect();
-        let pass=store.agent_passes_for_rows(&chat,&[progress]).unwrap()[&progress].clone();let id=pass.id;
-        assert_eq!(pass.steering_count,4);
-        let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());state.set_ui_language(UiLanguage::Russian);state.active=Some(chat.clone());state.refresh();
-        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,1080.),rune::Env::new(true,1.));
-        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
-        let exists=|rt:&rune::Runtime<State>,key:String|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key.as_str()));
-        let mut gpu=if std::env::var("AGENT_CHAT_RECOVERY_PASS_CAPTURE").as_deref()==Ok("1"){
-            let g=Gpu::test_headless().expect("offscreen Rune GPU");let renderer=Renderer::new(&g.device,OFFSCREEN_FORMAT);let surface=Offscreen::new(&g.device,1120,1080);Some((g,renderer,surface))
-        }else{None};
-        let capture=|rt:&mut rune::Runtime<State>,name:&str,gpu:&mut Option<(Gpu,Renderer,Offscreen)>|{
-            if let Some((g,renderer,surface))=gpu.as_mut(){
-                let path=std::path::Path::new("target").join(name);
-                rt.update(|_,tx|tx.capture_frame(move |_:&mut State,r,_|{let p=r.unwrap();image::save_buffer(path.clone(),&p.rgba,p.width,p.height,image::ColorType::Rgba8).unwrap();}));
-                rt.frame(0.016);renderer.render_runtime_to_offscreen(&g.device,&g.queue,surface,rt);rt.frame(0.016);
-            }
-        };
-        settle(&mut rt);assert!(steering.iter().all(|mid|exists(&rt,format!("entry-{mid}"))));
-        assert!(exists(&rt,format!("entry-{first}")));capture(&mut rt,"recovery-pass-before.png",&mut gpu);
-        drop(rt);store.retire_mcp_transport(&run,auth).unwrap();store.finish_exit().unwrap();drop(store);
-        let store=Store::open_with_desktop(&path,true).unwrap();store.authorize_synthetic_owner_for_acceptance();store.queue_pool_replacement(&run,"restore").unwrap();
-        let transport=[27u8;32];let restored=store.request_agent_recovery(transport,Some(&identity),Some(1),None,None).unwrap();
-        assert_eq!(restored["state"],"connected");assert_eq!(restored["recovery"]["second_owner_confirmation_required"],false);assert!(store.pool_snapshot().unwrap().recovery_requests.is_empty());
-        assert_eq!(restored["assignment_id"],a.id);let token=restored["runtime_token"].as_str().unwrap();
-        let messages=store.managed_inbox(&run,token,&a.id).unwrap();assert_eq!(messages.len(),5);
-        let projected=store.agent_passes_for_rows(&chat,&steering).unwrap();
-        assert!(steering.iter().all(|mid|projected[mid].id==id&&projected[mid].steering_count==4&&projected[mid].outcome=="disconnected"));
-        assert!(store.agent_passes_for_rows(&other,&steering).unwrap().is_empty());
-        assert!(!store.agent_passes_for_rows(&chat,&[first]).unwrap().contains_key(&first));
-        let current=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Assignment(&a.id)),"Continue with a new verified instruction",&[],None).unwrap();
-        let page=store.managed_inbox(&run,token,&a.id).unwrap();let rev=page.iter().find(|m|m.id==current).unwrap().revision.unwrap();
-        store.report_signature_check(&run,token,&a.id,current,rev,"checking").unwrap();
-        let superseded=store.report_signature_check(&run,token,&a.id,current,rev,"verified").unwrap();assert_eq!(superseded.len(),5);
-        let slot=store.pool_snapshot().unwrap().slots.into_iter().find(|s|s.run_id==run).unwrap();
-        assert!(!slot.replacement_in_progress&&!slot.replacement_reserved);assert_eq!(slot.replacement_state.as_deref(),Some("confirmed"));
-        assert_ne!(slot.status(),"Waiting for replacement connection");
-        assert!(store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap_err().contains("Slot has a live Worker"));
-        let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());state.set_ui_language(UiLanguage::Russian);state.active=Some(chat.clone());state.refresh();
-        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,1080.),rune::Env::new(true,1.));settle(&mut rt);
-        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")),"recovery rows={:?}, quiet={:?}, entries={:?}",rt.state.history.rows.iter().map(|m|(m.id,m.role.as_str())).collect::<Vec<_>>(),rt.state.quiet_passes.keys(),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
-        assert!(steering.iter().all(|mid|!exists(&rt,format!("entry-{mid}"))));
-        assert!(exists(&rt,format!("pass-steering-count-{id}")));
-        capture(&mut rt,"recovery-pass-after-collapsed.png",&mut gpu);
-        let [x,y,w,h]=rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(&format!("pass-toggle-{id}"))).unwrap().rect;
-        rt.pointer_down(x+w/2.,y+h/2.);rt.pointer_up(x+w/2.,y+h/2.);settle(&mut rt);
-        assert!(steering.iter().all(|mid|exists(&rt,format!("entry-{mid}"))));assert!(exists(&rt,format!("entry-{progress}")));
-        assert!(exists(&rt,format!("entry-{first}"))&&exists(&rt,format!("entry-{current}")),"recovery rows={:?}, quiet={:?}, entries={:?}",rt.state.history.rows.iter().map(|m|(m.id,m.role.as_str())).collect::<Vec<_>>(),rt.state.quiet_passes.keys(),rt.elements().iter().filter_map(|e|e.key.as_deref()).filter(|k|k.starts_with("entry-")||k.starts_with("pass-header-")).collect::<Vec<_>>());
-        assert!(!rt.state.pass_by_row.contains_key(&current));capture(&mut rt,"recovery-pass-after-expanded.png",&mut gpu);
     }
 
     #[test]

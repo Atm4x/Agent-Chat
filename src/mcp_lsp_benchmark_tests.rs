@@ -38,7 +38,7 @@ async fn lsp_http_actual_checkout_latency(){
     let mut first=None;
     for (i,(name,query)) in queries.into_iter().enumerate(){
         let start=std::time::Instant::now();
-        let mut result=client.call("managed_lsp",json!({"server":"rust-analyzer","owner_message_id":task,"request_id":format!("actual-lsp-{i}"),"queries":[query],"timeout_ms":120000,"yield_time_ms":1000})).await;
+        let mut result=client.call("managed_lsp",json!({"server":"rust-analyzer","request_id":format!("actual-lsp-{i}"),"queries":[query],"timeout_ms":120000,"yield_time_ms":1000})).await;
         let deadline=std::time::Instant::now()+Duration::from_secs(130);
         while result["finished"]!=true{
             assert!(std::time::Instant::now()<deadline,"semantic operation did not settle");

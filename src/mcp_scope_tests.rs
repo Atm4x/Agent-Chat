@@ -49,7 +49,7 @@ async fn managed_scope_http_distinguishes_typed_root_and_actual_shell_profile(){
     assert_eq!(missing["search_scope"]["workspace_display"],"A");
     assert_eq!(missing["searched_roots"],json!(["."]));
     let outside=||format!("Get-Content -LiteralPath {} -Encoding UTF8",quote(&b.join("outside.txt")));
-    let shell=|id:&str,owner:i64|with(&base,json!({"cmd":outside(),"owner_message_id":owner,
+    let shell=|id:&str,owner:i64|with(&base,json!({"cmd":outside(),
         "request_id":id,"yield_time_ms":5000,"wait_until":"exit","output_cursor":{"stdout":0,"stderr":0}}));
     let denied=client.rpc("tools/call",json!({"name":"managed_exec_command","arguments":shell("restricted",mid)}),false).await;
     assert_eq!(denied["isError"],true,"selected project cannot implicitly launch Restricted shell");
@@ -121,7 +121,7 @@ async fn managed_scope_http_restricted_default_workspace_is_actually_isolated(){
     assert_eq!(search["matches"],json!([]));
     assert_eq!(search["search_scope"]["workspace_display"],"~/.chatagent/workspace");
     assert_eq!(search["complete"],true);
-    let shell=|id:&str,cmd:&str|with(&base,json!({"cmd":cmd,"owner_message_id":mid,
+    let shell=|id:&str,cmd:&str|with(&base,json!({"cmd":cmd,
         "request_id":id,"yield_time_ms":10000,"wait_until":"exit","output_cursor":{"stdout":0,"stderr":0}}));
     let response=client.rpc("tools/call",json!({"name":"managed_exec_command",
         "arguments":shell("inside","[IO.File]::WriteAllText('inside.txt','allowed')")}),false).await;

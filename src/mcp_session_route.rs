@@ -88,6 +88,8 @@ impl Routes {
         }else if name=="managed_read_inbox" && b.assignment.is_none() && let Some(id)=v["assignment_id"].as_str(){
             current.assignment=Some(id.into());
             current.generation+=1;
+        }else if name=="managed_start_work" && let Some(id)=v["assignment_id"].as_str(){
+            if current.assignment.as_deref()!=Some(id){current.assignment=Some(id.into());current.generation+=1;}
         }else if name=="managed_send_message" && v["assignment_released"]==true {
             current.assignment=None;
             current.generation+=1;

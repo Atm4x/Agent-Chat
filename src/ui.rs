@@ -328,7 +328,7 @@ impl State {
             Err(e)=>{self.error=e;true},
         };
         let pool_changed=project_changed | recipient_changed | enrollment_changed | match self.store.pool_snapshot(){
-            Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;self.reconcile_pool_handoff();true},
+            Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;true},
             Ok(_)=>false,Err(e)=>{self.error=e;true},
         };
         if self.active.as_ref().is_some_and(|id| !self.is_draft_chat(id)&&!self.agents.iter().any(|a| &a.id == id)) {
@@ -1017,6 +1017,10 @@ impl State {
             store.complete_identity(&agent,&rid,&crate::identity::Evidence{request:row.request,pin,assertion})?;
             Ok(HelloResult::Completed)
         });
+    }
+    pub(crate) fn interrupt_active_turn(&mut self){
+        let Some(chat)=self.active.clone() else{return;};
+        match self.store.cancel_active_work_turn(&chat){Ok(_)=>{self.error.clear();self.refresh();},Err(e)=>self.error=tr(&e).into()}
     }
     fn send_from_ui(&mut self,tx:&mut rune::Tx) {
         let before=self.history.bounds.last;
@@ -1928,6 +1932,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let importing_artifacts=s.artifacts.importing(agent);
     let can_send = selected.is_some_and(|a|s.can_send_chat(a)) && !s.speech.recording() && !s.image_pick_open && !importing_artifacts
         && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || !artifact_drafts.is_empty());
+    let empty_composer = s.draft.text.trim().is_empty() && s.draft_attachments.is_empty() && artifact_drafts.is_empty() && !s.speech.recording();
+    let active_turn = selected.is_some_and(|a|a.managed&&!a.archived) && s.pass_by_row.values().any(|p|p.ended_ms.is_none());
+    let show_interrupt = empty_composer && active_turn;
     let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
     use action_style::{COMPOSER_CONTROL,COMPOSER_GAP,COMPOSER_INSET,COMPOSER_RADIUS,COMPOSER_VERTICAL_GAP};
     let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).pt(10.).pb(COMPOSER_INSET).gap(COMPOSER_VERTICAL_GAP).corners(if s.goal_board.as_ref().is_some_and(|g|!matches!(g.state.as_str(),"done"|"cancelled")){[0.,0.,COMPOSER_RADIUS,COMPOSER_RADIUS]}else{[COMPOSER_RADIUS;4]})
@@ -1945,7 +1952,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(selected.map(|a|agent_pool::recipient_picker(s,a,&k,&mut overlays)))
             .child(speech_ui::microphone(s,selected.is_some_and(|a|a.managed&&!a.archived),&k,&mut overlays))
             .child(col().w(6.).min_w(6.).h(0.).shrink_by(0.))
-            .child(composer::send_button(can_send)));
+            .child(if show_interrupt{composer::interrupt_button()}else{composer::send_button(can_send)}));
     let composer = col().w_full().px(if narrow { 14. } else { 32. }).pt(7.).pb(10.).items_center().gap(4.)
         .children(composer_requests(s,agent))
         .children(selected.and_then(|a|agent_pool::draft_confirm(s,a)).map(|button|row().w_full().max_w(CONTENT_WIDTH).items_center().child(button)))

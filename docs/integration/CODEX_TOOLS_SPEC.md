@@ -1,6 +1,6 @@
 # Agent Chat MCP tool reference
 
-The server's `tools/list` is the canonical schema: no static older catalog or model-facing runtime routing credentials. Use the same validated MCP session after `managed_connect`; ordinary Worker connection does not require enrollment. The [Worker skill](../../skill_sections/managed_pool.md) defines signed-task acceptance, exact inbox/steering, task boundaries and the supported command/read/patch workflows. [Local administration](LOCAL_ADMINISTRATION.md) documents exact administration actions. [Transport](AGENT_WORKER_TRANSPORT.md) documents the optional private pipe and Code Mode bridge. [Independent verifier](MANAGED_VERIFIER.md) documents owner-message verification; Agent Chat connectivity is not owner authorship or OS permission.
+The server's `tools/list` is the canonical schema: no static older catalog or model-facing runtime routing credentials. Use the same validated MCP session after `managed_connect` / `managed_reconnect`; ordinary connection requires no enrollment, identity proof or owner confirmation. The [Worker skill](../../skill_sections/managed_pool.md) defines slot/session behavior, any-chat messaging/history, work turns, plans/goals and the supported command/read/patch workflows. [Local administration](LOCAL_ADMINISTRATION.md) documents exact administration actions. [Transport](AGENT_WORKER_TRANSPORT.md) documents the optional private pipe and Code Mode bridge. [Independent verifier](MANAGED_VERIFIER.md) documents optional owner-message verification; signatures are only for message authorship, never tool permission.
 
 For ordinary work, use `managed_exec_command` with `rg` for current-tree text search, bounded UTF-8 reads for file ranges, and Git commands for revision comparisons. Use typed file tools when their bounded scope suits the task, and `managed_lsp` for semantic navigation. The experimental `managed_dap` offers live owned-process diagnostics when an installed LLVM backend is available; see [experiment setup](MANAGED_DAP_EXPERIMENT.md). Check terminal operation state and drain output; a yielded or truncated result is not command completion. Use `managed_exec` for supported grouped operations; independent safe reads can overlap. Do not retry an uncertain effect blindly. Use schema discovery for exact arguments and current supported tools. The desktop Configure operation writes the canonical actual MCP tool catalog, not old tool groups.
 
@@ -46,11 +46,11 @@ The local owner may select a 10, 30, 60, 120 or 240 minute command limit, or Unl
 ### Native semantic navigation (LSP)
 
 For a Rust workspace whose root contains Cargo.toml, batch 1–8 independent semantic
-queries in one `managed_lsp` request, with the current exact verified
-owner instruction's `owner_message_id`. Use the session-bound MCP route, e.g.:
+queries in one `managed_lsp` request under the active chat's Full environment.
+Use the session-bound MCP route, e.g.:
 
 ```json
-{"server":"rust-analyzer","owner_message_id":42,"queries":[
+{"server":"rust-analyzer","queries":[
   {"kind":"definition","path":"src/lib.rs","line":12,"column_utf16":7},
   {"kind":"references","path":"src/lib.rs","line":12,"column_utf16":7},
   {"kind":"workspace_symbols","query":"Widget"}
@@ -108,7 +108,7 @@ navigation is consequently limited.
 
 Each batch opens current UTF-8 documents (64 MiB aggregate resident source bytes and a 64 MiB serialized outgoing frame budget; no 256 KiB per-file ceiling), waits for a new
 Rust analyzer's quiescent index (clangd issues document AST queries), and rechecks input file bytes before delivery. Under
-the same exact authorized run/assignment/session/owner task/profile/epoch, an idle analyzer may be reused across separate MCP operations: document
+the same exact authorized run/assignment/session/profile/epoch, an idle analyzer may be reused across separate MCP operations: document
 edits use full-text didChange with incremented versions, while bounded Cargo
 manifest/lock/config/toolchain fingerprints trigger a cold restart. Automatic
 Cargo reload for rust-analyzer is allowed only during an active, authorized cold bootstrap while

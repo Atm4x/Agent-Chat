@@ -430,10 +430,6 @@ impl Store {
             return Ok(serde_json::json!({"chat_id":a.chat_id,"title":prior,"replayed":true}));
         }
         Self::pool_mutation_revision(&tx,&a.chat_id,&a.id)?;
-        let accepted:Option<i64>=tx.query_row("SELECT max(m.id) FROM messages m JOIN pool_effective_owner_routes o ON o.message_id=m.id JOIN agent_receipts r ON r.message_id=m.id WHERE m.agent=?1 AND o.assignment_id=?2 AND o.source='desktop' AND m.role='user' AND r.acknowledged=1",params![a.chat_id,a.id],|r|r.get(0)).map_err(err)?;
-        let accepted=accepted.ok_or("Read and accept an owner message before naming the chat")?;
-        let finished:Option<i64>=tx.query_row("SELECT finished_through FROM pool_worker_idle WHERE run_id=?1",[run],|r|r.get(0)).optional().map_err(err)?.flatten();
-        if finished.is_some_and(|id|id>=accepted){return Err("Wait for the next owner message before renaming this chat".into());}
         Self::rename_pool_chat_in(&tx,&a.chat_id,title)?;
         tx.execute("INSERT INTO chat_title_receipts VALUES(?1,?2,?3,?4)",params![a.chat_id,a.id,request,title]).map_err(err)?;
         tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();Ok(serde_json::json!({"chat_id":a.chat_id,"title":title,"replayed":false}))
@@ -781,8 +777,10 @@ impl Store {
     pub(super) fn reserve_worker_slot(db:&Connection,slot:i64,chat:&str)->Result<()> {
         if !(1..=pool::SLOT_COUNT).contains(&slot){return Err("Invalid Worker slot".into());}
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Choose an unarchived managed conversation".into());}
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM pool_slot_reservations WHERE (slot=?1 AND chat_id<>?2) OR (chat_id=?2 AND slot<>?1))",params![slot,chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Worker slot or conversation is reserved by another conversation or slot".into());}
-        db.execute("INSERT OR IGNORE INTO pool_slot_reservations(slot,chat_id,reservation_id) VALUES(?1,?2,?3)",params![slot,chat,Uuid::new_v4().to_string()]).map_err(err)?;Ok(())
+        // A reservation belongs only to the active work session: taking a chat
+        // or a slot for a new active session replaces any previous reservation.
+        db.execute("DELETE FROM pool_slot_reservations WHERE (slot=?1 AND chat_id<>?2) OR (chat_id=?2 AND slot<>?1)",params![slot,chat]).map_err(err)?;
+        db.execute("INSERT INTO pool_slot_reservations(slot,chat_id,reservation_id) VALUES(?1,?2,?3) ON CONFLICT(slot) DO UPDATE SET chat_id=excluded.chat_id,reservation_id=excluded.reservation_id",params![slot,chat,Uuid::new_v4().to_string()]).map_err(err)?;Ok(())
     }
 
     /// Close only a terminal generation; preserve immutable signed origin and
@@ -812,7 +810,7 @@ impl Store {
         Self::assign_pool_db(db,run,&chat,pool::WORKER).map(Some)
     }
 
-    fn assign_pool_db(db: &Connection, run: &str, chat: &str, role: &str) -> Result<Assignment> {
+    pub(super) fn assign_pool_db(db: &Connection, run: &str, chat: &str, role: &str) -> Result<Assignment> {
         let leader_chat = Self::pool_leader_chat_id(db)?;
         if (role == pool::LEADER) != (leader_chat.as_deref() == Some(chat)) {
             return Err("The Leader conversation cannot be assigned to a Worker".into());
@@ -1470,7 +1468,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
         Ok(Snapshot {
-            recovery_requests: Self::agent_recovery_requests_in(&db)?,
+            recovery_requests: Vec::new(),
             slots,
             recent,
             control: control::recent(&db)?,
@@ -1583,8 +1581,8 @@ impl Store {
         let db=self.0.lock().unwrap();
         let r=check_runtime(&db,run,token)?;
         let a=check_assignment(&db,&r,assignment)?;
-        if r.role!=pool::WORKER||!Self::managed_owner_message_delivered(&db,&a.chat_id,&a.id)? {
-            return Err("Workspace discovery requires a live Worker that received this chat's instruction".into());
+        if r.role!=pool::WORKER {
+            return Err("Workspace discovery requires a live Worker assignment".into());
         }
         let Some(workspace)=Self::managed_workspace_db(&db,&a.chat_id,Some(&a.id))? else{
             return Ok(serde_json::json!({"status":"no_approved_workspace","matches":[],"complete":false,
@@ -1606,9 +1604,8 @@ impl Store {
         let db=self.0.lock().unwrap();
         let r=check_runtime(&db,run,token)?;
         let a=check_assignment(&db,&r,assignment)?;
-        let received=Self::managed_owner_message_delivered(&db,&a.chat_id,&a.id)?;
-        if r.role!=pool::WORKER || !received {
-            return Err("Project context is available after this Worker receives an owner message".into());
+        if r.role!=pool::WORKER {
+            return Err("Project context requires a live Worker assignment".into());
         }
         let native_workspace = |write_policy: &str| serde_json::json!({
             "route":"use_host_provided_coding_tools",
@@ -1648,15 +1645,14 @@ impl Store {
                 "lsp":crate::coding::lsp::capabilities(),"dap":crate::coding::dap::capabilities(),
                 "write_forbidden":write_forbidden,
                 "initial_managed_cwd":".","workspace_display":display,
-                "requires_signed_task_for_writes":true,"managed_shell":shell,
+                "managed_shell":shell,
                 "managed_shell_profile":profile,
                 "managed_shell_mode":mode,
                 "managed_shell_schedule":Self::managed_host_schedule_mode(&db,&a.chat_id,&workspace)?,
                 "managed_shell_schedule_scope":"overlapping_workspace", "managed_shell_budget_scope":"worker_run", "managed_shell_independent_workspaces":true,
                 "managed_shell_grant_scope":"current_chat","managed_shell_cwd_is_not_sandbox":true,
-                "managed_shell_instruction_authors":["owner"],
-                "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false,
-                "coding_access":"scoped","bounded_patch_requires_signature":true}));
+                "managed_read_only_shell":false,
+                "coding_access":"scoped"}));
         }
         Ok(serde_json::json!({"native_workspace":native_workspace("no_managed_workspace"),"project_selected":false,"workspace_available":false,"workspace_source":"none",
             "approved_roots":[],"shell_execution":{"initial_cwd":null,"cwd_display":null,"workdir_parameter":"workspace_relative",
@@ -1667,7 +1663,7 @@ impl Store {
             "coding_access":"unavailable","paths":"workspace_relative","managed_shell":false,
             "managed_shell_profile":"workspace_unavailable","managed_shell_mode":mode,"managed_shell_schedule":null,
             "managed_shell_grant_scope":"current_chat",
-            "managed_shell_requires_authorized_signed_instruction":true,"managed_read_only_shell":false}))
+            "managed_read_only_shell":false}))
     }
 
     pub(crate) fn pool_report_activity(
@@ -2029,12 +2025,9 @@ impl Store {
         if let Some((target,revision))=reference {
             let visible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m
                 JOIN agent_receipts receipt ON receipt.message_id=m.id
-                JOIN managed_signature_checks c ON c.message_id=m.id AND c.run_id=?2 AND c.assignment_id=?3
                 LEFT JOIN inbox_entries e ON e.message_id=m.id
                 WHERE m.id=?1 AND m.agent=?4 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?3 AND b.message_id=m.id AND b.run_id=?2)
-                  AND c.revision=?5 AND coalesce(e.revision,0)=c.revision
-                  AND NOT EXISTS(SELECT 1 FROM pool_effective_owner_routes o WHERE o.message_id=m.id
-                    AND (o.run_id!=c.run_id OR o.assignment_id!=c.assignment_id))
+                  AND coalesce(e.revision,0)=?5
                   )",
                 params![target,run,a.id,a.chat_id,revision],|r|r.get(0)).map_err(err)?;
             if !visible{return Err("Reply reference requires an exact delivered message and revision in this assignment".into());}
@@ -2093,6 +2086,81 @@ impl Store {
         if kind=="final"&&!existed {self.clear_pool_activity(&r,Some(assignment));self.3.plan_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel);}
         self.2.notify_waiters();
         Ok((mid,finished))
+    }
+
+    /// Send from an unassigned slot to a chosen chat (or its reserved chat).
+    pub(crate) fn send_slot_message(&self,run:&str,token:&str,target:Option<&str>,text:&str,request_id:&str,kind:&str,document:Option<&DocumentPayload>)->Result<Value>{
+        if !matches!(kind,"final"|"intermediate"){return Err("Invalid message kind".into());}
+        if request_id.is_empty()||request_id.len()>128{return Err("Invalid request_id".into());}
+        if !crate::message_format::diff_references(text).is_empty()||!crate::message_format::attachment_references(text).is_empty(){
+            return Err("Managed replies cannot reuse existing chat attachment or diff handles".into());
+        }
+        let mut db=self.0.lock().unwrap();let tx=db.transaction().map_err(err)?;
+        check_runtime(&tx,run,token)?;
+        let chat=if let Some(chat)=target{chat.to_owned()}else{
+            let slot:i64=tx.query_row("SELECT slot FROM pool_runs WHERE id=?1",[run],|r|r.get(0)).map_err(err)?;
+            tx.query_row("SELECT chat_id FROM pool_slot_reservations WHERE slot=?1",[slot],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("No chat selected for this slot; pass chat_id")?
+        };
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[&chat],|r|r.get(0)).map_err(err)?;
+        if !exists{return Err("Target chat is unavailable".into());}
+        let key=format!("pool:{}",hashed(&format!("{chat}\0slot\0{run}\0{request_id}")));
+        let existed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE agent=?1 AND role='agent' AND request_id=?2)",params![chat,key],|r|r.get(0)).map_err(err)?;
+        let mid=Self::append(&tx,&chat,"agent",text,&key)?;
+        if existed{
+            let prior:String=tx.query_row("SELECT coalesce((SELECT kind FROM message_kinds WHERE message_id=?1),'final')",[mid],|r|r.get(0)).map_err(err)?;
+            if prior!=kind{return Err("request_id collision (message kind)".into());}
+        }else{
+            tx.execute("INSERT INTO message_kinds(message_id,kind) VALUES(?1,?2)",params![mid,kind]).map_err(err)?;
+        }
+        Self::persist_pool_document(&tx,&chat,mid,document,existed)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok(serde_json::json!({"message_id":mid,"chat_id":chat,"finished_through_message_id":null,"assignment_released":false,"next_action":"continue"}))
+    }
+    /// Send an agent message to any existing chat. The caller's slot session
+    /// remains unchanged; a target chat does not need to own any assignment.
+    pub(crate) fn send_pool_message_to_chat(
+        &self,run:&str,token:&str,assignment:&str,target:Option<&str>,text:&str,
+        request_id:&str,kind:&str,document:Option<&DocumentPayload>,reply_to:Option<i64>,
+        reference:Option<(i64,i64)>,artifact_ids:&[String],
+    )->Result<(i64,Option<i64>,String)>{
+        let current_chat={
+            let db=self.0.lock().unwrap();
+            let r=check_runtime(&db,run,token)?;
+            check_assignment(&db,&r,assignment)?.chat_id
+        };
+        let Some(target)=target.filter(|chat| *chat!=current_chat) else {
+            let (mid,finished)=self.send_pool_message_referenced(run,token,assignment,text,request_id,kind,document,reply_to,reference,artifact_ids)?;
+            return Ok((mid,finished,current_chat));
+        };
+        if reply_to.is_some() || reference.is_some() {
+            return Err("finish_through_message_id and reply_to apply only to the active session chat".into());
+        }
+        if !matches!(kind,"final"|"intermediate"){return Err("Invalid message kind".into());}
+        if request_id.is_empty()||request_id.len()>128{return Err("Invalid request_id".into());}
+        if !artifact_ids.is_empty(){return Err("Artifact attachments apply only to the active session chat".into());}
+        let mut db=self.0.lock().unwrap();
+        let tx=db.transaction().map_err(err)?;
+        let r=check_runtime(&tx,run,token)?;
+        check_assignment(&tx,&r,assignment)?;
+        let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[target],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !exists{return Err("Target chat is unavailable".into());}
+        if !crate::message_format::diff_references(text).is_empty()||!crate::message_format::attachment_references(text).is_empty(){
+            return Err("Managed replies cannot reuse existing chat attachment or diff handles".into());
+        }
+        let key=format!("pool:{}",hashed(&format!("{target}\0{assignment}\0{request_id}")));
+        let existed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE agent=?1 AND role='agent' AND request_id=?2)",params![target,key],|r|r.get(0)).map_err(err)?;
+        let mid=Self::append(&tx,target,"agent",text,&key)?;
+        if existed{
+            let prior:String=tx.query_row("SELECT coalesce((SELECT kind FROM message_kinds WHERE message_id=?1),'final')",[mid],|r|r.get(0)).map_err(err)?;
+            if prior!=kind{return Err("request_id collision (message kind)".into());}
+        }else{
+            tx.execute("INSERT INTO message_kinds(message_id,kind) VALUES(?1,?2)",params![mid,kind]).map_err(err)?;
+        }
+        Self::persist_pool_document(&tx,target,mid,document,existed)?;
+        tx.commit().map_err(err)?;
+        self.2.notify_waiters();
+        Ok((mid,None,target.to_owned()))
     }
 
     /// Resolve a retry against this exact run, never against a newer
@@ -2596,9 +2664,6 @@ impl Store {
         self.require_app_running()?;
         let r=check_runtime(db,run,token)?;
         let a=check_assignment(db,&r,assignment)?;
-        if !Self::managed_owner_message_delivered(db,&a.chat_id,&a.id)?{
-            return Err("Read and acknowledge the owner instruction before publishing a local file".into());
-        }
         // code_scope_db calls coding_workspace/check_pool_read and checks
         // the acknowledged inbox revision, current access epoch and root.
         self.code_scope_db(db,&a)
@@ -2677,9 +2742,6 @@ fn check_pool_read_admission(db:&Connection,assignment:&str,chat:&str,root:&str,
     let workspace=Store::managed_workspace_db(db,chat,Some(assignment))?.ok_or(NO_MANAGED_WORKSPACE)?;
     if workspace.root!=root {return Err("The authorized working folder changed".into());}
     if workspace.source=="default_workspace" {
-        if !Store::managed_owner_message_delivered(db,chat,assignment)? {
-            return Err("Read the first owner message before using the default working folder".into());
-        }
         crate::managed_path::validate_default_workspace(Path::new(root))
     } else {
         crate::managed_path::check_root(Path::new(root))
@@ -2690,8 +2752,7 @@ impl Store {
     pub(super) fn managed_owner_message_delivered(db:&Connection,chat:&str,assignment:&str)->Result<bool>{
         db.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN agent_receipts r ON r.message_id=m.id
                         JOIN pool_effective_owner_routes o ON o.message_id=m.id
-                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop'
-                        AND (NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id) OR EXISTS(SELECT 1 FROM managed_signature_checks sc JOIN inbox_entries e ON e.message_id=sc.message_id AND e.revision=sc.revision WHERE sc.message_id=m.id AND sc.assignment_id=o.assignment_id AND sc.run_id=o.run_id)))",
+                       WHERE m.agent=?1 AND m.role='user' AND o.assignment_id=?2 AND o.source='desktop')",
             params![chat,assignment],|q|q.get(0)).map_err(err)
     }
     /// Managed bridge never inherits the desktop process CWD or legacy env
@@ -2984,31 +3045,24 @@ impl Store {
         if !Self::is_pool_chat(db, chat)? {
             return Ok(());
         }
-        let (run,a,task):(String,String,Option<i64>) = db.query_row(
-            "SELECT o.run_id,o.assignment_id,t.owner_message_id FROM pool_message_origin o
-             LEFT JOIN pool_proxy_owner_tasks t ON t.operation_id=o.message_id
+        let (_run,a):(String,String) = db.query_row(
+            "SELECT o.run_id,o.assignment_id FROM pool_message_origin o
              WHERE o.message_id=?1 AND o.source='managed_proxy'",
-            [mid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            [mid], |r| Ok((r.get(0)?,r.get(1)?))
         ).optional().map_err(err)?.ok_or("Managed proxy operation lacks provenance")?;
         if let crate::local_tool::Operation::Coding{tool}=op {
             let workspace=coding_workspace_admission(db,&a,chat,!tool.read_only(),require_presence)?;
             if workspace.root!=root{return Err("Working directory changed".into())}
             Self::check_coding_tool_admission(db,chat,&a,&workspace,tool,false)?;
-            if tool.requires_signed_owner_task(){
-                let mid=task.ok_or("A current signed owner task is required for this host operation")?;
-                self.check_signed_host_task(db,chat,&run,&a,mid,&workspace.root)?;
-            }
             return Ok(())
         }
         check_pool_read_admission(db,&a,chat,root,require_presence)?;
         match op {
             crate::local_tool::Operation::ReadFile{path} => crate::managed_path::relative_source(path)?,
-            crate::local_tool::Operation::ApplyPatch{patch} => {
-                let task=task.ok_or("A current signed owner task is required for a managed write")?;
+            crate::local_tool::Operation::ApplyPatch{patch:_} => {
                 if !Self::pool_signed_patch_hash(db,mid)?.is_some() {
                     return Err("Managed patch has no validated preimage plan".into());
                 }
-                self.check_signed_managed_task(db,chat,&run,&a,task,root,patch)?;
             },
             _=>return Err("This operation is not available in the managed file bridge".into()),
         }
@@ -3265,26 +3319,6 @@ mod tests {
         let invite = handoff["invitation"].as_str().unwrap();
         assert_eq!(s.ack_pool_launch(&run, invite, true).unwrap(), "accepted");
         s.connect_pool_runtime_fixture(&run, invite).unwrap()
-    }
-
-    #[test]
-    fn reservation_v2_new_generation_requires_new_delivery_before_workspace_discovery() {
-        let s=store();s.authorize_synthetic_owner_for_acceptance();
-        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();
-        let chat=s.create_pool_chat("Exact v2 delivery generation",false).unwrap();s.set_project_root(&chat,Some(&root)).unwrap();
-        let (agent,old)=s.connect_fresh_worker("gpt-6.2-sol",Some(2),None,None).unwrap();
-        let mid=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(&agent)),"Read this project",&[],None).unwrap();
-        let old_a=s.pool_snapshot().unwrap().slots.into_iter().find(|r|r.run_id==old.run_id).unwrap().assignment_id.unwrap();
-        assert_eq!(s.managed_inbox(&old.run_id,&old.runtime_token,&old_a).unwrap()[0].id,mid);
-        assert!(s.pool_project_context_after_delivery(&old.run_id,&old.runtime_token,&old_a).is_ok());
-        s.retire_mcp_transport(&old.run_id,&old.runtime_token).unwrap();
-        // Observe the exact gap between the fresh connection transaction and
-        // the HTTP connect-inbox sidecar, before the new generation receives it.
-        let (_,fresh)=s.connect_fresh_worker("gpt-6.3-astra",Some(2),None,None).unwrap();let a=fresh.assignment.as_ref().unwrap();assert_ne!(a.id,old_a);
-        assert!(s.pool_project_context_after_delivery(&fresh.run_id,&fresh.runtime_token,&a.id).is_err());
-        assert!(s.pool_project_context_after_delivery(&old.run_id,&old.runtime_token,&old_a).is_err());
-        assert_eq!(s.managed_inbox(&fresh.run_id,&fresh.runtime_token,&a.id).unwrap()[0].id,mid);
-        assert!(s.pool_project_context_after_delivery(&fresh.run_id,&fresh.runtime_token,&a.id).is_ok());
     }
 
     #[test]
@@ -3950,105 +3984,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_no_project_chat_independently_signs_and_uses_only_trusted_default_workspace() {
-        // The real app roots this under USERPROFILE, not AppData\\Local\\Temp.
-        // On Windows temp_dir can be inside an intentionally protected root.
-        let fixture_parent=std::env::current_dir().unwrap().join("target");
-        std::fs::create_dir_all(&fixture_parent).unwrap();
-        let home_path=fixture_parent.join(format!("agent-chat-profile-fixture-{}",Uuid::new_v4()));
-        std::fs::create_dir(&home_path).unwrap();
-        let home=FixturePath(crate::project_context::canonical_directory(&home_path).unwrap());
-        #[cfg(windows)]
-        if let Some(raw)=std::env::var_os("LOCALAPPDATA")
-            && let Ok(protected)=crate::project_context::canonical_directory(Path::new(&raw)){
-            assert!(crate::managed_path::check_workspace_root(&protected).is_err());
-        }
-        let other=FixturePath::new();
-        let default=crate::managed_path::prepare_default_workspace(&home.0).unwrap();
-        assert_eq!(default,home.0.join(".chatagent").join("workspace"));
-        assert_eq!(crate::managed_path::prepare_default_workspace(&home.0).unwrap(),default);
-        std::fs::write(default.join("fixture.txt"),"original\n").unwrap();
-        std::fs::write(other.0.join("fixture.txt"),"selected project\n").unwrap();
-        let s=store();
-        let chat=s.create_pool_chat("Cold chat without a project",false).unwrap();
-        let w=launch(&s,Some(&chat),"gpt-6.2-sol");
-        let a=w.assignment.as_ref().unwrap();
-        let (run,token,aid)=(&w.run_id,&w.runtime_token,&a.id);
-        let read=|path:&str|Operation::ReadFile{path:path.into()};
-        let patch=||Operation::ApplyPatch{patch:"*** Begin Patch\n*** Update File: fixture.txt\n@@\n-original\n+updated\n*** End Patch".into()};
-        let write=|request,id|s.request_pool_project_operation(run,token,aid,request,patch(),Some(id));
-        let bootstrap=serde_json::to_string(&s.pool_runtime_state(run,token).unwrap()).unwrap();
-        assert!(!bootstrap.contains("Cold chat")&&!bootstrap.contains(".chatagent")&&!bootstrap.contains("fixture.txt"));
-        assert!(s.pool_project_context_after_delivery(run,token,aid).is_err());
-        let hello=send_and_ack(&s,&w,a,"A normal unprivileged message.");
-        assert_eq!(s.managed_owner_message_authentication(run,token,aid,hello).unwrap()["verification"],"no_active_authorization");
-        let no_scope=s.pool_project_context_after_delivery(run,token,aid).unwrap();
-        assert_eq!(no_scope["workspace_available"],false);
-        assert_eq!(no_scope["approved_roots"],serde_json::json!([]));
-        let discovery=s.pool_find_managed_repository(run,token,aid,"Example").unwrap();
-        assert_eq!(discovery["complete"],false);
-        assert_eq!(discovery["searched_roots"],serde_json::json!([]));
-        assert!(s.request_pool_read(run,token,aid,"no-root",read("fixture.txt")).unwrap_err().contains("No authorized working folder"));
-        authorize_fixture(&s);
-        let signed_chat=send_and_ack(&s,&w,a,"A normal signed message without a project or local folder.");
-        let receipt=s.managed_owner_message_authentication(run,token,aid,signed_chat).unwrap();
-        assert_eq!(receipt["verification"],"signed");
-        assert_eq!(receipt["current_owner_message"],true);
-        assert!(receipt["receipt"]["body"]["scope"]["project_sha256"].is_null());
-        assert!(write("no-default",signed_chat).is_err());
-        s.install_default_pool_workspace(&default).unwrap();
-        let context=s.pool_project_context_after_delivery(run,token,aid).unwrap();
-        assert_eq!(context["project_selected"],false);
-        assert_eq!(context["workspace_available"],true);
-        assert_eq!(context["workspace_source"],"default_workspace");
-        assert_eq!(context["approved_roots"][0]["path"],".");
-        assert_eq!(context["approved_roots"][0]["display"],"~/.chatagent/workspace");
-        assert_eq!(context["shell_execution"]["workdir_parameter"],"workspace_relative");
-        assert_eq!(context["shell_execution"]["process_launch_observed"],false);
-        assert_eq!(context["shell_execution"]["process_isolation"],"appcontainer_not_yet_provisioned");
-        assert!(!context.to_string().contains(&home.0.to_string_lossy()[..]));
-        assert!(write("signed-before-root",signed_chat).is_err());
-        for path in ["../outside.txt",".git/config",".env","C:/outside.txt"] {
-            assert!(s.request_pool_read(run,token,aid,path,read(path)).is_err());
-        }
-        let (id,_)=s.request_pool_read(run,token,aid,"scoped-read",read("fixture.txt")).unwrap();
-        assert_eq!(settle_operation(&s,&w,aid,id).stdout,"original\n");
-        let task=send_and_ack(&s,&w,a,"Update fixture.txt in the workspace.");
-        let receipt=s.managed_owner_message_authentication(run,token,aid,task).unwrap();
-        assert!(receipt["receipt"]["body"]["scope"]["project_sha256"].is_string());
-        let (id,_)=write("signed-default-write",task).unwrap();
-        assert_eq!(settle_operation(&s,&w,aid,id).status,"succeeded");
-        assert_eq!(std::fs::read(default.join("fixture.txt")).unwrap(),b"updated\n");
-        let blocking_chat=s.create_pool_chat("Policy fixture",false).unwrap();
-        s.set_project_root(&blocking_chat,Some(&default)).unwrap();
-        s.set_pool_project_write_forbidden(&blocking_chat,default.to_str().unwrap(),true).unwrap();
-        assert!(write("blocked-default-write",task).unwrap_err().contains("forbidden"));
-        s.set_pool_project_write_forbidden(&blocking_chat,default.to_str().unwrap(),false).unwrap();
-        assert!(write("no-policy-replay",task).is_err());
-        s.set_project_root(&chat,Some(&other.0)).unwrap();
-        let context=s.pool_project_context_after_delivery(run,token,aid).unwrap();
-        assert_eq!(context["workspace_source"],"selected_project");
-        assert_eq!(context["project_selected"],true);
-        assert!(write("no-cross-scope",task).is_err());
-        let (id,_)=s.request_pool_read(run,token,aid,"project-read",read("fixture.txt")).unwrap();
-        assert_eq!(settle_operation(&s,&w,aid,id).stdout,"selected project\n");
-        s.set_project_root(&chat,None).unwrap();
-        assert!(write("no-resurrect",task).is_err());
-        let cold=s.create_pool_chat("Cold file gate",false).unwrap();
-        let other_worker=launch(&s,Some(&cold),"gpt-6.2-sol");
-        let a=other_worker.assignment.as_ref().unwrap();
-        assert!(s.pool_project_context_after_delivery(&other_worker.run_id,&other_worker.runtime_token,&a.id).is_err());
-        let denied=s.request_pool_read(&other_worker.run_id,&other_worker.runtime_token,&a.id,"too-early",read("fixture.txt")).unwrap_err();
-        // Runtime text may mention both Owner and Dot, but the boundary must
-        // still refuse access until the first delivered scoped instruction.
-        assert!(denied.contains("first owner")||denied.contains("receives an owner"),"{denied}");
-        let signed=send_and_ack(&s,&other_worker,a,"Read now after this first instruction.");
-        assert!(signed>0);
-        let (id,_)=s.request_pool_read(&other_worker.run_id,&other_worker.runtime_token,&a.id,"after-first",read("fixture.txt")).unwrap();
-        assert_eq!(settle_operation(&s,&other_worker,&a.id,id).stdout,"updated\n");
-    }
-
-    #[test]
     fn managed_read_default_respects_project_scope_and_denies_sensitive_handles() {
         let p=FixturePath::new();
         let wanted="# Authorized test only\nExact bytes: раз\n";
@@ -4086,129 +4021,6 @@ mod tests {
         let (after,_)=s.request_pool_read(&w.run_id,&w.runtime_token,&a.id,"read-still-ok",read("fixture.md")).unwrap();
         assert_eq!(settle_operation(&s,&w,&a.id,after).stdout.as_bytes(),wanted.as_bytes());
         assert!(s.managed_inbox(&w.run_id,&w.runtime_token,&a.id).unwrap().is_empty());
-    }
-
-    #[test]
-    fn managed_signed_patch_multifile_without_preview_and_checks_scope_before_effect() {
-        let p=FixturePath::new();
-        let other_project=FixturePath::new();
-        let path=p.0.join("fixture.md");
-        let base="# Fixture\n\nState: original\n";
-        std::fs::write(&path,base).unwrap();
-        std::fs::write(p.0.join("obsolete.txt"),"Test fixture only\n").unwrap();
-        let s=store();
-        let chat=s.create_pool_chat("Patch fixture",false).unwrap();
-        let same_root=s.create_pool_chat("Same project",false).unwrap();
-        let canonical_root=crate::project_context::canonical_directory(&p.0).unwrap();
-        s.set_project_root(&chat,Some(&p.0)).unwrap();
-        s.set_project_root(&same_root,Some(&p.0)).unwrap();
-        {
-            let db=s.0.lock().unwrap();
-            Store::append(&db,&chat,"user","old unacknowledged historical row","history-only").unwrap();
-        }
-        let run=launch(&s,Some(&chat),"gpt-6.2-sol");
-        let a=run.assignment.as_ref().unwrap();
-        let raw="*** Begin Patch\n*** Update File: fixture.md\n@@\n-State: original\n+State: reviewed\n*** Add File: new.rs\n+fn foo() {}\n*** Delete File: obsolete.txt\n*** End Patch";
-        let patch=||Operation::ApplyPatch{patch:raw.into()};
-        let request=|key,mid|s.request_pool_project_operation(&run.run_id,&run.runtime_token,&a.id,key,patch(),mid);
-        let unsigned=send_and_ack(&s,&run,a,"Edit the fixtures.");
-        assert!(request("unsigned",Some(unsigned)).is_err());
-        let hello_id=Uuid::new_v4().to_string();
-        let waiting=s.request_managed_owner_authorization(&run.run_id,&run.runtime_token,&a.id,&hello_id,unsigned).unwrap();
-        assert_eq!(waiting["status"],"pending_owner");
-        assert_eq!(waiting["authorization_changed"],false);
-        assert_eq!(s.request_managed_owner_authorization(&run.run_id,&run.runtime_token,&a.id,&hello_id,unsigned).unwrap(),waiting);
-        assert!(s.request_managed_owner_authorization(&run.run_id,&run.runtime_token,&a.id,&Uuid::new_v4().to_string(),unsigned).is_err());
-        assert!(s.local_managed_sign_request(&chat).unwrap().is_some());
-        assert!(s.pool_snapshot().unwrap().device.lease_expires_at.is_none());
-
-        authorize_fixture(&s);
-        assert!(request("retro-sign",Some(unsigned)).is_err());
-        let no_delete=send_and_ack(&s,&run,a,"Edit the fixtures, do not delete any original files.");
-        assert!(request("deletion-not-declared",Some(no_delete)).unwrap_err().contains("exact project-relative"));
-        let instruction="Update fixture.md, add new.rs, and remove only the disposable obsolete test file.\nDelete project file: obsolete.txt";
-        let owner=s.send_user_composed_to(&chat,Some(&a.id),instruction,&[],None).unwrap();
-        assert!(request("without-ack",Some(owner)).unwrap_err().contains("STEERING_REQUIRED"));
-        s.managed_inbox(&run.run_id,&run.runtime_token,&a.id).unwrap();
-        s.ack_managed_message(&run.run_id,&run.runtime_token,&a.id,owner).unwrap();
-        assert!(s.local_managed_sign_request(&chat).unwrap().is_none());
-        assert!(request("missing-id",None).is_err());
-        s.0.lock().unwrap().execute("UPDATE messages SET text='replaced bytes' WHERE id=?1",[owner]).unwrap();
-        assert!(request("tampered",Some(owner)).unwrap_err().contains("payload changed"));
-        s.0.lock().unwrap().execute("UPDATE messages SET text=?2 WHERE id=?1",params![owner,instruction]).unwrap();
-
-        // Reserve a dummy ledger writer; no external process executes. This
-        // makes mutation queues and approval races deterministic.
-        let legacy=s.connect("legacy-blocker","Blocker",None).unwrap();
-        let (block,mut blocker)=s.fixture_local_tool(&legacy.agent_id,&legacy.session_token,"hold",Operation::GitStatus).unwrap();
-        {
-            let db=s.0.lock().unwrap();
-            blocker.status="running".into();
-            Store::set_proxy(&db,block,&blocker).unwrap();
-        }
-        let (cancelled,start)=request("cancel-on-switch",Some(owner)).unwrap();
-        assert_eq!(start.status,"queued");
-        s.set_pool_project_write_forbidden(&same_root,canonical_root.to_str().unwrap(),true).unwrap();
-        assert!(s.local_pool_project_write_forbidden(&chat).unwrap());
-        assert_eq!(settle_operation(&s,&run,&a.id,cancelled).status,"cancelled");
-        assert!(request("forbidden",Some(owner)).unwrap_err().contains("forbidden"));
-        s.set_pool_project_write_forbidden(&chat,canonical_root.to_str().unwrap(),false).unwrap();
-        assert!(request("old-policy",Some(owner)).is_err());
-        let owner=send_and_ack(&s,&run,a,instruction);
-        let (stale,start)=request("stale",Some(owner)).unwrap();
-        assert_eq!(start.status,"queued");
-        let subsequent=send_and_ack(&s,&run,a,"Hold for new instruction");
-        assert_eq!(settle_operation(&s,&run,&a.id,stale).status,"expired");
-        assert!(request("stale-task",Some(owner)).unwrap_err().contains("latest owner instruction"));
-        assert!(request("no-delete-in-new",Some(subsequent)).is_err());
-        let task=send_and_ack(&s,&run,a,instruction);
-        let (drift,_)=request("preimage-drift",Some(task)).unwrap();
-        std::fs::write(&path,"# Changed by owner\n\nState: original\n").unwrap();
-        blocker.status="succeeded".into();
-        Store::set_proxy(&s.0.lock().unwrap(),block,&blocker).unwrap();
-        s.schedule_proxy().unwrap();
-        let failed=settle_operation(&s,&run,&a.id,drift);
-        assert_eq!(failed.status,"failed");
-        assert!(failed.stderr.contains("preimage changed"));
-        assert!(!p.0.join("new.rs").exists());
-
-        std::fs::write(&path,base).unwrap();
-        let (mid,call)=request("apply",Some(task)).unwrap();
-        assert_ne!(call.status,"pending","there is no per-diff approval");
-        let done=settle_operation(&s,&run,&a.id,mid);
-        assert_eq!(done.status,"succeeded","{}",done.stderr);
-        assert!(done.stdout.contains(&format!("Checkpoint #{mid}")));
-        assert!(done.stdout.contains("Added new.rs"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(),"# Fixture\n\nState: reviewed\n");
-        assert_eq!(std::fs::read_to_string(p.0.join("new.rs")).unwrap(),"fn foo() {}\n");
-        assert!(!p.0.join("obsolete.txt").exists());
-        assert_eq!(request("apply",Some(task)).unwrap().0,mid);
-
-        let move_file=|key,task,from:&str,to:&str|s.request_pool_project_operation(
-            &run.run_id,&run.runtime_token,&a.id,key,
-            Operation::ApplyPatch{patch:format!("*** Begin Patch\n*** Update File: {from}\n*** Move to: {to}\n*** End Patch")},Some(task));
-        assert!(move_file("move-no-declaration",task,"new.rs","renamed.rs").unwrap_err().contains("both exact paths"));
-        let move_task=send_and_ack(&s,&run,a,"Move project file: new.rs -> renamed.rs");
-        assert!(move_file("move-wrong-destination",move_task,"new.rs","different.rs").is_err());
-        assert!(move_file("move-outside",move_task,"new.rs","../escaped.rs").is_err());
-        let (move_id,_)=move_file("move-exact",move_task,"new.rs","renamed.rs").unwrap();
-        let moved=settle_operation(&s,&run,&a.id,move_id);
-        assert_eq!(moved.status,"succeeded","{}",moved.stderr);
-        assert!(!p.0.join("new.rs").exists());
-        assert_eq!(std::fs::read_to_string(p.0.join("renamed.rs")).unwrap(),"fn foo() {}\n");
-
-        // A second project or a newer lease cannot reuse a signed task.
-        let next=send_and_ack(&s,&run,a,instruction);
-        s.set_project_root(&chat,Some(&other_project.0)).unwrap();
-        assert!(request("cross-project",Some(next)).is_err());
-        s.set_project_root(&chat,Some(&p.0)).unwrap();
-        assert!(request("back-to-old-project",Some(next)).is_err());
-        let next=send_and_ack(&s,&run,a,instruction);
-        s.0.lock().unwrap().execute("UPDATE pool_device_lease SET expires_at=1",[]).unwrap();
-        assert!(request("expired",Some(next)).is_err());
-        assert_eq!(s.local_message_signing_remaining(&chat),0);
-        let (remains,_)=s.request_pool_read(&run.run_id,&run.runtime_token,&a.id,"read-after-expiry",Operation::ReadFile{path:"fixture.md".into()}).unwrap();
-        assert_eq!(settle_operation(&s,&run,&a.id,remains).status,"succeeded");
     }
 
     #[test]
@@ -4413,114 +4225,6 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn pool_stop_handoff(&self, run: &str) -> Result<Value> {
-        self.require_pool_owner()?;
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        let (model,role,phase):(String,String,String)=tx.query_row(
-            "SELECT r.model,r.role,st.phase FROM pool_runs r JOIN pool_stop_requests st ON st.run_id=r.id
-              WHERE r.id=?1 AND r.phase IN ('connected','accepted','reconcile')",
-            [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-        ).optional().map_err(err)?.ok_or("No pending managed stop request")?;
-        if !matches!(phase.as_str(), "pending" | "accepted") {
-            return Err("Stop request already resolved".into());
-        }
-        let secret = approval::nonce()?;
-        let until = now() + pool::INVITATION_SECONDS;
-        tx.execute("UPDATE pool_stop_requests SET invitation_hash=?2,invitation_expires_at=?3 WHERE run_id=?1",params![run,hashed(&secret),until]).map_err(err)?;
-        event(
-            &tx,
-            run,
-            "stop_handoff.issued",
-            "desktop",
-            None,
-            "Owner exported a scoped stop handoff",
-        )?;
-        tx.commit().map_err(err)?;
-        Ok(
-            serde_json::json!({"run_id":run,"invitation":secret,"model":model,"role":role,"expires_at":until,"phase":phase}),
-        )
-    }
-
-    pub(crate) fn update_pool_stop(
-        &self,
-        run: &str,
-        invite: &str,
-        disposition: &str,
-    ) -> Result<String> {
-        if invite.len() > 128
-            || !matches!(disposition, "accepted" | "declined" | "reported_stopped")
-        {
-            return Err("Invalid managed stop update".into());
-        }
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(err)?;
-        let (old, run_phase): (String, String) = tx
-            .query_row(
-                "SELECT s.phase,r.phase FROM pool_stop_requests s JOIN pool_runs r ON r.id=s.run_id
-                WHERE s.run_id=?1 AND s.invitation_hash=?2 AND s.invitation_expires_at>?3",
-                params![run, hashed(invite), now()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(err)?
-            .ok_or("Invalid or expired stop handoff")?;
-        if disposition == old {
-            return Ok(old);
-        }
-        if !matches!(run_phase.as_str(), "accepted" | "connected" | "reconcile")
-            || !matches!(
-                (old.as_str(), disposition),
-                ("pending", "accepted")
-                    | ("pending", "declined")
-                    | ("accepted", "declined")
-                    | ("accepted", "reported_stopped")
-            )
-        {
-            return Err("Stop update is out of order or the local run changed".into());
-        }
-        tx.execute(
-            "UPDATE pool_stop_requests SET phase=?2 WHERE run_id=?1",
-            params![run, disposition],
-        )
-        .map_err(err)?;
-        if disposition == "reported_stopped" {
-            if let Some(a) = pool_assignment(&tx, run)? {
-                Self::release_pool_db(
-                    &tx,
-                    run,
-                    &a.id,
-                    "Controller reported host stop; local capabilities revoked",
-                    "invited_controller",
-                )?;
-            }
-            tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[run]).map_err(err)?;
-        }
-        let detail = if disposition == "reported_stopped" {
-            "Stop reported by controller, not independently verified"
-        } else {
-            "Controller disposition only; host not confirmed stopped"
-        };
-        event(
-            &tx,
-            run,
-            &format!("stop.{disposition}"),
-            "invited_controller",
-            None,
-            detail,
-        )?;
-        if let Some(id) = control::stop_id(&tx, run)? {
-            let status = match disposition {
-                "reported_stopped" => "confirmed",
-                "declined" => "refused",
-                _ => "accepted",
-            };
-            control::transition(&tx, &id, status, "invited_controller", detail)?;
-        }
-        tx.commit().map_err(err)?;
-        self.2.notify_waiters();
-        Ok(disposition.into())
-    }
 }
 
 pub(super) fn free_slots(db: &Connection) -> Result<[bool; pool::SLOT_COUNT as usize]> {
@@ -4670,39 +4374,6 @@ mod control_tests {
         );
         s.connect("legacy", "Legacy", Some(&legacy.resume_token))
             .unwrap();
-    }
-    #[test]
-    fn stop_handoff_requires_owner_and_keeps_slot_until_controller_reports_outcome() {
-        let s = Store::open_with_desktop(Path::new(":memory:"), true).unwrap();
-        let run = Uuid::new_v4().to_string();
-        let chat = s.create_pool_chat("Stop fixture", false).unwrap();
-        s.queue_pool_launch(&run, Some(&chat), None, "gpt-6.3-astra", "worker", 30)
-            .unwrap();
-        let h = s.pool_handoff(&run).unwrap();
-        let invite = h["invitation"].as_str().unwrap();
-        s.ack_pool_launch(&run, invite, true).unwrap();
-        let r = s.connect_pool_runtime_fixture(&run, invite).unwrap();
-        let aid = r.assignment.unwrap().id;
-        assert!(
-            s.update_pool_stop(&run, invite, "reported_stopped")
-                .is_err()
-        );
-        s.queue_pool_stop(&run).unwrap();
-        let h = s.pool_stop_handoff(&run).unwrap();
-        let stop = h["invitation"].as_str().unwrap();
-        assert!(s.update_pool_stop(&run, stop, "reported_stopped").is_err());
-        s.update_pool_stop(&run, stop, "accepted").unwrap();
-        assert_eq!(
-            s.pool_snapshot().unwrap().slots[0].stop_phase.as_deref(),
-            Some("accepted")
-        );
-        assert!(s.pool_runtime_state(&run, &r.runtime_token).is_ok());
-        s.send_pool_message(&run, &r.runtime_token, &aid, "last message", "a", "final")
-            .unwrap();
-        s.update_pool_stop(&run, stop, "reported_stopped").unwrap();
-        assert!(s.pool_snapshot().unwrap().slots.is_empty());
-        assert!(s.pool_runtime_state(&run, &r.runtime_token).is_err());
-        assert_eq!(s.history(&chat).unwrap()[0].text, "last message");
     }
 }
 

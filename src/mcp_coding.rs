@@ -52,8 +52,7 @@ impl Route<'_> {
             let (call,shell)=self.store.managed_coding_snapshot(
                 self.run,self.token,self.assignment,mid,cursor,limit)?;
             let notice=self.steering()?;
-            let reason=if notice.is_some(){Some("steering")}
-                else if !call.in_flight(){Some("finished")}
+            let reason=if !call.in_flight(){Some("finished")}
                 else if !until_exit && shell.as_ref().is_some_and(ManagedProcessView::available){Some("output")}
                 else if ms==0 {Some("snapshot")}
                 else if Instant::now()>=deadline {Some("deadline")}
@@ -226,15 +225,13 @@ pub(super) async fn dispatch(
         assignment: string(v, "assignment_id")?,
     };
     let before=route.steering()?;
-    let result=execute(&route,name,v,ctx,before.is_some()).await;
+    let result=execute(&route,name,v,ctx,false).await;
     let after=route.steering();
     match result {
         Ok(mut value)=>{
             // Another request may concurrently ACK an already-observed event.
             // Retain the newest signal we saw, even if it is now acknowledged.
             let latest=after?.or_else(||value.as_object_mut().and_then(|v|v.remove("steering")).filter(|v|!v.is_null())).or(before);
-            if latest.is_some() && value.get("wait_reason").is_some(){value["wait_reason"]=json!("steering");}
-            if latest.is_some(){value["next_action"]=json!("steering");}
             value["steering"]=latest.unwrap_or(Value::Null);
             Ok(value)
         }
@@ -329,18 +326,13 @@ async fn execute(
         }
         id
     } else {
-        let (op,owner_message)=if name=="managed_apply_patch" {
-            let task=v["owner_message_id"].as_i64().filter(|n|*n>0).ok_or("A current signed owner_message_id is required")?;
-            (Operation::ApplyPatch{patch:string(v,"patch")?.to_owned()},Some(task))
+        let op=if name=="managed_apply_patch" {
+            Operation::ApplyPatch{patch:string(v,"patch")?.to_owned()}
         }else{
             let default_timeout=if matches!(name,"managed_exec_command"|"managed_dap"){
                 route.store.managed_shell_timeout_for_route(route.run,route.token,route.assignment)?
             }else{crate::terminal::DEFAULT_SHELL_TIMEOUT_SECONDS};
-            let tool=operation(name,v,default_timeout)?;
-            let owner=if tool.requires_signed_owner_task(){
-                Some(v["owner_message_id"].as_i64().filter(|n|*n>0).ok_or("A current signed owner_message_id is required for this host operation")?)
-            }else{None};
-            (Operation::Coding{tool},owner)
+            Operation::Coding{tool:operation(name,v,default_timeout)?}
         };
         let key = match v.get("request_id") {
             Some(_) => string(v, "request_id")?.to_owned(),
@@ -354,7 +346,7 @@ async fn execute(
                 route.assignment,
                 &key,
                 op,
-                owner_message,
+                None,
                 link,
             )?
             .0

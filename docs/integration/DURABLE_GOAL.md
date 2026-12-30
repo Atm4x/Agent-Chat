@@ -1,32 +1,54 @@
-# Durable Goal Coordination (v2)
+# Durable Goal Coordination
 
-Organizational goal is independent of every message, Plan, WorkTurn, connection and session generation. One unfinished goal at a time; terminal goals remain stored and the previous terminal board is archived when a new one replaces it. Normal plans continue to update independently.
+A Goal is durable chat-level work organization. It is independent of any message, Plan,
+transport connection, slot generation or active work turn. It survives disconnect/reconnect
+and app restart. One unfinished goal at a time; terminal goals remain stored and the previous
+terminal board is archived when a new one replaces it.
 
 ## Five MCP tools
 
-- `managed_goal_create(goal_parameters={objective,request_id,tasks?})`: exact assigned coordinator chat; creates **model-authored** metadata, not owner authorship. Starts/returns a local logical WorkTurn. A self-chat-only task tree can be active immediately; a draft spanning additional worker chats needs the local owner's explicit initial goal approval (not a command grant). Existing /goal objective creation remains available in the desktop. No fictitious owner message.
-- `managed_goal_edit(action=propose|refine|prioritize|claim,goal_parameters)`: add initial task tree, refine waiting approved nodes in the same worker chat/stage, reorder priorities, bind a ready task to an exact connected worker assignment. No dispatch.
-- `managed_goal_status(action=status|wait,goal_parameters)`: actual goal state, ready IDs and observed claimed-worker receipt/availability. wait with status cursor and wait_ms <= 60000 returns changed on local receipt/state notification or bounded timeout, never a provider wake.
-- `managed_goal_current_task(goal_parameters={chat_id?})`: current task/criteria and exact assignment route for own assigned chat or a participant in the coordinator's approved active goal. No arbitrary chat history.
-- `managed_goal_control(action=activate|pause|stop|resume|cancel|finish|start_next|progress|report,goal_parameters)`: goal lifecycle, exact worker progress/blocker/failure, coordinator verification of actual terminal receipts. activate model-authored self-chat draft only; other participant chats require owner approval. start_next starts/returns the local logical turn on the authenticated assignment and acknowledges a pending owner Next turn request. No host wake, start or stop is claimed.
+- `managed_goal_create(goal_parameters={objective,request_id?,tasks?})`: creates model-authored
+  metadata and starts/returns a local work turn. Any agent may target any available chats;
+  no owner approval is required. `request_id` is generated when omitted.
+- `managed_goal_edit(action=propose|refine|prioritize|claim,goal_parameters)`: add an initial
+  task tree, refine waiting nodes, reorder priorities, bind a ready task to an exact connected
+  worker assignment. No host dispatch.
+- `managed_goal_status(action=status|wait,goal_parameters)`: actual goal state, ready IDs and
+  observed claimed-worker receipts. `wait` with status cursor and `wait_ms <= 60000` returns
+  on local receipt/state notification or bounded timeout; it never wakes a provider model.
+- `managed_goal_current_task(goal_parameters={chat_id?})`: current task/criteria and exact
+  assignment route for this chat or an approved participant chat.
+- `managed_goal_control(action=activate|pause|stop|resume|cancel|finish|start_next|progress|report,goal_parameters)`:
+  lifecycle and task progress. `activate` works on any valid draft; `finish` closes the goal
+  when the agent decides work is complete, and `cancel` closes it as cancelled. `start_next`
+  starts/returns a local work turn. No host wake, start or stop is claimed.
 
-Except create/status/wait/current_task, mutations must carry `goal_id`, `expected_revision`, unique `request_id`. Retried identical request returns receipt, collisions refuse; stale goal/revision refuses. The former combined managed_goal is removed from the advertised contract; refresh the actual MCP catalog.
+Mutations use `goal_id` in `goal_parameters`; `expected_revision` and `request_id` are optional
+(current revision and generated UUID are used when omitted). Retried identical requests return
+their receipt; stale explicit revisions still refuse safely.
 
-Goal tasks: `{id,stage,title,criterion,worker_chat,depends?,parent?,fallback_for?}`. Ready by dependency DAG. A parent waits for its subtasks; first eligible reserve in approved/reprioritized order can satisfy a blocked/failed primary. A worker cannot claim another task with running/unknown receipts, and an active task cannot turn terminal/activate reserve with unsettled effects. Verification is explicit coordinator review backed by new exact final receipt in claimed assignment, not a clickable checkbox. Owner-authored final includes the accepted owner message; a genuine completed ownerless WorkTurn may produce final evidence without owner_message_id. Neither proves code correctness by itself. Execution authorization remains independent; no synthetic signed instruction or automatic effect replay.
+## Task semantics
 
-Desktop: `/goal <objective>`; attached Goal summary with native progress indicator, status badge and arrow opens Goal preview tab alongside other document tabs. Native real read-only checkboxes reflect verified acceptance (including explicit reserve); pressing them does not mark PASS. Controls Pause, Stop coordination, Resume, Next turn, Cancel, Finish when acceptance is met. Stop/Pause prevent new claims; preserve receipts, not physical host/process termination. Resume/Next turn records a durable local request. Authenticated coordinator later fulfills it through start_next; local_turn_started is not provider wake attestation. Closing preview, ordinary messages, switching chat, reconnect or restart don't cancel the goal. Terminal archive is retained when a new goal replaces it.
+Goal tasks: `{id,stage,title,criterion,worker_chat,depends?,parent?,fallback_for?}`. Ready by
+dependency DAG. A parent waits for its subtasks; the first eligible reserve in prioritized
+order can satisfy a blocked/failed primary. A worker cannot claim another task with
+running/unknown receipts, and an active task cannot turn terminal or activate a reserve with
+unsettled effects.
 
-## Host boundary
+Verification is explicit coordinator review backed by a new exact final message or succeeded
+operation receipt from the claimed assignment. No `owner_message_id` is required. Agents have
+the same goal capabilities as the local user: multi-chat goals, activate, edit, claim,
+progress, finish and cancel. A goal is complete when the agent finishes or cancels it.
+Execution remains limited only by the active chat environment; a goal is not a tool permission.
 
-The app has actual in-session event-driven `managed_goal_status(wait)` and `managed_read_inbox`, separate `managed_wait_leader` and owner-exported `managed_host_launch_handoff`. A waiting active coordinator can receive a new actual worker terminal receipt and review/claim the next ready goal task. The local app cannot guarantee resumption of a model after the host has ended inference. A supported external controller would need to observe a pending resume request, validate exact owner-authorized host target/scope, request wake using its sanctioned route, reconcile uncertain result, and let the authenticated agent start_next on arrival. No proof of a native Dots wake endpoint in this test. No arbitrary launch, cross-slot impersonation or owner signature fabrication. A goal is not permission to issue a fresh task or execute tools; only independently established authorization permits actual effects.
+## Desktop
 
-Limits: max 256 nodes, 1MiB mutation JSON, 4096 revisions, objective/criteria/evidence bounded. One organizational goal active. Actual entrypoint tests use isolated HTTP and native Rune rendering, not real Veyra workers.
+`/goal <objective>` creates a goal from the desktop. The Goal preview shows progress, status
+and controls Pause, Stop coordination, Resume, Next turn, Cancel and Finish. Stop/Pause prevent
+new claims; they preserve receipts and do not claim physical host/process termination. Resume
+and Next turn record durable local requests fulfilled by an authenticated coordinator through
+`start_next`. Closing the preview, ordinary messages, switching chat, reconnect or restart do
+not cancel the goal. Terminal archive is retained when a new goal replaces it.
 
-### Local Codex registration
-
-The full Agent Chat MCP server advertises its catalog independently of Codex registration. The app-owned local `mcp_servers.agent_chat.enabled_tools` allowlist now includes the five Goal tools and `managed_start_work` (53 registered tools; the prior list contained 47). Updating the app executable alone does not rewrite a user profile. The existing Settings → Codex MCP **Configure** control explicitly upgrades the owned entry; inspection/verification is read-only. Afterwards refresh/reconnect the local Codex host through its supported interface. A persistent Dots host may still retain a prior snapshot; local configuration and App Server catalog reload are not proof that its native tool projection was refreshed. No new permission or owner authoring authority is granted by catalog registration.
-
-## One bounded owner task, multiple stages
-The same independently verified current signed owner task can authorize successive admitted operations within its existing scope and lease; it need not be resent before each metadata change or stage. For each stage claim, the coordinator can inspect `operation_receipts` returned by status and record `report` with `status=verified`, exact `operation_id`, its admitted `owner_message_id`, and reviewed criterion evidence (or use the existing final-message evidence path). The operation must be succeeded, newer than the claim, exact Worker run/assignment/chat and exact admitted owner instruction; unsettled effects block terminal claims; a receipt cannot be reused for another stage. This is presentation acceptance, never an authorization grant. Send intermediate progress, preserve the current signed instruction and finalize it only when the entire authorized task is settled. A local `start_next` can retain an open logical turn; an external inference turn is not the same entity. Supported same-route transport continuity preserves the assignment; a fresh unrelated runtime, expired grant or unavailable proof cannot inherit authority.
-
-`managed_status` and readiness snapshots distinguish recent MCP contact, logical work turn, signed task working state, recent agent-reported activity and actual running managed receipts. A stale heartbeat is unknown contact, not proof the host died. The goal status contact field does not attest cloud host inference. No provider wake or autonomous host routing is implemented by the local goal board.
+Limits: max 256 nodes, 1 MiB mutation JSON, 4096 revisions, bounded objective/criteria/evidence.
+Actual entrypoint tests use isolated HTTP and native Rune rendering, not real provider workers.

@@ -208,12 +208,12 @@ impl Store {
         Self::init_history_projection(&db)?;
         let artifact_root=Self::init_artifact_root(&db,path)?;
         Self::init_pool(&db)?;
+        Self::init_host_launch(&db)?;
+        Self::init_host_read(&db)?;
         Self::init_agent_passes(&db)?;
         Self::init_artifacts(&db)?;
         Self::collect_artifact_objects_in(&db)?;
         Self::init_controller_actions(&db)?;
-        Self::init_host_launch(&db)?;
-        Self::init_host_read(&db)?;
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
         Self::init_goals(&db)?;
@@ -782,9 +782,9 @@ mod agent_pass_store;
 #[cfg(any(feature="desktop",test))]
 pub(crate) use agent_pass_store::AgentPass;
 mod pool_store;
-mod pool_control;
 mod host_launch;
 mod host_read;
+mod pool_control;
 mod controller_actions;
 mod pool_harness;
 pub(crate) use pool_harness::DeviceSignRequest;

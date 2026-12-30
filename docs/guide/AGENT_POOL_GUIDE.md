@@ -1,18 +1,41 @@
-# Agent Chat: Workers and an optional Leader
+# Agent Chat: Workers, slots and chats
 
 ## Desktop workflow
 
-1. New chat opens an unsent draft; `+` on a project opens the same draft with that project selected. A chat appears in the sidebar after the first message. Project directories are managed on the project itself. Existing chats can move via the ellipsis.
-2. Choose a Worker slot in the composer. The picker preserves your selected slot across disconnect/reconnect; it shows occupied offline slots too. An offline message remains undelivered until its intended route is available. The chat is not reordered by read status.
-3. An ordinary Worker uses `managed_connect` with optional model, `slot_id`, `agent_name`, `agent_ref` and `wait_ms`. No enrollment, approval request or long-lived credential is required. A fresh MCP connection owns a new server-side session binding, and targets the exact slot or latest known historical seat, or picks a free seat when no target is known. A blocked target returns a reason, never another slot. A name or slot is not proof of identity. New connections never inherit old authorized execution, an unrelated inbox, or an active host's route. Subsequent tools omit private runtime routing fields.
-4. Agent sessions can request a launch/Restore or Reset from the actual host controller. Requests are not proof that a model started, that the old host exited, or that its model context was restored. Local Free Slot is not a host stop. For a live host or unresolved Reset/Stop, verify the real host outcome before settling the exact request. Agent Chat does not run provider models itself.
-5. A Worker waits up to 20 minutes for first work or 15 minutes after the last completed response. Active work is not interrupted by idle timeout. A completed response settles only the exact accepted prefix; newer steering remains pending. Close/expiry does not prove a host stopped.
-6. Settings are a separate page. Codex MCP Configure writes the canonical profile on request. Signatures are for independent verification of owner messages; project and platform permissions remain separate. Mic dictation has its own [settings](GIGAAM_DICTATION.md).
+1. New chat opens an unsent draft; `+` on a project opens the same draft with that project
+   selected. A chat appears in the sidebar after the first message. Project directories are
+   managed on the project itself. Existing chats can move via the ellipsis.
+2. Choose a Worker slot in the composer. The picker preserves the selected slot across
+   disconnect/reconnect; occupied offline slots are visible too.
+3. An agent attaches with `managed_connect(slot_id?, model?, agent_name?, wait_ms?)`. Omitting
+   `slot_id` picks the first free slot; an explicit `slot_id` attaches to that slot and fences
+   any previous transport. No enrollment, invitation, identity proof or owner confirmation is
+   required. Any local process may occupy a slot.
+4. After transport loss, any process calls `managed_reconnect(slot_id?, ...)` to reattach to the
+   slot's active work session. The same work turn, chat and operation receipts continue. An
+   active work turn waits about 10 minutes for reconnect, then expires; a new turn can be
+   started with `managed_start_work`.
+5. A chat is a conversation plus an environment profile (workspace, write policy, command
+   profile, timeout). It reserves a slot only for the active work session. Starting a turn in a
+   chat with `managed_start_work(chat_id?)` makes the turn inherit that chat's profile.
+6. Agents can send messages to any chat (`managed_send_message(chat_id?)`), read public history
+   of any chat (`managed_read_history(chat_id?)`), and organize work with plans and Goals.
+   A user message in another chat is not injected into the active turn.
+7. Work tools run even outside an active work turn; they are recorded and return an
+   `outside_work_warning` unless `outside_work_aware=true` is passed.
+8. Settings are a separate page. Codex MCP Configure writes the canonical profile on request.
+   Message signing is only the agent-facing authorship verification contour; no tool requires
+   a signature or `owner_message_id`.
 
-## Host/controller routes
+## Limits
 
-The optional designated Leader has a separate typed control feed and separately approved recovery route. Ordinary Worker connect does not use it. See [Leader skill](../../skill_sections/leader.md), [managed Worker skill](../../skill_sections/managed_pool.md), [local administration](../integration/LOCAL_ADMINISTRATION.md), [Worker transport](../integration/AGENT_WORKER_TRANSPORT.md), and [independent verifier](../integration/MANAGED_VERIFIER.md) for the actual contracts. Only the controlling host can launch/stop a real model or preserve its native conversation context.
+The only limits for tools are the active chat environment: profile (Restricted/Full),
+workspace paths, write policy, command timeout and app availability. Host/platform limits
+still apply. Agent Chat does not run provider models or attest external host lifecycle.
 
 ## Validation
 
-Run commands from the repository root. `pwsh -NoProfile -File tools/build-windows-package.ps1 -Test` builds and runs the native package regression gates. `agent-chat.exe --pool-demo` uses a synthetic in-memory conversation and no provider traffic. Never point isolated smoke tests at the live database.
+Run commands from the repository root. `pwsh -NoProfile -File tools/build-windows-package.ps1 -Test`
+builds and runs the native package regression gates. `agent-chat.exe --pool-demo` uses a
+synthetic in-memory conversation and no provider traffic. Never point isolated smoke tests at
+the live database.

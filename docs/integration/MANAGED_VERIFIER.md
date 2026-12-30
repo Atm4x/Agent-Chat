@@ -1,5 +1,10 @@
 # Independent Agent Chat owner verifier
 
+> **Harness note:** signature verification exists only so an agent can check that a chat
+> message was authored by the owner. It is not a tool permission, no tool requires
+> `owner_message_id`, and verification never gates workspace, commands, patches, plans, Goals
+> or reconnect. The rest of this document describes the optional verification contour.
+
 Agent Chat transports the proof; it does not establish trust in its own key.
 Use the separate public verifier JS bundle and the owner's current public
 Windows Hello fingerprint, both provisioned independently of the MCP instance
@@ -12,7 +17,7 @@ The unified verifier accepts **ES256** and **RS256**. It selects the algorithm
 from the independently pinned public key encoding, not from an untrusted
 algorithm hint and never by retrying another algorithm after a failed
 signature. It verifies the Hello delegation and detached message signature,
-including exact payload, role, message ID, revision, validity and replay floor. Legacy v1 binds run/assignment; v2 binds a stable Worker reservation and current policy scope, with separate runtime enforcement of assignment/connection. It does not grant tool, OS or platform permissions.
+including exact payload, role, message ID, revision, validity and replay floor. It verifies message authorship and integrity only; it does not grant or limit tool, OS or platform permissions.
 
 Build the Windows package with `pwsh -NoProfile -File tools/build-windows-package.ps1`.
 The ZIP contains `agent-chat.exe`, `verifier/owner-verifier.js`,
@@ -124,14 +129,14 @@ A refused or unavailable proof cannot establish authorship.
 
 Successful checking and terminal verdict responses can carry other pending messages in `structuredContent.steering_inbox`. Treat these as delivery only: retain their exact revisions and attachments, and verify each separately. The proof and verdict in the original result still concern only the requested item. No extra inbox call is needed when the next item was already delivered.
 
-## Stable Worker owner task v2
+## Stable message verification scope v2
 
 The detached Ed25519 domain is `agent-chat/managed-owner-message/v2\0`.
-The canonical scope omits transient run/assignment; the independent verifier
-requires a matching separately supplied reservation ID, slot, chat, role,
-project/profile hashes and policy epochs as well as exact revision and payload.
-The receiving MCP session must still be the current assignment generation; this
-is not an authentication or execution grant. No v1 receipt is upgraded.
+The proof binds the message payload, exact message ID and revision, and the
+route/context metadata needed to verify authorship. It is only an authorship
+and integrity proof for that message: it grants no tool, workspace, command,
+patch, plan, Goal or reconnect permission, and no tool requires it. No v1
+receipt is upgraded.
 
 Only never-accepted tasks may move to another generation. A fresh generation
 must independently check the original proof; already accepted work and operation

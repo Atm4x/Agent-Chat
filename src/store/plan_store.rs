@@ -63,22 +63,12 @@ impl Store {
     /// A designated live Leader may edit only an owner-reserved, currently
     /// assigned Worker chat in this local pool. The check and mutation share
     /// one database transaction; an unavailable target cannot silently fall back.
-    fn plan_target(db: &Connection, caller: &pool_store::Runtime,
-        own: &crate::pool::Assignment, target: Option<&str>) -> Result<crate::pool::Assignment> {
-        let Some(chat) = target.filter(|chat| *chat != own.chat_id) else {return Ok(own.clone())};
-        if caller.role != crate::pool::LEADER || Self::pool_leader_chat_id(db)?.as_deref()!=Some(&own.chat_id) {
-            return Err("Only the designated Leader can address an assigned Worker plan".into());
-        }
-        db.query_row("SELECT a.id,a.chat_id,a.after_id FROM pool_slot_reservations s
-            JOIN pool_chats c ON c.id=s.chat_id AND c.archived=0
-            JOIN pool_assignments a ON a.chat_id=s.chat_id AND a.ended_at IS NULL
-            JOIN pool_runs r ON r.id=a.run_id AND r.slot=s.slot AND r.role='worker'
-            WHERE s.chat_id=?1 AND r.phase='connected' AND r.lease_expires_at>?2
-              AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=s.chat_id)
-              AND NOT EXISTS(SELECT 1 FROM pool_stop_requests t WHERE t.run_id=r.id AND t.phase IN ('pending','accepted'))
-              AND NOT EXISTS(SELECT 1 FROM pool_controls x WHERE x.run_id=r.id AND x.kind IN ('restore','reset') AND x.state IN ('pending','accepted'))",
-            params![chat,crate::approval::now() as i64],|r|Ok(crate::pool::Assignment{id:r.get(0)?,chat_id:r.get(1)?,after_id:r.get(2)?}))
-            .optional().map_err(err)?.ok_or_else(||"Target is not a live assigned Worker chat in the owner's managed pool".into())
+    fn plan_target(db: &Connection, _caller: &pool_store::Runtime,
+        own: &crate::pool::Assignment, target: Option<&str>) -> Result<String> {
+        let Some(chat) = target.filter(|chat| *chat != own.chat_id) else {return Ok(own.chat_id.clone())};
+        let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND c.archived=0 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !exists{return Err("Target chat is unavailable".into());}
+        Ok(chat.to_owned())
     }
     pub(crate) fn managed_plan(&self, run: &str, token: &str, assignment: &str) -> Result<Plan> {
         self.managed_plan_target(run,token,assignment,None)
@@ -88,8 +78,8 @@ impl Store {
         let db = self.0.lock().unwrap();
         let r = pool_store::check_runtime(&db, run, token)?;
         let a = pool_store::check_assignment(&db, &r, assignment)?;
-        let target=Self::plan_target(&db,&r,&a,target)?;
-        Self::plan_at(&db, &target.chat_id)
+        let chat=Self::plan_target(&db,&r,&a,target)?;
+        Self::plan_at(&db, &chat)
     }
     /// Archive this exact visible local plan; leave host/assignment/message
     /// state untouched. A later owner instruction can receive a new plan.
@@ -160,27 +150,25 @@ impl Store {
         let db = conn.transaction().map_err(err)?;
         let r = pool_store::check_runtime(&db, run, token)?;
         let caller = pool_store::check_assignment(&db, &r, assignment)?;
-        let a=Self::plan_target(&db,&r,&caller,target)?;
+        let chat=Self::plan_target(&db,&r,&caller,target)?;
         if let Some(raw)=db.query_row("SELECT payload FROM chat_plan_receipt WHERE chat=?1 AND assignment=?2 AND request_id=?3",
-            params![a.chat_id,caller.id,key],|r|r.get::<_,String>(0)).optional().map_err(err)?{
+            params![chat,caller.id,key],|r|r.get::<_,String>(0)).optional().map_err(err)?{
             let (request,mut receipt)=match from_json::<(String,Plan)>(&raw) {
                 Ok(pair)=>pair,
                 Err(_)=>(raw.clone(),from_json::<Plan>(&raw)?),
             };
             if request!=payload{return Err("Plan request_id collision".into());}
-            let live=Self::plan_at(&db,&a.chat_id)?;
+            let live=Self::plan_at(&db,&chat)?;
             if live.cancelled_at.is_some() {
-                return Err("PLAN_CANCELLED: the owner cancelled this plan".into());
+                return Err("PLAN_CANCELLED: the plan was cancelled".into());
             }
-            Self::decorate_plan(&db,&a.chat_id,&mut receipt)?;
+            Self::decorate_plan(&db,&chat,&mut receipt)?;
             return Ok(receipt);
         }
-        // A plan is presentation only. Own live assignment or designated scoped Leader owns updates;
-        // owner task/steering/operation authorization are independent.
         let revision = db
             .query_row(
                 "SELECT revision FROM chat_plan WHERE chat=?1",
-                [&a.chat_id],
+                [&chat],
                 |r| r.get::<_, i64>(0),
             )
             .optional()
@@ -191,7 +179,7 @@ impl Store {
                 "PLAN_REVISION_CONFLICT: current revision is {revision}; read managed_get_plan"
             ));
         }
-        let previous=Self::plan_at(&db,&a.chat_id)?;
+        let previous=Self::plan_at(&db,&chat)?;
         if previous.cancelled_at.is_some() && action!="replace"{return Err("PLAN_CANCELLED: explicitly replace the cancelled checklist".into());}
         if action=="update" && matches!(previous.task_state,Some(TaskState::Archived|TaskState::Finished)) && previous.plan_id.is_some(){return Err("PLAN_FINISHED: explicitly replace the closed checklist".into());}
         let same=action!="replace";
@@ -205,17 +193,17 @@ impl Store {
         db.execute(
             "INSERT INTO chat_plan(chat,revision,payload) VALUES(?1,?2,?3)
             ON CONFLICT(chat) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
-            params![a.chat_id, plan.revision, saved_payload],
+            params![chat, plan.revision, saved_payload],
         )
         .map_err(err)?;
         db.execute("INSERT INTO chat_plan_presentation(chat,assignment,plan_id,revision) VALUES(?1,?2,?3,?4)
-            ON CONFLICT(chat) DO UPDATE SET assignment=excluded.assignment,plan_id=excluded.plan_id,revision=excluded.revision",params![a.chat_id,a.id,plan.plan_id,plan.revision]).map_err(err)?;
-        if matches!(action,"complete"|"archive") {db.execute("INSERT INTO chat_plan_archive(chat,revision,payload) VALUES(?1,?2,?3)",params![a.chat_id,plan.revision,saved_payload]).map_err(err)?;}
+            ON CONFLICT(chat) DO UPDATE SET assignment=excluded.assignment,plan_id=excluded.plan_id,revision=excluded.revision",params![chat,caller.id,plan.plan_id,plan.revision]).map_err(err)?;
+        if matches!(action,"complete"|"archive") {db.execute("INSERT INTO chat_plan_archive(chat,revision,payload) VALUES(?1,?2,?3)",params![chat,plan.revision,saved_payload]).map_err(err)?;}
         db.execute("INSERT INTO chat_plan_receipt(chat,assignment,request_id,revision,payload) VALUES(?1,?2,?3,?4,?5)",
-            params![a.chat_id,caller.id,key,plan.revision,json(&(payload,&plan))?]).map_err(err)?;
+            params![chat,caller.id,key,plan.revision,json(&(payload,&plan))?]).map_err(err)?;
         db.execute(
             "DELETE FROM chat_plan_receipt WHERE chat=?1 AND revision <= ?2",
-            params![a.chat_id, plan.revision - 256],
+            params![chat, plan.revision - 256],
         )
         .map_err(err)?;
         db.commit().map_err(err)?;

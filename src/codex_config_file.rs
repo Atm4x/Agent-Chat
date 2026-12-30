@@ -421,7 +421,7 @@ mod tests{
         let other="[mcp_servers.other] # untouched\nurl = 'https://example.test/mcp'\n";
         let tail="\n# neighboring comment\n[mcp_servers.next]\ncommand = 'fixture'\n";
         let added=["managed_start_work","managed_goal_create","managed_goal_edit","managed_goal_status","managed_goal_current_task","managed_goal_control"];
-        let registration_47=TOOLS.iter().copied().filter(|n|!added.contains(n)).collect::<Vec<_>>();assert_eq!(registration_47.len(),47);
+        let registration_47=TOOLS.iter().copied().filter(|n|!added.contains(n)).collect::<Vec<_>>();assert_eq!(registration_47.len(),43);
         assert!(added.iter().all(|name|TOOLS.contains(name)));
         // Exact previous owned registration (enabled, canonical parallel
         // option) is stale solely because its 47-name allowlist omits Goal.
@@ -434,9 +434,9 @@ mod tests{
         assert_eq!(classify(&upgraded.parse::<DocumentMut>().unwrap()),Status::Configured);
         let mut names=registration_47.iter().copied().filter(|n|!matches!(*n,"managed_admin_action"|"managed_lsp"|"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();
         names.extend(["managed_host_bind_sender","managed_host_send_signed","managed_dot_access_challenge","managed_dot_access_submit","managed_dot_access_status","managed_dot_access_action","managed_dot_chat_action","managed_dot_slot_action"]);
-        assert_eq!(names.len(),50);
-        let prior=registration_47.iter().copied().filter(|n|!matches!(*n,"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();assert_eq!(prior.len(),44);
-        let immediately_previous=registration_47.iter().copied().filter(|n|*n!="managed_list_operations").collect::<Vec<_>>();assert_eq!(immediately_previous.len(),46);
+        assert_eq!(names.len(),46);
+        let prior=registration_47.iter().copied().filter(|n|!matches!(*n,"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();assert_eq!(prior.len(),40);
+        let immediately_previous=registration_47.iter().copied().filter(|n|*n!="managed_list_operations").collect::<Vec<_>>();assert_eq!(immediately_previous.len(),42);
         for names in [names,prior,immediately_previous,registration_47,vec!["arbitrary_old_tool","managed_status"]]{
             let base=format!("{other}\n[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = false\nenabled_tools = {}\nstartup_timeout_sec = 10\n{tail}",serde_json::to_string(&names).unwrap());
             fs::write(folder.config(),&base).unwrap();

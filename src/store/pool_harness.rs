@@ -348,7 +348,7 @@ impl Store {
 
 
     pub(crate) fn request_managed_owner_authorization(
-        &self,run:&str,token:&str,assignment:&str,request_id:&str,mid:i64,
+        &self,run:&str,token:&str,assignment:&str,request_id:&str,mid:Option<i64>,
     )->Result<Value>{
         if Uuid::parse_str(request_id).is_err(){return Err("Use a unique request UUID".into());}
         let mut db=self.0.lock().unwrap();
@@ -356,6 +356,7 @@ impl Store {
         let r=check_runtime(&tx,run,token)?;
         let a=check_assignment(&tx,&r,assignment)?;
         Self::check_pool_outbound(&tx,&a.chat_id,Some(assignment))?;
+        let mid=match mid{Some(mid)=>mid,None=>Self::latest_managed_owner_message(&tx,assignment)?.ok_or("No owner message in this assignment yet")?};
         let scope=Self::owner_message_scope_for_route(&tx,&a.chat_id,run,assignment,mid)?
             .ok_or("No such owner message for this assignment")?;
         if let Some((old,expires,dismissed))=tx.query_row(
@@ -608,18 +609,7 @@ impl Store {
         let db=self.0.lock().unwrap();
         let runtime=check_runtime(&db,run,token)?;
         let a=check_assignment(&db,&runtime,assignment)?;
-        if runtime.role!=crate::pool::WORKER {
-            return Err("Worker prior history requires an active Worker assignment".into());
-        }
         Self::check_pool_outbound(&db,&a.chat_id,Some(&a.id))?;
-        let mid=Self::latest_managed_owner_message(&db,&a.id)?
-            .ok_or("Read and acknowledge the current instruction first")?;
-        let read=db.query_row("SELECT EXISTS(
-            SELECT 1 FROM pool_effective_owner_routes o JOIN agent_receipts r ON r.message_id=o.message_id
-             WHERE o.message_id=?1 AND o.assignment_id=?2 AND o.run_id=?3 AND r.acknowledged=1
-               AND NOT EXISTS(SELECT 1 FROM pool_task_leases t WHERE t.assignment_id=o.assignment_id
-                 AND t.finished_through>=o.message_id))",params![mid,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
-        if !read {return Err("Read and acknowledge the current instruction first".into());}
         let byte_limit=if exact.is_some(){65536}else{PRIOR_CHAT_BYTES};
         let mut stmt=db.prepare("SELECT m.id,m.role,substr(CAST(m.text AS BLOB),1,?5),k.kind,o.source,
                  length(CAST(m.text AS BLOB))>?6
@@ -670,6 +660,34 @@ impl Store {
         Ok(json!({"view":"prior_public_chat_context","chat_id":a.chat_id,"assignment_id":a.id,
             "messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,
             "conveys_authorization":false,"affects_delivery_receipts":false}))
+    }
+    /// Any authenticated slot session may read public history of any existing
+    /// chat. Delivery receipts and assignments are untouched.
+    pub(crate) fn managed_chat_history(&self,run:&str,token:&str,assignment:&str,chat:&str,before:Option<i64>,limit:usize,_scope:&str)->Result<Value>{
+        let limit=limit.clamp(1,16);
+        let db=self.0.lock().unwrap();
+        let runtime=check_runtime(&db,run,token)?;
+        let _current=check_assignment(&db,&runtime,assignment)?;
+        let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM pool_chats c WHERE c.id=?1 AND NOT EXISTS(SELECT 1 FROM pool_deleted_chats d WHERE d.id=c.id))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if !exists{return Err("Chat is unavailable".into());}
+        let mut q=db.prepare("SELECT m.id,m.role,m.text,coalesce(k.kind,'final'),o.source
+            FROM messages m LEFT JOIN message_kinds k ON k.message_id=m.id
+            LEFT JOIN pool_message_origin o ON o.message_id=m.id
+            WHERE m.agent=?1 AND m.role IN ('user','agent') AND m.id<?2
+            ORDER BY m.id DESC LIMIT ?3").map_err(err)?;
+        let mut rows=q.query_map(params![chat,before.unwrap_or(i64::MAX),(limit+1) as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?))).map_err(err)?;
+        let mut messages=Vec::new();let mut more=false;let mut cursor=None;let mut bytes=0usize;
+        while let Some(row)=rows.next(){
+            let(id,role,text,kind,source)=row.map_err(err)?;
+            if messages.len()==limit{more=true;break;}
+            let bytes_len=text.len().min(65536);
+            if !messages.is_empty()&&bytes+bytes_len>192*1024{more=true;break;}
+            let bounded=if text.len()>65536{text.char_indices().take_while(|(i,_)|*i<65536).last().map_or(String::new(),|(i,c)|text[..i+c.len_utf8()].to_owned())}else{text};
+            let author=if source.as_deref()==Some("dot"){"dot"}else if role=="user"{"owner"}else{"agent"};
+            messages.push(json!({"id":id,"role":role,"author":author,"text":bounded,"kind":kind,"truncated":bytes_len>=65536}));
+            bytes+=bytes_len;cursor=Some(id);
+        }
+        Ok(json!({"chat_id":chat,"messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,"conveys_authorization":false,"affects_delivery_receipts":false}))
     }
     pub(crate) fn verify_pool_leader_assignment(
         &self,
@@ -841,69 +859,4 @@ mod prior_chat_tests {
         assert_eq!(shown,"first\n[private content omitted]\nlast");
     }
 
-    #[test]
-    fn managed_prior_history_requires_current_ack_and_never_promotes_old_authority() {
-        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        let chat=s.create_pool_chat("Synthetic chat",true).unwrap();
-        let foreign=s.create_pool_chat("Other synthetic chat",false).unwrap();
-        let run=uuid::Uuid::new_v4().to_string();
-        let (first,last)={
-            let db=s.0.lock().unwrap();
-            let seed=|chat:&str,role:&str,key:&str,text:&str|{
-                db.execute("INSERT INTO messages(agent,role,request_id,text) VALUES(?1,?2,?3,?4)",
-                    params![chat,role,key,text]).unwrap();
-                db.last_insert_rowid()
-            };
-            let first=seed(&chat,"user","old-owner","Earlier ordinary question.");
-            seed(&chat,"tool","old-tool","Fixture tool data");
-            seed(&foreign,"agent","outside","Cross-chat canary");
-            let notice=seed(&chat,"user","past-notice","Fixture private authorization");
-            db.execute("UPDATE inbox_entries SET kind='permission_decision' WHERE message_id=?1",[notice]).unwrap();
-            let last=seed(&chat,"agent","old-reply",&format!("Public reply\nruntime_token: synthetic secret\n{}\nEnd of long public note","a".repeat(3000)));
-            (first,last)
-        };
-        s.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
-        let handoff=s.pool_handoff(&run).unwrap();
-        let invitation=handoff["invitation"].as_str().unwrap();
-        let connection=s.connect_pool_runtime_with_consent(&run,invitation,"worker").unwrap();
-        let auth=&connection.runtime_token;
-        assert!(connection.assignment.is_none());
-        assert!(s.managed_prior_chat_history(&run,auth,"not-assigned",None,None,None,false,false).is_err(),"an idle reserved Worker cannot read history");
-        let assignment=s.assign_pool_runtime(&run,&chat).unwrap();
-        let prior=|b,limit|s.managed_prior_chat_history(&run,auth,&assignment.id,b,limit,None,false,false);
-        assert!(prior(None,None).is_err(),"assignment without an active task cannot read history");
-        let sender=|text|s.send_user_composed_to(&chat,Some(&assignment.id),text,&[],None).unwrap();
-        let now=sender("Current exact task");
-        assert!(prior(None,None).is_err());
-        s.managed_inbox(&run,auth,&assignment.id).unwrap();
-        assert!(prior(None,None).is_err(),"delivery is not an ACK");
-        s.ack_managed_message(&run,auth,&assignment.id,now).unwrap();
-        assert!(s.managed_prior_chat_history(&run,"wrong",&assignment.id,None,None,None,false,false).is_err());
-        assert!(s.managed_prior_chat_history(&run,auth,"other-assignment",None,None,None,false,false).is_err());
-        let next=prior(None,Some(1)).unwrap();
-        assert_eq!(next["messages"][0]["id"],last);
-        assert_eq!(next["next_before_id"],last);
-        assert_eq!(next["conveys_authorization"],false);
-        assert_eq!(next["affects_delivery_receipts"],false);
-        assert_eq!(next["messages"][0]["filtered"],true);
-        assert_eq!(next["messages"][0]["truncated"],true);
-        let all=prior(None,None).unwrap().to_string();
-        assert!(all.contains("Earlier ordinary question"));
-        assert!(!all.contains("synthetic secret")&&!all.contains("Current exact task")
-            &&!all.contains("Fixture tool data")&&!all.contains("Cross-chat canary")&&!all.contains("Fixture private authorization"));
-        let exact=|id|s.managed_prior_chat_history(&run,auth,&assignment.id,None,Some(1),Some(id),false,false).unwrap();
-        assert_eq!(exact(last)["messages"][0]["id"],last);
-        assert!(exact(last)["messages"][0]["text"].as_str().unwrap().ends_with("End of long public note"));
-        assert!(!exact(last).to_string().contains("synthetic secret"));
-        assert!(exact(now)["messages"].as_array().unwrap().is_empty());
-        let tail=prior(Some(last),Some(1)).unwrap();
-        assert_eq!(tail["messages"][0]["id"],first);
-        assert_eq!(tail["has_more"],false);
-        assert_eq!(prior(Some(i64::MAX),None).unwrap()["messages"].as_array().unwrap().len(),2);
-        let steer=sender("New exact task revision");
-        assert!(prior(None,None).is_err(),"unacknowledged steering prevents another read");
-        s.managed_inbox(&run,auth,&assignment.id).unwrap();
-        s.ack_managed_message(&run,auth,&assignment.id,steer).unwrap();
-        assert!(prior(None,None).is_ok());
-    }
 }
