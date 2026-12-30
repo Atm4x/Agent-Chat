@@ -37,8 +37,8 @@ or stop a real host, widen project/OS access or replace platform approvals.
   takes `request_id`, `run_id` and `assignment_id`. `request_local_stop` takes `request_id` and
   `run_id`. `free_slot` takes `request_id`, `run_id` and optional `confirm_local_only`.
   `select_recipient` takes `chat_id`, `run_id` and `request_id`, selects an exact connected
-  runtime, and returns its assignment and next inbox revision. It issues no sender signature,
-  grant or host authority.
+  runtime, and returns its assignment and next inbox revision. It does not sign messages or
+  change host permissions.
 - **Removed legacy actions:** `request_session_change`, `cancel_session_change`, `record_host`,
   `stop`, `settle` and `restore` were removed from `managed_admin_action`. They belonged to the
   old external-host handoff/session-change machine, which is replaced by `managed_reconnect` and
@@ -60,9 +60,9 @@ any available chat. User messages from another chat are not injected into the ac
 
 After transport loss, `managed_reconnect(slot_id?, ...)` reattaches any process to the slot's
 active work session. The previous transport is fenced; the same work turn, chat and operation
-receipts continue. An active turn waits about 10 minutes for reconnect, then expires and a new
-turn can be started. Agent Chat does not restore model context or attest external host
-lifecycle.
+receipts continue. There is no forced inactivity timeout; reconnect later or connect again to
+the same slot to replace a stale session. Agent Chat does not restore model context or
+attest external host lifecycle.
 
 `snapshot` exposes app-scoped identities, occupied slot routes and local metadata. Never treat
 `agent_ref` as a credential. The composer exposes one option per current occupied slot,
@@ -151,9 +151,9 @@ commands follow the active profile and need no owner instruction or signature.
 
 The normal installed Codex MCP connection to a loopback server does not carry an authenticated
 owner principal. Local connectivity is sufficient for `managed_admin_action` while the app is
-running, so protect the loopback listener and never expose it on a network. Connectivity grants
-no message-authorship proof or platform authority. Message authorship verification remains a
-separate optional check against the owner-provided pin.
+running, so protect the loopback listener and never expose it on a network. Connectivity does
+not prove message authorship or change platform limits. Message authorship verification remains
+a separate optional check against the owner-provided pin.
 
 ### Managed execution diagnostics
 

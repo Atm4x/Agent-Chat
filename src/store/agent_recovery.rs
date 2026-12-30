@@ -36,19 +36,10 @@ impl Store {
              WHERE r.role='worker' AND (?1 IS NULL OR r.slot=?1)
              ORDER BY r.last_seen DESC,r.rowid DESC LIMIT 1",
             params![slot_hint],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(err)?;
-        let Some((run,agent_ref,seat,stored_model,lease,last_seen))=row else{
+        let Some((run,agent_ref,seat,stored_model,lease,_last_seen))=row else{
             return Err("No active work session to reconnect. Use managed_connect to attach to a slot.".into());
         };
         if let Some(m)=model{if m!=stored_model{return Err("Model differs from the active work session".into());}}
-        let waiting_since=last_seen.unwrap_or(now_ts);
-        if now_ts-waiting_since>600{
-            if let Some(a)=pool_assignment(&tx,&run)?{
-                Self::release_pool_db(&tx,&run,&a.id,"Active work session timed out waiting for reconnect","managed_mcp")?;
-            }
-            tx.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,last_seen=?2 WHERE id=?1",params![run,now_ts]).map_err(err)?;
-            tx.commit().map_err(err)?;self.2.notify_waiters();
-            return Err("Active work session timed out after 10 minutes waiting for reconnect. Start a new turn with managed_start_work or connect again.".into());
-        }
         let token=approval::nonce()?;let expires=now_ts+pool::SESSION_SECONDS;
         // Revoke any old transport and reattach this one to the same active turn.
         tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3,lease_expires_at=?4 WHERE id=?1",params![run,hashed(&token),now_ts,expires.max(lease)]).map_err(err)?;
@@ -74,7 +65,7 @@ impl Store {
         if !pending{return Ok(());}
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let worker=tx.query_row("SELECT EXISTS(SELECT 1 FROM pool_runs WHERE id=?1 AND runtime_hash=?2 AND role='worker' AND phase='connected' AND lease_expires_at>?3)",params![run,hashed(token),now()],|r|r.get::<_,bool>(0)).map_err(err)?;
-        if worker&&!control::idle_view(&tx,run,now())?.is_some_and(|v|v.expired){
+        if worker{
             tx.execute("UPDATE pool_runs SET last_seen=?2 WHERE id=?1",params![run,now()]).map_err(err)?;
             control::confirm_worker_restore_contact(&tx,run,false)?;
         }
@@ -87,7 +78,7 @@ impl Store {
     }
     pub(crate) fn retire_mcp_transport(&self,run:&str,token:&str)->Result<()> {
         let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let count=tx.execute("UPDATE pool_runs SET phase=CASE WHEN EXISTS(SELECT 1 FROM pool_assignments a WHERE a.run_id=?1 AND a.ended_at IS NULL) OR EXISTS(SELECT 1 FROM pool_controls x WHERE x.run_id=?1 AND x.state IN ('pending','accepted')) THEN 'reconcile' ELSE 'disconnected' END,runtime_hash=NULL,last_seen=?3 WHERE id=?1 AND phase='connected' AND runtime_hash=?2",params![run,hashed(token),now()]).map_err(err)?;
+        let count=tx.execute("UPDATE pool_runs SET phase=CASE WHEN EXISTS(SELECT 1 FROM pool_assignments a WHERE a.run_id=?1 AND a.ended_at IS NULL) OR EXISTS(SELECT 1 FROM pool_controls x WHERE x.run_id=?1 AND x.state IN ('pending','accepted')) THEN 'reconcile' ELSE 'disconnected' END,runtime_hash=NULL WHERE id=?1 AND phase='connected' AND runtime_hash=?2",params![run,hashed(token)]).map_err(err)?;
         if count==1{Self::pause_agent_pass(&tx,run)?;event(&tx,run,"runtime.transport_closed","managed_mcp",None,"Confirmed local MCP transport closed; external host not stopped or verified")?;}
         tx.commit().map_err(err)?;self.bump_agent_pass_generation();self.2.notify_waiters();Ok(())
     }

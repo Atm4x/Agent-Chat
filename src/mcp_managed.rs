@@ -73,16 +73,16 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_plan", effects: ToolEffects::A("Read of the stored plan through live assignment validation with a possible heartbeat update."),
-        description: "Read the current conversation plan by default. A designated authenticated Leader may specify target_chat_id for a currently assigned Worker in the owner-managed pool. Includes work context and verification notes; grants no permissions.",
+        description: "Read the current conversation plan by default. A designated authenticated Leader may specify target_chat_id for a currently assigned Worker in the owner-managed pool. Includes work context and verification notes.",
         required: &["run_id","runtime_token","assignment_id"],optional:&["target_chat_id"],
     },
     Definition {
-        name:"managed_goal_create",effects:ToolEffects::A("Creates model-authored goal metadata and a local logical turn in the exact assigned chat; no execution authority."),
+        name:"managed_goal_create",effects:ToolEffects::A("Creates model-authored goal metadata and a local logical turn in the exact assigned chat."),
         description:"Create a durable chat goal without a synthetic owner message. goal_parameters={objective,request_id?,tasks?}. Any agent may target any available chats; no owner approval is required. Starts a local work turn, never a host or effect.",
         required:&["run_id","runtime_token","assignment_id","goal_parameters"],optional:&[],
     },
     Definition {
-        name:"managed_goal_edit",effects:ToolEffects::A("Edits goal backlog and records exact ready task claims without dispatching hosts or granting authority."),
+        name:"managed_goal_edit",effects:ToolEffects::A("Edits goal backlog and records exact ready task claims without dispatching hosts."),
         description:"Goal planning: action=propose,refine,prioritize,claim. Mutations need exact goal_id, expected_revision and request_id in goal_parameters. Claim binds approved worker chat/assignment metadata only.",
         required:&["run_id","runtime_token","assignment_id","action","goal_parameters"],optional:&[],
     },
@@ -93,7 +93,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name:"managed_goal_current_task",effects:ToolEffects::A("Reads current task metadata in the exact approved goal participant route."),
-        description:"Read actual claimed task, criteria and assignment for this chat, or an exact approved worker chat_id from the coordinator. goal_parameters={chat_id?}. No arbitrary cross-chat history or execution authority.",
+        description:"Read actual claimed task, criteria and assignment for this chat, or an exact approved worker chat_id from the coordinator. goal_parameters={chat_id?}. No arbitrary cross-chat history.",
         required:&["run_id","runtime_token","assignment_id","goal_parameters"],optional:&[],
     },
     Definition {
@@ -103,7 +103,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_start_work", effects: ToolEffects::A("Starts or resumes an active work turn for the slot, optionally in a chosen chat."),
-        description: "Start or resume a work turn without creating an owner message. Optional chat_id switches the slot to that chat and inherits that chat's environment profile. Repeated calls return the existing active turn.",
+        description: "Start or resume a work turn without creating an owner message. Optional chat_id switches the slot to that chat and inherits that chat's environment profile. Repeated calls return the existing active turn. The response field owner_message_signed=false only states that this call carries no signed owner message; tool access still follows the active chat profile.",
         required:&["run_id","runtime_token","assignment_id"],optional:&["chat_id"],
     },
     Definition {
@@ -171,7 +171,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_admin_action", effects: ToolEffects::D("Local application administration can alter or delete chat state, manage enrolled agents and slots, and record host lifecycle reports. No host command is executed here."),
-        description: "Local Agent Chat administration action. Any connected MCP process may call it while the app is running; no grant or runtime identity is required. Supply action and a parameters object with exact fields. Resource, revision, assignment and host state checks apply; the server does not launch or stop a host or grant OS permissions.",
+        description: "Local Agent Chat administration action available to any connected MCP process while the app is running. Supply action and a parameters object with exact fields. Resource, revision, assignment and host state checks apply; the server does not launch or stop a host.",
         required: &["action", "parameters"],
         optional: &[],
     },
@@ -201,7 +201,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_disconnect", effects: ToolEffects::A("Ends only its own authenticated local session; deliberate Worker stop retains prior effects and pending owner context without declaring host termination."),
-        description: "End your own exact local runtime. idle_timeout requires genuinely settled work and an expired idle deadline. host_ending while working or stop_turn deliberately stops the local logical turn and fences its old transport; unfinished receipts remain for reconciliation, no effect is declared cancelled or replayed. This does not stop or verify a host process.",
+        description: "End your own exact local runtime. host_ending while working or stop_turn deliberately stops the local logical turn and fences its old transport; unfinished receipts remain for reconciliation, no effect is declared cancelled or replayed. This does not stop or verify a host process.",
         required: &["run_id","runtime_token","disconnect_reason"],
         optional: &["assignment_id"],
     },
@@ -212,14 +212,14 @@ const DEFS: &[Definition] = &[
         optional: &[],
     },
     Definition {
-        name: "managed_request_owner_authorization", effects: ToolEffects::A("Adds a request for the owner and validates the runtime heartbeat; does not grant authorization."),
+        name: "managed_request_owner_authorization", effects: ToolEffects::A("Adds a request to enable message signing for new outgoing messages and validates the runtime heartbeat."),
         description: "Ask the local owner to authorize message signing for new outgoing messages. This is part of the signature verification contour, not a task or tool approval. Optional message_id is only conversation context; no retroactive signing.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &["request_id","message_id"],
     },
     Definition {
-        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. After exact recovery, a fresh verified current owner instruction may terminally supersede unavailable historical signatures; returned recovery_superseded_messages are NOT acknowledged or verified. No authorization effect."),
-        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report is not an authorization grant and no tool requires it. A successful response may also deliver other unacknowledged addressed inbox items in steering_inbox, without waiting or accepting them. After exact recovery, a fresh verified current owner instruction may return recovery_superseded_messages (historical unavailable signatures, not verified or acknowledged).",
+        name: "managed_report_signature_check", effects: ToolEffects::A("Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. After exact recovery, a fresh verified current owner instruction may terminally supersede unavailable historical signatures; returned recovery_superseded_messages are NOT acknowledged or verified. Records message-authorship verification only; the active chat profile governs tools."),
+        description: "Report checking before verifier preparation. The response includes the scoped owner proof. Then report verified, unsigned, failed, or unavailable for the exact message and expected_revision (0 if null). Verified atomically accepts that revision; this report records authorship only and no tool requires it; the active chat profile governs tools. A successful response may also deliver other unacknowledged addressed inbox items in steering_inbox, without waiting or accepting them. After exact recovery, a fresh verified current owner instruction may return recovery_superseded_messages (historical unavailable signatures, not verified or acknowledged).",
         required:&["run_id","runtime_token","assignment_id","message_id","expected_revision","signature_state"],
         optional:&[],
     },
@@ -235,18 +235,18 @@ const DEFS: &[Definition] = &[
         optional: &["request_id","chat_id","target_chat_id","kind","document","finish_through_message_id","reply_to","artifact_ids"],
     },
     Definition {
-        name: "managed_set_chat_title", effects: ToolEffects::A("Renames only the current Worker chat after acceptance of its active task; no message history or permissions change."),
+        name: "managed_set_chat_title", effects: ToolEffects::A("Renames only the current Worker chat after acceptance of its active task; does not change message history."),
         description: "Choose a concise meaningful title for the active chat. Can rename at any time. No chat_id: the session supplies the exact active chat. Optional request_id supports retries.",
         required:&["run_id","runtime_token","assignment_id","title"],optional:&["request_id"],
     },
     Definition {
         name: "managed_find_repository", effects: ToolEffects::A("Searches bounded local workspace roots after runtime validation and may update last_seen."),
-        description:"Find the exact repository name within the currently authorized managed workspace only. Returns relative match paths and whether the bounded search was complete. No PC-wide search, new workspace permission or auto-selection.",
+        description:"Find the exact repository name within the active managed workspace only. Returns relative match paths and whether the bounded search was complete. Searches only that workspace; no PC-wide search or auto-selection.",
         required:&["run_id","runtime_token","assignment_id","name"],optional:&[],
     },
     Definition {
         name: "managed_read_history", effects: ToolEffects::A("Pages conversation after runtime validation and may update heartbeat."),
-        description: "Read a newest-first public history page. Default reads this assignment's chat; prior_chat reads earlier public text. Optional chat_id reads any existing chat's public history. Never delivers messages or grants authority.",
+        description: "Read a newest-first public history page. Default reads this assignment's chat; prior_chat reads earlier public text. Optional chat_id reads any existing chat's public history. Does not mark messages delivered or acknowledge them.",
         required: &["run_id", "runtime_token", "assignment_id"],
         optional: &["chat_id","scope", "before_id", "limit","message_id","include_visuals","include_document"],
     },
@@ -259,7 +259,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_list_artifacts", effects: ToolEffects::A("Lists scoped chat artifact metadata after live runtime validation; local references are not file copies."),
-        description: "List typed artifacts from exact messages delivered to the active assignment and outputs created by that assignment. Optionally select one message_id. Returns registered filename, SHA-256, size and storage metadata, not file bytes or path grants. A referenced local file is available only while its exact registered contents remain available.",
+        description: "List typed artifacts from exact messages delivered to the active assignment and outputs created by that assignment. Optionally select one message_id. Returns registered filename, SHA-256, size and storage metadata, not file bytes or a filesystem path. A referenced local file is available only while its exact registered contents remain available.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &["message_id"],
     },
@@ -323,7 +323,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "reply_to" => json!({"type":"object","additionalProperties":false,"required":["message_id","revision"],"properties":{"message_id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0}}}),
                             "after_seq" => json!({"type":"integer","minimum":0}),
                             "slot_id" => json!({"type":"integer","minimum":1,"maximum":33,"description":"Exact physical slot when supplied; never fall back. If omitted, resolve known agent_ref/agent_name or select a free slot."}),
-                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id or known agent_ref, target its latest known slot; if blocked, fail without selecting another slot. Never inherit its old inbox. Metadata is not authority; Worker reconnect never requires approval."}),
+                            "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id or known agent_ref, target its latest known slot; if blocked, fail without selecting another slot. Never inherit its old inbox. Reconnect never requires approval."}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
                             "target_chat_id" | "chat_id" => json!({"type":"string","minLength":1,"description":"Optional existing managed chat ID; omitted uses the slot's current chat."}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
@@ -455,7 +455,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "rows" => json!({"type":"integer","minimum":3,"maximum":160}),
                             "tty" | "login" | "pipe_input" => json!({"type":"boolean"}),
                             "accept_role" => json!({"type":"string","enum":["worker","leader"]}),
-                            "disconnect_reason" => json!({"enum":["idle_timeout","host_ending","stop_turn"]}),
+                            "disconnect_reason" => json!({"enum":["host_ending","stop_turn"]}),
                             "kind" => json!({"enum":["final","intermediate"]}),
                             "plan_action" => json!({"enum":["update","replace","complete","archive"]}),
                             "disposition" => {
@@ -984,7 +984,7 @@ pub(super) async fn connect_inbox(
         Err(_)=>json!({"inbox_outcome":"unknown","messages":[],"assignment_id":reply["assignment_id"],"next_action":"managed_read_inbox"}),
     };
     if let Some(fields)=page.as_object(){for (k,v) in fields{reply[k]=v.clone();}}
-    if let Some(a)=reply["assignment_id"].as_str(){let context=s.reserved_historical_context(&run,&token,a)?;if context.as_array().is_some_and(|x|!x.is_empty()){reply["historical_pending_context"]=context;reply["historical_context_authority"]=json!("read-only; fresh independently verified owner instruction required before effects");}}
+    if let Some(a)=reply["assignment_id"].as_str(){let context=s.reserved_historical_context(&run,&token,a)?;if context.as_array().is_some_and(|x|!x.is_empty()){reply["historical_pending_context"]=context;reply["historical_context_note"]=json!("Earlier chat messages retained as context, not delivered to this assignment's inbox. The active chat profile governs tools.");}}
     if let Some(host_ref)=reply["agent_ref"].as_str().map(|id|s.host_session_ref(id)).transpose()?.flatten(){
         reply["agent_name"]=json!(host_ref);
     }
@@ -1016,16 +1016,14 @@ async fn managed_inbox_poll(
                 // in the delivery transaction; a raced release cannot route old content.
                 let messages=s.managed_inbox(run,token,exact)?;
                 let context=s.reserved_historical_context(run,token,exact)?;
-                return Ok(json!({"assignment":status["assignment"],"assignment_id":exact,"messages":messages,"historical_pending_context":context,"historical_context_authority":"read-only; fresh independently verified owner instruction required before effects",
+                return Ok(json!({"assignment":status["assignment"],"assignment_id":exact,"messages":messages,"historical_pending_context":context,"historical_context_note":"Earlier chat messages retained as context, not delivered to this assignment's inbox. The active chat profile governs tools.",
                     "time_out":false,"next_action":"continue_inbox_while_host_permits"}));
             }
         }
-        let idle=s.managed_idle_view(run,token)?;
-        let expired=messages.is_empty()&&idle.as_ref().is_some_and(|v|v.expired);
-        if !messages.is_empty() || expired || tokio::time::Instant::now()>=deadline {
-            return Ok(json!({"assignment_id":assignment,"time_out":messages.is_empty()&&!expired&&ms>0,
-                "messages":messages,"idle":idle,"idle_expired":expired,
-                "next_action":if expired{"managed_disconnect"}else{"continue_inbox_while_host_permits"}}));
+        if !messages.is_empty() || tokio::time::Instant::now()>=deadline {
+            return Ok(json!({"assignment_id":assignment,"time_out":messages.is_empty()&&ms>0,
+                "messages":messages,
+                "next_action":"continue_inbox_while_host_permits"}));
         }
         if guard.is_none() {
             match s.begin_pool_wait_exact(run,token,assignment,deadline.into_std()){
@@ -1034,12 +1032,9 @@ async fn managed_inbox_poll(
                 Err(e)=>return Err(e),
             }
         }
-        let idle_deadline=idle.as_ref().filter(|v|!v.unfinished).and_then(|v|v.deadline_unix)
-            .map(|t|tokio::time::Instant::now()+Duration::from_secs((t-crate::approval::now() as i64).max(0) as u64))
-            .map_or(deadline,|t|t.min(deadline));
         tokio::select!{
             _=ctx.ct.cancelled()=>return Err("Wait cancelled; inbox retained".into()),
-            _=tokio::time::sleep_until(idle_deadline)=>{},
+            _=tokio::time::sleep_until(deadline)=>{},
             _=&mut wake=>{},
         }
     }
@@ -1609,7 +1604,7 @@ pub(super) mod lifecycle_http_tests {
         };
         let s=Store::open_with_desktop(&path,true).unwrap();assert_ne!(instance,s.instance_id());assert!(!s.history(&chat).unwrap().into_iter().find(|m|m.id==mid).unwrap().delivered);
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
-        let mut next=Client::connect_strict(url).await;let conn=next.call("managed_connect",json!({"slot_id":2})).await;assert_eq!(conn["assignment"]["chat_id"],chat);assert_eq!(conn["messages"],json!([]));assert_eq!(conn["historical_pending_context"][0]["message_id"],mid);
+        let mut next=Client::connect_strict(url).await;let conn=next.call("managed_connect",json!({"slot_id":2})).await;assert_eq!(conn["assignment"]["chat_id"],chat);assert_eq!(conn["messages"],json!([]));assert_eq!(conn["historical_pending_context"][0]["message_id"],mid);assert_eq!(conn["historical_pending_context"][0]["in_current_inbox"],false);assert!(conn.get("historical_context_authority").is_none());assert!(conn["historical_context_note"].as_str().unwrap().contains("not delivered"));
         assert_eq!(next.rpc("tools/call",json!({"name":"managed_report_signature_check","arguments":{"message_id":mid,"expected_revision":1,"signature_state":"checking"}}),false).await["isError"],true);
         s.authorize_synthetic_owner_for_acceptance();let current=s.send_user_to_recipient(&chat,Some(crate::store::OutboundRecipient::Identity(conn["agent_ref"].as_str().unwrap())),"New authorized instruction",&[],None).unwrap();let page=next.call("managed_read_inbox",json!({})).await;
         assert_eq!(page["messages"].as_array().unwrap().len(),1);assert_eq!(page["messages"][0]["id"],current);assert_eq!(next.accept_fixture(json!({"message_id":current})).await["acknowledged"],true);server.abort();let _=server.await;drop(next);drop(s);
@@ -1768,8 +1763,10 @@ pub(super) mod lifecycle_http_tests {
             let prior=client.call("managed_read_history",json!({"scope":"prior_chat","message_id":mid})).await;
             if destination==&chat {
                 assert_eq!(prior["messages"][0]["text"],legacy_body);
+                assert!(prior["messages"][0].get("authority").is_none());
             }else{assert!(prior["messages"].as_array().unwrap().is_empty());}
-            assert_eq!(prior["conveys_authorization"],false);
+            assert!(prior.get("conveys_authorization").is_none());
+            assert_eq!(prior["affects_delivery_receipts"],false);
             let list=client.call("managed_list_artifacts",with(&json!({}),json!({"message_id":mid}))).await;
             assert_eq!(list["artifacts"],json!([]));
             assert_eq!(client.rpc("tools/call",call("managed_read_artifact",with(&json!({}),json!({"artifact_id":id}))),false).await["isError"],true);

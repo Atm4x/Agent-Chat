@@ -1,4 +1,4 @@
-//! Public progress grouping; never an authorization, inference, or scheduling signal.
+//! Public progress grouping; presentation metadata, not inference or scheduling.
 use super::*;
 use serde_json::{json,Value};
 
@@ -114,7 +114,7 @@ impl Store {
         ").map_err(err)
     }
 
-    // Interruption is presentation state, not task acknowledgment or execution authority.
+    // Interruption is presentation state, not task acknowledgment.
     pub(super) fn pause_agent_pass(db:&Connection,run:&str)->Result<()> {
         db.execute("INSERT INTO agent_pass_interruptions(pass_id,paused_since_ms)
             SELECT id,max(started_ms,?2) FROM agent_passes
@@ -185,7 +185,7 @@ impl Store {
         let a=Self::assign_pool_db(&tx,run,&chat,crate::pool::WORKER)?;
         let id=Self::start_agent_pass_in(&tx,&a,run)?;
         tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
-        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","execution_authority":false}))
+        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","owner_message_signed":false}))
     }
     pub(crate) fn start_managed_work(&self,run:&str,token:&str,assignment:&str,target_chat:Option<&str>)->Result<Value>{
         self.require_app_running()?;
@@ -206,7 +206,7 @@ impl Store {
         }
         let id=Self::start_agent_pass_in(&tx,&a,run)?;
         tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
-        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","execution_authority":false}))
+        Ok(json!({"logical_turn_id":id,"chat_id":a.chat_id,"assignment_id":a.id,"state":"active","owner_message_signed":false}))
     }
 
     pub(super) fn finish_standalone_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,mid:i64)->Result<()> {
@@ -465,6 +465,7 @@ mod tests{
         let a=w.assignment.as_ref().unwrap();
         s.start_managed_work(&w.run_id,&w.runtime_token,&a.id,None).unwrap();
         s.retire_mcp_transport(&w.run_id,&w.runtime_token).unwrap();
+        {let db=s.0.lock().unwrap();db.execute("UPDATE pool_runs SET last_seen=0 WHERE id=?1",[&w.run_id]).unwrap();}
         let re=s.reconnect_worker_slot(Some(w.slot),None,None).unwrap();
         assert_eq!(re["run_id"],w.run_id);
         assert_eq!(re["assignment_id"],a.id);

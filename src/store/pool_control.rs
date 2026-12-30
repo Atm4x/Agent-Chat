@@ -74,11 +74,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
        CREATE TABLE IF NOT EXISTS pool_worker_idle(
            run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
            state TEXT NOT NULL CHECK(state IN ('first','working','between')),
-           deadline INTEGER,
            latest_message INTEGER,
-           CHECK((state='working')=(deadline IS NULL))
+           claimed_through INTEGER,
+           finished_through INTEGER
        );
-       CREATE INDEX IF NOT EXISTS pool_idle_deadline ON pool_worker_idle(deadline) WHERE deadline IS NOT NULL;
        CREATE TABLE IF NOT EXISTS pool_deleted_chats(
            id TEXT PRIMARY KEY REFERENCES pool_chats(id)
        );
@@ -98,12 +97,28 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         db.execute_batch("ALTER TABLE pool_controls ADD COLUMN owner_cancelled INTEGER NOT NULL DEFAULT 0
             CHECK(owner_cancelled IN (0,1));").map_err(err)?;
     }
-    for column in ["claimed_through","finished_through"] {
+    for column in ["latest_message","claimed_through","finished_through"] {
         let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_worker_idle') WHERE name=?1)",
             [column],|r|r.get(0)).map_err(err)?;
         if !exists {
             db.execute_batch(&format!("ALTER TABLE pool_worker_idle ADD COLUMN {column} INTEGER;")).map_err(err)?;
         }
+    }
+    // The old idle-deadline timer was removed. Migrate existing databases to the
+    // state-only table so no legacy forced-disconnect deadline can revive.
+    let has_deadline:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_worker_idle') WHERE name='deadline')",[],|r|r.get(0)).map_err(err)?;
+    if has_deadline {
+        db.execute_batch("CREATE TABLE pool_worker_idle_new(
+            run_id TEXT PRIMARY KEY REFERENCES pool_runs(id),
+            state TEXT NOT NULL CHECK(state IN ('first','working','between')),
+            latest_message INTEGER,
+            claimed_through INTEGER,
+            finished_through INTEGER
+        );
+        INSERT INTO pool_worker_idle_new(run_id,state,latest_message,claimed_through,finished_through)
+            SELECT run_id,state,latest_message,claimed_through,finished_through FROM pool_worker_idle;
+        DROP TABLE pool_worker_idle;
+        ALTER TABLE pool_worker_idle_new RENAME TO pool_worker_idle;").map_err(err)?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS pool_final_references (
         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -163,8 +178,8 @@ pub(super) fn transition(
 pub(super) fn connected(db: &Connection, run: &str, role: &str) -> Result<()> {
     if role == pool::WORKER {
         db.execute(
-            "INSERT INTO pool_worker_idle(run_id,state,deadline) VALUES(?1,'first',?2)",
-            params![run, now() + pool::FIRST_IDLE_SECONDS],
+            "INSERT INTO pool_worker_idle(run_id,state) VALUES(?1,'first')",
+            [run],
         )
         .map_err(err)?;
     }
@@ -196,21 +211,20 @@ pub(super) fn connected(db: &Connection, run: &str, role: &str) -> Result<()> {
 }
 
 /// Storing an owner message never asserts that a Worker received it or is
-/// working. A fresh message refreshes idle timing without consuming/ACKing it.
+/// working. A fresh message updates the unread state without consuming/ACKing it.
 pub(super) fn record_queued_task(db: &Connection, assignment: &str, mid: i64) -> Result<()> {
     db.execute("DELETE FROM pool_stop_requests WHERE phase='declined' AND run_id=(SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NULL)",[assignment]).map_err(err)?;
     db.execute(
-        "UPDATE pool_worker_idle SET latest_message=?2,
-           deadline=CASE state WHEN 'first' THEN ?3 WHEN 'between' THEN ?4 ELSE NULL END
+        "UPDATE pool_worker_idle SET latest_message=?2
          WHERE run_id=(SELECT run_id FROM pool_assignments WHERE id=?1 AND ended_at IS NULL)",
-        params![assignment,mid,now()+pool::FIRST_IDLE_SECONDS,now()+pool::NEXT_IDLE_SECONDS],
+        params![assignment,mid],
     ).map_err(err)?;
     Ok(())
 }
 
 pub(super) fn claim_task(db:&Connection,run:&str,mid:i64)->Result<()> {
     db.execute(
-        "UPDATE pool_worker_idle SET state='working',deadline=NULL,
+        "UPDATE pool_worker_idle SET state='working',
            claimed_through=max(coalesce(claimed_through,0),?2)
          WHERE run_id=?1 AND ?2>coalesce(finished_through,0)",
         params![run,mid],
@@ -221,24 +235,16 @@ pub(super) fn claim_task(db:&Connection,run:&str,mid:i64)->Result<()> {
 #[derive(Clone,Debug,serde::Serialize)]
 pub(crate) struct IdleView {
     pub state: String,
-    pub deadline_unix: Option<i64>,
     pub unfinished: bool,
-    pub expired: bool,
 }
 
-pub(super) fn idle_view(db:&Connection,run:&str,t:i64)->Result<Option<IdleView>> {
-    db.query_row("SELECT w.state,w.deadline,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0))
+pub(super) fn idle_view(db:&Connection,run:&str,_t:i64)->Result<Option<IdleView>> {
+    db.query_row("SELECT w.state,(coalesce(w.latest_message,0)>coalesce(w.finished_through,0))
                  OR EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
                     LEFT JOIN agent_receipts r ON r.message_id=m.id WHERE a.run_id=w.run_id AND a.ended_at IS NULL
                     AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=a.id AND b.message_id=m.id) AND m.role='user' AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
                  FROM pool_worker_idle w WHERE w.run_id=?1",
-        [run],|r|{
-            let state:String=r.get(0)?;
-            let deadline:Option<i64>=r.get(1)?;
-            let unfinished:bool=r.get(2)?;
-            Ok(IdleView {expired:state!="working"&&!unfinished&&deadline.is_some_and(|d|d<=t),
-                state,deadline_unix:deadline,unfinished})
-        },
+        [run],|r|Ok(IdleView {state:r.get(0)?,unfinished:r.get(1)?}),
     ).optional().map_err(err)
 }
 
@@ -291,10 +297,9 @@ pub(super) fn finish_through(
     }
     let remains=claimed.is_some_and(|c|c>through);
     db.execute("UPDATE pool_worker_idle SET finished_through=?2,
-            state=CASE WHEN ?3 THEN 'working' ELSE 'between' END,
-            deadline=CASE WHEN ?3 THEN NULL ELSE ?4 END
+            state=CASE WHEN ?3 THEN 'working' ELSE 'between' END
           WHERE run_id=?1",
-        params![run,through,remains,now()+pool::NEXT_IDLE_SECONDS],
+        params![run,through,remains],
     ).map_err(err)?;
     db.execute("UPDATE chat_plan_binding SET finished=1
         WHERE chat=?1 AND assignment=?2 AND owner_message_id<=?3",
@@ -423,12 +428,6 @@ impl Store {
         Ok(finished_task_lease(&db,run,assignment)?==Some(mid))
     }
 
-    pub(crate) fn managed_idle_view(&self,run:&str,token:&str)->Result<Option<IdleView>> {
-        let db=self.0.lock().unwrap();
-        check_runtime(&db,run,token)?;
-        idle_view(&db,run,now())
-    }
-
     pub(crate) fn disconnect_managed_runtime(
         &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,
     )->Result<Value> {
@@ -438,7 +437,7 @@ impl Store {
     pub(super) fn disconnect_managed_runtime_at(
         &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,t:i64,
     )->Result<Value> {
-        if !matches!(reason,"idle_timeout"|"host_ending"|"stop_turn"){
+        if !matches!(reason,"host_ending"|"stop_turn"){
             return Err("Unknown managed disconnect reason".into());
         }
         let mut db=self.0.lock().unwrap();
@@ -457,9 +456,6 @@ impl Store {
         let pending=current.as_ref().map(|a|operations_pending(&tx,&a.id)).transpose()?.unwrap_or(false);
         let logical_open=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE run=?1 AND ended_ms IS NULL)",[run],|r|r.get::<_,bool>(0)).map_err(err)?;
         let unfinished=unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished) || pending || logical_open;
-        if reason=="idle_timeout" && unfinished {
-            return Err("An owner message or active task is pending; reconnect to the inbox instead of disconnecting".into());
-        }
         // A deliberate local stop is not a successful final, host termination,
         // owner ACK, or operation receipt. Retire only this authenticated Worker.
         if runtime.role==pool::WORKER && (reason=="stop_turn" || reason=="host_ending" && unfinished) {
@@ -480,9 +476,6 @@ impl Store {
             return Ok(json!({"local_session":"disconnected","logical_turn":"stopped","operations_pending":pending,"host_stopped":false,"host_status":"not_verified","next_action":"Reconnect to exact slot after prior operations settle; do not replay uncertain work"}));
         }
         if unfinished{return Err("An owner message or active task is pending; reconnect to the inbox instead of disconnecting".into());}
-        if reason=="idle_timeout" && !idle.as_ref().is_some_and(|v|v.expired){
-            return Err("The idle deadline has not expired; return to the inbox".into());
-        }
         if let Some(a)=&current {
             Self::release_pool_db(&tx,run,&a.id,"Runtime ended local MCP session; conversation retained","managed_mcp")?;
         }
@@ -500,43 +493,6 @@ impl Store {
         Ok(json!({"local_session":"disconnected","logical_turn":"none","host_stopped":false,"host_status":"not_verified"}))
     }
 
-    pub(crate) fn tick_pool_idle(&self) -> Result<usize> {
-        self.tick_pool_idle_at(now())
-    }
-    pub(super) fn tick_pool_idle_at(&self, t: i64) -> Result<usize> {
-        let mut db=self.0.lock().unwrap();
-        let tx=db.transaction().map_err(err)?;
-        let runs={
-            let mut query=tx.prepare(
-                "SELECT r.id FROM pool_worker_idle w JOIN pool_runs r ON r.id=w.run_id
-                 WHERE r.role='worker' AND r.phase='connected' AND w.state IN ('first','between') AND w.deadline<=?1
-                   AND coalesce(w.latest_message,0)<=coalesce(w.finished_through,0)
-                   AND NOT EXISTS(SELECT 1 FROM pool_assignments a JOIN messages m ON m.agent=a.chat_id
-                       LEFT JOIN agent_receipts ar ON ar.message_id=m.id WHERE a.run_id=r.id AND a.ended_at IS NULL
-                       AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=a.id AND b.message_id=m.id) AND m.role='user' AND (coalesce(ar.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))
-                   AND NOT EXISTS(SELECT 1 FROM pool_stop_requests s WHERE s.run_id=r.id AND s.phase IN ('pending','accepted'))
-                   AND NOT EXISTS(SELECT 1 FROM pool_controls c WHERE c.run_id=r.id
-                       AND c.kind IN ('restore','reset') AND c.state IN ('pending','accepted'))
-                 ORDER BY w.deadline,r.slot",
-            ).map_err(err)?;
-            query.query_map([t-pool::IDLE_DISCONNECT_GRACE_SECONDS],|r|r.get::<_,String>(0))
-                .map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
-        };
-        let mut n=0usize;
-        for run in runs {
-            if let Some(a)=pool_assignment(&tx,&run)? {
-                if operations_pending(&tx,&a.id)? {continue;}
-                Self::release_pool_db(&tx,&run,&a.id,"Idle local route expired without a disconnect receipt","idle_timeout")?;
-            }
-            tx.execute("UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL WHERE id=?1",[&run]).map_err(err)?;
-            pool_store::event(&tx,&run,"idle.reconcile","idle_timeout",None,
-                "No graceful local disconnect receipt; host status was not verified")?;
-            n+=1;
-        }
-        tx.commit().map_err(err)?;
-        if n>0 {self.2.notify_waiters();}
-        Ok(n)
-    }
 }
 
 pub(super) fn paired(db: &Connection, token: &str) -> Result<()> {
@@ -1321,109 +1277,6 @@ mod tests {
             .into_iter()
             .find(|p| p.run_id == r)
             .unwrap()
-    }
-
-    #[test]
-    fn idle_before_first_task_allows_graceful_disconnect_then_reconciles_silent_hosts() {
-        let s=s();
-        let (run,secret)=launch(&s,None);
-        s.ack_pool_launch(&run,&secret,true).unwrap();
-        assert_eq!(row(&s,&run).idle_deadline,None);
-        let r=s.connect_pool_runtime_fixture(&run,&secret).unwrap();
-        let slot=row(&s,&run);
-        let deadline=slot.idle_deadline.unwrap();
-        assert_eq!(slot.connected_at.unwrap()+20*60,deadline);
-        assert!(s.disconnect_managed_runtime_at(&run,&r.runtime_token,None,"idle_timeout",deadline-1).is_err());
-        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(),0);
-        assert!(idle_view(&s.0.lock().unwrap(),&run,deadline).unwrap().unwrap().expired);
-        s.disconnect_managed_runtime_at(&run,&r.runtime_token,None,"idle_timeout",deadline).unwrap();
-        assert!(s.pool_runtime_state(&run,&r.runtime_token).is_err());
-        assert!(!s.pool_snapshot().unwrap().slots.iter().any(|r|r.run_id==run));
-        assert!(!s.pool_snapshot().unwrap().control.iter().any(|e|e.kind=="stop"));
-
-        let silent=worker(&s,None);
-        let deadline=row(&s,&silent.run_id).idle_deadline.unwrap();
-        assert_eq!(s.tick_pool_idle_at(deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS-1).unwrap(),0);
-        assert_eq!(s.tick_pool_idle_at(deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS).unwrap(),1);
-        let slot=row(&s,&silent.run_id);
-        assert_eq!(slot.phase,"reconcile");
-        assert!(slot.stop_phase.is_none());
-        assert!(s.pool_runtime_state(&silent.run_id,&silent.runtime_token).is_err());
-        assert!(s.pool_snapshot().unwrap().recent.iter().any(|e|e.event=="idle.reconcile"));
-    }
-
-    #[test]
-    fn reply_watermark_does_not_eat_concurrent_follow_up_or_actively_working_task() {
-        let s=s();
-        let chat=s.create_pool_chat("Notebook",false).unwrap();
-        let r=worker(&s,Some(&chat));
-        let a=r.assignment.as_ref().unwrap();
-        let earlier=s.send_user_composed_to(&chat,Some(&a.id),"First message",&[],None).unwrap();
-        let queued=row(&s,&r.run_id);
-        assert_eq!(queued.worker_state.as_deref(),Some("first"));
-        assert_eq!(queued.status(),"Queued");
-        assert!(queued.pending_owner_work);
-        assert!(!s.history(&chat).unwrap()[0].delivered);
-        s.managed_inbox(&r.run_id,&r.runtime_token,&a.id).unwrap();
-        assert_eq!(row(&s,&r.run_id).status(),"Waiting to be read");
-        s.ack_managed_message(&r.run_id,&r.runtime_token,&a.id,earlier).unwrap();
-        assert_eq!(row(&s,&r.run_id).status(),"Working");
-        assert_eq!(row(&s,&r.run_id).working_detail(),None);
-        s.pool_report_activity(&r.run_id,&r.runtime_token,Some(&a.id),"Checking fixture").unwrap();
-        assert_eq!(row(&s,&r.run_id).status(),"Working");
-        let later=s.send_user_composed_to(&chat,Some(&a.id),"Follow-up message",&[],None).unwrap();
-        assert!(s.disconnect_managed_runtime_at(&r.run_id,&r.runtime_token,Some(&a.id),"idle_timeout",now()+3600).is_err());
-        let reply=s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
-            "First response","first-final","final",None,Some(earlier)).unwrap();
-        assert_eq!(reply.1,Some(earlier));
-        let between=row(&s,&r.run_id);
-        assert_eq!(between.worker_state.as_deref(),Some("between"));
-        assert_eq!(between.activity,None);
-        assert_ne!(between.status(),"Working");
-        assert!(between.pending_owner_work);
-        assert!(s.release_pool_assignment(&r.run_id,&a.id).is_err());
-        assert!(s.finish_pool_task(&r.run_id,&r.runtime_token,&a.id,later).is_err());
-        assert_eq!(s.tick_pool_idle_at(now()+3600).unwrap(),0);
-        let poll=s.begin_pool_wait(&r.run_id,&r.runtime_token,&a.id,Instant::now()+Duration::from_secs(30)).unwrap();
-        assert_eq!(row(&s,&r.run_id).status(),"Queued");
-        assert!(row(&s,&r.run_id).listening);
-        let second=s.managed_inbox(&r.run_id,&r.runtime_token,&a.id).unwrap();
-        assert_eq!(second.iter().map(|m|m.id).collect::<Vec<_>>(),[later]);
-        assert_eq!(row(&s,&r.run_id).status(),"Waiting to be read");
-        assert!(row(&s,&r.run_id).listening);
-        drop(poll);
-        s.ack_managed_message(&r.run_id,&r.runtime_token,&a.id,later).unwrap();
-        s.pool_report_activity(&r.run_id,&r.runtime_token,Some(&a.id),"Checking the follow-up").unwrap();
-        // An identical old final retry cannot complete the follow-up or clear its report.
-        assert_eq!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
-          "First response","first-final","final",None,Some(earlier)).unwrap(),reply);
-        assert_eq!(row(&s,&r.run_id).status(),"Working");
-        assert!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
-          "First response","first-final","final",None,Some(later)).is_err());
-        let before=now();
-        assert_eq!(s.send_pool_composed_bound(&r.run_id,&r.runtime_token,&a.id,
-          "Second response","second-final","final",None,Some(later)).unwrap().1,Some(later));
-        let deadline=row(&s,&r.run_id).idle_deadline.unwrap();
-        assert!((before+900..=now()+900).contains(&deadline));
-        assert_eq!(s.tick_pool_idle_at(deadline).unwrap(),0);
-        s.disconnect_managed_runtime_at(&r.run_id,&r.runtime_token,Some(&a.id),"idle_timeout",deadline).unwrap();
-        assert!(s.pool_runtime_state(&r.run_id,&r.runtime_token).is_err());
-        assert_eq!(s.history(&chat).unwrap().len(),4);
-    }
-
-    #[test]
-    fn idle_reconciliation_visits_every_scaled_worker_after_the_deadline() {
-        let s = s();
-        for _ in 0..21 {
-            worker(&s,None);
-        }
-        let max_deadline: i64 = s.0.lock().unwrap().query_row(
-            "SELECT max(deadline) FROM pool_worker_idle", [], |r| r.get(0)
-        ).unwrap();
-        assert_eq!(s.tick_pool_idle_at(max_deadline+pool::IDLE_DISCONNECT_GRACE_SECONDS+1).unwrap(),21);
-        let snap=s.pool_snapshot().unwrap();
-        assert_eq!(snap.slots.len(),21);
-        assert!(snap.slots.iter().all(|slot|slot.phase=="reconcile"));
     }
 
     #[test]

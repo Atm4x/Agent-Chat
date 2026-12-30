@@ -36,14 +36,14 @@ No historical execution or message is deleted. Owner message signatures remain
 on their original records. Legacy Dot grant tables, nonces, signed-sender state
 and administration proofs are removed by version 8, while historical
 `dot_delegated` rows remain readable as neutral `dot` records with no signature
-or delegated authority. These migrations do not grant credentials, accept a host
+or delegated permission. These migrations do not grant credentials, accept a host
 report, reserve a slot, rewrite message text, or transfer signatures to a new
-route. Historical identity records and exact previous-host settlement evidence remain stored. New Worker connects create fresh identities and do not inherit old queues or signed authority. The separate
+route. Historical identity records and exact previous-host settlement evidence remain stored. New Worker connects create fresh identities and do not inherit old queues or signed owner messages. The separate
 designated Leader route retains owner approval. Historical messages retain their original
 provenance. Uncertain
 queues stay in history instead of being assigned to a different runtime. A
 pre-existing signature tied to a previous application process remains subject
-to verification availability and never becomes new execution authority.
+to verification availability and never becomes a new signed owner message.
 
 Future schema/data upgrades append a new step and test an isolated older
 format, failed-step rollback and reopen. Do not edit a step already shipped.

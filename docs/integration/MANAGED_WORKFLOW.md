@@ -15,8 +15,8 @@ authored by the owner.
   free or explicitly chosen slot. Any local process may occupy a slot.
 - `managed_reconnect(slot_id?, model?, agent_name?, wait_ms?)` reattaches any process to a
   slot with an active work session. The previous transport is fenced; the same work turn,
-  chat, assignment and operation receipts continue. Waiting for reconnect is bounded to about
-  10 minutes.
+  chat, assignment and operation receipts continue. There is no forced inactivity timeout;
+  a new connect/reconnect to the same slot replaces a stale session.
 - `managed_start_work(chat_id?)` starts/resumes a work turn, optionally switching the slot to
   another chat and inheriting that chat's environment. `managed_send_message(chat_id?, ...)`
   and `managed_read_history(chat_id?, ...)` work with any available chat. User messages in
@@ -34,8 +34,10 @@ authored by the owner.
 
 `managed_report_signature_check` verifies an exact delivered message against the owner's
 independently trusted pin and verifier. The signature proves authorship and integrity of that
-message only. It is not an authorization grant, does not widen or narrow tool permissions,
-and is not required to read messages, start work, use tools, update plans or manage goals.
+message only. It does not change the active chat profile or which tools are available, and it
+is not required to read messages, start work, use tools, update plans or manage goals.
+Work-turn and goal responses include `owner_message_signed=false` only to say that the call
+carries no signed owner message; it is not a read-only or permission state.
 
 ## What is still a real limit
 

@@ -140,7 +140,7 @@ fn short_tool(name:&str)->(Icon,&'static str,&'static str){
         "managed_status"=>(Icon::Info,"Inspect the connected agent and assignment","Проверить состояние агента и назначение"),
         "managed_read_inbox"=>(Icon::Down,"Read addressed messages and attachments","Получить адресованные сообщения и вложения"),
         "managed_report_signature_check"=>(Icon::ShieldVerified,"Request proof and report signature verdict","Получить доказательство и сообщить результат проверки подписи"),
-        "managed_read_history"=>(Icon::Chat,"Read permitted conversation history","Прочитать доступную историю чата"),
+        "managed_read_history"=>(Icon::Chat,"Read conversation history","Прочитать историю чата"),
         "managed_get_project_context"=>(Icon::Folder,"Inspect workspace and execution profile","Узнать рабочую папку и режим выполнения"),
         "managed_report_activity"=>(Icon::Bot,"Report public activity","Сообщить о текущей работе"),
         "managed_set_chat_title"=>(Icon::Edit,"Rename the current chat","Назвать текущий чат"),

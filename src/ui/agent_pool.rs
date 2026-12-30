@@ -327,7 +327,7 @@ impl State {
         let endpoint=&self.endpoint;
         let intent=serde_json::json!({"request_id":request_id,"model":model,"role":"worker",
             "preferred_slot":slot,"endpoint":endpoint});
-        let text=format!("I ask Dot to launch a new Worker through the authorized host. No Agent Chat slot has been reserved and no admin enrollment is required. The Worker calls managed_connect with model and optional slot_id and wait_ms. If Dot knows the Worker's shareable host address (such as its agent_name), pass it to the Worker as agent_name for that connect; it is only a label, never a credential. Agent Chat creates its identity without a chat assignment; I will select the occupied slot in the composer. Subsequent tools inherit this MCP session's exact slot; omit run_id, runtime_token and assignment_id. A reconnect creates a new local binding; it does not inherit pending tasks or prior execution authority. This request is not proof of a launch or authorization to change host permissions.
+        let text=format!("I ask Dot to launch a new Worker through the host. No Agent Chat slot has been reserved and no admin enrollment is required. The Worker calls managed_connect with model and optional slot_id and wait_ms. If Dot knows the Worker's shareable host address (such as its agent_name), pass it to the Worker as agent_name for that connect; it is only a label, never a credential. Agent Chat creates its identity without a chat assignment; I will select the occupied slot in the composer. Subsequent tools inherit this MCP session's exact slot; omit run_id, runtime_token and assignment_id. managed_reconnect resumes the slot's active work session; a fresh managed_connect starts a new session. Tool access follows the active chat profile and workspace.
 
 {intent}");
         self.pool_ui.launch_draft=None;
@@ -568,7 +568,7 @@ fn slot_status_label(r:&Slot)->&str{
         else {r.status()})
 }
 fn slot_status_description(r:&Slot)->(String,String,&'static str){
-    // Distinguish stale MCP contact, a board/turn, a signed task and an
+    // Distinguish stale MCP contact, a board/turn, a work turn and an
     // observed managed operation. None proves the remote host is inferring.
     let status=slot_status_label(r);
     let detail = r.working_detail().map(|detail| {
@@ -666,21 +666,12 @@ fn slot_time(r: &Slot) -> Option<String> {
     }
     if r.stale {return Some(tr("Host status not verified").into());}
     if r.worker_state.as_deref() == Some("working") {
-        return Some(tr("Acknowledged task open; idle timer paused").into());
+        return Some(tr("Active work turn open").into());
     }
     if r.pending_owner_work {
         return Some(tr("Waiting for the worker to acknowledge queued work").into());
     }
-    let seconds = (r.idle_deadline? - crate::approval::now() as i64).max(0);
-    Some(format!(
-        "{} idle left · {}",
-        min_sec(seconds),
-        if r.worker_state.as_deref() == Some("first") {
-            "before first task"
-        } else {
-            "after task finish"
-        }
-    ))
+    None
 }
 
 pub(super) fn pool_toggle(s: &State) -> El {
@@ -2241,61 +2232,6 @@ mod tests {
         rt.update(|s,_|s.send());settle(&mut rt);
         assert_eq!(store.history(&chat).unwrap().len(),1);
         assert_eq!(store.pool_snapshot().unwrap().slots.iter().find(|r|r.run_id==next.run_id).unwrap().chat_id.as_deref(),Some(chat.as_str()));
-    }
-
-    #[test]
-    fn native_selected_slot_status_survives_disconnect_and_idle_timeout(){
-        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
-        store.authorize_synthetic_owner_for_acceptance();
-        let chat=store.create_pool_chat("Synthetic disconnect",true).unwrap();
-        let (old,route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
-        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated".into()),super::super::view,(1080.,740.),rune::Env::new(true,1.));
-        rt.update(|s,_|{s.set_ui_language(super::super::UiLanguage::Russian);s.select(chat.clone());});settle(&mut rt);
-        click(&mut rt,"pool-pick");click(&mut rt,"picker-slot-4");
-        native_type_draft(&mut rt,&chat,"Synthetic unsent draft");
-        let dot=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-slot-badge")).expect("one mounted status indicator");
-        let identity=|rt:&rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some("recipient-label")).unwrap();
-        let capture=|rt:&mut rune::Runtime<State>,name:&str| {
-            if let Some(dir)=std::env::var_os("AGENT_CHAT_DISCONNECT_PICKER_PNG_DIR"){
-                let mut painter=rune::render::cpu_boot::CpuPainter::new(2);
-                painter.capture_subtree(rt,"pool-pick").unwrap().with_rgba(|w,h,rgba|
-                    image::save_buffer(Path::new(&dir).join(name),rgba,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
-            }
-        };
-        let before=dot(&rt);let title=identity(&rt);
-        assert_eq!(before.fill,c(SLOT_READY_BG));capture(&mut rt,"slot-connected.png");
-        store.disconnect_managed_runtime(&route.run_id,&route.runtime_token,None,"host_ending").unwrap();
-        assert!(store.pool_snapshot().unwrap().slots.is_empty());
-        rt.update(|s,_|{s.refresh();});rt.frame(0.016);
-        let fading=dot(&rt);assert_eq!(fading.rect,before.rect);assert_ne!(fading.fill,before.fill);assert_ne!(fading.fill,c(SLOT_OFFLINE_BG));
-        capture(&mut rt,"slot-disconnecting.png");settle(&mut rt);
-        let offline=dot(&rt);assert_eq!(offline.fill,c(SLOT_OFFLINE_BG));assert_eq!(offline.rect,before.rect);
-        assert_eq!(identity(&rt).text,title.text);assert_eq!(identity(&rt).rect,title.rect);
-        assert_eq!(rt.state.pool_ui.selected_identity[&chat],old);
-        assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
-        capture(&mut rt,"slot-disconnected.png");
-        let (fresh,next)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
-        rt.update(|s,_|{s.refresh();});rt.frame(0.016);
-        let rising=dot(&rt);assert_eq!(rising.rect,before.rect);assert_ne!(rising.fill,offline.fill);assert_ne!(rising.fill,c(SLOT_READY_BG));
-        settle(&mut rt);assert_eq!(dot(&rt).fill,c(SLOT_READY_BG));assert_eq!(dot(&rt).rect,before.rect);
-        assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
-        assert_eq!(rt.state.draft.text,"Synthetic unsent draft");
-        capture(&mut rt,"slot-reconnected.png");
-        store.lifecycle_test_make_idle_due(&next.run_id).unwrap();
-        store.disconnect_managed_runtime(&next.run_id,&next.runtime_token,None,"idle_timeout").unwrap();
-        rt.update(|s,_|{s.refresh();});settle(&mut rt);
-        assert_eq!(rt.state.pool_ui.selected_identity[&chat],fresh);
-        assert_eq!(dot(&rt).fill,c(SLOT_OFFLINE_BG));assert_eq!(dot(&rt).rect,before.rect);
-        capture(&mut rt,"slot-idle-timeout.png");
-        let (third,third_route)=store.connect_fresh_worker("gpt-6.2-sol",Some(4),None,None).unwrap();
-        rt.update(|s,_|{s.refresh();});settle(&mut rt);
-        assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
-        store.lifecycle_test_age_contact(&third_route.run_id).unwrap();
-        rt.update(|s,_|{s.refresh();});settle(&mut rt);
-        assert_eq!(dot(&rt).fill,c(SLOT_OFFLINE_BG));assert_eq!(dot(&rt).rect,before.rect);
-        rt.update(|s,_|s.send());settle(&mut rt);
-        let history=store.history(&chat).unwrap();assert_eq!(history.len(),1);assert!(!history[0].delivered);
-        assert_eq!(rt.state.pool_ui.selected_identity[&chat],third);
     }
 
     #[test]

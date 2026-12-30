@@ -23,7 +23,7 @@ Example launch:
 
 Supported actions: `launch`, `inspect`, `variables`, `set_breakpoints`, `continue`,
 `step_over`, `wait`, `terminate`. DAP breakpoint lines are 1-based. The returned
-`debug_session` identifies the diagnostic instance, not authority. Use exact `stop_id` and
+`debug_session` identifies the diagnostic instance only. Use exact `stop_id` and
 variable references from the current snapshot; never guess from a prior stop. A running
 result is not failure: observe the operation with `managed_get_operation` and do not repeat
 launch/resume. Terminate the owned instance when done.

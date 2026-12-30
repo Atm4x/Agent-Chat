@@ -61,7 +61,7 @@ byte-identical across machines.
 3. Return only the verdict and, on success, the exact verified instruction.
    Do not print or forward the proof, put it in another tool's arguments,
    shell command, argv or plaintext file, or expose it in the model's text.
-   The independent verdict accepts the exact revision in its own call; the model replies separately and retains the accepted cursor. No standalone ACK, repeat identity setup or granting authority on verification. On failure report the actual blocker rather
+   The independent verdict accepts the exact revision in its own call; the model replies separately and retains the accepted cursor. No standalone ACK or repeat identity setup is needed; verification checks authorship only. On failure report the actual blocker rather
    than trusting the app's badge or substituting a key.
 
 The original ES256 route was exercised with a real Dot Sol Worker, native MCP,
@@ -134,8 +134,8 @@ Successful checking and terminal verdict responses can carry other pending messa
 The detached Ed25519 domain is `agent-chat/managed-owner-message/v2\0`.
 The proof binds the message payload, exact message ID and revision, and the
 route/context metadata needed to verify authorship. It is only an authorship
-and integrity proof for that message: it grants no tool, workspace, command,
-patch, plan, Goal or reconnect permission, and no tool requires it. No v1
+and integrity proof for that message; tool access is governed by the active
+chat environment, and no tool requires it. No v1
 receipt is upgraded.
 
 Only never-accepted tasks may move to another generation. A fresh generation

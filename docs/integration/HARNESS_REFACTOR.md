@@ -26,7 +26,7 @@ to let an agent verify that a chat message was authored by Dots.
 - [x] Added `managed_reconnect`: any process can reattach to a slot with an active work session;
   the previous transport is fenced and the same session/assignment continues without owner
   confirmation or continuity headers.
-- [x] Active work survives transport loss; waiting for reconnect is bounded to 10 minutes.
+- [x] Active work survives transport loss without forced idle expiry; reconnect or an explicit new slot connection replaces the old session when needed.
 - [x] Slot reservation belongs only to the active session; switching work chat releases the old
   reservation and claims the new chat/slot.
 
@@ -87,3 +87,10 @@ to let an agent verify that a chat message was authored by Dots.
 - Binary test suite after cleanup: `516 passed, 0 failed, 37 ignored`. New harness tests
   cover connect/reconnect, chat switching, any-chat send/history, outside-work warning,
   cancel-turn UI/store behavior, signature-free coding tools, catalog annotations and config.
+- Removed permission-sounding response fields: work-turn/goal `execution_authority` is now
+  `owner_message_signed` (it only reports that no signed owner message is attached), historical
+  context uses `in_current_inbox`/`historical_context_note`, and history responses no longer
+  emit `conveys_authorization` or per-message `authority`.
+- Forced idle disconnects were fully removed: no background idle tick, idle deadline column,
+  reconnect timeout, `idle_timeout` reason, or `idle_expired` inbox response remains. Any newer
+  `managed_connect`/`managed_reconnect` may replace a stale session.

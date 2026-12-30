@@ -34,7 +34,7 @@ pub(crate) fn schema()->Value{json!({"type":"object","additionalProperties":fals
             "find":{"type":"string","minLength":1,"description":"Exact substring occurring only once in the existing string."},
             "replace":{"type":"string"},"value":{}},
         "oneOf":[{"required":["find","replace"],"not":{"required":["value"]}},{"required":["value"],"not":{"anyOf":[{"required":["find"]},{"required":["replace"]}]}}]}}},
-    "description":"Explicitly run a NEW operation on this same tool from a known terminal operation; require a fresh request_id and ordinary authorization. No automatic replay."
+    "description":"Explicitly run a NEW operation on this same tool from a known terminal operation; require a fresh request_id and normal active chat profile checks. No automatic replay."
 })}
 pub(crate) fn validate_form(name:&str,v:&Value)->Result<()> {
     if !SUPPORTED.contains(&name){return Ok(())}

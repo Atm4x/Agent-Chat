@@ -626,7 +626,7 @@ impl Store {
         tx.commit().map_err(err)?;
         Ok(
             serde_json::json!({"run_id":id,"invitation":invitation,"model":model,"role":role,"owner_host_read":owner_read,"owner_host_launch":owner_launch,
-            "idle_policy":{"first_seconds":pool::FIRST_IDLE_SECONDS,"after_finished_seconds":pool::NEXT_IDLE_SECONDS},"expires_at":expires_at,"device_id":self.device_id()}),
+            "expires_at":expires_at,"device_id":self.device_id()}),
         )
     }
 
@@ -922,9 +922,7 @@ impl Store {
             Self::check_pool_outbound(db,chat,Some(&a.id))?;
             return Ok(a.id);
         }
-        if control::idle_view(db,run,at)?.is_some_and(|i|i.expired) {
-            return Err("This Worker reached its idle limit. Restore it or choose another Worker; your draft is kept.".into());
-        }
+
         // Owner append, provenance, revision and signing use this same transaction.
         Self::assign_pool_db(db,run,chat,pool::WORKER).map(|a|a.id)
     }
@@ -985,9 +983,8 @@ impl Store {
         db.execute("UPDATE agents SET session=NULL WHERE id=?1", [&chat])
             .map_err(err)?;
         db.execute("UPDATE pool_worker_idle SET state=CASE state WHEN 'first' THEN state ELSE 'between' END,
-                     deadline=CASE state WHEN 'first' THEN deadline ELSE ?2 END,latest_message=NULL,
-                     claimed_through=NULL,finished_through=NULL WHERE run_id=?1",
-            params![run,now()+pool::NEXT_IDLE_SECONDS]).map_err(err)?;
+                     latest_message=NULL,claimed_through=NULL,finished_through=NULL WHERE run_id=?1",
+            [run]).map_err(err)?;
         audit(
             db,
             run,
@@ -1250,7 +1247,7 @@ impl Store {
                  WHERE o.run_id=r.id AND o.assignment_id=a.id AND p.status='running'
                     AND NOT EXISTS(SELECT 1 FROM pool_signed_patch_plans pp WHERE pp.operation_id=p.message_id)),
                (SELECT phase FROM pool_stop_requests WHERE run_id=r.id AND phase IN ('pending','accepted')),
-               w.state,w.deadline,coalesce(ch.state IN ('pending','accepted'),0),
+               w.state,NULL,coalesce(ch.state IN ('pending','accepted'),0),
                    coalesce(w.latest_message,0)>coalesce(w.finished_through,0),
                ch.id,CASE WHEN ch.owner_cancelled=1 THEN 'cancelled' ELSE ch.state END,
                (SELECT coalesce(v.preview ->> '$.operation.tool.name',v.preview ->> '$.operation.kind','tool')
@@ -1376,7 +1373,6 @@ impl Store {
                     inbox_receipt: r.get(24)?,
                     stop_phase: r.get(16)?,
                     worker_state: r.get(17)?,
-                    idle_deadline: r.get(18)?,
                     replacement_in_progress: r.get(19)?,
                     pending_owner_work:r.get(20)?,
                     worker_connect_blocker:None,
@@ -1437,7 +1433,6 @@ impl Store {
                         access_root: None,
                         stop_phase: None,
                         worker_state: None,
-                        idle_deadline: None,
                         pending_owner_work:false,
                         worker_connect_blocker:None,
                         replacement_in_progress: false,
@@ -1505,13 +1500,6 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn lifecycle_test_expire_invitation(&self,run:&str)->Result<()> {
         self.0.lock().unwrap().execute("UPDATE pool_runs SET invitation_expires_at=unixepoch()-1 WHERE id=?1",[run]).map_err(err)?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lifecycle_test_make_idle_due(&self,run:&str)->Result<()> {
-        self.0.lock().unwrap().execute("UPDATE pool_worker_idle SET deadline=unixepoch()
-             WHERE run_id=?1 AND state<>'working'",[run]).map_err(err)?;
         Ok(())
     }
 
@@ -1610,7 +1598,7 @@ impl Store {
         let native_workspace = |write_policy: &str| serde_json::json!({
             "route":"use_host_provided_coding_tools",
             "availability":"not_visible_to_agent_chat",
-            "authority":"host_enforces_its_existing_workspace_and_approvals",
+            "host_enforcement":"host_enforces_its_existing_workspace_and_approvals",
             "agent_chat_folder_required":false,
             "agent_chat_project_write_policy":write_policy,
             "enforces_native_effects":false,
@@ -1729,7 +1717,7 @@ impl Store {
         let db=self.0.lock().unwrap();let r=check_runtime(&db,run,token)?;let a=check_assignment(&db,&r,assignment)?;
         let mut q=db.prepare("SELECT m.id,m.text,c.reason FROM pool_slot_context c JOIN messages m ON m.id=c.message_id WHERE c.chat_id=?1 AND m.id<=?2 AND NOT EXISTS(SELECT 1 FROM pool_reservation_owner_tasks t WHERE t.message_id=m.id AND t.finished_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.message_id=m.id AND b.run_id=?3) AND EXISTS(SELECT 1 FROM pool_slot_reservations q JOIN pool_runs r ON r.slot=q.slot WHERE q.chat_id=c.chat_id AND r.id=?3) ORDER BY m.id DESC LIMIT 8").map_err(err)?;
         let mut rows=Vec::new();let mut bytes=0;
-        for row in q.query_map(params![a.chat_id,a.after_id,run],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(err)?{let (id,text,reason)=row.map_err(err)?;bytes+=text.len();if !rows.is_empty()&&bytes>192*1024{break;}rows.push(serde_json::json!({"message_id":id,"text":text,"reason":reason,"effective_authority":false}));}
+        for row in q.query_map(params![a.chat_id,a.after_id,run],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(err)?{let (id,text,reason)=row.map_err(err)?;bytes+=text.len();if !rows.is_empty()&&bytes>192*1024{break;}rows.push(serde_json::json!({"message_id":id,"text":text,"reason":reason,"in_current_inbox":false}));}
         rows.reverse();Ok(serde_json::json!(rows))
     }
 
@@ -3913,8 +3901,7 @@ mod tests {
         assert_eq!(free["state"],"available");
         assert!(free["assignment"].is_null());
         assert_eq!(free["idle"]["state"],"between");
-        let remain=free["idle"]["deadline_unix"].as_i64().unwrap()-now();
-        assert!((899..=900).contains(&remain));
+        assert!(free["idle"].get("deadline_unix").is_none());
         let fresh=s.send_user_to_recipient(other,Some(to),"Different chat task",&[],None).unwrap();
         let fresh_state=s.pool_runtime_state(&run,&w.runtime_token).unwrap();
         let fresh_assignment=fresh_state["assignment"]["id"].as_str().unwrap();

@@ -1,4 +1,4 @@
-//! Durable goal coordination metadata. Never dispatches a host or authorizes an effect.
+//! Durable goal coordination metadata. Never dispatches a host or changes the chat profile.
 use super::*;
 use serde::{Deserialize,Serialize};
 use serde_json::{json as j,Value};
@@ -42,7 +42,7 @@ impl GoalBoard {
         loop{let n=sorted.len();for t in &self.tasks {if t.depends.iter().chain(t.fallback_for.iter()).all(|d|sorted.contains(d))&&self.tasks.iter().filter(|x|x.parent.as_deref()==Some(&t.id)).all(|x|sorted.contains(&x.id)){sorted.insert(t.id.clone());}}if sorted.len()==n{break;}}
         if sorted.len()!=self.tasks.len(){return Err("Goal dependency cycle".into());}Ok(())
     }
-    fn output(&self)->Value{let mut b=serde_json::to_value(self).expect("goal metadata serializable");b["ready"]=j!(self.tasks.iter().filter(|t|self.ready(t)).map(|t|&t.id).collect::<Vec<_>>()); b["acceptance_met"]=j!(self.done());b["stalled"]=j!(self.state=="active"&&!self.done()&&!self.tasks.iter().any(|t|self.ready(t))&&!self.progress.values().any(|p|p.state=="active"));b["execution_authority"]=j!(false);b}
+    fn output(&self)->Value{let mut b=serde_json::to_value(self).expect("goal metadata serializable");b["ready"]=j!(self.tasks.iter().filter(|t|self.ready(t)).map(|t|&t.id).collect::<Vec<_>>()); b["acceptance_met"]=j!(self.done());b["stalled"]=j!(self.state=="active"&&!self.done()&&!self.tasks.iter().any(|t|self.ready(t))&&!self.progress.values().any(|p|p.state=="active"));b["owner_message_signed"]=j!(false);b}
 }
 impl Store {
     pub(super) fn init_goals(db:&Connection)->Result<()> {db.execute_batch("CREATE TABLE IF NOT EXISTS work_goals(chat TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS work_goal_archive(goal TEXT PRIMARY KEY,chat TEXT NOT NULL,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS work_goal_receipts(goal TEXT NOT NULL,request TEXT NOT NULL,input TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(goal,request));").map_err(err)}
@@ -130,7 +130,7 @@ impl Store {
             let rows=q.query_map([&a.chat_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;if rows.len()==1{goal_chat=rows[0].0.clone();(from_json(&rows[0].1)?,false)}else if rows.is_empty(){(existing.ok_or("No unique approved goal in this assigned worker chat")?,true)}else{return Err("Multiple approved goals in this worker chat".into());}
         };
         if action=="current_task"{let target=p["chat_id"].as_str().unwrap_or(&a.chat_id);if target!=a.chat_id&&(!coordinator||g.state=="draft"||!g.tasks.iter().any(|t|t.worker_chat==target)){return Err("Current task lookup is outside this goal's approved participant scope".into());}
-            let tasks=g.tasks.iter().filter(|t|t.worker_chat==target&&g.state_of(&t.id)=="active").map(|t|j!({"task":t,"progress":g.progress.get(&t.id)})).collect::<Vec<_>>();let route=tx.query_row("SELECT a.id,a.run_id,r.phase FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=?1 AND a.ended_at IS NULL",[target],|r|Ok(j!({"assignment_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"phase":r.get::<_,String>(2)?}))).optional().map_err(err)?;return Ok(j!({"goal_id":g.id,"objective":g.objective,"goal_state":g.state,"revision":g.revision,"chat_id":target,"current_tasks":tasks,"route":route,"execution_authority":false}));}
+            let tasks=g.tasks.iter().filter(|t|t.worker_chat==target&&g.state_of(&t.id)=="active").map(|t|j!({"task":t,"progress":g.progress.get(&t.id)})).collect::<Vec<_>>();let route=tx.query_row("SELECT a.id,a.run_id,r.phase FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=?1 AND a.ended_at IS NULL",[target],|r|Ok(j!({"assignment_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"phase":r.get::<_,String>(2)?}))).optional().map_err(err)?;return Ok(j!({"goal_id":g.id,"objective":g.objective,"goal_state":g.state,"revision":g.revision,"chat_id":target,"current_tasks":tasks,"route":route,"owner_message_signed":false}));}
         if !coordinator{
             if action=="status"{let mut visible=g.clone();visible.tasks.retain(|t|t.worker_chat==a.chat_id);visible.progress.retain(|id,x|visible.tasks.iter().any(|t|&t.id==id)&&x.assignment.as_deref()==Some(&a.id));let mut out=visible.output();out["ready"]=j!([]);out["acceptance_met"]=j!(g.done());out["cursor"]=j!(super::pool_control::hash(&json(&out)?));return Ok(out);}
             if action!="progress"&&action!="start_next"&&!(action=="report"&&matches!(p["status"].as_str(),Some("blocked"|"failed"))){return Err("Worker may report progress/blocker/failure only for its own claimed goal task; coordinator owns acceptance and scheduling".into());}
@@ -175,6 +175,6 @@ impl Store {
                 }x.state=state.into();x.evidence=Some(note.into());x.ended=Some(crate::approval::now());},
             _=>return Err("Goal action unavailable; use local owner controls for approval/pause/cancel/finish".into())
         }
-        g.revision+=1;g.updated=crate::approval::now();if g.state=="active"&&g.done(){g.state="done".into();}Self::save_goal(&tx,&goal_chat,&g)?;let mut result=if coordinator{g.output()}else{j!({"goal_id":g.id,"revision":g.revision,"recorded":true,"execution_authority":false})};if let Some(turn)=started_turn{result["logical_turn_id"]=j!(turn);}tx.execute("INSERT INTO work_goal_receipts VALUES(?1,?2,?3,?4)",params![g.id,request,input,json(&result)?]).map_err(err)?;tx.commit().map_err(err)?;drop(db);if started_turn.is_some(){self.bump_agent_pass_generation();}self.notify_goal();Ok(result)
+        g.revision+=1;g.updated=crate::approval::now();if g.state=="active"&&g.done(){g.state="done".into();}Self::save_goal(&tx,&goal_chat,&g)?;let mut result=if coordinator{g.output()}else{j!({"goal_id":g.id,"revision":g.revision,"recorded":true,"owner_message_signed":false})};if let Some(turn)=started_turn{result["logical_turn_id"]=j!(turn);}tx.execute("INSERT INTO work_goal_receipts VALUES(?1,?2,?3,?4)",params![g.id,request,input,json(&result)?]).map_err(err)?;tx.commit().map_err(err)?;drop(db);if started_turn.is_some(){self.bump_agent_pass_generation();}self.notify_goal();Ok(result)
     }
 }

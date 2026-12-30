@@ -1,7 +1,7 @@
 # Agent Chat MCP annotations
 
 [Official MCP explanation](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/).
-Hints describe effects, not authority. They do not change Agent Chat authentication or execution policy.
+Hints describe tool effects only. They do not change Agent Chat authentication or the active chat environment.
 MCP interprets destructive and idempotent hints only on non-read-only tools; Agent Chat always emits
 four Boolean fields. A hint is not a retry guarantee. Take the broadest allowed behavior and be
 conservative when a downstream system can act independently. A local heartbeat or event is a write.
@@ -33,8 +33,8 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_wait` | false | true | false | false | Can cancel an existing cell with terminate=true; otherwise polls with runtime validation. |
 | `managed_exec_command` | false | true | false | true | Runs process code that can overwrite files and contact external endpoints in the widest profile. |
 | `managed_get_plan` | false | false | false | false | Read of the stored plan through live assignment validation with a possible heartbeat update. |
-| `managed_goal_create` | false | false | false | false | Creates model-authored goal metadata and a local logical turn in the exact assigned chat; no execution authority. |
-| `managed_goal_edit` | false | false | false | false | Edits goal backlog and records exact ready task claims without dispatching hosts or granting authority. |
+| `managed_goal_create` | false | false | false | false | Creates model-authored goal metadata and a local logical turn in the exact assigned chat. |
+| `managed_goal_edit` | false | false | false | false | Edits goal backlog and records exact ready task claims without dispatching hosts. |
 | `managed_goal_status` | false | false | false | false | Reads goal state or waits on bounded local receipt notifications in an authenticated assignment. |
 | `managed_goal_current_task` | false | false | false | false | Reads current task metadata in the exact approved goal participant route. |
 | `managed_goal_control` | false | false | false | false | Updates goal progress, evidence, lifecycle and local work turns without executing effects or launching hosts. |
@@ -57,10 +57,10 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_read_inbox` | false | false | false | false | Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect. |
 | `managed_disconnect` | false | false | false | false | Ends only its own authenticated local session; deliberate Worker stop retains prior effects and pending owner context without declaring host termination. |
 | `managed_get_project_context` | false | false | false | false | Reads current project context after delivery; runtime validation may update heartbeat. |
-| `managed_request_owner_authorization` | false | false | false | false | Adds a request for the owner and validates the runtime heartbeat; does not grant authorization. |
-| `managed_report_signature_check` | false | false | false | false | Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. After exact recovery, a fresh verified current owner instruction may terminally supersede unavailable historical signatures; returned recovery_superseded_messages are NOT acknowledged or verified. No authorization effect. |
+| `managed_request_owner_authorization` | false | false | false | false | Adds a request to enable message signing for new outgoing messages and validates the runtime heartbeat. |
+| `managed_report_signature_check` | false | false | false | false | Starts checking and returns scoped proof, or records the independent terminal verdict and accepts the exact verified revision. May deliver other pending inbox items without accepting them. After exact recovery, a fresh verified current owner instruction may terminally supersede unavailable historical signatures; returned recovery_superseded_messages are NOT acknowledged or verified. Records message-authorship verification only; the active chat profile governs tools. |
 | `managed_send_message` | false | false | false | false | Appends a public reply to the current chat or an explicitly chosen chat. |
-| `managed_set_chat_title` | false | false | false | false | Renames only the current Worker chat after acceptance of its active task; no message history or permissions change. |
+| `managed_set_chat_title` | false | false | false | false | Renames only the current Worker chat after acceptance of its active task; does not change message history. |
 | `managed_find_repository` | false | false | false | false | Searches bounded local workspace roots after runtime validation and may update last_seen. |
 | `managed_read_history` | false | false | false | false | Pages conversation after runtime validation and may update heartbeat. |
 | `managed_preview_ui` | true | false | true | false | Renders supplied markup in an isolated in-memory chat renderer; no input events or stored messages. |

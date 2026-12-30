@@ -181,12 +181,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool_demo::harness(&store,id,&format!("http://{addr}/mcp"),*real_owner,*private_ipc).map_err(std::io::Error::other)?;
     }
     println!("MCP listening at http://{addr}/mcp");
-    let idle_store=store.clone();
-    rt.spawn(async move {
-        let mut tick=tokio::time::interval(std::time::Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {tick.tick().await;if let Err(e)=idle_store.tick_pool_idle(){eprintln!("Agent pool idle check: {e}");}}
-    });
     let server = store.clone();
     rt.spawn(async move {
         if let Err(e) = mcp::serve(server, listener).await {

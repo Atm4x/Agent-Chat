@@ -727,7 +727,7 @@ mod tests {
         let assignment=exact.assignment.unwrap();
         assert_ne!(assignment.id,original.1);assert_eq!(provenance(&store),original);
         assert!(store.managed_inbox(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap().is_empty());
-        let context=store.reserved_historical_context(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["effective_authority"],false);
+        let context=store.reserved_historical_context(&exact.run_id,&exact.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["in_current_inbox"],false);
     }
 
     #[test]

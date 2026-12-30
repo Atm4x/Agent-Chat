@@ -503,7 +503,7 @@ mod historical_address_tests {
         let actual=store.fixture_connect_identity(&id,None).unwrap();
         let assignment=actual.assignment.unwrap();
         let rows=store.managed_inbox(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();
-        assert!(rows.is_empty());let context=store.reserved_historical_context(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["effective_authority"],false);
+        assert!(rows.is_empty());let context=store.reserved_historical_context(&actual.run_id,&actual.runtime_token,&assignment.id).unwrap();assert_eq!(context[0]["message_id"],mid);assert_eq!(context[0]["in_current_inbox"],false);
         drop(store);
         let _=std::fs::remove_file(path);
     }

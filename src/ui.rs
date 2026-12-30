@@ -1439,7 +1439,7 @@ fn identity_card(s: &State, agent: &str, r: &crate::identity::Record, show_sourc
     use crate::identity::{Kind, LocalAction, StatusScope};
     let (title, effect) = match &r.request.kind {
         Kind::DelegateMessages { .. } => ("Sign messages for this chat?", "Windows Hello unlocks temporary signing for what you send in this chat, for at most 1 hour. It does not approve any action or grant access."),
-        Kind::Register => ("Confirm your public key", "Shares proof that you control this key with the named verifier. It grants no permissions."),
+        Kind::Register => ("Confirm your public key", "Shares proof that you control this key with the named verifier. It is separate from tool access."),
         Kind::ConfirmMessage { .. } => ("Confirm this message", "Signs this exact message only. It does not authorize an action."),
         Kind::ApproveProposal { .. } => ("Confirm this exact proposal?", "This signs the proposal shown below. It runs nothing and does not change external permissions."),
         Kind::ApproveAction { action: LocalAction::ReadConnectionStatus { scope: StatusScope::ThisAgentSession }, .. } =>

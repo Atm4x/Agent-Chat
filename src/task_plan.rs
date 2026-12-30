@@ -1,4 +1,4 @@
-//! Chat-local planning metadata. It grants no permissions and schedules no work.
+//! Chat-local planning metadata; it does not schedule work or change the chat profile.
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,7 +32,7 @@ pub(crate) struct Plan {
     pub task_state: Option<TaskState>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub cancelled_at: Option<u64>,
-    /// Author of the last metadata edit, never owner instruction authority.
+    /// Author of the last metadata edit; not a signed owner message.
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub authored_by: Option<PlanAuthor>,
 }

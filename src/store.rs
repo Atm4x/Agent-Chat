@@ -392,7 +392,7 @@ impl Store {
     pub(crate) fn app_shutdown_signal(&self)->Option<serde_json::Value>{
         self.3.closing_at.get().map(|started|serde_json::json!({
             "messages":[],"message":null,"events":[],"control_events":[],
-            "timed_out":false,"time_out":false,"idle_expired":false,"pending":false,
+            "timed_out":false,"time_out":false,"pending":false,
             "server_event":{"kind":"app_closing","version":1,"app_instance_id":self.instance_id(),
              "remaining_ms":SHUTDOWN_DRAIN.saturating_sub(started.elapsed()).as_millis() as u64,
              "source":"local_lifecycle","host_stopped":false,"retry_same_instance":false},

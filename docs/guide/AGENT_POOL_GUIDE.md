@@ -13,8 +13,8 @@
    required. Any local process may occupy a slot.
 4. After transport loss, any process calls `managed_reconnect(slot_id?, ...)` to reattach to the
    slot's active work session. The same work turn, chat and operation receipts continue. An
-   active work turn waits about 10 minutes for reconnect, then expires; a new turn can be
-   started with `managed_start_work`.
+   active work turn persists across transport loss; reconnect later or connect again to the
+   same slot to replace a stale session. No forced idle timeout disconnects a connected agent.
 5. A chat is a conversation plus an environment profile (workspace, write policy, command
    profile, timeout). It reserves a slot only for the active work session. Starting a turn in a
    chat with `managed_start_work(chat_id?)` makes the turn inherit that chat's profile.

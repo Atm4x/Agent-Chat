@@ -32,9 +32,7 @@ pub const MODELS: &[(&str, &str)] = &[
 ];
 pub const WORKER: &str = "worker";
 pub const LEADER: &str = "leader";
-pub const FIRST_IDLE_SECONDS: i64 = 20 * 60;
-pub const NEXT_IDLE_SECONDS: i64 = 15 * 60;
-pub const IDLE_DISCONNECT_GRACE_SECONDS: i64 = 90;
+
 
 pub fn model_label(id: &str) -> &str {
     MODELS.iter().find(|m| m.0 == id).map_or(id, |m| m.1)
@@ -103,7 +101,6 @@ pub struct Slot {
     pub access_root: Option<String>,
     pub stop_phase: Option<String>,
     pub worker_state: Option<String>,
-    pub idle_deadline: Option<i64>,
     pub pending_owner_work: bool,
     pub worker_connect_blocker: Option<String>,
     pub replacement_in_progress: bool,

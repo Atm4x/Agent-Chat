@@ -62,7 +62,7 @@ fn prior_public_text(raw:&[u8],byte_limit:usize)->(String,bool) {
 
 // Return a canonical, bounded projection of published static scenes only.
 // Historical action/resource handles, inline assets and executable bindings
-// are deliberately ineligible; this result can never be used as task authority.
+// are deliberately ineligible; this result is only prior display content.
 fn prior_static_visuals(raw:&[u8])->Vec<Value>{
     use crate::message_format::{Part,compile_visual};
     use agent_chat_presentation::ui_source::Source;
@@ -592,7 +592,7 @@ impl Store {
         Ok(
             json!({"assignment_id":a.id,"chat_id":a.chat_id,"messages":page,
            "next_before_id":if more {cursor}else{None},"has_more":more,
-           "history_before_assignment_hidden":true,"conveys_authorization":false,"affects_delivery_receipts":false}),
+           "history_before_assignment_hidden":true,"affects_delivery_receipts":false}),
         )
     }
 
@@ -653,13 +653,13 @@ impl Store {
             messages.push(json!({"id":id,"author":author,
               "kind":if kind.as_deref()==Some("intermediate"){"intermediate"}else{"message"},
               "text":text,
-              "truncated":cropped,"filtered":trimmed,"authority":"context_only",
+              "truncated":cropped,"filtered":trimmed,
               "document":document,"static_visuals":if include_visuals&&published{prior_static_visuals(&raw)}else{Vec::new()}}));
             cursor=Some(id);
         }
         Ok(json!({"view":"prior_public_chat_context","chat_id":a.chat_id,"assignment_id":a.id,
             "messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,
-            "conveys_authorization":false,"affects_delivery_receipts":false}))
+            "affects_delivery_receipts":false}))
     }
     /// Any authenticated slot session may read public history of any existing
     /// chat. Delivery receipts and assignments are untouched.
@@ -687,7 +687,7 @@ impl Store {
             messages.push(json!({"id":id,"role":role,"author":author,"text":bounded,"kind":kind,"truncated":bytes_len>=65536}));
             bytes+=bytes_len;cursor=Some(id);
         }
-        Ok(json!({"chat_id":chat,"messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,"conveys_authorization":false,"affects_delivery_receipts":false}))
+        Ok(json!({"chat_id":chat,"messages":messages,"next_before_id":if more{cursor}else{None},"has_more":more,"affects_delivery_receipts":false}))
     }
     pub(crate) fn verify_pool_leader_assignment(
         &self,

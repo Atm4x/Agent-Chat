@@ -288,9 +288,9 @@ mod approval_reload_experiment {
         let run=connection["run_id"].as_str().expect("fixture run ID");let binding=store.assign_pool_runtime(run,&chat).unwrap();
         let delivered=call(&mut rpc,"managed_read_inbox",json!({"wait_ms":0}));assert_eq!(delivered["assignment_id"],binding.id);
         assert_eq!(delivered["messages"].as_array().unwrap().len(),0);
-        let turn=call(&mut rpc,"managed_start_work",json!({}));assert!(turn["logical_turn_id"].is_number());assert_eq!(turn["execution_authority"],false);
+        let turn=call(&mut rpc,"managed_start_work",json!({}));assert!(turn["logical_turn_id"].is_number());assert_eq!(turn["owner_message_signed"],false);assert!(turn.get("execution_authority").is_none());
         let replay=call(&mut rpc,"managed_start_work",json!({}));assert_eq!(turn["logical_turn_id"],replay["logical_turn_id"]);
-        let goal=call(&mut rpc,"managed_goal_create",json!({"goal_parameters":{"objective":"Fixture goal","request_id":"native-catalog-goal"}}));assert_eq!(goal["logical_turn_id"],turn["logical_turn_id"]);assert_eq!(goal["execution_authority"],false);
+        let goal=call(&mut rpc,"managed_goal_create",json!({"goal_parameters":{"objective":"Fixture goal","request_id":"native-catalog-goal"}}));assert_eq!(goal["logical_turn_id"],turn["logical_turn_id"]);assert_eq!(goal["owner_message_signed"],false);assert!(goal.get("execution_authority").is_none());
         eprintln!("ISOLATED NATIVE WORK TURN and GOAL created without owner message or model turn");
         drop(rpc);store.begin_app_shutdown();server.abort();let _=server.await;
     }

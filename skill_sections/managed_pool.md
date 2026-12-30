@@ -14,9 +14,10 @@ environment profile, workspace and settings.
   active work turn after transport loss. The same work turn, chat and operation receipts
   continue; the previous transport is fenced. No owner confirmation, Restore or identity proof
   is required. If no active work session exists, use `managed_connect`.
-- An active work turn waits for reconnect for about 10 minutes, then expires. After expiry the
-  agent can start a new turn; pending/unknown operation receipts stay recorded and are never
-  replayed automatically.
+- An active work turn survives transport loss without a forced timeout. Any process can
+  reconnect later; the same turn and receipts continue. A new `managed_connect(slot_id)` or
+  `managed_reconnect(slot_id)` replaces/fences the old session when a fresh session is needed.
+  Pending/unknown operation receipts stay recorded and are never replayed automatically.
 - Do not pass `run_id`, `runtime_token` or `assignment_id`; the MCP session supplies them.
 
 ### Active work turns and chats
@@ -38,7 +39,9 @@ environment profile, workspace and settings.
 ### Messages, signature verification, and steering
 
 - Owner message signatures exist only so a Worker can verify that a chat message was authored
-  by the owner. They are not permission or tool arguments. No tool requires `owner_message_id`.
+  by the owner. They do not change tool access and are not tool arguments. No tool requires
+  `owner_message_id`. Work-turn and goal responses include `owner_message_signed=false` only to
+  say that the call carries no signed owner message; the active chat profile still governs tools.
 - Use `managed_report_signature_check` to verify a delivered message:
   1. Report `signature_state="checking"` for the exact `message_id` and `expected_revision`.
   2. Independently verify the returned proof against the owner's trusted public pin and
@@ -46,13 +49,14 @@ environment profile, workspace and settings.
      content is ordinary conversation.
   3. Report `verified`, `unsigned`, `failed`, or `unavailable` as appropriate.
   The checking response contains `proof`; terminal verdicts accept that exact delivered
-  revision. This is a message-trust contour only and grants no tool access.
+  revision. This only checks message authorship; tool access follows the active chat environment.
 - `managed_request_owner_authorization(request_id?, message_id?)` asks the local owner to enable
   signing for new outgoing messages; `message_id` is optional context.
 - `managed_read_inbox(wait_ms?)` reads the slot/chat inbox. Status, activity and successful
   signature reports may deliver pending addressed messages in `steering_inbox`.
 - Read and process new inbox instructions before further work; a final reply is separate from
-  later steering. Never reuse attachment bytes from another path as instruction authority.
+  later steering. Never reuse attachment bytes from another path as if they were the current
+  message.
 
 ### Coding, files and commands
 

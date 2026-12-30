@@ -42,9 +42,9 @@ A confirmed MCP transport loss leaves the active work session open in a waiting
 state. Any local process can call `managed_reconnect(slot_id?, ...)` to reattach
 to that slot; the previous transport is fenced, while the same work turn, chat
 environment and operation receipts continue. No owner confirmation, continuity
-header, identity proof or owner message is required. The work session waits about
-10 minutes for reconnect, then expires; a new turn can be started with
-`managed_start_work(chat_id?)`.
+header, identity proof or owner message is required. There is no forced idle timeout:
+a later reconnect resumes the session, and an explicit new connect/reconnect to the
+slot replaces the old transport when needed.
 
 Work tools run even outside an active work turn. Such calls are recorded and return
 an `outside_work_warning`; pass `outside_work_aware=true` to acknowledge and silence
@@ -98,7 +98,8 @@ After transport loss, any process calls **managed_reconnect(slot_id?, model?,
 agent_name?, wait_ms?)** to reattach to a slot with an active work session. The
 previous transport is fenced; the same active turn, chat environment, assignment and
 operation receipts continue. If no resumable session exists, use `managed_connect`.
-A work session waits about 10 minutes for reconnect, then expires.
+There is no forced inactivity timeout; a stale session is replaced by a new connection
+to the same slot.
 
 The isolated, stateful HTTP transport retains idle sessions for up to 60 minutes
 rather than RMCP's five-minute default. Agent Chat does not restore model inference
@@ -223,7 +224,7 @@ does not infer effects from shell text or establish a sandbox. Per-process
 execution timeout begins when the command runs; the independently bounded
 queue deadline and exact lease/epoch/profile/stop checks remain.
 A previously accepted queued operation does not expire merely from stale UI
-presence; a closed transport or changed authority still prevents launch.
+presence; a closed transport or changed runtime profile/lease still prevents launch.
 
 Check **steering** after every response. A wait can return early without
 canceling admitted work. Where possible, keep a separate authenticated inbox
@@ -336,4 +337,4 @@ proof does not grant or limit access; the active chat environment is the only to
 
 ### Independent presentation lifecycle
 
-`managed_start_work(chat_id?)` starts or returns the active work turn and may switch the slot to a chosen chat, inheriting that chat's environment. A normal final closes the turn; transport loss pauses it and `managed_reconnect` resumes it until the 10-minute wait expires. `managed_update_plan` has a distinct durable plan ID and revision; `expected_revision` and `request_id` are optional and any agent may target any existing chat. Plans, goals and work turns are presentation/organization metadata, not execution grants; only the chat environment limits tools.
+`managed_start_work(chat_id?)` starts or returns the active work turn and may switch the slot to a chosen chat, inheriting that chat's environment. A normal final closes the turn; transport loss pauses it and `managed_reconnect` resumes it; a new connect/reconnect to the slot replaces a stale session. `managed_update_plan` has a distinct durable plan ID and revision; `expected_revision` and `request_id` are optional and any agent may target any existing chat. Plans, goals and work turns are presentation/organization metadata, not execution grants; only the chat environment limits tools.
