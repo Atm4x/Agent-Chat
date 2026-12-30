@@ -31,7 +31,16 @@ const STEPS:&[Step]=&[
     Step{version:21,name:"code-source-wire-budget",run:code_source_wire_budget},
     Step{version:22,name:"slot-chat-reservations",run:slot_chat_reservations},
     Step{version:23,name:"reservation-owner-message-v2",run:reservation_owner_message_v2},
+    Step{version:24,name:"explicit-worker-generation-stop",run:worker_generation_stop},
 ];
+
+fn worker_generation_stop(db:&Connection)->Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pool_worker_generation_stops(
+        run_id TEXT PRIMARY KEY REFERENCES pool_runs(id) ON DELETE CASCADE,
+        assignment_id TEXT NOT NULL REFERENCES pool_assignments(id) ON DELETE CASCADE,
+        stopped_at INTEGER NOT NULL
+    );").map_err(err)
+}
 
 /// A signed reservation has a unique lifetime independent of its reusable slot.
 /// Do not upgrade any legacy receipt; a v2 row can only come from a new owner send.
@@ -702,7 +711,7 @@ mod tests {
             assert_eq!(snapshot.slots[0].run_id,current);
             assert_eq!(provenance(&store),original);
             assert_eq!(store.history(&chat).unwrap().iter().map(|m|(m.id,m.delivered)).collect::<Vec<_>>(),vec![(mid,false)]);
-            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),23);
+            assert_eq!(store.0.lock().unwrap().query_row("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1",[],|r|r.get::<_,i64>(0)).unwrap(),STEPS.len() as i64);
         }
         let store=Store::open_with_desktop(&path,true).unwrap();
         let (_,unrelated_connected)=store.connect_fresh_worker("gpt-6.2-sol",None,None,Some(&unrelated)).unwrap();
@@ -1048,7 +1057,7 @@ mod tests {
             let kinds:Vec<(String,String)>={let mut stmt=db.prepare("SELECT e.kind,o.source FROM messages m JOIN inbox_entries e ON e.message_id=m.id JOIN pool_message_origin o ON o.message_id=m.id WHERE m.id IN(?1,?2) ORDER BY m.id").unwrap();stmt.query_map(params![first,second],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()};
             assert_eq!(kinds,vec![("dot".into(),"dot".into()),("dot".into(),"dot".into())]);
             assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
-            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),23);
+            assert_eq!(db.query_row("SELECT max(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0)).unwrap(),STEPS.len() as i64);
         }
         drop(store);
         let reopened=Store::open_with_desktop(&path,true).unwrap();

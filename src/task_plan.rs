@@ -27,13 +27,20 @@ pub(crate) struct Plan {
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub owner_message_id: Option<i64>,
     #[serde(default, skip_serializing_if="Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
     pub task_state: Option<TaskState>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub cancelled_at: Option<u64>,
+    /// Author of the last metadata edit, never owner instruction authority.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub authored_by: Option<PlanAuthor>,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PlanAuthor { pub role: String, pub chat_id: String }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum TaskState { Active, NewerInstruction, Finished, AssignmentEnded, Cancelled }
+pub(crate) enum TaskState { Active, NewerInstruction, Finished, AssignmentEnded, Cancelled, Archived }
 
 fn text(s: &str, n: usize) -> bool {
     !s.is_empty()
@@ -83,8 +90,10 @@ impl Plan {
             work_context,
             verification_note,
             owner_message_id:None,
+            plan_id:None,
             task_state:None,
             cancelled_at:None,
+            authored_by:None,
         })
     }
 }

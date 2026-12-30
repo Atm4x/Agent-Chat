@@ -420,12 +420,24 @@ mod tests{
         let folder=Fixture::new();fs::create_dir(&folder.0).unwrap();
         let other="[mcp_servers.other] # untouched\nurl = 'https://example.test/mcp'\n";
         let tail="\n# neighboring comment\n[mcp_servers.next]\ncommand = 'fixture'\n";
-        let mut names=TOOLS.iter().copied().filter(|n|!matches!(*n,"managed_admin_action"|"managed_lsp"|"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();
+        let added=["managed_start_work","managed_goal_create","managed_goal_edit","managed_goal_status","managed_goal_current_task","managed_goal_control"];
+        let registration_47=TOOLS.iter().copied().filter(|n|!added.contains(n)).collect::<Vec<_>>();assert_eq!(registration_47.len(),47);
+        assert!(added.iter().all(|name|TOOLS.contains(name)));
+        // Exact previous owned registration (enabled, canonical parallel
+        // option) is stale solely because its 47-name allowlist omits Goal.
+        let canonical_old=format!("{other}\n[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = true\nenabled_tools = {}\nsupports_parallel_tool_calls = true\n{tail}",serde_json::to_string(&registration_47).unwrap());
+        fs::write(folder.config(),&canonical_old).unwrap();
+        assert_eq!(run_at(&folder.0,Action::Inspect,false).status,Status::UpgradeAvailable);
+        assert_eq!(fs::read_to_string(folder.config()).unwrap(),canonical_old);
+        assert_eq!(run_at(&folder.0,Action::Connect,true),Report::new(Status::Configured,Detail::Connected));
+        let upgraded=fs::read_to_string(folder.config()).unwrap();assert!(upgraded.starts_with(other)&&upgraded.ends_with(tail));
+        assert_eq!(classify(&upgraded.parse::<DocumentMut>().unwrap()),Status::Configured);
+        let mut names=registration_47.iter().copied().filter(|n|!matches!(*n,"managed_admin_action"|"managed_lsp"|"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();
         names.extend(["managed_host_bind_sender","managed_host_send_signed","managed_dot_access_challenge","managed_dot_access_submit","managed_dot_access_status","managed_dot_access_action","managed_dot_chat_action","managed_dot_slot_action"]);
         assert_eq!(names.len(),50);
-        let prior=TOOLS.iter().copied().filter(|n|!matches!(*n,"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();assert_eq!(prior.len(),44);
-        let immediately_previous=TOOLS.iter().copied().filter(|n|*n!="managed_list_operations").collect::<Vec<_>>();assert_eq!(immediately_previous.len(),46);
-        for names in [names,prior,immediately_previous,vec!["arbitrary_old_tool","managed_status"]]{
+        let prior=registration_47.iter().copied().filter(|n|!matches!(*n,"managed_set_chat_title"|"managed_dap"|"managed_list_operations")).collect::<Vec<_>>();assert_eq!(prior.len(),44);
+        let immediately_previous=registration_47.iter().copied().filter(|n|*n!="managed_list_operations").collect::<Vec<_>>();assert_eq!(immediately_previous.len(),46);
+        for names in [names,prior,immediately_previous,registration_47,vec!["arbitrary_old_tool","managed_status"]]{
             let base=format!("{other}\n[mcp_servers.agent_chat]\nurl = '{ENDPOINT}'\nenabled = false\nenabled_tools = {}\nstartup_timeout_sec = 10\n{tail}",serde_json::to_string(&names).unwrap());
             fs::write(folder.config(),&base).unwrap();
             assert_eq!(run_at(&folder.0,Action::Inspect,false).status,Status::UpgradeAvailable);

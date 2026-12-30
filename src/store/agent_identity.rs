@@ -241,6 +241,16 @@ impl Store {
         Ok(true)
     }
 
+    // Only an explicit stop made on the exact authenticated old binding may
+    // retire its stopped generation. Unknown effects/questions still block.
+    fn generation_voluntarily_stopped(db:&Connection,run:&str,a:&Assignment)->Result<bool>{
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pool_worker_generation_stops s JOIN pool_runs r ON r.id=s.run_id
+            WHERE s.run_id=?1 AND s.assignment_id=?2 AND r.phase='reconcile' AND r.runtime_hash IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id
+            WHERE o.assignment_id=?2 AND pc.status IN ('pending','queued','running','unknown'))",
+            params![run,a.id],|r|r.get(0)).map_err(err)
+    }
+
     // A seat is not authority. An ordinary new Worker may reuse a seat whose
     // previous local Worker route is demonstrably inactive and settled. Never
     // infer that the external provider stopped, reuse old runtime credentials,
@@ -263,7 +273,7 @@ impl Store {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_questions q WHERE q.agent=?1 AND q.status='pending')",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment has an unanswered question"));}
             if db.query_row("SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN agent_receipts rec ON rec.message_id=m.id WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(rec.acknowledged,0)=0 OR m.id>coalesce((SELECT finished_through FROM pool_worker_idle WHERE run_id=?3),0)) AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL))",params![a.chat_id,a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?{
                 if db.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status='unknown')",[&a.id],|r|r.get::<_,bool>(0)).map_err(err)?{return Ok(Some("Previous assignment is unfinished and an operation outcome is unknown"));}
-                if !Self::can_rebind_unaccepted_reservation(db,&run,&a)?{return Ok(Some("Previous assignment has unfinished owner messages"));}
+                if !Self::can_rebind_unaccepted_reservation(db,&run,&a)?&&!Self::generation_voluntarily_stopped(db,&run,&a)?{return Ok(Some("Previous assignment has unfinished owner messages"));}
             }
         }
         // Releasing this seat must still preserve the existing Leader reservation.
@@ -276,7 +286,7 @@ impl Store {
         let old=db.query_row("SELECT id FROM pool_runs WHERE slot=?1 AND role='worker' AND phase IN ('connected','reconcile')",[seat],|r|r.get::<_,String>(0)).optional().map_err(err)?;
         let Some(run)=old else{return Ok(false)};
         if let Some(a)=pool_assignment(db,&run)?{
-            if Self::can_rebind_unaccepted_reservation(db,&run,&a)?{Self::retire_slot_assignment(db,&run,&a)?;}
+            if Self::can_rebind_unaccepted_reservation(db,&run,&a)?||Self::generation_voluntarily_stopped(db,&run,&a)?{Self::retire_slot_assignment(db,&run,&a)?;}
             else{Self::release_pool_db(db,&run,&a.id,"Expired settled local Worker route retired; no previous task authority forwarded","managed_mcp")?;}
         }
         if db.execute("UPDATE pool_runs SET phase='disconnected',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1 AND phase IN ('connected','reconcile')",[&run]).map_err(err)?!=1{return Err("Inactive slot changed during connection".into());}

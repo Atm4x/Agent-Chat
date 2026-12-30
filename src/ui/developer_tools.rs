@@ -924,9 +924,9 @@ mod tests {
         rt.update(|s,_|{s.refresh();});
         settle(&mut rt);
         click(&mut rt, "chat-plan");
-        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("chat-plan-state")));
+        assert!(!rt.elements().iter().any(|e|e.key.as_deref()==Some("chat-plan-state")));
         click(&mut rt, "chat-plan");
-        assert_eq!(rt.state.task_plan.task_state,Some(TaskState::NewerInstruction));
+        assert_eq!(rt.state.task_plan.task_state,Some(TaskState::Active));
         fs::remove_file(root.join("fixture.rs")).unwrap();
         fs::remove_dir(root).unwrap();
     }

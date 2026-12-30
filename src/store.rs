@@ -216,6 +216,7 @@ impl Store {
         Self::init_host_read(&db)?;
         if desktop && path != Path::new(":memory:") { Self::migrate_unified_chat_access(&db)?; }
         Self::init_plan(&db)?;
+        Self::init_goals(&db)?;
         let device = db.query_row("SELECT device FROM owner_config WHERE singleton=1",[],|r|r.get(0)).map_err(err)?;
         Ok(Self(Arc::new(Mutex::new(db)), Arc::new(Mutex::new(HashMap::new())), Arc::new(tokio::sync::Notify::new()), Arc::new(OwnerRuntime{bridge:Default::default(),lsp:Default::default(),dap:Default::default(),cells:Default::default(),plan_generation:Default::default(),codex_initialized_at:Default::default(),agent_pass_generation:Default::default(),instance:Uuid::new_v4().to_string(),device,desktop,signing:Mutex::new(crate::message_signing::Signing::default()),process_traces:Default::default(),active_processes:Mutex::new(HashMap::new()),
             #[cfg(all(debug_assertions,feature="desktop"))]
@@ -776,6 +777,7 @@ mod proxy_store;
 mod operation_history;
 mod proxy_admission;
 mod plan_store;
+pub(crate) mod goal_store;
 mod agent_pass_store;
 #[cfg(any(feature="desktop",test))]
 pub(crate) use agent_pass_store::AgentPass;

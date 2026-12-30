@@ -8,6 +8,9 @@ use std::collections::{BTreeMap,HashMap,HashSet};
 // precise heights when mounted; estimates provide a bounded prefetch envelope.
 pub(crate) const INNER_WINDOW_PX:u32=3200;
 const INNER_OVERLAP_PX:u32=600;
+// Paging needs a viewport plus neighboring layout context; the seek budget
+// remains smaller. Retain half of the weighted window, not raw row counts.
+const INNER_NAV_OVERLAP_PX:u32=INNER_WINDOW_PX/2;
 pub(crate) const TOOL_ROW_PX:u32=30;
 pub(crate) fn prose_weight(bytes:u64,lines:u64)->u32 {80u32.saturating_add((bytes.div_ceil(75).max(lines).clamp(1,120) as u32).saturating_mul(26))}
 // Closed outgoing messages have bounded 420-grapheme / six-line previews.
@@ -33,7 +36,7 @@ impl InnerPage {
     pub(crate) fn overlap(&self,older:bool)->Vec<i64>{
         let n=self.units.len();if n==0{return vec![];}let limit=n.saturating_sub(1).max(1);let mut px=0u32;let mut result=Vec::new();
         let iter:Box<dyn Iterator<Item=&VisualUnit>>=if older{Box::new(self.units.iter())}else{Box::new(self.units.iter().rev())};
-        for u in iter.take(limit){if !result.is_empty()&&px>=INNER_OVERLAP_PX{break;}result.push(u.id);px=px.saturating_add(u.px);}
+        for u in iter.take(limit){if !result.is_empty()&&px>=INNER_NAV_OVERLAP_PX{break;}result.push(u.id);px=px.saturating_add(u.px);}
         if !older{result.reverse();}result
     }
     pub(crate) fn advance(&self,older:bool)->Option<InnerRequest>{
@@ -51,11 +54,11 @@ pub(crate) struct DesktopPassSpec {
 
 // The historical steering predicate is shared with the durable pass metadata
 // reader. A current authorization ACK is deliberately not a display boundary.
-fn is_outer()->String { format!("NOT EXISTS(SELECT 1 FROM agent_pass_members b WHERE b.message_id=m.id) AND NOT (m.role='user' AND EXISTS(SELECT 1 FROM pool_historical_owner_routes o JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE o.message_id=m.id AND {HISTORICAL_STEERING}))") }
+fn is_outer()->String { format!("(NOT EXISTS(SELECT 1 FROM agent_pass_members b WHERE b.message_id=m.id) OR EXISTS(SELECT 1 FROM agent_passes p WHERE p.chat=m.agent AND p.first_owner_message_id IS NULL AND p.first_row_id=m.id)) AND NOT (m.role='user' AND EXISTS(SELECT 1 FROM pool_historical_owner_routes o JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE o.message_id=m.id AND {HISTORICAL_STEERING}))") }
 fn exact_pass_owner(db:&Connection,chat:&str,mid:i64)->Result<Option<(i64,i64,bool)>>{
-    let direct=db.query_row("SELECT p.id,p.first_owner_message_id,p.ended_ms IS NOT NULL FROM agent_pass_members b JOIN agent_passes p ON p.id=b.pass_id WHERE b.message_id=?2 AND p.chat=?1",params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    let direct=db.query_row("SELECT p.id,coalesce(p.first_owner_message_id,p.first_row_id),p.ended_ms IS NOT NULL FROM agent_pass_members b JOIN agent_passes p ON p.id=b.pass_id WHERE b.message_id=?2 AND p.chat=?1",params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
     if direct.is_some(){return Ok(direct);}
-    db.query_row(&format!("SELECT p.id,p.first_owner_message_id,p.ended_ms IS NOT NULL FROM messages m JOIN pool_historical_owner_routes o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE m.agent=?1 AND m.id=?2 AND {HISTORICAL_STEERING}"),params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
+    db.query_row(&format!("SELECT p.id,coalesce(p.first_owner_message_id,p.first_row_id),p.ended_ms IS NOT NULL FROM messages m JOIN pool_historical_owner_routes o ON o.message_id=m.id JOIN inbox_entries e ON e.message_id=m.id JOIN agent_passes p ON p.assignment=o.assignment_id WHERE m.agent=?1 AND m.id=?2 AND {HISTORICAL_STEERING}"),params![chat,mid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
 }
 impl Store {
     pub(crate) fn desktop_pass_for_inner(&self,chat:&str,mid:i64)->Result<Option<(i64,i64,bool)>>{
@@ -86,7 +89,7 @@ fn outer_bounds(db:&Connection,chat:&str,request:HistoryRequest,spec:&DesktopPas
         const OUTER_PX:u32=6400;
         let walk=|anchor:i64,newer:bool,budget:u32|->Result<(Option<i64>,Option<i64>)>{
             let cmp=if newer{">="}else{"<="};let dir=if newer{"ASC"}else{"DESC"};
-            let sql=format!("SELECT m.id,coalesce(l.byte_count,0),coalesce(f.byte_count,0),p.id IS NOT NULL,coalesce(l.line_count,1),coalesce(f.line_count,0),({FOLDABLE_USER}) FROM messages m LEFT JOIN agent_passes p ON p.chat=m.agent AND p.first_owner_message_id=m.id LEFT JOIN history_visual_metrics l ON l.message_id=m.id LEFT JOIN history_visual_metrics f ON f.message_id=p.final_message_id WHERE m.agent=?1 AND m.id {cmp} ?2 AND m.role<>'tool' AND {outer} ORDER BY m.id {dir}");
+            let sql=format!("SELECT m.id,coalesce(l.byte_count,0),coalesce(f.byte_count,0),p.id IS NOT NULL,coalesce(l.line_count,1),coalesce(f.line_count,0),({FOLDABLE_USER}) FROM messages m LEFT JOIN agent_passes p ON p.chat=m.agent AND coalesce(p.first_owner_message_id,p.first_row_id)=m.id LEFT JOIN history_visual_metrics l ON l.message_id=m.id LEFT JOIN history_visual_metrics f ON f.message_id=p.final_message_id WHERE m.agent=?1 AND m.id {cmp} ?2 AND (m.role<>'tool' OR EXISTS(SELECT 1 FROM agent_passes p WHERE p.chat=m.agent AND p.first_owner_message_id IS NULL AND p.first_row_id=m.id)) AND {outer} ORDER BY m.id {dir}");
             let mut q=db.prepare(&sql).map_err(err)?;let mut rows=q.query(params![chat,anchor]).map_err(err)?;let(mut last,mut next,mut px)=(None,None,0u32);
             while let Some(r)=rows.next().map_err(err)?{let id:i64=r.get(0).map_err(err)?;let bytes=r.get::<_,i64>(1).map_err(err)?.max(0) as u64;let final_bytes=r.get::<_,i64>(2).map_err(err)?.max(0) as u64;let pass:bool=r.get(3).map_err(err)?;let lines=r.get::<_,i64>(4).map_err(err)?.max(0) as u64;let final_lines=r.get::<_,i64>(5).map_err(err)?.max(0) as u64;let foldable:bool=r.get(6).map_err(err)?;
                 let weight=visible_prose_weight(bytes,lines,foldable&&!spec.expanded_users.contains(&id)).saturating_add(if pass{28+if final_lines>0{prose_weight(final_bytes,final_lines)}else{0}}else{0});
@@ -101,7 +104,7 @@ fn outer_bounds(db:&Connection,chat:&str,request:HistoryRequest,spec:&DesktopPas
                 HistoryRequest::Latest=>i64::MAX,HistoryRequest::Before(_)=>anchor,
                 HistoryRequest::Around(_)|HistoryRequest::Window(_)=>{
                     if matches!(request,HistoryRequest::Window(_)){let (_,next)=walk(anchor.saturating_add(1),true,OUTER_PX)?;next.map_or(i64::MAX,|m|m-1)}
-                    else{db.query_row(&format!("SELECT m.id FROM messages m WHERE m.agent=?1 AND m.id>?2 AND m.role<>'tool' AND {outer} ORDER BY m.id LIMIT 1"),params![chat,anchor],|r|r.get::<_,i64>(0)).optional().map_err(err)?.map_or(i64::MAX,|m|m-1)}
+                    else{db.query_row(&format!("SELECT m.id FROM messages m WHERE m.agent=?1 AND m.id>?2 AND (m.role<>'tool' OR EXISTS(SELECT 1 FROM agent_passes p WHERE p.chat=m.agent AND p.first_owner_message_id IS NULL AND p.first_row_id=m.id)) AND {outer} ORDER BY m.id LIMIT 1"),params![chat,anchor],|r|r.get::<_,i64>(0)).optional().map_err(err)?.map_or(i64::MAX,|m|m-1)}
                 },_=>unreachable!()
             };(lo,hi)
         };raw_pair(lo,hi)?
@@ -171,7 +174,7 @@ fn inner_page(db:&Connection,chat:&str,pass:i64,last:i64,request:Option<InnerReq
 fn plan(db:&Connection,chat:&str,b:HistoryBounds,spec:&DesktopPassSpec)->Result<(Vec<i64>,HashMap<i64,InnerPage>)>{
     if b.first==0{return Ok((vec![],HashMap::new()));}
     let mut ids={let mut q=db.prepare(&format!("SELECT m.id FROM messages m WHERE m.agent=?1 AND m.id BETWEEN ?2 AND ?3 AND {} ORDER BY m.id",is_outer())).map_err(err)?;q.query_map(params![chat,b.first,b.last],|r|r.get::<_,i64>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
-    let passes={let mut q=db.prepare("SELECT id,ended_ms IS NOT NULL,final_message_id FROM agent_passes WHERE chat=?1 AND first_owner_message_id BETWEEN ?2 AND ?3 ORDER BY first_owner_message_id").map_err(err)?;q.query_map(params![chat,b.first,b.last],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<i64>>(2)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
+    let passes={let mut q=db.prepare("SELECT id,ended_ms IS NOT NULL,final_message_id FROM agent_passes WHERE chat=?1 AND coalesce(first_owner_message_id,first_row_id) BETWEEN ?2 AND ?3 ORDER BY coalesce(first_owner_message_id,first_row_id)").map_err(err)?;q.query_map(params![chat,b.first,b.last],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<i64>>(2)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?};
     let mut inner=HashMap::new();
     for (pass,ended,final_id) in passes{
         if let Some(mid)=final_id.filter(|m|*m<=b.last){ids.push(mid);}
@@ -188,7 +191,7 @@ fn read_selected(db:&Connection,chat:&str,b:HistoryBounds,details:&ToolDetails,i
 }
 
 impl HistoryProjection {
-    pub(crate) fn refresh_desktop(&mut self,store:&Store,chat:&str,request:HistoryRequest,details:ToolDetails,observed:Option<i64>,policy:LiveWindowPolicy,spec:DesktopPassSpec,slide:Option<HistorySlide>)->Result<HistoryChange>{
+    pub(crate) fn refresh_desktop(&mut self,store:&Store,chat:&str,request:HistoryRequest,details:ToolDetails,observed:Option<i64>,policy:LiveWindowPolicy,mut spec:DesktopPassSpec,slide:Option<HistorySlide>)->Result<HistoryChange>{
         let db=store.0.lock().unwrap();
         let has_passes=db.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE chat=?1)",[chat],|r|r.get::<_,bool>(0)).map_err(err)?;
         if !has_passes{drop(db);self.desktop_spec=None;self.inner_pages.clear();self.desktop_materialization=DesktopMaterialization::default();return if let Some(slide)=slide{self.slide_view(store,chat,slide,details)}else{self.refresh_view(store,chat,request,details,observed,policy)};}
@@ -199,6 +202,19 @@ impl HistoryProjection {
         let request=slide.map_or(request,|s|s.request());
         let prior=reusable.filter(|c|c.request==request);
         let preserve=request==HistoryRequest::Latest&&policy==LiveWindowPolicy::Preserve;
+        // Preserve the inner reading window as well as the outer timeline.
+        // The default active-pass request follows its newest visual units;
+        // another tool or prose arrival can otherwise evict visible rows even
+        // while the user is reading an earlier pixel of that same live page.
+        // A deliberate fold, search or wheel navigation supplies an explicit
+        // request and always wins; true bottom-follow keeps the default tail.
+        if preserve && prior.is_some() && slide.is_none() {
+            for (&pass,page) in &self.inner_pages {
+                if let Some(first)=page.units.first(){
+                    spec.requests.entry(pass).or_insert(InnerRequest::From(first.id));
+                }
+            }
+        }
         let resume_tail=request==HistoryRequest::Latest&&!preserve&&self.bounds.has_newer;
         let same=prior.is_some_and(|c|c.version.revision==version.revision)&&self.desktop_spec.is_some();
         let mut b=if same&&!resume_tail{self.bounds}else{outer_bounds(&db,chat,request,&spec)?};

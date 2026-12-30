@@ -25,7 +25,7 @@ pub(super) fn elapsed(ms:u64, locale:UiLanguage)->String {
     parts.join(" ")
 }
 fn duration(p:&AgentPass, now:i64)->u64 {
-    p.ended_ms.unwrap_or(now).saturating_sub(p.started_ms).max(0) as u64
+    p.ended_ms.unwrap_or(now).min(p.paused_since_ms.unwrap_or(i64::MAX)).saturating_sub(p.started_ms).saturating_sub(p.paused_total_ms).max(0) as u64
 }
 impl PassClocks {
     fn clock(&self,p:&AgentPass,language:UiLanguage)->rune::LiveText {
@@ -98,10 +98,11 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
     let running=p.ended_ms.is_none();
     let expandable=has_activity(p);
     let ink=if expandable&&s.pass_clocks.hovered==Some(id){INK}else{MUTED};
-    let label=tr(if running{"Working for"}else{"Worked for"});
+    let waiting=p.outcome=="waiting";
+    let label=tr(if waiting{"Waiting for reconnection"}else if running{"Working for"}else{"Worked for"});
     let arrow=if closed{vec![[5.,4.],[9.,8.],[5.,12.]]}else{vec![[4.,6.],[8.,10.],[12.,6.]]};
     let arrow=canvas(Shape::new().stroke(arrow,1.4,c(ink)).view_box(16.,16.)).size(14.,14.).shrink();
-    let clock=if running{
+    let clock=if running&&!waiting{
         let live=s.pass_clocks.clock(p,s.language);
         let epoch=s.history_view_epoch;
         rune::text(live.get().to_string()).font(TextStyle::new(12.,500.).mono()).color(c(ink)).truncate()
@@ -111,7 +112,7 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
                 tx.live_only();
             })
     }else{
-        l(elapsed(duration(p,0),s.language),12.,500.,ink).truncate().min_w(0.).key(format!("pass-clock-{id}"))
+        l(elapsed(duration(p,p.paused_since_ms.unwrap_or(0)),s.language),12.,500.,ink).truncate().min_w(0.).key(format!("pass-clock-{id}"))
     };
     let name=crate::pool::model_label(&p.model);
     let identity=transcript_author(name,&p.role);
@@ -180,6 +181,26 @@ mod tests{
         assert_eq!(elapsed(3_605_000,UiLanguage::English),"1h 0m 5s");
         assert_eq!(elapsed(183_845_000,UiLanguage::English),"2d 3h 4m 5s");
         assert_eq!(elapsed(183_845_000,UiLanguage::Russian),"2\u{0434} 3\u{0447} 4\u{043c} 5\u{0441}");
+    }
+    #[test]
+    fn native_self_started_pass_has_no_owner_bubble_and_keeps_final_visible(){
+        let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Self-start fixture",true).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();store.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();let invitation=handoff["invitation"].as_str().unwrap();
+        store.ack_pool_launch(&run,invitation,true).unwrap();let worker=store.connect_pool_runtime_fixture(&run,invitation).unwrap();
+        let a=worker.assignment.as_ref().unwrap();let auth=&worker.runtime_token;
+        let id=store.start_managed_work(&run,auth,&a.id).unwrap()["logical_turn_id"].as_i64().unwrap();
+        let progress=store.send_pool_message(&run,auth,&a.id,"Self progress","self-progress","intermediate").unwrap();
+        let mut state=State::new(store.clone(),"http://127.0.0.1:0/mcp".into());state.active=Some(chat.clone());state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        let exists=|rt:&rune::Runtime<State>,key:&str|rt.elements().iter().any(|e|!e.exiting&&e.key.as_deref()==Some(key));
+        settle(&mut rt);assert!(exists(&rt,&format!("pass-header-{id}")));assert!(exists(&rt,&format!("entry-{progress}")));
+        let answer=store.send_pool_message(&run,auth,&a.id,"Self final","self-final","final").unwrap();
+        rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        assert!(exists(&rt,&format!("pass-header-{id}")));assert!(exists(&rt,&format!("entry-{answer}")));assert!(!exists(&rt,&format!("entry-{progress}")));
+        assert!(!store.history(&chat).unwrap().iter().any(|m|m.role=="user"));
     }
     #[test]
     fn native_pass_groups_progress_across_steering_and_keeps_final_visible(){
@@ -436,6 +457,47 @@ mod tests{
         rt.update(|s,tx|s.reveal_history_search_result(ids[129],tx));settle(&mut rt);assert!(rt.find(&format!("tool-entry-{}",ids[129])).is_some());assert_eq!(rt.state.expanded_tools.get(&ids[129]),Some(&gid));
         rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/tool-group-{gid}")));settle(&mut rt);click(&mut rt,&header);assert_eq!(rt.state.history.inner_pages[&pass].groups[&gid].total,131);assert!(rt.state.history.inner_pages[&pass].groups[&gid].children.is_empty());assert!(rt.state.history.inner_pages[&pass].ids.len()<=4);
         println!("expanded first children={} weight={}px, tail first id={} stable group={}, appended id={extra}",loaded_first.len(),loaded_first.len()*30,tail_start,gid);
+    }
+
+    #[test]
+    fn native_long_mixed_pass_scroll_stability_400_calls(){
+        use crate::store::{Store,OutboundRecipient};use crate::local_tool::Operation;
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();store.authorize_synthetic_owner_for_acceptance();
+        let chat=store.create_pool_chat("Long mixed native fixture",true).unwrap();let (identity,w)=store.connect_fresh_worker("fixture",Some(1),None,None).unwrap();let run=&w.run_id;let auth=&w.runtime_token;
+        let owner=store.send_user_to_recipient(&chat,Some(OutboundRecipient::Identity(&identity)),"Inspect",&[],None).unwrap();let state=store.pool_runtime_state(run,auth).unwrap();let a=state["assignment"]["id"].as_str().unwrap();store.managed_inbox(run,auth,a).unwrap();store.ack_managed_message(run,auth,a,owner).unwrap();
+        let root=crate::project_context::canonical_directory(&std::env::current_dir().unwrap().join("target")).unwrap();store.set_project_root(&chat,Some(&root)).unwrap();let scope=store.code_scope(run,auth,a).unwrap();
+        let prose=|n:usize|{let body=(0..12+n%3).map(|i|format!("Fixture report {n}, paragraph {i}: substantive text for a long realistic document.\n\n")).collect::<String>();store.send_pool_message(run,auth,a,&body,&format!("mixed-prose-{n}"),"intermediate").unwrap()};
+        let create=|n:usize|{let request=format!("mixed-call-{n}");let id=store.begin_code_observation(run,auth,a,&request,"return 23;",&scope).unwrap();store.publish_code_observation(id,&request,format!("Fixture output {n}"),1,Some(("completed",None))).unwrap();store.fixture_visible_history_call(id,Operation::ReadFiles{files:vec![]},10,"succeeded").unwrap();id};
+        let p0=prose(0);let first=(0..200).map(create).collect::<Vec<_>>();let p1=prose(1);let p2=prose(2);let second=(200..400).map(create).collect::<Vec<_>>();let p3=prose(3);let p4=prose(4);let p5=prose(5);let pass=store.agent_passes_for_rows(&chat,&[p0]).unwrap()[&p0].id;
+        let mut state=State::new(store.clone(),"fixture".into());state.active=Some(chat.clone());state.focused=true;state.refresh();let mut rt=rune::Runtime::new(state,super::super::view,(1080.,710.),rune::Env::new(true,1.));
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.refresh_from_poll(tx);});settle(rt);};settle(&mut rt);
+        let key=rt.state.history_key();let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|if let Some(dir)=std::env::var_os("AGENT_CHAT_HISTORY_REPAIR_PNG_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();};
+        let visible=|rt:&mut rune::Runtime<State>|rt.elements().into_iter().filter(|e|!e.exiting&&e.rect[1]<y+h&&e.rect[1]+e.rect[3]>y).filter_map(|e|{let k=e.key?;if k.starts_with("entry-")||k.starts_with("tool-group-")&&!k.starts_with("tool-group-header-")||k.starts_with("tool-entry-"){Some((k,e.rect[1]))}else{None}}).collect::<std::collections::BTreeMap<_,_>>();
+        let mut seen=std::collections::BTreeSet::new();let mut transitions=0;let mut max_jump=0f32;let mut lost=0usize;
+        capture(&mut rt,"mixed-400-initial.png");
+        // While reading within the live tail window (not yet at its older
+        // boundary), a streaming peer appends a sizable prose row. This is
+        // the dangerous case: geometry must not repaginate to the new tail.
+        rt.wheel(x+w/2.,y+h/2.,180.);settle(&mut rt);let prior=visible(&mut rt);let prior_start=rt.state.history.inner_pages[&pass].units[0].id;let before_append=rt.scroll_offset_f64(&key).unwrap().1;
+        let p6=prose(6);let p7=prose(7);let p8=prose(8);poll(&mut rt);poll(&mut rt);let appended=visible(&mut rt);let appended_start=rt.state.history.inner_pages[&pass].units[0].id;
+        let common=prior.iter().filter_map(|(k,y)|appended.get(k).map(|v|(k,(y-v).abs()))).collect::<Vec<_>>();println!("mixed live append while reading: start {prior_start}->{appended_start}; offset {before_append}->{:?}; visible before {prior:?} after {appended:?}; common {common:?}",rt.scroll_offset_f64(&key));capture(&mut rt,"mixed-400-live-append.png");
+        assert_eq!(prior_start,appended_start,"live append repaged a history window while the user was reading");assert!(!common.is_empty());assert!(common.iter().all(|(_,d)|*d<=2.),"live append moved visible rows: {common:?}");
+        for (i,d) in std::iter::repeat_n(100.,40).chain(std::iter::repeat_n(-100.,40)).chain(std::iter::repeat_n(420.,15)).chain(std::iter::repeat_n(-420.,15)).enumerate(){
+            rt.wheel(x+w/2.,y+h/2.,d);settle(&mut rt);let before=visible(&mut rt);let old_page=rt.state.history.inner_pages[&pass].units.iter().map(|u|u.id).collect::<Vec<_>>();
+            poll(&mut rt);poll(&mut rt);let after=visible(&mut rt);let new_page=rt.state.history.inner_pages[&pass].units.iter().map(|u|u.id).collect::<Vec<_>>();seen.extend(after.keys().cloned());
+            if old_page!=new_page{transitions+=1;let drift=before.iter().filter_map(|(key,y)|after.get(key).map(|other|(key,(y-other).abs()))).min_by(|a,b|a.1.total_cmp(&b.1));if let Some((_,d))=drift{max_jump=max_jump.max(d);}else if !before.is_empty()&&!after.is_empty(){lost+=1;}println!("mixed scroll {i}: delta {d}, page {:?} -> {:?}, common={drift:?}, offset {:?}",old_page,new_page,rt.scroll_offset_f64(&key));if drift.is_some_and(|(_,d)|d>2.){println!("mixed drift before={before:?} after={after:?}");capture(&mut rt,&format!("mixed-drift-{i}.png"));}if transitions==1{capture(&mut rt,"mixed-400-first-page-transition.png");}}
+            if i==12{store.fixture_visible_history_call(second[57],Operation::ReadFiles{files:vec![]},10,"running").unwrap();poll(&mut rt);store.fixture_visible_history_call(second[57],Operation::ReadFiles{files:vec![]},12,"succeeded").unwrap();poll(&mut rt);}
+        }
+        println!("mixed-400 collapsed transitions={transitions} max_shared_drift={max_jump} lost_anchors={lost} seen={seen:?}");capture(&mut rt,"mixed-400-collapsed-tail.png");
+        for p in [p0,p1,p2,p3,p4,p5,p6,p7,p8]{assert!(seen.contains(&format!("entry-{p}")),"never visibly mounted prose {p}");}
+        for gid in [first[0],second[0]]{assert!(seen.contains(&format!("tool-group-{gid}")),"never visibly mounted collapsed group {gid}");}
+        assert_eq!(lost,0,"lost visible anchor while changing inner pages");assert!(max_jump<=2.,"inner page changes moved shared anchor by {max_jump}px");
+        // Explicit expansion preserves the clicked header and actual wheel
+        // reaches children across a 200-call group, then back to prose.
+        let gid=first[0];rt.update(|s,tx|s.reveal_history_search_result(p0,tx));settle(&mut rt);rt.update(|s,tx|tx.scroll_center_in_instant(s.history_key(),format!("history-rows/tool-group-{gid}")));settle(&mut rt);
+        let header=format!("tool-group-header-{gid}");let position=|rt:&mut rune::Runtime<State>|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(header.as_str())).unwrap().rect;let [hx,hy,hw,hh]=position(&mut rt);rt.pointer_down(hx+hw/2.,hy+hh/2.);rt.pointer_up(hx+hw/2.,hy+hh/2.);settle(&mut rt);let after=position(&mut rt);assert!((after[1]-hy).abs()<=2.,"expanded header drift {}",(after[1]-hy).abs());capture(&mut rt,"mixed-400-expanded.png");
+        let mut reached=std::collections::BTreeSet::new();for _ in 0..65{rt.wheel(x+w/2.,y+h/2.,-420.);settle(&mut rt);poll(&mut rt);poll(&mut rt);reached.extend(visible(&mut rt).keys().cloned());if reached.contains(&format!("entry-{p1}")){break;}}assert!(reached.contains(&format!("tool-entry-{}",first[150])));assert!(reached.contains(&format!("entry-{p1}")));capture(&mut rt,"mixed-400-expanded-later.png");
     }
 
     #[test]

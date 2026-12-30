@@ -13,6 +13,18 @@ pub const ORCHESTRATOR_LEADER_OCCUPIED: &str =
 pub const INVITATION_SECONDS: i64 = 15 * 60;
 pub const SESSION_SECONDS: i64 = 24 * 60 * 60;
 pub const HEARTBEAT_SECONDS: i64 = 90;
+/// Observation of the local MCP lease/contact, never proof of host inference.
+pub(crate) fn transport_observation(phase:&str,last_seen:Option<i64>,lease:Option<i64>,now:i64)->&'static str {
+    match phase {
+        "connected" if lease.is_none_or(|t|t<=now)=>"lease_expired",
+        "connected" if last_seen.is_none_or(|t|now.saturating_sub(t)>HEARTBEAT_SECONDS)=>"contact_stale",
+        "connected"=>"recent_contact",
+        "pending"|"accepted"=>"starting",
+        "reconcile"=>"reconciliation_required",
+        _=>"disconnected",
+    }
+}
+
 
 pub const MODELS: &[(&str, &str)] = &[
     ("gpt-6.3-astra", "GPT-6.3 Astra"),
@@ -82,6 +94,10 @@ pub struct Slot {
     pub stale: bool,
     pub active_reads: i64,
     pub active_tool: Option<String>,
+    pub transport_observation: String,
+    pub logical_turn_state: Option<String>,
+    /// Running local managed receipts, not an assertion about model activity.
+    pub managed_operations_running: i64,
     pub inbox_receipt: Option<String>,
     pub activity: Option<String>,
     pub access_root: Option<String>,
@@ -128,12 +144,15 @@ impl Slot {
             "accepted" => "Accepted · not connected",
             "reconcile" => "Offline",
             "connected" if self.stale => "Offline",
-            "connected" if self.active_tool.is_some()
+            "connected" if self.managed_operations_running>0 || self.active_tool.is_some()
                 || self.active_reads > 0
                 || (self.role == WORKER && self.worker_state.as_deref() == Some("working")) => "Working",
             "connected" if self.inbox_receipt.as_deref() == Some("unread") => "Waiting to be read",
             "connected" if self.inbox_receipt.as_deref() == Some("queued") => "Queued",
             "connected" if self.listening && self.chat_id.is_some() => "Listening",
+            "connected" if self.logical_turn_state.as_deref()==Some("active") => "Work turn open",
+            "connected" if self.logical_turn_state.as_deref()==Some("waiting") => "Work turn waiting",
+            "connected" if self.activity.is_some() => "Agent activity reported",
             "connected" if self.role == LEADER => "Connected",
             "connected" if self.chat_id.is_none() && self.listening => "Available · listening",
             "connected" if self.chat_id.is_none() => "Available",
@@ -142,7 +161,7 @@ impl Slot {
         }
     }
     pub fn working_detail(&self) -> Option<&str> {
-        (self.status() == "Working").then(|| self.active_tool.as_deref().or(self.activity.as_deref())).flatten()
+        (matches!(self.status(),"Working"|"Work turn open"|"Agent activity reported")).then(|| self.active_tool.as_deref().or(self.activity.as_deref())).flatten()
     }
     pub fn polling_while_working(&self) -> bool {
         self.status() == "Working" && self.listening

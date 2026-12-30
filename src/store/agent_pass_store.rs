@@ -1,5 +1,6 @@
 //! Public progress grouping; never an authorization, inference, or scheduling signal.
 use super::*;
+use serde_json::{json,Value};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AgentPass {
@@ -17,11 +18,13 @@ pub(crate) struct AgentPass {
     pub last_steering_id:Option<i64>,
     pub started_ms:i64,
     pub ended_ms:Option<i64>,
+    pub paused_since_ms:Option<i64>,
+    pub paused_total_ms:i64,
     pub outcome:&'static str,
 }
 
 pub(super) const HISTORICAL_STEERING:&str="m.agent=p.chat AND m.role='user'
-            AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
+            AND m.id>coalesce(p.first_owner_message_id,p.owner_floor) AND m.id<=p.through_owner_message_id
             AND o.assignment_id=p.assignment AND o.run_id=p.run AND o.source='desktop'
             AND e.kind='message'
             AND EXISTS(SELECT 1 FROM steering_audit sa WHERE sa.agent=m.agent AND sa.message_id=m.id
@@ -51,12 +54,31 @@ impl Store {
     }
 
     pub(super) fn init_agent_passes(db:&Connection)->Result<()> {
+        // Rebuild only the three presentation tables atomically. No message,
+        // receipt, assignment or authorization row is modified.
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_passes') WHERE name='first_owner_message_id' AND [notnull]=1)",[],|r|r.get::<_,bool>(0)).map_err(err)? {
+            let tx=db.unchecked_transaction().map_err(err)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS agent_pass_interruptions(pass_id INTEGER PRIMARY KEY REFERENCES agent_passes(id) ON DELETE CASCADE,paused_since_ms INTEGER,paused_total_ms INTEGER NOT NULL DEFAULT 0,stopped INTEGER NOT NULL DEFAULT 0);
+                CREATE TEMP TABLE pass_member_migration AS SELECT * FROM agent_pass_members;
+                CREATE TEMP TABLE pass_interrupt_migration AS SELECT * FROM agent_pass_interruptions;
+                DROP TABLE agent_pass_members; DROP TABLE agent_pass_interruptions;
+                ALTER TABLE agent_passes RENAME TO agent_passes_legacy;
+                CREATE TABLE agent_passes(id INTEGER PRIMARY KEY,chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,assignment TEXT NOT NULL,run TEXT NOT NULL,first_owner_message_id INTEGER,owner_floor INTEGER NOT NULL DEFAULT 0,through_owner_message_id INTEGER NOT NULL,first_row_id INTEGER,last_row_id INTEGER,final_message_id INTEGER,started_ms INTEGER NOT NULL,observed_ms INTEGER NOT NULL,ended_ms INTEGER,outcome TEXT NOT NULL CHECK(outcome IN ('active','completed','disconnected')),UNIQUE(assignment,first_owner_message_id));
+                INSERT INTO agent_passes(id,chat,assignment,run,first_owner_message_id,through_owner_message_id,first_row_id,last_row_id,final_message_id,started_ms,observed_ms,ended_ms,outcome) SELECT id,chat,assignment,run,first_owner_message_id,through_owner_message_id,first_row_id,last_row_id,final_message_id,started_ms,observed_ms,ended_ms,outcome FROM agent_passes_legacy;
+                DROP TABLE agent_passes_legacy;
+                CREATE TABLE agent_pass_members(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,pass_id INTEGER NOT NULL REFERENCES agent_passes(id) ON DELETE CASCADE);
+                INSERT INTO agent_pass_members SELECT * FROM pass_member_migration; DROP TABLE pass_member_migration;
+                CREATE TABLE agent_pass_interruptions(pass_id INTEGER PRIMARY KEY REFERENCES agent_passes(id) ON DELETE CASCADE,paused_since_ms INTEGER,paused_total_ms INTEGER NOT NULL DEFAULT 0 CHECK(paused_total_ms>=0),stopped INTEGER NOT NULL DEFAULT 0 CHECK(stopped IN (0,1)));
+                INSERT INTO agent_pass_interruptions SELECT * FROM pass_interrupt_migration; DROP TABLE pass_interrupt_migration;").map_err(err)?;
+            tx.commit().map_err(err)?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS agent_passes(
             id INTEGER PRIMARY KEY,
             chat TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
             assignment TEXT NOT NULL,
             run TEXT NOT NULL,
-            first_owner_message_id INTEGER NOT NULL,
+            first_owner_message_id INTEGER,
+            owner_floor INTEGER NOT NULL DEFAULT 0,
             through_owner_message_id INTEGER NOT NULL,
             first_row_id INTEGER,
             last_row_id INTEGER,
@@ -74,9 +96,70 @@ impl Store {
             pass_id INTEGER NOT NULL REFERENCES agent_passes(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS agent_pass_members_by_pass ON agent_pass_members(pass_id,message_id);
+        CREATE TABLE IF NOT EXISTS agent_pass_interruptions(
+            pass_id INTEGER PRIMARY KEY REFERENCES agent_passes(id) ON DELETE CASCADE,
+            paused_since_ms INTEGER,
+            paused_total_ms INTEGER NOT NULL DEFAULT 0 CHECK(paused_total_ms>=0),
+            stopped INTEGER NOT NULL DEFAULT 0 CHECK(stopped IN (0,1))
+        );
         UPDATE agent_passes SET ended_ms=max(started_ms,observed_ms),
             outcome='disconnected' WHERE ended_ms IS NULL
-            AND EXISTS(SELECT 1 FROM pool_assignments a WHERE a.id=agent_passes.assignment AND a.ended_at IS NOT NULL);").map_err(err)
+            AND EXISTS(SELECT 1 FROM pool_assignments a WHERE a.id=agent_passes.assignment AND a.ended_at IS NOT NULL);
+        -- A restart cannot attest the prior host's context. Preserve only the
+        -- already retained open logical pass, freezing at last observation.
+        INSERT INTO agent_pass_interruptions(pass_id,paused_since_ms)
+            SELECT p.id,max(p.started_ms,p.observed_ms) FROM agent_passes p
+            JOIN pool_runs r ON r.id=p.run WHERE p.ended_ms IS NULL AND r.phase='reconcile'
+            ON CONFLICT(pass_id) DO UPDATE SET paused_since_ms=coalesce(paused_since_ms,excluded.paused_since_ms) WHERE stopped=0;
+        ").map_err(err)
+    }
+
+    // Interruption is presentation state, not task acknowledgment or execution authority.
+    pub(super) fn pause_agent_pass(db:&Connection,run:&str)->Result<()> {
+        db.execute("INSERT INTO agent_pass_interruptions(pass_id,paused_since_ms)
+            SELECT id,max(started_ms,?2) FROM agent_passes
+            WHERE run=?1 AND ended_ms IS NULL
+            ON CONFLICT(pass_id) DO UPDATE SET paused_since_ms=coalesce(paused_since_ms,excluded.paused_since_ms)
+            WHERE stopped=0",params![run,stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    pub(super) fn resume_agent_pass(db:&Connection,run:&str)->Result<()> {
+        db.execute("UPDATE agent_pass_interruptions SET paused_total_ms=paused_total_ms+max(0,?2-paused_since_ms),
+            paused_since_ms=NULL WHERE paused_since_ms IS NOT NULL AND stopped=0
+            AND pass_id IN (SELECT id FROM agent_passes WHERE run=?1 AND ended_ms IS NULL)",params![run,stamp()]).map_err(err)?;
+        Ok(())
+    }
+
+    pub(super) fn stop_agent_pass(db:&Connection,assignment:&str,run:&str)->Result<()> {
+        db.execute("INSERT INTO agent_pass_interruptions(pass_id,stopped)
+            SELECT id,1 FROM agent_passes WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL
+            ON CONFLICT(pass_id) DO UPDATE SET stopped=1",params![assignment,run]).map_err(err)?;
+        Self::disconnect_agent_pass(db,assignment)
+    }
+
+    pub(super) fn start_agent_pass_in(db:&Connection,a:&crate::pool::Assignment,run:&str)->Result<i64>{
+        let current=db.query_row("SELECT id FROM agent_passes WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",params![a.id,run],|r|r.get::<_,i64>(0)).optional().map_err(err)?;
+        let id=if let Some(id)=current{id}else{
+            let floor=db.query_row("SELECT coalesce(max(through_owner_message_id),0) FROM agent_passes WHERE assignment=?1",[&a.id],|r|r.get::<_,i64>(0)).map_err(err)?;
+            db.execute("INSERT INTO agent_passes(chat,assignment,run,first_owner_message_id,owner_floor,through_owner_message_id,started_ms,observed_ms,outcome) VALUES(?1,?2,?3,NULL,?4,?4,?5,?5,'active')",params![a.chat_id,a.id,run,floor,stamp()]).map_err(err)?;
+            db.last_insert_rowid()
+        };
+        Ok(id)
+    }
+    pub(crate) fn start_managed_work(&self,run:&str,token:&str,assignment:&str)->Result<Value>{
+        self.require_app_running()?;
+        let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let r=super::pool_store::check_runtime(&tx,run,token)?;
+        let a=super::pool_store::check_assignment(&tx,&r,assignment)?;
+        let id=Self::start_agent_pass_in(&tx,&a,run)?;
+        tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
+        Ok(json!({"logical_turn_id":id,"state":"active","execution_authority":false}))
+    }
+
+    pub(super) fn finish_standalone_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,mid:i64)->Result<()> {
+        let self_started=db.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE assignment=?1 AND run=?2 AND first_owner_message_id IS NULL AND through_owner_message_id=owner_floor AND ended_ms IS NULL)",params![a.id,run],|r|r.get::<_,bool>(0)).map_err(err)?;
+        if self_started{Self::finish_agent_pass(db,a,run,None,Some(mid))?;}Ok(())
     }
 
     /// The caller has validated this exact inbox receipt and assignment.
@@ -84,6 +167,7 @@ impl Store {
         if db.execute("UPDATE agent_passes SET through_owner_message_id=max(through_owner_message_id,?3),
               observed_ms=CASE WHEN ?3>through_owner_message_id THEN max(observed_ms,?4) ELSE observed_ms END
             WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",params![a.id,run,mid,stamp()]).map_err(err)?!=0 {
+            Self::resume_agent_pass(db,run)?;
             return Ok(());
         }
         // A redelivered ACK can never resurrect a closed pass or reset its clock.
@@ -119,7 +203,7 @@ impl Store {
     }
 
     pub(super) fn finish_agent_pass(db:&Connection,a:&crate::pool::Assignment,run:&str,through:Option<i64>,final_id:Option<i64>)->Result<()>{
-        let record=db.query_row("SELECT id,first_owner_message_id,through_owner_message_id FROM agent_passes
+        let record=db.query_row("SELECT id,coalesce(first_owner_message_id,owner_floor),through_owner_message_id FROM agent_passes
             WHERE assignment=?1 AND run=?2 AND ended_ms IS NULL",params![a.id,run],
             |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional().map_err(err)?;
         let Some((id,first,claimed))=record else{return Ok(())};
@@ -202,22 +286,24 @@ impl Store {
             wanted AS (SELECT DISTINCT pid FROM matches),
             stats AS MATERIALIZED (SELECT p.id AS pid,count(*) AS cnt,max(m.id) AS last
                 FROM wanted w JOIN agent_passes p ON p.id=w.pid
-                JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>p.first_owner_message_id AND m.id<=p.through_owner_message_id
+                JOIN messages m ON m.agent=p.chat AND m.role='user' AND m.id>coalesce(p.first_owner_message_id,p.owner_floor) AND m.id<=p.through_owner_message_id
                 JOIN pool_historical_owner_routes o ON o.message_id=m.id
                 JOIN inbox_entries e ON e.message_id=m.id
                 WHERE {steering} GROUP BY p.id),
             member_stats AS MATERIALIZED (SELECT b.pass_id AS pid,count(*) AS n,sum(m.role='tool') AS tools FROM wanted w JOIN agent_pass_members b ON b.pass_id=w.pid JOIN messages m ON m.id=b.message_id GROUP BY b.pass_id)
-            SELECT x.mid,p.id,p.first_owner_message_id,p.through_owner_message_id,
-            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,p.outcome,r.model,r.role,coalesce(st.cnt,0),st.last,coalesce(ms.n,0),coalesce(ms.tools,0)
+            SELECT x.mid,p.id,coalesce(p.first_owner_message_id,0),p.through_owner_message_id,
+            p.first_row_id,p.last_row_id,p.final_message_id,p.started_ms,p.ended_ms,
+            CASE WHEN coalesce(i.stopped,0)=1 THEN 'cancelled' WHEN p.ended_ms IS NULL AND i.paused_since_ms IS NOT NULL THEN 'waiting' ELSE p.outcome END,
+            r.model,r.role,coalesce(st.cnt,0),st.last,coalesce(ms.n,0),coalesce(ms.tools,0),i.paused_since_ms,coalesce(i.paused_total_ms,0)
             FROM matches x JOIN agent_passes p ON p.id=x.pid JOIN pool_runs r ON r.id=p.run
-            LEFT JOIN stats st ON st.pid=p.id LEFT JOIN member_stats ms ON ms.pid=p.id WHERE p.chat=?1 {empty_condition}")).map_err(err)?;
+            LEFT JOIN stats st ON st.pid=p.id LEFT JOIN member_stats ms ON ms.pid=p.id LEFT JOIN agent_pass_interruptions i ON i.pass_id=p.id WHERE p.chat=?1 {empty_condition}")).map_err(err)?;
         let encoded=serde_json::to_string(ids).map_err(|e|e.to_string())?;
         let rows=query.query_map(params![chat,encoded],|r|{
             let outcome=match r.get::<_,String>(9)?.as_str(){
-                "active"=>"active","completed"=>"completed",_=>"disconnected",
+                "active"=>"active","completed"=>"completed","waiting"=>"waiting","cancelled"=>"cancelled",_=>"disconnected",
             };
             Ok((r.get(0)?,AgentPass{id:r.get(1)?,first_owner_message_id:r.get(2)?,through_owner_message_id:r.get(3)?,
-                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,outcome,model:r.get(10)?,role:r.get(11)?,steering_count:r.get(12)?,last_steering_id:r.get(13)?,member_count:r.get(14)?,tool_count:r.get(15)?}))
+                first_row_id:r.get(4)?,last_row_id:r.get(5)?,final_message_id:r.get(6)?,started_ms:r.get(7)?,ended_ms:r.get(8)?,paused_since_ms:r.get(16)?,paused_total_ms:r.get(17)?,outcome,model:r.get(10)?,role:r.get(11)?,steering_count:r.get(12)?,last_steering_id:r.get(13)?,member_count:r.get(14)?,tool_count:r.get(15)?}))
         }).map_err(err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(err)
     }
@@ -227,6 +313,22 @@ impl Store {
 mod tests{
     use super::*;
     use crate::pool::Credentials as RuntimeCredentials;
+    #[test]
+    fn legacy_turn_migration_preserves_exact_members_and_interruption(){
+        let db=Connection::open_in_memory().unwrap();db.execute_batch("PRAGMA foreign_keys=ON;
+          CREATE TABLE agents(id TEXT PRIMARY KEY);INSERT INTO agents VALUES('chat');CREATE TABLE messages(id INTEGER PRIMARY KEY);INSERT INTO messages VALUES(10),(11);
+          CREATE TABLE pool_assignments(id TEXT PRIMARY KEY,ended_at INTEGER);INSERT INTO pool_assignments VALUES('a',NULL);
+          CREATE TABLE pool_runs(id TEXT PRIMARY KEY,phase TEXT);INSERT INTO pool_runs VALUES('r','connected');
+          CREATE TABLE agent_passes(id INTEGER PRIMARY KEY,chat TEXT NOT NULL REFERENCES agents(id),assignment TEXT NOT NULL,run TEXT NOT NULL,first_owner_message_id INTEGER NOT NULL,through_owner_message_id INTEGER NOT NULL,first_row_id INTEGER,last_row_id INTEGER,final_message_id INTEGER,started_ms INTEGER NOT NULL,observed_ms INTEGER NOT NULL,ended_ms INTEGER,outcome TEXT NOT NULL,UNIQUE(assignment,first_owner_message_id));
+          INSERT INTO agent_passes VALUES(7,'chat','a','r',10,10,11,11,NULL,100,200,NULL,'active');
+          CREATE TABLE agent_pass_members(message_id INTEGER PRIMARY KEY REFERENCES messages(id),pass_id INTEGER NOT NULL REFERENCES agent_passes(id));INSERT INTO agent_pass_members VALUES(11,7);
+          CREATE TABLE agent_pass_interruptions(pass_id INTEGER PRIMARY KEY REFERENCES agent_passes(id),paused_since_ms INTEGER,paused_total_ms INTEGER NOT NULL DEFAULT 0,stopped INTEGER NOT NULL DEFAULT 0);INSERT INTO agent_pass_interruptions VALUES(7,300,50,0);").unwrap();
+        Store::init_agent_passes(&db).unwrap();Store::init_agent_passes(&db).unwrap();
+        assert_eq!(db.query_row("SELECT first_owner_message_id FROM agent_passes WHERE id=7",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+        assert_eq!(db.query_row("SELECT pass_id FROM agent_pass_members WHERE message_id=11",[],|r|r.get::<_,i64>(0)).unwrap(),7);
+        assert_eq!(db.query_row("SELECT paused_total_ms FROM agent_pass_interruptions WHERE pass_id=7",[],|r|r.get::<_,i64>(0)).unwrap(),50);
+        assert_eq!(db.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).optional().unwrap(),None);
+    }
     fn worker(s:&Store,chat:&str)->RuntimeCredentials {
         let run=Uuid::new_v4().to_string();
         s.queue_pool_launch(&run,Some(chat),None,"gpt-6.2-sol","worker",20).unwrap();

@@ -163,9 +163,9 @@ fn page_bounds(db: &Connection, agent: &str, request: HistoryRequest) -> Result<
     // windows precisely and still virtualizing all expanded rows.
     if !matches!(request,HistoryRequest::Fixed{..}) {
         let containing=|mid:i64|->Result<Option<(i64,i64)>>{
-            let p=db.query_row("SELECT first_owner_message_id,max(coalesce(last_row_id,0),through_owner_message_id)
-                FROM agent_passes WHERE chat=?1 AND first_owner_message_id<=?2 AND ended_ms IS NOT NULL
-                ORDER BY first_owner_message_id DESC LIMIT 1",params![agent,mid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional().map_err(err)?;
+            let p=db.query_row("SELECT coalesce(first_owner_message_id,first_row_id),max(coalesce(last_row_id,0),through_owner_message_id)
+                FROM agent_passes WHERE chat=?1 AND coalesce(first_owner_message_id,first_row_id)<=?2 AND ended_ms IS NOT NULL
+                ORDER BY coalesce(first_owner_message_id,first_row_id) DESC LIMIT 1",params![agent,mid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional().map_err(err)?;
             Ok(p.filter(|(start,end)|*start<=mid&&mid<=*end))
         };
         if let Some((start,_))=containing(first)?{

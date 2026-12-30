@@ -709,8 +709,17 @@ fn status_color(r: &Slot) -> &'static str {
         GOOD
     }
 }
+fn slot_status_label(r:&Slot)->&str{
+    // One presentation mapping for the header, agent list and details.
+    // Stale contact does not prove that the remote host stopped.
+    tr(if r.transport_observation=="contact_stale"&&r.status()=="Offline"{"Contact unconfirmed"}
+        else if r.status()=="Working"&&r.managed_operations_running==0&&r.active_tool.is_none()&&r.activity.is_none(){"Task accepted"}
+        else {r.status()})
+}
 fn slot_status_description(r:&Slot)->(String,String,&'static str){
-    let status = tr(r.status());
+    // Distinguish stale MCP contact, a board/turn, a signed task and an
+    // observed managed operation. None proves the remote host is inferring.
+    let status=slot_status_label(r);
     let detail = r.working_detail().map(|detail| {
         if r.active_tool.is_some() {
             tr(match detail {
@@ -728,7 +737,7 @@ fn slot_status_description(r:&Slot)->(String,String,&'static str){
         }
     }).filter(|v|!v.is_empty());
     let caption=detail.map_or_else(||status.to_owned(),|d|format!("{status} · {d}"));
-    let hint = if r.replacement_in_progress || (r.replacement_reserved && r.replacement_state.as_deref()==Some("cancelled")) {
+    let mut hint = if r.replacement_in_progress || (r.replacement_reserved && r.replacement_state.as_deref()==Some("cancelled")) {
         status.to_owned()
     } else if let Some(reason)=r.worker_connect_blocker.as_deref() {
         tr(reason).into()
@@ -739,6 +748,10 @@ fn slot_status_description(r:&Slot)->(String,String,&'static str){
     } else {
         caption.clone()
     };
+    if r.logical_turn_state.as_deref()==Some("active") {hint.push_str(". ");hint.push_str(tr("Logical work turn open"));}
+    else if r.logical_turn_state.as_deref()==Some("waiting") {hint.push_str(". ");hint.push_str(tr("Logical work turn waiting"));}
+    if r.managed_operations_running>0{hint.push_str(&format!(". {}: {}",tr("Running managed operations"),r.managed_operations_running));}
+    else if r.logical_turn_state.is_some()||r.worker_state.as_deref()==Some("working"){hint.push_str(". ");hint.push_str(tr("No running managed operation observed"));}
     (caption,hint,status_color(r))
 }
 fn slot_status(r:&Slot,word:bool)->El{let (caption,hint,color)=slot_status_description(r);status_indicator(caption,hint,color,word)}
@@ -773,7 +786,7 @@ fn picker_status<'a>(r: &'a Slot, assigned_here: bool) -> &'a str {
         return r.status();
     }
     if inactive(r) {
-        return tr("Offline");
+        return tr(if r.transport_observation=="contact_stale"{"Contact unconfirmed"}else{"Offline"});
     }
     if r.role == pool::LEADER {
         return tr("Leader · no chat");
@@ -1549,8 +1562,8 @@ fn slot_row(s: &State, r: &Slot, k: &Kit, layer: &mut Vec<El>) -> El {
     use conversation_controls::menu_item;
     let slot = r.slot;
     let name = pool::model_label(&r.model);
-    let state = r.worker_connect_blocker.as_deref().map(tr).unwrap_or_else(||tr(r.status()));
-    let short = tr(r.status());
+    let state = r.worker_connect_blocker.as_deref().map(tr).unwrap_or_else(||slot_status_label(r));
+    let short = slot_status_label(r);
     let secondary = if r.role == pool::LEADER {
         tr("Leader")
     } else {
@@ -1725,7 +1738,7 @@ fn details_card(s: &State, r: &Slot) -> El {
                         .on_press(|s: &mut State| s.pool_ui.detail = None),
                 ),
         )
-        .child(flag(tr(r.status()), status_color(r)))
+        .child(flag(slot_status_label(r), status_color(r)))
         .children(r.worker_connect_blocker.as_deref().map(|reason|note(tr(reason)).key("slot-reconnect-blocker")))
         .children(session_change_controls(r,!live_orchestrator(&s.pool_ui.snapshot)))
         .child({
@@ -3039,7 +3052,7 @@ mod tests {
         click(&mut rt, "pool-pick");
         for (i, state) in [
             (1, "Busy"),
-            (2, "Offline"),
+            (2, "Contact unconfirmed"),
             (3, "Available"),
             (4, "Launch pending"),
         ] {
@@ -3848,6 +3861,17 @@ mod tests {
     }
 
     #[test]
+    fn native_ownerless_turn_and_stale_contact_are_visible_without_fake_tool_activity(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();let chat=store.create_pool_chat("Ownerless status fixture",true).unwrap();let (_,run)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();let assignment=store.assign_pool_runtime(&run.run_id,&chat).unwrap();store.start_managed_work(&run.run_id,&run.runtime_token,&assignment.id).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"isolated ownerless status".into()),super::super::view,(1080.,760.),rune::Env::new(true,1.));rt.update(|s,_|{s.select(chat.clone());});settle(&mut rt);
+        let capture=|rt:&mut rune::Runtime<State>,name:&str|if let Some(dir)=std::env::var_os("AGENT_CHAT_LIVENESS_CAPTURE_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(1);painter.capture_subtree(rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();};
+        let slot=store.pool_snapshot().unwrap().slots.remove(0);assert_eq!(slot.status(),"Work turn open");let (caption,hint,_)=slot_status_description(&slot);assert_eq!(caption,"Work turn open");assert!(hint.contains("No running managed operation observed"));assert_eq!(slot.managed_operations_running,0);
+        click(&mut rt,"pool-open");assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Work turn open")));capture(&mut rt,"ownerless-turn-open.png");
+        store.lifecycle_test_age_contact(&run.run_id).unwrap();rt.update(|s,_|{s.refresh();});settle(&mut rt);let slot=store.pool_snapshot().unwrap().slots.remove(0);assert_eq!(slot.transport_observation,"contact_stale");assert_eq!(slot.logical_turn_state.as_deref(),Some("active"));assert!(slot_status_description(&slot).0.contains("Contact unconfirmed"));assert!(rt.elements().iter().filter(|e|!e.exiting&&e.text.as_deref()==Some("Contact unconfirmed")).count()>=2,"header and agent list must use the same truthful label");assert!(!rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Offline")));capture(&mut rt,"ownerless-contact-unconfirmed.png");
+        store.pool_runtime_state(&run.run_id,&run.runtime_token).unwrap();rt.update(|s,_|{s.refresh();});settle(&mut rt);assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Work turn open")));assert_eq!(store.pool_snapshot().unwrap().slots[0].managed_operations_running,0);
+    }
+
+    #[test]
     fn native_expired_unfinished_worker_exposes_reason_and_cannot_copy_restore(){
         let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
         store.authorize_synthetic_owner_for_acceptance();
@@ -3864,9 +3888,9 @@ mod tests {
         let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
         settle(&mut rt);click(&mut rt,"pool-open");click(&mut rt,"slot-more-1");
         let (caption,hint,color)=slot_status_description(&slot);
-        assert_eq!(caption,tr("Offline"));assert_eq!(picker_status(&slot,false),tr("Offline"));
+        assert_eq!(caption,tr("Contact unconfirmed"));assert_eq!(picker_status(&slot,false),tr("Contact unconfirmed"));
         assert_eq!(color,OFFLINE);assert_eq!(hint,tr("Previous assignment has unfinished owner messages"));
-        assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Не на связи")));
+        assert!(rt.elements().iter().any(|e|!e.exiting&&e.text.as_deref()==Some("Связь не подтверждена")));
         if let Some(dir)=std::env::var_os("AGENT_CHAT_RECONNECT_PNG_DIR"){
             let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
             painter.capture_subtree(&mut rt,"kit-root").unwrap().with_rgba(|w,h,b|image::save_buffer(Path::new(&dir).join("blocked-restore-ru.png"),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();

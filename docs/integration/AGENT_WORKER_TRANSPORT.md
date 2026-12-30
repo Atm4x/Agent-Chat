@@ -37,6 +37,43 @@ act on the second, and reports via Agent Chat. Record only verdicts and the
 route used. A synthetic pipe fixture or a standalone model checking its
 output does not establish that the real Worker has the route.
 
+## Local turn interruption and deliberate stop
+
+A confirmed MCP transport loss leaves its logical work pass open in a waiting
+state; preserved private continuity resumes the exact pass/assignment, not a
+new history group. The display excludes confirmed offline intervals. A fresh
+transport may connect to an exact settled slot with only the slot ID, but local
+slot metadata is not evidence that the caller is the previous agent. An
+unfinished accepted task still requires existing authenticated transport
+continuity or the exact owner-requested handoff. No owner message is fabricated.
+
+An assigned Worker can send ordinary intermediate/final reports without a
+user message. This does not grant managed command, patch, or other effect
+authority. Use the existing independently verified owner task for those effects.
+
+`managed_disconnect(disconnect_reason="stop_turn")` (or `host_ending` during
+work) stops only that authenticated local Worker turn, closes its display as
+cancelled, and fences the old transport. The response distinguishes running
+operations from the stopped logical turn. In-flight operation receipts are not
+rewritten or replayed; a future exact slot connection waits for settlement and
+unknown outcomes still require reconciliation. Any new generation receives a
+fresh assignment, not the old accepted authority. Explicit owner Stop/Reset/
+Restore remains distinct and is not settled by local disconnect.
+
+## Возобновление и остановка локального хода
+
+При подтверждённой потере MCP-связи ход переходит в ожидание, не считается
+завершённым. При подтверждённой continuity сохраняется тот же логический ход и
+назначение, а время ожидания исключено. Номер слота сам по себе не доказывает
+личность прежнего агента. Для уже принятой незавершённой задачи нужна
+подтверждённая continuity или точный Restore, разрешённый владельцем.
+
+`managed_disconnect(disconnect_reason="stop_turn")` (также `host_ending` во
+время работы) останавливает свой локальный ход, но не заявляет об остановке
+процесса хоста. Квитанции и неизвестные результаты сохраняются. Нельзя
+повторять неизвестные эффекты. Отчёт в уже назначенный чат без сообщения
+владельца допустим, но не даёт разрешения на команды или запись.
+
 ## Use direct MCP in local Codex
 
 In Agent Chat on Windows, use **App settings → Codex MCP → Configure**.
@@ -298,3 +335,7 @@ bytes through either. The returned artifact ID can be attached through
 A chat reserves a Worker slot independently of the transport/run. Each reservation has a unique lifetime ID; explicit release or reassignment creates a different ID. No offline synthetic run is created. For a new Worker owner message under the active Hello grant, v2 signs the exact text/attachment manifest, device/app/grant, stable reservation/chat/slot, message ID, revision, current project digest, owner-policy epoch, write-policy epoch and profile digest. An unaccepted v2 task may bind to a different generation of the same reservation, with its original receipt and no new owner action. After actual local transport revocation, an exact fresh connection can retire an entirely never-accepted v2 prefix without Restore if the original grant and scope still match; a stale heartbeat, active work or unknown outcome cannot trigger this transition. Current runtime/assignment checks and operation idempotency remain separate.
 
 `messages` carries independently verifiable v2 tasks; `owner_reservation_scope` is the current route projection, not a proof or approval. `historical_pending_context` remains non-actionable bounded text. Old v1 signatures are not converted; already accepted work does not transfer to a different assignment, even if a replacement resets its transient ACK. Continue an authenticated same-assignment recovery only through the supported route and inspect previous receipts. A changed/expired grant or app restart revokes the ephemeral key; no proof is reconstructed. The original task and effect history remain unchanged.
+
+### Independent presentation lifecycle
+
+`managed_start_work` starts or returns the current logical turn for an assigned authenticated Worker without an owner message. A normal final closes an ownerless turn, and transport loss pauses it. `managed_update_plan` has a distinct durable plan ID and revision. It can be called before any turn or after a final or Stop; explicit `plan_action` update/replace/complete/archive manages its lifecycle. The legacy optional owner_message_id is ignored for plan ownership, not a required field. Neither a plan nor a logical turn supplies execution authority. Existing operation scope, verified instruction authorship, host/device authorization and receipt fences remain independently enforced.

@@ -73,13 +73,43 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name: "managed_get_plan", effects: ToolEffects::A("Read of the stored plan through live assignment validation with a possible heartbeat update."),
-        description: "Read this exact conversation's latest structured plan and revision. Includes work context and verification notes. It is not a permission grant or automatic runner.",
-        required: &["run_id","runtime_token","assignment_id"],optional:&[],
+        description: "Read the current conversation plan by default. A designated authenticated Leader may specify target_chat_id for a currently assigned Worker in the owner-managed pool. Includes work context and verification notes; grants no permissions.",
+        required: &["run_id","runtime_token","assignment_id"],optional:&["target_chat_id"],
     },
     Definition {
-        name: "managed_update_plan", effects: ToolEffects::A("Revises the agent plan for the exact active acknowledged task using a checked revision. Older plan retry receipts are bounded; chat history, files and privileges are unchanged."),
-        description: "Publish the ordered task checklist after acknowledging the owner message. Supply expected_revision, request_id and a Codex-style plan array. Optional owner_message_id binds the exact task. At most one step is active. Returns the current checklist and task binding.",
-        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","plan"],optional:&["explanation","owner_message_id","work_context","verification_note"],
+        name:"managed_goal_create",effects:ToolEffects::A("Creates model-authored goal metadata and a local logical turn in the exact assigned chat; no execution authority."),
+        description:"Create a goal without a synthetic owner message. goal_parameters={objective,request_id,tasks?}. A self-chat-only task tree can be active immediately; additional participant chats require owner's existing goal approval. Starts a local presentation work turn, never a host or effect.",
+        required:&["run_id","runtime_token","assignment_id","goal_parameters"],optional:&[],
+    },
+    Definition {
+        name:"managed_goal_edit",effects:ToolEffects::A("Edits goal backlog and records exact ready task claims without dispatching hosts or granting authority."),
+        description:"Goal planning: action=propose,refine,prioritize,claim. Mutations need exact goal_id, expected_revision and request_id in goal_parameters. Claim binds approved worker chat/assignment metadata only.",
+        required:&["run_id","runtime_token","assignment_id","action","goal_parameters"],optional:&[],
+    },
+    Definition {
+        name:"managed_goal_status",effects:ToolEffects::A("Reads goal state or waits on bounded local receipt notifications in an authenticated assignment."),
+        description:"action=status or wait. Status returns cursor, ready tasks, current observations and goal lifecycle. wait takes cursor and wait_ms<=60000 in goal_parameters. Never wakes a stopped host.",
+        required:&["run_id","runtime_token","assignment_id","action","goal_parameters"],optional:&[],
+    },
+    Definition {
+        name:"managed_goal_current_task",effects:ToolEffects::A("Reads current task metadata in the exact approved goal participant route."),
+        description:"Read actual claimed task, criteria and assignment for this chat, or an exact approved worker chat_id from the coordinator. goal_parameters={chat_id?}. No arbitrary cross-chat history or execution authority.",
+        required:&["run_id","runtime_token","assignment_id","goal_parameters"],optional:&[],
+    },
+    Definition {
+        name:"managed_goal_control",effects:ToolEffects::A("Updates goal progress, evidence, lifecycle and local work turns without executing effects or launching hosts."),
+        description:"action=activate,pause,stop,resume,cancel,finish,start_next,progress,report. Exact goal_id, expected_revision, request_id in goal_parameters. start_next starts/resumes a local logical turn only, not host inference. A verified result requires reviewed criteria and a new exact terminal worker final or succeeded operation_id bound to the claimed Worker and exact admitted owner_message_id. Operation evidence does not settle the owner task. No new authority.",
+        required:&["run_id","runtime_token","assignment_id","action","goal_parameters"],optional:&[],
+    },
+    Definition {
+        name: "managed_start_work", effects: ToolEffects::A("Starts or resumes a public logical work turn in the authenticated assignment. Grants no execution authority."),
+        description: "Start a self-initiated logical work turn without creating any owner message. Repeated calls return the existing active turn. This is presentation only, not a task signature or permission grant.",
+        required:&["run_id","runtime_token","assignment_id"],optional:&[],
+    },
+    Definition {
+        name: "managed_update_plan", effects: ToolEffects::A("Revises the presentation plan using a checked revision in its own assignment or designated Leader target. Older plan retry receipts are bounded; chat history, files and privileges are unchanged."),
+        description: "Publish the ordered presentation checklist in the current assignment, including self-initiated work without an owner message. No execution authority is granted. Supply expected_revision, request_id and a Codex-style plan array. Plan is independent of every work turn and final report. plan_action=update,replace,complete,archive. Legacy optional owner_message_id is ignored for plan ownership and grants no authority. Returns a persistent plan_id and author metadata. target_chat_id omitted uses caller chat; only designated authenticated Leader may address an owner-reserved live Worker chat. No transfer of assignment or rights.",
+        required: &["run_id","runtime_token","assignment_id","expected_revision","request_id","plan"],optional:&["explanation","owner_message_id","work_context","verification_note","plan_action","target_chat_id"],
     },
     Definition {
         name: "managed_cancel_operation", effects: ToolEffects::D("Requests interruption or termination; previously performed effects are not rolled back."),
@@ -230,14 +260,14 @@ const DEFS: &[Definition] = &[
         optional: &["assignment_id","wait_ms"],
     },
     Definition {
-        name: "managed_disconnect", effects: ToolEffects::A("Voluntarily ends only its own idle local session and releases its own assignment; pending work blocks disconnect and no host termination is claimed."),
-        description: "End your own exact local runtime when idle or the host is ending. The server refuses while owner work is pending. This does not stop or verify any host process.",
+        name: "managed_disconnect", effects: ToolEffects::A("Ends only its own authenticated local session; deliberate Worker stop retains prior effects and pending owner context without declaring host termination."),
+        description: "End your own exact local runtime. idle_timeout requires genuinely settled work and an expired idle deadline. host_ending while working or stop_turn deliberately stops the local logical turn and fences its old transport; unfinished receipts remain for reconciliation, no effect is declared cancelled or replayed. This does not stop or verify a host process.",
         required: &["run_id","runtime_token","disconnect_reason"],
         optional: &["assignment_id"],
     },
     Definition {
         name: "managed_get_project_context", effects: ToolEffects::A("Reads current project context after delivery; runtime validation may update heartbeat."),
-        description: "After inbox delivery and before the first workspace action, read the actual working folder, write policy and command profile (managed_shell, managed_shell_mode, managed_shell_profile). Restricted is the default and starts isolation on the first authorized command when the profile is isolation_pending. Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: the composer access control > Access level. No project selection is required; typed paths remain workspace-relative.",
+        description: "After delivery of an owner message, read the actual owner-selected/enrolled working folder, write policy and command profile (managed_shell, managed_shell_mode, managed_shell_profile). Restricted is the default and starts isolation on the first authorized command when the profile is isolation_pending. Use available Agent Chat tools without a separate approval when allowed. If blocked, report the tool result and current profile; owner UI: the composer access control > Access level. No project selection is required; typed paths remain workspace-relative.",
         required: &["run_id","runtime_token","assignment_id"],
         optional: &[],
     },
@@ -381,6 +411,7 @@ pub(super) fn tools() -> Vec<Tool> {
                             "slot_id" => json!({"type":"integer","minimum":1,"maximum":33,"description":"Exact physical slot when supplied; never fall back. If omitted, resolve known agent_ref/agent_name or select a free slot."}),
                             "agent_name" => json!({"type":"string","minLength":1,"maxLength":192,"pattern":"^[A-Za-z0-9._:/-]+$","description":"Optional shareable host address provided by the launcher. On fresh connect without slot_id or known agent_ref, target its latest known slot; if blocked, fail without selecting another slot. Never inherit its old inbox. Metadata is not authority; Worker reconnect never requires approval."}),
                             "expected_revision" => json!({"type":"integer","minimum":0}),
+                            "target_chat_id" => json!({"type":"string","minLength":1,"description":"Optional exact managed Worker chat for designated Leader presentation-plan access only; no assignment impersonation."}),
                             "signature_state" => json!({"type":"string","enum":["checking","verified","unsigned","failed","unavailable"]}),
                             "work_context" | "verification_note" => json!({"type":"string","maxLength":1200}),
                             "explanation" => json!({"type":["string","null"],"maxLength":400}),
@@ -490,6 +521,10 @@ pub(super) fn tools() -> Vec<Tool> {
                                 }
                             }),
                             "parameters" if d.name=="managed_admin_action" => json!({"type":"object","description":"Exact action parameters; allowed fields depend on the selected action."}),
+                            "goal_parameters" if d.name.starts_with("managed_goal_") => json!({"type":"object"}),
+                            "action" if d.name=="managed_goal_edit" => json!({"enum":["propose","refine","prioritize","claim"]}),
+                            "action" if d.name=="managed_goal_status" => json!({"enum":["status","wait"]}),
+                            "action" if d.name=="managed_goal_control" => json!({"enum":["activate","pause","stop","resume","cancel","finish","start_next","progress","report"]}),
                             "action" if d.name=="managed_admin_action" => json!({"type":"string","enum":ADMIN_ACTIONS}),
                             "action" if d.name=="managed_host_launch_handoff" => json!({"type":"string","enum":["status","claim","report"]}),
                             "action" if d.name=="managed_host_read" => json!({"type":"string","enum":["snapshot","history"]}),
@@ -508,8 +543,9 @@ pub(super) fn tools() -> Vec<Tool> {
                             "rows" => json!({"type":"integer","minimum":3,"maximum":160}),
                             "tty" | "login" | "pipe_input" => json!({"type":"boolean"}),
                             "accept_role" => json!({"type":"string","enum":["worker","leader"]}),
-                            "disconnect_reason" => json!({"enum":["idle_timeout","host_ending"]}),
+                            "disconnect_reason" => json!({"enum":["idle_timeout","host_ending","stop_turn"]}),
                             "kind" => json!({"enum":["final","intermediate"]}),
+                            "plan_action" => json!({"enum":["update","replace","complete","archive"]}),
                             "disposition" => {
                                 json!({"enum":["accepted","declined","reported_stopped"]})
                             }
@@ -786,8 +822,7 @@ pub(super) async fn dispatch(
     }
     if name=="managed_disconnect" {
         let assignment=fields.get("assignment_id").map(|_|string(&v,"assignment_id")).transpose()?;
-        s.disconnect_managed_runtime(run,token,assignment,string(&v,"disconnect_reason")?)?;
-        return Ok(json!({"local_session":"disconnected","host_stopped":false,"host_status":"not_verified"}));
+        return s.disconnect_managed_runtime(run,token,assignment,string(&v,"disconnect_reason")?);
     }
     if name=="managed_read_inbox" {
         let assignment=fields.get("assignment_id").map(|_|string(&v,"assignment_id")).transpose()?;
@@ -818,7 +853,12 @@ pub(super) async fn dispatch(
     };
     match name {
         "managed_set_chat_title"=>s.managed_set_chat_title(run,token,assignment,string(&v,"request_id")?,string(&v,"title")?),
-        "managed_get_plan"=>serde_json::to_value(s.managed_plan(run,token,assignment)?).map_err(|e|e.to_string()),
+        "managed_get_plan"=>serde_json::to_value(s.managed_plan_target(run,token,assignment,optional_string("target_chat_id")?)?).map_err(|e|e.to_string()),
+        "managed_goal_create"=>s.managed_goal_create(run,token,assignment,&v["goal_parameters"]),
+        "managed_goal_current_task"=>s.managed_goal(run,token,assignment,"current_task",&v["goal_parameters"]),
+        "managed_goal_status"=>{let action=string(&v,"action")?;match action{"wait"=>s.wait_managed_goal(run,token,assignment,&v["goal_parameters"]).await,"status"=>s.managed_goal(run,token,assignment,action,&v["goal_parameters"]),_=>Err("Unsupported goal status action".into())}},
+        "managed_goal_edit"|"managed_goal_control"=>{let action=string(&v,"action")?;let allowed=if name=="managed_goal_edit"{matches!(action,"propose"|"refine"|"prioritize"|"claim")}else{matches!(action,"activate"|"pause"|"stop"|"resume"|"cancel"|"finish"|"start_next"|"progress"|"report")};if !allowed{return Err("Unsupported action for this goal tool".into());}s.managed_goal(run,token,assignment,action,&v["goal_parameters"])},
+        "managed_start_work"=>s.start_managed_work(run,token,assignment),
         "managed_update_plan"=>{
             let expected=v["expected_revision"].as_i64().filter(|x|*x>=0).ok_or("Invalid expected_revision")?;
             let steps=&v["plan"];
@@ -826,7 +866,7 @@ pub(super) async fn dispatch(
             let steps=serde_json::from_value::<Vec<crate::task_plan::Step>>(steps.clone()).map_err(|e|e.to_string())?;
             let message=v.get("owner_message_id").map(|_|positive("owner_message_id")).transpose()?;
             let explanation=if v["explanation"].is_null(){None}else{optional_string("explanation")?.map(str::to_owned)};
-            let proof=s.update_managed_plan_for_message(run,token,assignment,string(&v,"request_id")?,expected,explanation,steps,message,optional_string("work_context")?.map(str::to_owned),optional_string("verification_note")?.map(str::to_owned))?;
+            let proof=s.update_managed_plan_target(run,token,assignment,string(&v,"request_id")?,expected,explanation,steps,message,optional_string("work_context")?.map(str::to_owned),optional_string("verification_note")?.map(str::to_owned),optional_string("plan_action")?,optional_string("target_chat_id")?)?;
             serde_json::to_value(proof).map_err(|e|e.to_string())
         }
         "managed_cancel_operation"=>{
@@ -1518,6 +1558,18 @@ pub(super) mod lifecycle_http_tests {
             expected_rows.insert(format!("| `{name}` | {r} | {d} | {i} | {o} | {} |",effects.rationale()));
         }
         assert!(definitions.is_empty(),"registered tool missing on the wire");
+        #[cfg(feature="desktop")]
+        {
+            // The local Codex registration is a curated subset, not a second
+            // silently drifting catalog. Every new published tool must be
+            // explicitly registered or reviewed into this excluded set.
+            let wire=tools.iter().map(|t|t["name"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>();
+            let registration=crate::codex_mcp::TOOLS.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let excluded=["managed_control_events","managed_control_feedback","managed_control_handoff","managed_decline_launch","managed_propose_allocation","managed_read_leader_advice","managed_update_stop","managed_wait_leader"].into_iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(registration.len(),crate::codex_mcp::TOOLS.len(),"duplicate local Codex registration");
+            assert!(registration.is_subset(&wire),"local Codex registration contains an unpublished tool");
+            assert_eq!(wire.difference(&registration).copied().collect::<std::collections::BTreeSet<_>>(),excluded,"published tool requires an explicit registration decision");
+        }
         assert_eq!(doc_rows,expected_rows.iter().map(String::as_str).collect());
         for (name,r,d,i,o) in [
             ("read_chat_skill",true,false,true,false),
@@ -3401,6 +3453,33 @@ print("Adapter exact continuity passed")
         for (name,args) in [("managed_control_events",json!({})),("managed_control_handoff",json!({"controller_token":agent_ref,"request_id":"unrelated-control"}))] {
             assert_eq!(a.rpc("tools/call",json!({"name":name,"arguments":args}),false).await["isError"],true);
         }
+        server.abort();
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    async fn designated_leader_edits_live_worker_plan_without_goal_or_owner_message(){
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        s.set_pool_orchestrator(true).unwrap();
+        let leader=s.fixture_enroll_identity("fixture-leader","leader").unwrap();
+        let chat=s.create_pool_chat("Worker target",false).unwrap();let foreign=s.create_pool_chat("Unassigned",false).unwrap();let peer=s.create_pool_chat("Worker peer",false).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(super::super::serve(s.clone(),listener));
+        let mut l=Client::connect(url.clone()).await;let lc=l.recover_leader_fixture(&s,json!({"agent_ref":leader,"restore":true,"wait_ms":0})).await;
+        let mut w=Client::connect(url.clone()).await;let wc=w.call("managed_connect",json!({"slot_id":2})).await;let wa=s.assign_pool_runtime(wc["run_id"].as_str().unwrap(),&chat).unwrap();w.call("managed_read_inbox",json!({})).await;
+        let mut p=Client::connect(url).await;let pc=p.call("managed_connect",json!({"slot_id":3})).await;s.assign_pool_runtime(pc["run_id"].as_str().unwrap(),&peer).unwrap();p.call("managed_read_inbox",json!({})).await;
+        let plan=json!([{"step":"Inspect evidence","status":"pending"}]);
+        let target=json!({"target_chat_id":chat,"expected_revision":0,"request_id":"coordinator-plan","plan":plan});
+        assert_eq!(l.call("managed_get_plan",json!({"target_chat_id":chat})).await["revision"],0);
+        let updated=l.call("managed_update_plan",target.clone()).await;assert_eq!(updated["revision"],1);assert_eq!(updated["authored_by"]["role"],"leader");assert_eq!(updated["authored_by"]["chat_id"],lc["assignment"]["chat_id"]);
+        assert_eq!(w.call("managed_get_plan",json!({})).await,updated);
+        assert_eq!(l.call("managed_update_plan",target).await,updated);
+        assert_eq!(l.call("managed_get_plan",json!({})).await["revision"],0);assert_eq!(p.call("managed_get_plan",json!({})).await["revision"],0);
+        for (c,target) in [(&mut p,chat.as_str()),(&mut l,foreign.as_str())]{assert_eq!(c.rpc("tools/call",json!({"name":"managed_get_plan","arguments":{"target_chat_id":target}}),false).await["isError"],true);assert_eq!(c.rpc("tools/call",json!({"name":"managed_update_plan","arguments":{"target_chat_id":target,"expected_revision":0,"request_id":"bad","plan":plan}}),false).await["isError"],true);}
+        let own=w.call("managed_update_plan",json!({"expected_revision":1,"request_id":"worker-update","plan":[{"step":"Inspect evidence","status":"in_progress"}]})).await;assert_eq!(own["revision"],2);assert_eq!(own["authored_by"]["role"],"worker");
+        assert_eq!(l.rpc("tools/call",json!({"name":"managed_update_plan","arguments":{"target_chat_id":chat,"expected_revision":1,"request_id":"stale","plan":plan}}),false).await["isError"],true);
+        assert!(l.rpc("tools/call",json!({"name":"managed_get_plan","arguments":{"assignment_id":wa.id,"target_chat_id":chat}}),false).await["isError"]==true);
+        w.call("managed_disconnect",json!({"disconnect_reason":"host_ending"})).await;
+        assert_eq!(l.rpc("tools/call",json!({"name":"managed_get_plan","arguments":{"target_chat_id":chat}}),false).await["isError"],true);
+        assert_eq!(s.local_plan(&chat).unwrap().revision,2);
         server.abort();
     }
 

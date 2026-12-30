@@ -6,7 +6,7 @@ mod config_file;
 
 pub(crate) const ENDPOINT: &str = "http://127.0.0.1:8765/mcp";
 pub(crate) const DOCS: &str = "https://learn.chatgpt.com/docs/extend/mcp";
-pub(crate) const TOOLS: [&str; 47] = [
+pub(crate) const TOOLS: [&str; 53] = [
     "read_chat_skill",
     "managed_connect",
     "managed_status",
@@ -43,6 +43,12 @@ pub(crate) const TOOLS: [&str; 47] = [
     "managed_resize_terminal",
     "managed_get_plan",
     "managed_update_plan",
+    "managed_start_work",
+    "managed_goal_create",
+    "managed_goal_edit",
+    "managed_goal_status",
+    "managed_goal_current_task",
+    "managed_goal_control",
     // The same server can take a private code for one exact Restore/Reset.
     // These are not pairing, shared controller or Leader privileges.
     "managed_session_change_status",
@@ -254,6 +260,45 @@ fn installed_cli() -> Option<PathBuf> { None }
 #[cfg(all(test,windows,feature="desktop"))]
 mod approval_reload_experiment {
     use super::*;
+    #[tokio::test(flavor="multi_thread",worker_threads=3)]
+    #[ignore="explicit installed local Codex app-server with isolated CODEX_HOME, no model turn"]
+    async fn local_codex_goal_catalog_upgrade_without_model_turn() {
+        let target=crate::project_context::canonical_existing(Path::new("target")).unwrap();
+        let root=target.join(format!("codex-goal-catalog-{}",uuid::Uuid::new_v4()));
+        let home=root.join("codex");let cwd=root.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();std::fs::create_dir_all(&cwd).unwrap();
+        let store=crate::store::Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/mcp",listener.local_addr().unwrap());let server=tokio::spawn(crate::mcp::serve(store.clone(),listener));
+        let new=["managed_start_work","managed_goal_create","managed_goal_edit","managed_goal_status","managed_goal_current_task","managed_goal_control"];
+        let previous=TOOLS.iter().copied().filter(|n|!new.contains(n)).collect::<Vec<_>>();assert_eq!(previous.len(),47);
+        let write=|names:&[&str]|std::fs::write(home.join("config.toml"),format!("[mcp_servers.agent_chat]\nurl={}\nenabled=true\nenabled_tools={}\n",json!(url),json!(names))).unwrap();
+        write(&previous);let exe=installed_cli().expect("installed Codex");let mut rpc=Rpc::open_client(&exe,Some(&home),true).expect("isolated app-server");
+        let started:Value=rpc.call("thread/start",json!({"ephemeral":true,"cwd":cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"})).unwrap();let thread=started["thread"]["id"].as_str().unwrap();
+        let list=|rpc:&mut Rpc|->std::collections::BTreeSet<String>{let v:Value=rpc.call("mcpServerStatus/list",json!({"threadId":thread,"serverName":"agent_chat"})).unwrap();v["data"][0]["tools"].as_object().unwrap().keys().cloned().collect()};
+        let before=list(&mut rpc);assert_eq!(before,previous.iter().map(|n|n.to_string()).collect());assert!(new.iter().all(|n|!before.contains(*n)));
+        write(&TOOLS);let _:Value=rpc.call("config/mcpServer/reload",json!({})).unwrap();let after=list(&mut rpc);
+        assert_eq!(after,TOOLS.iter().map(|n|n.to_string()).collect());assert!(new.iter().all(|n|after.contains(*n)));eprintln!("ISOLATED CODEX HOST CATALOG {} -> {}, same thread, no model turn",before.len(),after.len());
+        // Read a non-effect tool through the genuine App Server after reload.
+        let result:Value=rpc.call("mcpServer/tool/call",json!({"threadId":thread,"server":"agent_chat","tool":"read_chat_skill","arguments":{"section":"managed_pool"}})).unwrap();assert_ne!(result["isError"],true);
+        // Actual native tool entry point on this synthetic isolated pool:
+        // no owner message, no model turn, no shell or file authority.
+        let call=|rpc:&mut Rpc,tool:&str,arguments:Value|->Value{
+            let response:Value=rpc.call("mcpServer/tool/call",json!({"threadId":thread,"server":"agent_chat","tool":tool,"arguments":arguments})).unwrap();
+            assert_ne!(response["isError"],true,"{tool} refused in isolated fixture");
+            response.get("structuredContent").filter(|v|!v.is_null()).cloned().or_else(||response["content"].as_array()?.iter().find_map(|v|serde_json::from_str(v["text"].as_str()?).ok())).expect("structured fixture receipt")
+        };
+        let chat=store.create_pool_chat("Native catalog fixture",true).unwrap();
+        let connection=call(&mut rpc,"managed_connect",json!({"slot_id":1,"model":"fixture"}));
+        let run=connection["run_id"].as_str().expect("fixture run ID");let binding=store.assign_pool_runtime(run,&chat).unwrap();
+        let delivered=call(&mut rpc,"managed_read_inbox",json!({"wait_ms":0}));assert_eq!(delivered["assignment_id"],binding.id);
+        assert_eq!(delivered["messages"].as_array().unwrap().len(),0);
+        let turn=call(&mut rpc,"managed_start_work",json!({}));assert!(turn["logical_turn_id"].is_number());assert_eq!(turn["execution_authority"],false);
+        let replay=call(&mut rpc,"managed_start_work",json!({}));assert_eq!(turn["logical_turn_id"],replay["logical_turn_id"]);
+        let goal=call(&mut rpc,"managed_goal_create",json!({"goal_parameters":{"objective":"Fixture goal","request_id":"native-catalog-goal"}}));assert_eq!(goal["logical_turn_id"],turn["logical_turn_id"]);assert_eq!(goal["execution_authority"],false);
+        eprintln!("ISOLATED NATIVE WORK TURN and GOAL created without owner message or model turn");
+        drop(rpc);store.begin_app_shutdown();server.abort();let _=server.await;
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=3)]
     #[ignore="explicit installed local Codex app-server with isolated CODEX_HOME, no model turn"]
     async fn local_codex_approval_mode_and_reload() {

@@ -25,6 +25,40 @@ pub(super) fn header_button(s:&State,chat:&str,viewport:(f32,f32),overlays:&mut 
         .content_with(||panel(s,chat,viewport)).build(overlays)
 }
 
+fn goal_badge(state:&str)->El{
+    let (label,ink,bg)=match state{"active"=>("Active","#9ed0a8","#294437"),"ready"=>("Ready","#9fcbff","#293b50"),"verified"|"done"=>("Verified","#a6d9ac","#294437"),"paused"=>("Paused","#e7c68c","#4a3e2b"),"stopped"=>("Stopped","#d1b3e4","#3d3049"),"blocked"|"failed"=>(if state=="blocked"{"Blocked"}else{"Failed"},"#e6aaa8","#4a2d31"),"draft"=>("Draft",MUTED,BG),"cancelled"=>("Cancelled",MUTED,BG),_=>("Waiting",MUTED,BG)};
+    row().shrink().gap(4.).radius(6.).fill(c(bg)).px(6.).py(3.).items_center().child(col().size(6.,6.).radius(3.).fill(c(ink))).child(l(tr(label),10.5,600.,ink))
+}
+pub(super) fn goal_summary(s:&State)->Option<El>{
+    let g=s.goal_board.as_ref().filter(|g|!matches!(g.state.as_str(),"done"|"cancelled"))?;let checked=g.tasks.iter().filter(|t|t.fallback_for.is_none()&&g.satisfied(&t.id)).count();let total=g.tasks.iter().filter(|t|t.fallback_for.is_none()).count();
+    let k=super::presentation::kit();let ratio=if total==0{0.}else{checked as f32/total as f32};
+    Some(row().key("goal-summary").w_full().min_w(0.).h(36.).corners([12.,12.,0.,0.]).fill(c(PANEL)).border_sides([1.,1.,0.,1.],c(EDGE)).px(10.).gap(7.).items_center()
+        .child(rune_kit::ProgressCircle::new(ratio).size(18.).label("Goal progress").value_text(format!("{checked} of {total} verified")).build(&k).key("goal-progress").shrink())
+        .child(col().grow(1.).min_w(0.).gap(1.).child(l("Goal summary",10.5,600.,MUTED)).child(l(&g.objective,12.,600.,INK).truncate()))
+        .child(goal_badge(&g.state).key("goal-status-badge"))
+        .child(col().size(25.,25.).radius(6.).items_center().justify_center().hover(c(HOVER)).focusable(true).label("Open goal").help("Open goal").key("goal-open-preview").on_press(|s:&mut State,tx:&mut rune::Tx|{super::changes::open_goal(s);tx.animated();}).child(Icon::Go.draw(16.,MUTED))))
+}
+pub(super) fn goal_panel(s:&State,id:&str,width:f32)->El{
+    let Some(g)=s.goal_board.as_ref().filter(|g|g.id==id)else{return col().child(l("Goal is no longer active",13.,400.,INK));};let Some(chat)=s.goal_chat.as_deref()else{return col();};
+
+    let mut list=col().key("goal-board-tasks").w_full().gap(6.).grow(1.).min_h(0.).scroll(ScrollSpec{stick_bottom:false});
+    fn children<'a>(g:&'a crate::store::goal_store::GoalBoard,stage:&str,parent:Option<&str>,depth:usize,out:&mut Vec<(&'a crate::store::goal_store::GoalTask,usize)>){
+        for t in g.tasks.iter().filter(|t|t.stage==stage&&t.parent.as_deref()==parent){out.push((t,depth));children(g,stage,Some(&t.id),depth+1,out);}
+    }
+    let mut seen=std::collections::BTreeSet::new();let mut ordered=Vec::new();for t in &g.tasks{if seen.insert(&t.stage){children(g,&t.stage,None,0,&mut ordered);}}
+    let mut stage="";
+    for (t,depth) in ordered{
+        if stage!=t.stage{stage=&t.stage;list=list.child(l(stage,13.,700.,INK));}
+        let p=g.progress.get(&t.id);let state=if g.ready(t){"ready"}else{p.map(|x|x.state.as_str()).unwrap_or("waiting")};
+        let label=if t.fallback_for.is_some(){format!("Reserve: {}",t.title)}else{t.title.clone()};let checked=g.satisfied(&t.id);let mut kit=super::presentation::kit();kit.radius.sm=3.;kit.c.surface_disabled=c(if checked{"#294437"}else{"#242424"});kit.c.border_disabled=c(if checked{"#79aa87"}else{"#777777"});kit.c.std_icon=c("#b9e3be");let checkbox=rune_kit::Checkbox::new(checked).label(&label).hide_label().state(rune_kit::State::Disabled).build(&kit).key(format!("goal-checkbox-{}",t.id)).shrink();
+        let title_row=row().w_full().gap(7.).min_w(0.).items_center().child(checkbox).child(l(label,13.,600.,INK).grow(1.).min_w(0.).wrap_anywhere()).child(goal_badge(if g.satisfied(&t.id){"verified"}else{state}));
+        list=list.child(col().w_full().gap(3.).pl(5.+depth.min(5) as f32*14.).child(title_row).child(l(format!("Criterion: {}",t.criterion),11.,400.,MUTED).wrap_anywhere()).children(p.and_then(|x|x.evidence.as_ref()).map(|e|l(e,11.,400.,MUTED).wrap_anywhere())).children(p.and_then(|x|x.assignment.as_ref()).map(|a|l(format!("{} | {} | {} s",t.worker_chat,a,p.and_then(|x|x.started.map(|t|x.ended.unwrap_or_else(crate::approval::now).saturating_sub(t))).unwrap_or(0)),10.,400.,MUTED).wrap_anywhere())));
+    }
+    let mut actions=row().gap(5.);let mut commands:Vec<&str>=match g.state.as_str(){"draft"=>vec!["approve","cancel"],"active"=>vec!["pause","stop","request_next","cancel"],"paused"=>vec!["resume","stop","cancel"],"stopped"=>vec!["resume","cancel"],_=>vec![]};if matches!(g.state.as_str(),"paused"|"stopped")&&g.done(){commands.push("finish");}
+    for action in commands{let target=chat.to_owned();let goal=g.id.clone();let rev=g.revision;let (icon,label)=match action{"approve"=>(Icon::Check,"Approve"),"pause"=>(Icon::Pause,"Pause"),"stop"=>(Icon::Stop,"Stop"),"resume"=>(Icon::Play,"Resume"),"request_next"=>(Icon::Go,"Next turn"),"cancel"=>(Icon::Close,"Cancel"),"finish"=>(Icon::Check,"Finish"),_=>(Icon::Info,action)};actions=actions.child(action_style::toolbar_button(tr(label),28.).fill(c(if action=="cancel"{"#492a2c"}else{"#303030"})).hover(c(if action=="cancel"{"#5a3034"}else{"#414141"})).child(icon.draw(16.,if action=="cancel"{"#e6aaa8"}else{INK})).key(format!("goal-action-{action}")).on_press(move|s:&mut State|{if s.goal_chat.as_deref()!=Some(&target){return;}match s.store.local_goal_action(&target,&goal,rev,action){Ok(())=>{s.error.clear();s.refresh();},Err(e)=>s.error=e}}));}
+    col().key("goal-board").w(width.max(0.)).grow(1.).min_h(0.).padding(14.).gap(8.).fill(c(PANEL)).child(row().w_full().items_center().gap(6.).child(l("Goal",16.,690.,INK)).child(spacer().grow(1.)).child(actions)) .child(row().w_full().items_center().gap(8.).child(l(&g.objective,13.,550.,INK).grow(1.).min_w(0.).wrap_anywhere()).child(goal_badge(&g.state))).children(g.resume_request.as_ref().filter(|r|r.state=="requested").map(|_|l("Next turn requested; awaiting authenticated coordinator contact",11.,400.,MUTED).wrap_anywhere())).child(list)
+}
+
 fn panel(s:&State,chat:&str,(width,height):(f32,f32))->El {
     let plan=&s.task_plan;
     let card_width=(width-22.).clamp(195.,426.);
@@ -39,7 +73,8 @@ fn panel(s:&State,chat:&str,(width,height):(f32,f32))->El {
     }
     let count=(plan.revision>0).then(||l(format!("{done}/{}",plan.steps.len()),12.,600.,MUTED));
     let task_status=match plan.task_state {
-        Some(TaskState::Finished)=>Some("Task finished"),
+        Some(TaskState::Finished)=>Some("Plan completed"),
+        Some(TaskState::Archived)=>Some("Plan archived"),
         Some(TaskState::AssignmentEnded)=>Some("Assignment ended"),
         Some(TaskState::NewerInstruction)=>Some("Newer instruction"),
         Some(TaskState::Cancelled)=>Some("Plan cancelled"),
@@ -77,6 +112,7 @@ fn panel(s:&State,chat:&str,(width,height):(f32,f32))->El {
         .child(row().w_full().items_center().gap(8.)
             .child(list_icon()).child(l(tr("Plan"),16.,690.,INK)).child(spacer().grow(1.)).children(count))
         .children(task_status.map(|status|l(tr(status),11.,550.,MUTED).key("chat-plan-state")))
+        .children(plan.authored_by.as_ref().filter(|a|a.role=="leader"&&a.chat_id!=chat).map(|_|l(tr("Updated by coordinator"),11.,550.,MUTED).key("chat-plan-coordinator")))
         .child(list)
         .children(action.map(|a|row().w_full().child(spacer().grow(1.)).child(a)))
         .children(confirm)
@@ -256,6 +292,33 @@ mod tests {
     }
 
     #[test]
+    fn native_goal_slash_creation_and_owner_approval(){
+        let store=crate::store::Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Goal fixture",true).unwrap();let target=store.create_pool_chat("Worker fixture",false).unwrap();
+        let run=uuid::Uuid::new_v4().to_string();store.queue_pool_launch(&run,Some(&chat),None,"gpt-6.2-sol","worker",20).unwrap();
+        let handoff=store.pool_handoff(&run).unwrap();let inv=handoff["invitation"].as_str().unwrap();store.ack_pool_launch(&run,inv,true).unwrap();let worker=store.connect_pool_runtime_fixture(&run,inv).unwrap();let a=worker.assignment.as_ref().unwrap();
+        let mut state=State::new(store.clone(),"fixture".into());state.active=Some(chat.clone());state.refresh();state.draft.replace_text("/goal Check synthetic evidence");state.send();assert!(store.local_goal(&chat).unwrap().is_some());assert!(state.changes.open());
+        store.managed_goal(&run,&worker.runtime_token,&a.id,"propose",&serde_json::json!({"goal_id":store.local_goal(&chat).unwrap().unwrap().id,"expected_revision":0,"request_id":"draft","tasks":[{"id":"one","stage":"One","title":"Check source evidence","criterion":"Expected result","worker_chat":target},{"id":"two","stage":"Two","title":"Review completed result","criterion":"Independent criterion","worker_chat":target,"depends":["one"]}]})).unwrap();state.refresh();
+        let mut rt=rune::Runtime::new(state,super::super::view,(1120.,930.),rune::Env::new(true,1.));settle(&mut rt);
+        assert!(has(&rt,"goal-summary"));assert!(has(&rt,"goal-progress"));assert!(has(&rt,"goal-status-badge"));assert!(has(&rt,"goal-open-preview"));if has(&rt,"close-changes-panel"){press(&mut rt,"close-changes-panel");}press(&mut rt,"goal-open-preview");
+        assert!(has(&rt,"goal-checkbox-one"));let rev=store.local_goal(&chat).unwrap().unwrap().revision;press(&mut rt,"goal-checkbox-one");assert_eq!(store.local_goal(&chat).unwrap().unwrap().revision,rev);
+        let summary=bounds(&rt,"goal-summary");let composer=bounds(&rt,"composer-frame");assert!((summary[1]+summary[3]-composer[1]).abs()<1.1,"summary must touch composer: {summary:?} {composer:?}");assert!((summary[2]-composer[2]).abs()<1.1);
+        assert!(has(&rt,"goal-action-approve"),"Goal preview tab unavailable");press(&mut rt,"goal-action-approve");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"active");
+        let wrun=uuid::Uuid::new_v4().to_string();store.queue_pool_launch(&wrun,Some(&target),None,"gpt-6.2-sol","worker",20).unwrap();let wh=store.pool_handoff(&wrun).unwrap();let wi=wh["invitation"].as_str().unwrap();store.ack_pool_launch(&wrun,wi,true).unwrap();let w=store.connect_pool_runtime_fixture(&wrun,wi).unwrap();let wa=w.assignment.as_ref().unwrap();let g=store.local_goal(&chat).unwrap().unwrap();
+        let claim=store.managed_goal(&run,&worker.runtime_token,&a.id,"claim",&serde_json::json!({"goal_id":g.id,"expected_revision":g.revision,"request_id":"native-claim","task_id":"one","worker_assignment":wa.id})).unwrap();store.start_managed_work(&wrun,&w.runtime_token,&wa.id).unwrap();let fin=store.send_pool_message(&wrun,&w.runtime_token,&wa.id,"Checked actual fixture","native-goal-result","final").unwrap();
+        store.managed_goal(&run,&worker.runtime_token,&a.id,"report",&serde_json::json!({"goal_id":g.id,"expected_revision":claim["revision"],"request_id":"native-verify","task_id":"one","status":"verified","final_message_id":fin,"evidence":"Reviewed terminal fixture result"})).unwrap();rt.update(|s,_|{s.refresh();});settle(&mut rt);
+        let elements=rt.elements();let mark=|id:&str|{let root=elements.iter().find(|e|e.key.as_deref()==Some(id)).unwrap();elements.iter().find(|e|e.key.as_deref()==Some("mark")&&e.path.starts_with(&root.path)).unwrap().opacity};assert_eq!(mark("goal-checkbox-one"),1.);assert_eq!(mark("goal-checkbox-two"),0.);
+
+        let goal_id=store.local_goal(&chat).unwrap().unwrap().id;let ordinary=store.send_user_composed_to(&chat,Some(&a.id),"Ordinary fixture message",&[],None).unwrap();rt.update(|s,_|{s.refresh();});settle(&mut rt);assert_eq!(rt.state.goal_board.as_ref().unwrap().id,goal_id);assert!(has(&rt,"goal-summary"));
+        if let Some(dir)=std::env::var_os("AGENT_CHAT_GOAL_CAPTURE_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(1);for key in ["chat-center","chat-changes-panel"]{let path=std::path::PathBuf::from(&dir).join(format!("{key}.png"));painter.capture_subtree(&mut rt,key).unwrap().with_rgba(|w,h,bytes|image::save_buffer(path,bytes,w,h,image::ColorType::Rgba8).unwrap()).unwrap();}}
+        rt.update(|s,_|s.select(target.clone()));settle(&mut rt);assert!(has(&rt,"goal-summary"));assert!(has(&rt,"goal-action-pause"));
+
+        press(&mut rt,"goal-action-pause");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"paused");
+        press(&mut rt,"goal-action-stop");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"stopped");press(&mut rt,"goal-action-resume");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"active");assert_eq!(store.local_goal(&chat).unwrap().unwrap().resume_request.unwrap().state,"requested");
+        press(&mut rt,"goal-action-cancel");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"cancelled");
+        assert_eq!(store.history(&chat).unwrap().iter().filter(|m|m.role=="user").map(|m|m.id).collect::<Vec<_>>(),vec![ordinary]);
+    }
+    #[test]
     fn native_informational_plan_rows_and_cancel_confirmation_at_two_widths() {
         for (width,suffix) in [(1000.,"wide"),(375.,"narrow")] {
             let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
@@ -282,7 +345,7 @@ mod tests {
             ];
             let update=|expected,key|store.update_managed_plan_for_message(&run,token,assignment,key,expected,
                 Some("Проверить обновление в чате".into()),steps.clone(),Some(msg),
-                Some("Изолированный тест Rune".into()),Some("Данные контрольного прогона сохранены".into())).unwrap();
+                Some("Изолированный тест Rune".into()),Some("Данные контрольного прогона сохранены".into()),None).unwrap();
             let first=update(0,"initial");
             let mut rt=rune::Runtime::new(State::new(store.clone(),"fixture".into()),super::super::view,(width,700.),rune::Env::new(true,2.));
             rt.update(|s,_|{s.language=UiLanguage::Russian;s.select(chat.clone());});

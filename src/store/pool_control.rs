@@ -431,14 +431,14 @@ impl Store {
 
     pub(crate) fn disconnect_managed_runtime(
         &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,
-    )->Result<()> {
+    )->Result<Value> {
         self.disconnect_managed_runtime_at(run,token,assignment,reason,now())
     }
 
     pub(super) fn disconnect_managed_runtime_at(
         &self,run:&str,token:&str,assignment:Option<&str>,reason:&str,t:i64,
-    )->Result<()> {
-        if !matches!(reason,"idle_timeout"|"host_ending"){
+    )->Result<Value> {
+        if !matches!(reason,"idle_timeout"|"host_ending"|"stop_turn"){
             return Err("Unknown managed disconnect reason".into());
         }
         let mut db=self.0.lock().unwrap();
@@ -454,10 +454,32 @@ impl Store {
                 WHERE m.agent=?1 AND m.role='user' AND EXISTS(SELECT 1 FROM pool_assignment_inbox_members b WHERE b.assignment_id=?2 AND b.message_id=m.id) AND (coalesce(r.acknowledged,0)=0 AND NOT EXISTS(SELECT 1 FROM pool_recovery_messages d WHERE d.message_id=m.id AND d.superseded_by IS NOT NULL)))",
                 params![a.chat_id,a.id],|r|r.get::<_,bool>(0)).map_err(err)?
         }else{false};
-        if unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished)
-            || current.as_ref().map(|a|operations_pending(&tx,&a.id)).transpose()?.unwrap_or(false) {
+        let pending=current.as_ref().map(|a|operations_pending(&tx,&a.id)).transpose()?.unwrap_or(false);
+        let logical_open=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_passes WHERE run=?1 AND ended_ms IS NULL)",[run],|r|r.get::<_,bool>(0)).map_err(err)?;
+        let unfinished=unacknowledged || idle.as_ref().is_some_and(|v|v.state=="working"||v.unfinished) || pending || logical_open;
+        if reason=="idle_timeout" && unfinished {
             return Err("An owner message or active task is pending; reconnect to the inbox instead of disconnecting".into());
         }
+        // A deliberate local stop is not a successful final, host termination,
+        // owner ACK, or operation receipt. Retire only this authenticated Worker.
+        if runtime.role==pool::WORKER && (reason=="stop_turn" || reason=="host_ending" && unfinished) {
+            let a=current.as_ref().ok_or("No assigned Worker turn to stop")?;
+            if has_open_replacement(&tx,run)?||stop_id(&tx,run)?.is_some(){
+                return Err("Exact owner Stop/Reset/Restore is unresolved; local turn cannot settle it".into());
+            }
+            Self::stop_agent_pass(&tx,&a.id,run)?;
+            tx.execute("INSERT INTO pool_worker_generation_stops(run_id,assignment_id,stopped_at) VALUES(?1,?2,?3)",params![run,a.id,now()]).map_err(err)?;
+            // Never fabricate a terminal operation status. Older in-flight work
+            // remains queryable; old runtime credential and continuity are revoked.
+            tx.execute("UPDATE pool_runs SET phase='reconcile',runtime_hash=NULL,invitation_hash=NULL WHERE id=?1",[run]).map_err(err)?;
+            tx.execute("DELETE FROM pool_worker_transport_continuity WHERE run_id=?1",[run]).map_err(err)?;
+            pool_store::event(&tx,run,"runtime.turn_stopped","managed_mcp",Some(&a.chat_id),
+                "Authenticated Worker ended local turn; previous effects and owner queue retained for reconciliation; host stop not attested")?;
+            tx.commit().map_err(err)?;
+            self.bump_agent_pass_generation();self.clear_pool_activity(&runtime,assignment);self.2.notify_waiters();
+            return Ok(json!({"local_session":"disconnected","logical_turn":"stopped","operations_pending":pending,"host_stopped":false,"host_status":"not_verified","next_action":"Reconnect to exact slot after prior operations settle; do not replay uncertain work"}));
+        }
+        if unfinished{return Err("An owner message or active task is pending; reconnect to the inbox instead of disconnecting".into());}
         if reason=="idle_timeout" && !idle.as_ref().is_some_and(|v|v.expired){
             return Err("The idle deadline has not expired; return to the inbox".into());
         }
@@ -475,7 +497,7 @@ impl Store {
         self.bump_agent_pass_generation();
         self.clear_pool_activity(&runtime,assignment);
         self.2.notify_waiters();
-        Ok(())
+        Ok(json!({"local_session":"disconnected","logical_turn":"none","host_stopped":false,"host_status":"not_verified"}))
     }
 
     pub(crate) fn tick_pool_idle(&self) -> Result<usize> {

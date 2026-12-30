@@ -889,8 +889,6 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(client.call("managed_get_plan",json!({})).await["revision"],0);
     let steps=json!([{"step":"Inspect source","description":"Compare the expected and observed behavior.","status":"in_progress"},{"step":"Verify result","status":"pending"}]);
     let update=with(&base,json!({"expected_revision":0,"request_id":"initial","plan":steps,"explanation":"Fixture goal","work_context":"Fixture checkout examined"}));
-    let refused=client.rpc("tools/call",json!({"name":"managed_update_plan","arguments":update}),false).await;
-    assert_eq!(refused["isError"],true,"A launch alone is not a task");
     let aid=base["assignment_id"].as_str().unwrap();
     let msg=s.send_user_composed_to(&chat,Some(aid),"plan fixture",&[],None).unwrap();
     client.call("managed_read_inbox",json!({})).await;
@@ -917,27 +915,27 @@ async fn task_plan_http_is_chat_scoped_validated_and_revisioned(){
     assert_eq!(saved.revision,2);
     assert_eq!(saved.work_context.as_deref(),Some("Fixture checkout examined"));
     assert_eq!(saved.verification_note.as_deref(),Some("One test passed"));
-    assert_eq!(initial["owner_message_id"],msg);
+    assert!(initial["owner_message_id"].is_null());assert!(initial["plan_id"].is_string());
     assert_eq!(initial["task_state"],"active");
     let follow=s.send_user_composed_to(&chat,Some(aid),"Change the fixture plan.",&[],None).unwrap();
-    assert_eq!(client.call("managed_get_plan",json!({})).await["task_state"],"newer_instruction");
+    assert_eq!(client.call("managed_get_plan",json!({})).await["task_state"],"active");
     let alias_plan=with(&base,json!({"expected_revision":2,"request_id":"codex-shape","plan":steps,"owner_message_id":follow,
         "explanation":null}));
-    let steering=client.rpc("tools/call",attempt(alias_plan.clone()),false).await;
-    assert_eq!(steering["isError"],true,"{steering}");
+    let alias=client.call("managed_update_plan",alias_plan.clone()).await;
+    assert_eq!(alias["revision"],3,"pending owner steering does not block plan presentation");
     client.call("managed_read_inbox",json!({})).await;
     client.accept_fixture(with(&base,json!({"message_id":follow}))).await;
-    let stale=client.rpc("tools/call",attempt(with(&alias_plan,json!({"owner_message_id":msg}))),false).await;
-    assert_eq!(stale["isError"],true,"{stale}");
-    let alias=client.call("managed_update_plan",alias_plan).await;
+    let replay=client.call("managed_update_plan",alias_plan).await;
+    for key in ["plan_id","revision","steps","task_state","verification_note","work_context"]{assert_eq!(replay[key],alias[key]);}
+    assert!(alias["steering_inbox"]["messages"].is_array());assert!(replay["steering_inbox"].is_null());
     assert_eq!(alias["revision"],3);
-    assert_eq!(alias["owner_message_id"],follow);
+    assert!(alias["owner_message_id"].is_null());assert_eq!(alias["plan_id"],initial["plan_id"]);
     assert_eq!(alias["task_state"],"active");
-    assert!(alias["verification_note"].is_null(),"A report for the old owner message is not verification of the new revision");
+    assert_eq!(alias["verification_note"],"One test passed","Checklist metadata is independent of task messages");
     let finish=client.call("managed_send_message",with(&base,json!({"request_id":uuid::Uuid::new_v4().to_string(),"kind":"final","jsx":"<Document><Text>Fixture completed.</Text></Document>","finish_through_message_id":follow}))).await;
     assert_eq!(finish["finished_through_message_id"],follow,"{finish}");
     let final_plan=s.local_plan(&chat).unwrap();
-    assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Finished));
+    assert_eq!(final_plan.task_state,Some(crate::task_plan::TaskState::Active));
     assert_eq!(final_plan.steps[0].status,crate::task_plan::Status::InProgress,
         "finishing conversation does not invent step completion");
     server.abort();
@@ -967,9 +965,9 @@ async fn task_plan_cancel_is_revision_fenced_and_requires_new_owner_instruction(
     let next=s.send_user_composed_to(&chat,Some(aid),"New task",&[],None).unwrap();
     client.call("managed_read_inbox",json!({})).await;
     client.accept_fixture(with(&base,json!({"message_id":next}))).await;
-    let opened=client.call("managed_update_plan",args("new",2)).await;
+    let opened=client.call("managed_update_plan",with(&args("new",2),json!({"plan_action":"replace"}))).await;
     assert_eq!(opened["revision"],3);
-    assert_eq!(opened["owner_message_id"],next);
+    assert!(opened["owner_message_id"].is_null());assert_ne!(opened["plan_id"],before["plan_id"]);
     assert_eq!(opened["task_state"],"active");
     assert!(opened["cancelled_at"].is_null());
     server.abort();

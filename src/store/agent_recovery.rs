@@ -46,10 +46,11 @@ impl Store {
         if tx.execute("UPDATE pool_runs SET phase='connected',runtime_hash=?2,last_seen=?3 WHERE id=?1 AND phase IN ('connected','reconcile')",params![run,hashed(&token),now()]).map_err(err)?!=1{return Err("Previous runtime changed during recovery".into());}
         if tx.execute("UPDATE pool_worker_transport_continuity SET session_hash=?2 WHERE run_id=?1 AND session_hash=?3",params![run,session.as_slice(),previous.as_slice()]).map_err(err)?!=1{return Err("Previous transport changed during recovery".into());}
         control::confirm_worker_restore_contact(&tx,&run,true)?;
+        Self::resume_agent_pass(&tx,&run)?;
         let assignment=if assignment.is_some(){assignment}else{Self::bind_reserved_slot(&tx,&run,seat)?};
         let operations=if let Some(a)=&assignment{recent_operations(&tx,&run,&a.id)?}else{vec![]};
         event(&tx,&run,"runtime.transport_resumed","managed_mcp",assignment.as_ref().map(|a|a.chat_id.as_str()),"Previous opaque MCP session authenticated; same assignment retained, provider context not attested")?;
-        tx.commit().map_err(err)?;drop(db);self.2.notify_waiters();
+        tx.commit().map_err(err)?;drop(db);self.bump_agent_pass_generation();self.2.notify_waiters();
         let mut out=serde_json::to_value(RuntimeCredentials{run_id:run.clone(),role:pool::WORKER.into(),slot:seat,runtime_token:token.clone(),lease_expires_at:expires,assignment}).map_err(|e|e.to_string())?;
         out["agent_ref"]=json!(identity);out["agent_name"]=json!(stored_name);out["assignment_id"]=out["assignment"]["id"].clone();out["state"]=json!("connected");out["device_id"]=json!(self.device_id());out["app_instance_id"]=json!(self.instance_id());out["recovery"]=json!({"transport_authenticated":true,"host_context_attested":false,"recent_operations":operations,"task":self.pool_runtime_state(&run,&token).unwrap_or(Value::Null)["task"],"next_action":"Inspect prior operation IDs and current task before effects; do not replay uncertain work"});Ok(out)
     }
@@ -78,7 +79,7 @@ impl Store {
     pub(crate) fn retire_mcp_transport(&self,run:&str,token:&str)->Result<()> {
         let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let count=tx.execute("UPDATE pool_runs SET phase=CASE WHEN EXISTS(SELECT 1 FROM pool_assignments a WHERE a.run_id=?1 AND a.ended_at IS NULL) OR EXISTS(SELECT 1 FROM pool_controls x WHERE x.run_id=?1 AND x.state IN ('pending','accepted')) THEN 'reconcile' ELSE 'disconnected' END,runtime_hash=NULL WHERE id=?1 AND phase='connected' AND runtime_hash=?2",params![run,hashed(token)]).map_err(err)?;
-        if count==1{event(&tx,run,"runtime.transport_closed","managed_mcp",None,"Confirmed local MCP transport closed; external host not stopped or verified")?;}
+        if count==1{Self::pause_agent_pass(&tx,run)?;event(&tx,run,"runtime.transport_closed","managed_mcp",None,"Confirmed local MCP transport closed; external host not stopped or verified")?;}
         tx.commit().map_err(err)?;self.bump_agent_pass_generation();self.2.notify_waiters();Ok(())
     }
     fn recovery_target(db:&Connection,agent:Option<&str>,slot:Option<i64>)->Result<Target>{

@@ -94,6 +94,8 @@ pub(crate) struct State {
     pass_clocks:pass_ui::PassClocks,
     pass_generation:u64,
     task_plan:crate::task_plan::Plan,
+    goal_board:Option<crate::store::goal_store::GoalBoard>,
+    goal_chat:Option<String>,
     plan_generation:u64,
     plan_chat:Option<String>,
     plan_open:bool,
@@ -259,7 +261,7 @@ impl State {
             expanded_runtime_notices: HashSet::new(),
             pass_by_row:HashMap::new(),quiet_passes:HashMap::new(),collapsed_passes:HashSet::new(),expanded_completed_passes:HashSet::new(),inner_requests:HashMap::new(),visible_inner_edges:Vec::new(),visible_inner_anchors:HashSet::new(),recent_inner_edges:Vec::new(),inner_range:None,pass_clocks:Default::default(),pass_generation:0,
             tool_timeline: Vec::new(),
-            task_plan:Default::default(),plan_generation:0,plan_chat:None,plan_open:false,plan_open_row:None,plan_keyboard_row:None,plan_cancel_confirm:None,
+            task_plan:Default::default(),goal_board:None,goal_chat:None,plan_generation:0,plan_chat:None,plan_open:false,plan_open_row:None,plan_keyboard_row:None,plan_cancel_confirm:None,
             diagnostic_preview:None,
             timeline_epoch:0,
             history_view_epoch:0,history_motion:Default::default(),
@@ -348,6 +350,7 @@ impl State {
             let plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
             plan_changed|=self.task_plan!=plan;
             self.task_plan=plan;
+            let goal=self.active.as_deref().and_then(|id|self.store.visible_local_goal(id).ok().flatten());self.goal_chat=goal.as_ref().map(|(chat,_)|chat.clone());self.goal_board=goal.map(|(_,g)|g);
         }
         #[cfg(feature="rune-native-history")]
         let selected=self.window_selected_message(tx.as_deref());
@@ -510,7 +513,7 @@ impl State {
             self.inner_requests.retain(|id,request|!(active.contains(id)&&matches!(request,crate::store::InnerRequest::From(_))&&self.history.inner_pages.get(id).is_some_and(|p|!p.has_newer)));
             if passes_changed {
                 self.timeline_epoch=self.timeline_epoch.wrapping_add(1);
-                self.pass_clocks.prune(|id|self.pass_by_row.values().any(|p|p.id==id&&p.ended_ms.is_none()));
+                self.pass_clocks.prune(|id|self.pass_by_row.values().any(|p|p.id==id&&p.outcome=="active"));
             }
             if passes_changed||history_change.changed(){
                 crate::tool_timeline::split_pass_groups(&mut self.tool_timeline,&self.pass_by_row);
@@ -929,7 +932,7 @@ impl State {
         });
     }
     fn select(&mut self, id: String) {
-        if self.active.as_deref()!=Some(id.as_str()){self.speech.cancel_recording();self.changes.close();}
+        if self.active.as_deref()!=Some(id.as_str()){self.speech.cancel_recording();changes::retain_goal_on_switch(self,&id);}
         if self.active.as_ref() == Some(&id) {
             return;
         }
@@ -1027,6 +1030,10 @@ impl State {
         let active=self.active.as_deref().unwrap_or("");
         if self.artifacts.importing(active){return;}
         if self.draft.text.trim().is_empty() && self.draft_attachments.is_empty() && self.artifacts.draft(active).is_empty(){return;}
+        if let Some(objective)=self.draft.text.trim().strip_prefix("/goal ") {
+            if !self.draft_attachments.is_empty()||!self.artifacts.draft(active).is_empty(){self.error="Goal objectives must be text; send attachments separately".into();return;}
+            match self.store.create_local_goal(active,objective){Ok(())=>{self.draft.replace_text("");self.error.clear();self.refresh();changes::open_goal(self);},Err(e)=>self.error=e}return;
+        }
         self.capture_pool_draft_target();
         if let Some(id) = &self.active {
             if !self.draft_agent().as_ref().or_else(||self.agents.iter().find(|a|&a.id==id)).is_some_and(|a|self.can_send_chat(a)) {
@@ -1923,7 +1930,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         && (!s.draft.text.trim().is_empty() || !s.draft_attachments.is_empty() || !artifact_drafts.is_empty());
     let attach = composer::attachment_menu(s,selected,&k,&mut overlays);
     use action_style::{COMPOSER_CONTROL,COMPOSER_GAP,COMPOSER_INSET,COMPOSER_RADIUS,COMPOSER_VERTICAL_GAP};
-    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).pt(10.).pb(COMPOSER_INSET).gap(COMPOSER_VERTICAL_GAP).radius(COMPOSER_RADIUS)
+    let editor = col().key("composer-frame").w_full().max_w(CONTENT_WIDTH).min_w(0.).min_h(88.).pt(10.).pb(COMPOSER_INSET).gap(COMPOSER_VERTICAL_GAP).corners(if s.goal_board.as_ref().is_some_and(|g|!matches!(g.state.as_str(),"done"|"cancelled")){[0.,0.,COMPOSER_RADIUS,COMPOSER_RADIUS]}else{[COMPOSER_RADIUS;4]})
         .fill(c(PANEL)).border(1., c(if s.drop_over { ACCENT } else { EDGE }))
         .child(col().min_h(34.).min_w(0.).px(13.).pt(3.).child(rune::auto_grow(input, 1, 6)))
         .children((!s.draft_attachments.is_empty()||!artifact_drafts.is_empty()||importing_artifacts).then(||col().w_full().px(13.).max_h(126.).gap(6.).scroll(ScrollSpec{stick_bottom:false})
@@ -1942,7 +1949,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let composer = col().w_full().px(if narrow { 14. } else { 32. }).pt(7.).pb(10.).items_center().gap(4.)
         .children(composer_requests(s,agent))
         .children(selected.and_then(|a|agent_pool::draft_confirm(s,a)).map(|button|row().w_full().max_w(CONTENT_WIDTH).items_center().child(button)))
-        .child(editor)
+        .child(col().w_full().max_w(CONTENT_WIDTH).min_w(0.).gap(0.).children(goal_plan::goal_summary(s)).child(editor))
         .children(selected.filter(|a|s.is_draft_chat(&a.id)).map(|a| row().w_full().max_w(CONTENT_WIDTH).min_w(0.)
             .child(conversation_controls::project_trigger(s,a,&k,&mut overlays))))
         .children((!s.error.is_empty() && s.controls.is_none() && !s.pool_ui.panel && s.pool_ui.modal.is_none()).then(||row().w_full().max_w(CONTENT_WIDTH).items_center().gap(8.).child(l(&s.error,12.,450.,"#f0a8a9").grow(1.).min_w(0.)).child(history_button(tr("Dismiss")).on_press(|s:&mut State|s.error.clear()))));

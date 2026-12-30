@@ -15,10 +15,10 @@ use std::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum DocumentKey { Journal, Pass(i64), Artifact(String) }
+enum DocumentKey { Journal, Pass(i64), Artifact(String), Goal(String) }
 impl DocumentKey {
-    fn id(&self)->String{match self{Self::Journal=>"changes-journal".into(),Self::Pass(id)=>format!("diff-{id}"),Self::Artifact(id)=>format!("artifact-{id}")}}
-    fn is_preview(&self)->bool{matches!(self,Self::Artifact(_))}
+    fn id(&self)->String{match self{Self::Journal=>"changes-journal".into(),Self::Pass(id)=>format!("diff-{id}"),Self::Artifact(id)=>format!("artifact-{id}"),Self::Goal(id)=>format!("goal-{id}")}}
+    fn is_preview(&self)->bool{matches!(self,Self::Artifact(_)|Self::Goal(_))}
 }
 struct DocumentTab { key:DocumentKey, title:String, parked:DiffDocument }
 #[derive(Default)]
@@ -191,6 +191,11 @@ fn open_document(s:&mut State,key:DocumentKey,title:String){
     }
     select_document(s,key);
 }
+pub(super) fn open_goal(s:&mut State){if let Some(g)=&s.goal_board{let id=g.id.clone();let title=g.objective.chars().take(80).collect::<String>();open_document(s,DocumentKey::Goal(id),title);}}
+pub(super) fn retain_goal_on_switch(s:&mut State,new_chat:&str){
+    let selected=s.changes.selected.clone();let visible=s.changes.visible;let tabs=std::mem::take(&mut s.changes.tabs).into_iter().filter(|t|matches!(t.key,DocumentKey::Goal(_))).collect::<Vec<_>>();s.changes.close();
+    if !tabs.is_empty(){s.changes.chat=Some(new_chat.into());s.changes.selected=selected.filter(|k|matches!(k,DocumentKey::Goal(_))).or_else(||tabs.first().map(|t|t.key.clone()));s.changes.visible=visible&&s.changes.selected.is_some();s.changes.tabs=tabs;}
+}
 pub(super) fn open_artifact(s:&mut State,id:&str,name:&str){open_document(s,DocumentKey::Artifact(id.into()),name.into());}
 fn open_pass(s:&mut State,pass:i64,title:String){
     if s.changes.pass_summaries.get(&pass).copied().unwrap_or(0)==0{return;}
@@ -259,7 +264,7 @@ pub(super) fn pass_diff_attachment(s:&State,mid:i64)->Option<El>{
 }
 pub(super) fn ended_pass_diff_attachment(s:&State,pass:i64)->Option<El>{
     let p=s.pass_by_row.values().chain(s.quiet_passes.values()).find(|p|p.id==pass)?;
-    (p.final_message_id.is_none()&&p.ended_ms.is_some()).then(||diff_attachment(s,pass,p.first_owner_message_id)).flatten()
+    (p.final_message_id.is_none()&&p.ended_ms.is_some()).then(||diff_attachment(s,pass,p.first_row_id.filter(|_|p.first_owner_message_id==0).unwrap_or(p.first_owner_message_id))).flatten()
 }
 pub(super) fn poll(s: &mut State) -> bool {
     if !s.changes.open(){return false;}
@@ -400,6 +405,7 @@ fn dock_contents(s:&State,width:f32,overlays:&mut Vec<El>)->El{
             .child(close_dock.shrink_by(0.)))
         .child(match &s.changes.selected{
             Some(DocumentKey::Artifact(id))=>super::artifacts::preview_panel(s,id,width-DIVIDER,overlays),
+            Some(DocumentKey::Goal(id))=>super::goal_plan::goal_panel(s,id,width-DIVIDER),
             _=>panel(s,width),
         })
 }

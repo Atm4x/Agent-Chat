@@ -80,7 +80,9 @@ impl Store{
         let mut stmt=tx.prepare("SELECT r.slot,r.model,r.role,r.phase,
             CASE WHEN r.phase='connected' AND r.lease_expires_at>unixepoch()
                 AND r.last_seen>=unixepoch()-?1 THEN 1 ELSE 0 END,
-            a.id IS NOT NULL,coalesce(w.state='working',0)
+            a.id IS NOT NULL,coalesce(w.state='working',0),r.last_seen,r.lease_expires_at,unixepoch(),
+            (SELECT CASE WHEN i.paused_since_ms IS NULL THEN 'active' ELSE 'waiting' END FROM agent_passes p LEFT JOIN agent_pass_interruptions i ON i.pass_id=p.id WHERE p.assignment=a.id AND p.run=r.id AND p.ended_ms IS NULL),
+            (SELECT count(*) FROM pool_message_origin o JOIN proxy_calls pc ON pc.message_id=o.message_id WHERE o.run_id=r.id AND o.assignment_id=a.id AND pc.status='running')
           FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
           LEFT JOIN pool_worker_idle w ON w.run_id=r.id
           WHERE r.phase IN ('pending','accepted','connected','reconcile')
@@ -91,25 +93,36 @@ impl Store{
             let connected:bool=r.get(4)?;
             let inbox:bool=r.get(5)?;
             let working=connected&&inbox&&r.get::<_,bool>(6)?;
+            let seen:Option<i64>=r.get(7)?;let expires:Option<i64>=r.get(8)?;let now:i64=r.get(9)?;
+            let turn:Option<String>=r.get(10)?;let running:i64=r.get(11)?;
+            let transport=crate::pool::transport_observation(&phase,seen,expires,now);
             let readiness=if connected{if inbox{"assigned"}else{"available"}}
                 else if matches!(phase.as_str(),"pending"|"accepted"){"starting"}else{"offline_or_unconfirmed"};
-            let state=if connected{if working{"working"}else if inbox{"connected_idle"}else{"no_inbox"}}
+            let state=if connected{if working{"working"}else if turn.as_deref()==Some("active"){"turn_open"}else if turn.as_deref()==Some("waiting"){"turn_waiting"}else if inbox{"connected_idle"}else{"no_inbox"}}
                 else if matches!(phase.as_str(),"pending"|"accepted"){"reserved"}
+                else if transport=="contact_stale"{"contact_unconfirmed"}
                 else{"reconcile"};
             let model=crate::pool::MODELS.iter().find(|(id,_)|*id==model.as_str()).map_or("unknown",|(id,_)|*id);
             Ok(json!({"slot":r.get::<_,i64>(0)?,"model":model,"role":r.get::<_,String>(2)?,"phase":phase,
                 "connected":connected,"has_inbox":connected&&inbox,"working":working,"readiness":readiness,
-                "state":state}))
+                "state":state,"transport_observation":transport,"last_contact_age_seconds":seen.map(|at|now.saturating_sub(at).max(0)),
+                "logical_turn_state":turn,"managed_operations_running":running}))
         }).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         let ready=slots.iter().filter(|s|s["readiness"]=="available").count();
         let connected=slots.iter().filter(|s|s["connected"]==true).count();
         let assigned=slots.iter().filter(|s|s["has_inbox"]==true).count();
         let working=slots.iter().filter(|s|s["working"]==true).count();
+        let logical_turns_open=slots.iter().filter(|s|s["logical_turn_state"].is_string()).count();
+        let logical_turns_active=slots.iter().filter(|s|s["logical_turn_state"]=="active").count();
+        let managed_operations_running=slots.iter().filter_map(|s|s["managed_operations_running"].as_i64()).sum::<i64>();
+        let slots_with_running_operations=slots.iter().filter(|s|s["managed_operations_running"].as_i64().is_some_and(|n|n>0)).count();
+        let contact_unconfirmed=slots.iter().filter(|s|s["transport_observation"]=="contact_stale").count();
         let available_slots=(crate::pool::SLOT_COUNT as usize).saturating_sub(slots.len());
         Ok(json!({"view":"device_local_readiness","slot_count":crate::pool::SLOT_COUNT,
             "counts":{"occupied":slots.len(),"available":ready,"available_agents":ready,"available_slots":available_slots,
-                "connected":connected,"assigned":assigned,"working":working},"slots":slots,
-            "working_is_local_task_state":true,"host_state_verified":false}))
+                "connected":connected,"assigned":assigned,"working":working,"logical_turns_open":logical_turns_open,"logical_turns_active":logical_turns_active,
+                "managed_operations_running":managed_operations_running,"slots_with_running_operations":slots_with_running_operations,"contact_unconfirmed":contact_unconfirmed},"slots":slots,
+            "stale_after_seconds":crate::pool::HEARTBEAT_SECONDS,"connected_means_recent_local_contact":true,"working_is_local_task_state":true,"host_state_verified":false}))
     }
 
     pub(super) fn public_history_in(tx:&Connection,chat:&str,before:Option<i64>,limit:Option<i64>)->Result<Value>{

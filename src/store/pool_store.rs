@@ -1273,7 +1273,9 @@ impl Store {
                     WHEN ch.replacement IS NULL AND ticket.revision=ch.revision THEN ticket.expires_at END,
                (SELECT CASE WHEN t.finished_through IS NOT NULL THEN p.id END FROM pool_assignments p
                 LEFT JOIN pool_task_leases t ON t.assignment_id=p.id
-                WHERE p.run_id=r.id AND p.ended_at IS NOT NULL ORDER BY p.ended_at DESC,p.rowid DESC LIMIT 1)
+                WHERE p.run_id=r.id AND p.ended_at IS NOT NULL ORDER BY p.ended_at DESC,p.rowid DESC LIMIT 1),
+               (SELECT CASE WHEN i.paused_since_ms IS NULL THEN 'active' ELSE 'waiting' END FROM agent_passes p LEFT JOIN agent_pass_interruptions i ON i.pass_id=p.id WHERE p.assignment=a.id AND p.run=r.id AND p.ended_ms IS NULL),
+               (SELECT count(*) FROM pool_message_origin o JOIN proxy_calls pc ON pc.message_id=o.message_id WHERE o.run_id=r.id AND o.assignment_id=a.id AND pc.status='running')
              FROM pool_runs r LEFT JOIN pool_assignments a ON a.run_id=r.id AND a.ended_at IS NULL
             LEFT JOIN pool_controls ch ON ch.id=(SELECT ct.id FROM pool_controls ct
                WHERE (ct.run_id=r.id OR ct.replacement=r.id) AND ct.kind IN ('restore','reset')
@@ -1321,6 +1323,7 @@ impl Store {
                     phase == "connected" && lease_expires_at.is_none_or(|until| until <= t);
                 let stale = phase == "connected"
                     && last_seen.is_none_or(|seen| t - seen > pool::HEARTBEAT_SECONDS);
+                let contact=pool::transport_observation(&phase,last_seen,lease_expires_at,t);
                 let role: String = r.get(3)?;
                 let leader_wait = if role == pool::LEADER {
                     let id: String = r.get(1)?;
@@ -1369,6 +1372,9 @@ impl Store {
                     },
                     active_reads: r.get(15)?,
                     active_tool: r.get(23)?,
+                    transport_observation:contact.into(),
+                    logical_turn_state:r.get(29)?,
+                    managed_operations_running:r.get(30)?,
                     inbox_receipt: r.get(24)?,
                     stop_phase: r.get(16)?,
                     worker_state: r.get(17)?,
@@ -1423,6 +1429,8 @@ impl Store {
                         stale: last_seen.is_none_or(|seen| t - seen > pool::HEARTBEAT_SECONDS),
                         active_reads: 0,
                         active_tool: None,
+                        transport_observation:if last_seen.is_some_and(|seen|t-seen<=pool::HEARTBEAT_SECONDS){"recent_contact".into()}else{"contact_stale".into()},
+                        logical_turn_state:None,managed_operations_running:0,
                         inbox_receipt: None,
                         activity: activities
                             .get(&token)
@@ -1530,8 +1538,10 @@ impl Store {
         let listening = waits.get(&wait_key).is_some_and(|t| *t > Instant::now())
             || (session.role == pool::LEADER
                 && waits.get(&format!("leader:{run}")).is_some_and(|t| *t > Instant::now()));
-        let working=idle.as_ref().is_some_and(|v|v.state=="working")
-            && self.4.lock().unwrap().get(&wait_key).is_some_and(Activity::current);
+        // A report is an observation of the agent's own statement, not host
+        // inference or an admitted operation. Ownerless turns can report too.
+        let working=self.4.lock().unwrap().get(&wait_key).is_some_and(Activity::current);
+        let managed_operations_running=if let Some(a)=assignment.as_ref(){db.query_row("SELECT count(*) FROM pool_message_origin o JOIN proxy_calls pc ON pc.message_id=o.message_id WHERE o.run_id=?1 AND o.assignment_id=?2 AND pc.status='running'",params![run,a.id],|r|r.get::<_,i64>(0)).map_err(err)?}else{0};
         // A task frontier is not a heartbeat. Expose identifiers only for
         // instructions attributable to this exact currently bound assignment.
         let task=if let Some(a)=assignment.as_ref().filter(|_|session.role==pool::WORKER) {
@@ -1556,11 +1566,15 @@ impl Store {
                 "operations_pending":control::operations_pending(&db,&a.id)?}))
         }else{None};
 
+        let logical_turn=if let Some(a)=assignment.as_ref(){db.query_row("SELECT p.id,p.first_owner_message_id,CASE WHEN i.paused_since_ms IS NULL THEN 'active' ELSE 'waiting' END FROM agent_passes p LEFT JOIN agent_pass_interruptions i ON i.pass_id=p.id WHERE p.assignment=?1 AND p.run=?2 AND p.ended_ms IS NULL",params![a.id,run],|r|Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"owner_message_id":r.get::<_,Option<i64>>(1)?,"state":r.get::<_,String>(2)?}))).optional().map_err(err)?}else{None};
         Ok(serde_json::json!({
+            "logical_turn":logical_turn,
             "state":if assignment.is_some(){"assigned"}else{"available"},"assignment":assignment,
             "model_requested":session.model,"role":session.role,"device_id":self.device_id(),"app_instance_id":self.instance_id(),
             "observed":if listening{"listening"}else if working{"working"}else{"connected"},
             "last_contact_unix":seen,"lease_expires_at":expires,"stale_after_seconds":pool::HEARTBEAT_SECONDS,
+            "transport_observation":pool::transport_observation("connected",Some(seen),Some(expires),now()),
+            "agent_activity_report_fresh":working,"managed_operations_running":managed_operations_running,"host_state_verified":false,
             "idle":idle,"task":task,"working_means_fresh_agent_report_not_host_inference":true
         }))
     }
@@ -2065,6 +2079,7 @@ impl Store {
                     control::finish_through(&tx,run,&a,reply_to,reply_to.is_none(),Some(mid))?
                 }else if reply_to.is_some(){return Err("Only a Worker can finish a task".into());}
                 else{Self::finish_agent_pass(&tx,&a,run,None,Some(mid))?;None};
+                if reply_to.is_none()&&done.is_none(){Self::finish_standalone_agent_pass(&tx,&a,run,mid)?;}
                 tx.execute("INSERT INTO pool_final_references(message_id,requested_through,finished_through)
                     VALUES(?1,?2,?3)",params![mid,reply_to,done]).map_err(err)?;
                 done
@@ -2075,7 +2090,7 @@ impl Store {
         };
         tx.commit().map_err(err)?;
         self.bump_agent_pass_generation();
-        if kind=="final"&&!existed {self.clear_pool_activity(&r,Some(assignment));}
+        if kind=="final"&&!existed {self.clear_pool_activity(&r,Some(assignment));self.3.plan_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel);}
         self.2.notify_waiters();
         Ok((mid,finished))
     }

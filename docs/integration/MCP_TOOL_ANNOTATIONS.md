@@ -33,7 +33,13 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_wait` | false | true | false | false | Can cancel an existing cell with terminate=true; otherwise polls with runtime validation. |
 | `managed_exec_command` | false | true | false | true | Runs process code that can overwrite files and contact external endpoints in the widest profile. |
 | `managed_get_plan` | false | false | false | false | Read of the stored plan through live assignment validation with a possible heartbeat update. |
-| `managed_update_plan` | false | false | false | false | Revises the agent plan for the exact active acknowledged task using a checked revision. Older plan retry receipts are bounded; chat history, files and privileges are unchanged. |
+| `managed_goal_create` | false | false | false | false | Creates model-authored goal metadata and a local logical turn in the exact assigned chat; no execution authority. |
+| `managed_goal_edit` | false | false | false | false | Edits goal backlog and records exact ready task claims without dispatching hosts or granting authority. |
+| `managed_goal_status` | false | false | false | false | Reads goal state or waits on bounded local receipt notifications in an authenticated assignment. |
+| `managed_goal_current_task` | false | false | false | false | Reads current task metadata in the exact approved goal participant route. |
+| `managed_goal_control` | false | false | false | false | Updates goal progress, evidence, lifecycle and local work turns without executing effects or launching hosts. |
+| `managed_start_work` | false | false | false | false | Starts or resumes a public logical work turn in the authenticated assignment. Grants no execution authority. |
+| `managed_update_plan` | false | false | false | false | Revises the presentation plan using a checked revision in its own assignment or designated Leader target. Older plan retry receipts are bounded; chat history, files and privileges are unchanged. |
 | `managed_cancel_operation` | false | true | false | false | Requests interruption or termination; previously performed effects are not rolled back. |
 | `managed_resize_terminal` | false | true | false | true | Changes live PTY state; the attached process may react to the resize. |
 | `managed_write_stdin` | false | true | false | true | Writes input that can drive arbitrary behavior in the exact live process. |
@@ -57,7 +63,7 @@ still apply. Parallel scheduling is a separate capability.
 | `managed_set_chat_title` | false | false | false | false | Renames only the current Worker chat after acceptance of its active task; no message history or permissions change. |
 | `managed_status` | false | false | false | false | Runtime validation can update local last_seen and deliver pending inbox items; does not perform external I/O. |
 | `managed_read_inbox` | false | false | false | false | Reads the exact inbox and records local delivery, heartbeat and wait presence; does not ACK, change authorization or disconnect. |
-| `managed_disconnect` | false | false | false | false | Voluntarily ends only its own idle local session and releases its own assignment; pending work blocks disconnect and no host termination is claimed. |
+| `managed_disconnect` | false | false | false | false | Ends only its own authenticated local session; deliberate Worker stop retains prior effects and pending owner context without declaring host termination. |
 | `managed_get_project_context` | false | false | false | false | Reads current project context after delivery; runtime validation may update heartbeat. |
 | `managed_request_owner_authorization` | false | false | false | false | Adds a request for the owner and validates the runtime heartbeat; does not grant authorization. |
 | `managed_send_message` | false | false | false | false | Appends a public reply and may settle its acknowledged task prefix and release the assignment on a final reply. |
