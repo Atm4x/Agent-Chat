@@ -46,6 +46,7 @@ impl PassClocks {
         self.visible.retain(|id|keep(*id));self.clocks.get_mut().retain(|id,_|keep(*id));
     }
     pub(super) fn retain_visible(&mut self,keep:impl Fn(i64)->bool){self.visible.retain(|id|keep(*id));}
+    pub(super) fn has_visible(&self)->bool{!self.visible.is_empty()}
     pub(super) fn tick(&mut self,visible:bool){
         if !visible {return;}
         for id in &self.visible{
@@ -138,6 +139,8 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
                     s.inner_requests.remove(&id);
                     s.tool_viewport.retain(|surface|!s.pass_by_row.get(&surface.message).is_some_and(|p|p.id==id));
                 }
+                s.history_structure_version=s.history_structure_version.wrapping_add(1);
+                s.detail_version=s.detail_version.wrapping_add(1);
                 s.visual.active_popup=None;
                 s.refresh();
                 tx.instant();
@@ -311,7 +314,7 @@ mod tests{
         let mut s=State::new(store.clone(),"fixture".into());s.focused=true;s.active=Some(chat.clone());s.refresh();
         let mut rt=rune::Runtime::new(s,super::super::view,(1080.,710.),rune::Env::new(true,1.));
         let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
-        let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.last_tick=None;super::super::poll_ui(s,0.,tx);});settle(rt);};
+        let poll=|rt:&mut rune::Runtime<State>|{rt.update(|s,tx|{s.last_data_revision=None;super::super::poll_ui(s,0.,tx);});settle(rt);};
         let key=rt.state.history_key();settle(&mut rt);
         assert_eq!(rt.state.history.bounds.last,answer);assert!(rt.state.history.bounds.has_older);
         let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key.as_str())).unwrap().rect;

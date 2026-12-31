@@ -104,8 +104,14 @@ pub(crate) struct State {
     plan_cancel_confirm:Option<(String,i64)>,
     diagnostic_preview:Option<crate::compiler_diagnostics::Preview>,
     timeline_epoch:u64,
+    history_structure_version:u64,
+    detail_version:u64,
+    flat_history:std::cell::RefCell<FlatHistoryCache>,
     history_view_epoch:u64,
     history_motion:history_motion::HistoryMotion,
+    last_data_revision:Option<crate::store::UiRevision>,
+    next_data_deadline:Option<std::time::Instant>,
+    last_unsaved:bool,
     #[cfg(feature="rune-native-history")]
     history_selection:Option<crate::store::HistorySelectionWitness>,
     history_request: HistoryRequest,
@@ -146,13 +152,13 @@ pub(crate) struct State {
     last_incoming: i64,
     reply_reveals:HashMap<i64,ReplyReveal>,
     reply_history_floor:i64,
-    last_tick: Option<std::time::Instant>,
     focused: bool,
     visible: bool,
     preferences_generation:u64,
     unread_total: i64,
     title_unread: Option<i64>,
     unread_final_badge: Option<i64>,
+    last_taskbar_progress: Option<crate::taskbar_badge::Progress>,
 }
 fn agents_visible_eq(a:&[Agent],b:&[Agent])->bool{
     a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|{
@@ -253,13 +259,13 @@ impl State {
             last_incoming: store.incoming_head().unwrap_or(0),
             reply_reveals:HashMap::new(),
             reply_history_floor:0,
-            last_tick: None,
             focused: false,
             visible: true,
             preferences_generation:store.desktop_preferences_generation(),
             unread_total: 0,
             title_unread:None,
             unread_final_badge:None,
+            last_taskbar_progress:None,
             language: UiLanguage::with_default(store.desktop_language().ok().flatten().as_deref(),store.desktop_locale_default()),
             store,
             endpoint,
@@ -288,7 +294,13 @@ impl State {
             task_plan:Default::default(),goal_board:None,goal_chat:None,plan_generation:0,plan_chat:None,plan_open:false,plan_open_row:None,plan_keyboard_row:None,plan_cancel_confirm:None,
             diagnostic_preview:None,
             timeline_epoch:0,
+            history_structure_version:0,
+            detail_version:0,
+            flat_history:std::cell::RefCell::new(FlatHistoryCache::default()),
             history_view_epoch:0,history_motion:Default::default(),
+            last_data_revision:None,
+            next_data_deadline:None,
+            last_unsaved:false,
             #[cfg(feature="rune-native-history")]
             history_selection:None,
             history_request: HistoryRequest::Latest,
@@ -347,8 +359,11 @@ impl State {
     #[cfg_attr(not(feature="rune-native-history"),allow(unused_mut))]
     fn refresh_history(&mut self,force_follow:bool,mut tx:Option<&mut rune::Tx>)->bool {
         let _refresh_profile=crate::history_profile::phase("refresh");
+        // Capture before reading so a concurrent write during refresh is
+        // observed by the next poll instead of being lost.
+        self.last_data_revision=Some(self.store.ui_revision());
         let prev = (
-            self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full,
+            self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining>0,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full,
         );
         let agents_changed=match self.store.agents() {
             Ok(next) => {
@@ -524,7 +539,7 @@ impl State {
                 self.language=UiLanguage::with_default(value.as_deref(),self.store.desktop_locale_default());
             }
         }
-        let metadata_changed=preferences_changed || agents_changed || pool_changed || prev!=(self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
+        let metadata_changed=preferences_changed || agents_changed || pool_changed || prev!=(self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining>0,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
         let timeline_profile=crate::history_profile::phase("timeline");
         let prior_open_groups=if history_change.changed()&&self.history.desktop_spec.is_some(){self.tool_timeline.iter().filter_map(|entry|match entry{crate::tool_timeline::Entry::Tools(g) if self.expanded_tool_groups.contains(&g.id())=>Some((g.calls.first()?.id,g.calls.last()?.id)),_=>None}).collect::<Vec<_>>()}else{vec![]};
         match &history_change {
@@ -544,6 +559,10 @@ impl State {
                 self.active_message_ids.extend(self.history.rows.iter().skip(*previous_len).map(|m|m.id));
             }
         }
+        if history_change.changed() {
+            self.history_structure_version=self.history_structure_version.wrapping_add(1);
+            self.detail_version=self.detail_version.wrapping_add(1);
+        }
         let mut passes_changed=false;
         let pass_generation=self.store.agent_pass_generation();
         if history_change.changed()||self.pass_generation!=pass_generation {
@@ -557,6 +576,10 @@ impl State {
             passes_changed=self.pass_by_row!=passes||self.quiet_passes!=quiet;
             self.pass_by_row=passes;
             self.quiet_passes=quiet;
+            if passes_changed {
+                self.history_structure_version=self.history_structure_version.wrapping_add(1);
+                self.detail_version=self.detail_version.wrapping_add(1);
+            }
             // Returning to the real end of an active inner history restores
             // its live tail on subsequent appends; a search/older window does not.
             let active=self.pass_by_row.values().filter(|p|p.ended_ms.is_none()).map(|p|p.id).collect::<HashSet<_>>();
@@ -632,7 +655,47 @@ impl State {
             &&self.history.bounds.last>prior_tail&&history_change.changed()
             &&let Some(tx)=tx.as_deref_mut(){tx.scroll_to_bottom_instant(self.history_key());}
         let search_invalidated=self.reconcile_search_scope();
+        self.next_data_deadline=self.compute_data_deadline(std::time::Instant::now());
         metadata_changed||history_change.changed()||history_error||selection_invalidated||search_invalidated||plan_changed||passes_changed
+    }
+    /// Earliest time a visible fact can change without another write:
+    /// approval/lease/queue/permission expiry in SQLite plus in-memory
+    /// activity, wait and signing deadlines. Caller wakes at this boundary.
+    fn compute_data_deadline(&self,now:std::time::Instant)->Option<std::time::Instant>{
+        let mut deadline:Option<std::time::Instant>=None;
+        let mut add_at=|at:std::time::Instant|{deadline=Some(deadline.map_or(at,|old:std::time::Instant|old.min(at)));};
+        let now_unix=crate::approval::now();
+        if let Some(secs)=self.store.next_ui_deadline_unix() {
+            if secs>now_unix { add_at(now+Duration::from_secs(secs-now_unix)+Duration::from_millis(50)); }
+        }
+        for agent in &self.agents {
+            if agent.wait_remaining_ms>0 {
+                add_at(now+Duration::from_millis(agent.wait_remaining_ms)+Duration::from_millis(10));
+            }
+            if let Some(activity)=agent.activity.as_ref() {
+                let ms=activity.remaining_ms(now);
+                if ms>0 { add_at(now+Duration::from_millis(ms)+Duration::from_millis(10)); }
+            }
+        }
+        if self.owner_signing_remaining>0 {
+            add_at(now+Duration::from_secs(self.owner_signing_remaining)+Duration::from_millis(100));
+        }
+        if self.approval.as_ref().is_some_and(|approval|approval.status=="pending") {
+            add_at(now+Duration::from_millis(1000));
+        }
+        deadline
+    }
+    /// In-memory workers only. No SQLite query runs on these wakeups.
+    fn worker_poll_delay(&self)->Option<Duration>{
+        let mut delay:Option<Duration>=None;
+        let mut add=|d:Duration|{delay=Some(delay.map_or(d,|old:Duration|old.min(d)));};
+        if self.hello_job.busy(){add(Duration::from_millis(50));}
+        if self.codex_mcp.busy(){add(Duration::from_millis(100));}
+        if self.handoff_busy(){add(Duration::from_millis(50));}
+        if let Some(d)=self.artifacts.worker_poll_delay(){add(d);}
+        if let Some(d)=self.speech.poll_delay(){add(d);}
+        if self.visual.review_cache.borrow().busy(){add(Duration::from_millis(50));}
+        delay
     }
     fn reset_history(&mut self) {
         self.visual.active_popup=None;
@@ -645,6 +708,8 @@ impl State {
         self.tool_timeline.clear();
         self.tool_viewport=Default::default();
         self.timeline_epoch=self.timeline_epoch.wrapping_add(1);
+        self.history_structure_version=self.history_structure_version.wrapping_add(1);
+        self.detail_version=self.detail_version.wrapping_add(1);
         self.expanded_image=None;
         self.image_previews.clear();
         self.visual.comparison=None;
@@ -767,6 +832,8 @@ impl State {
         let Some(chat)=self.active.as_deref()else{return;};
         if let Ok(Some((pass,_,ended)))=self.store.desktop_pass_for_inner(chat,mid){
             if ended{self.expanded_completed_passes.insert(pass);}else{self.collapsed_passes.remove(&pass);}
+            self.history_structure_version=self.history_structure_version.wrapping_add(1);
+            self.detail_version=self.detail_version.wrapping_add(1);
             let mut seek=self.history.rows.binary_search_by_key(&mid,|m|m.id).is_err();
             if let Ok(Some(gid))=self.store.desktop_tool_group_for_inner(chat,pass,mid){
                 seek|=self.expanded_tool_groups.insert(gid)||self.history.inner_pages.get(&pass).and_then(|p|p.groups.get(&gid)).is_none_or(|g|g.children.binary_search(&mid).is_err());
@@ -781,6 +848,8 @@ impl State {
             && pass.final_message_id!=Some(mid) {
             if pass.ended_ms.is_some(){self.expanded_completed_passes.insert(pass.id);}
             else{self.collapsed_passes.remove(&pass.id);}
+            self.history_structure_version=self.history_structure_version.wrapping_add(1);
+            self.detail_version=self.detail_version.wrapping_add(1);
         }
         let long_user=self.history.rows.binary_search_by_key(&mid,|m|m.id).ok()
             .is_some_and(|i|{let m=&self.history.rows[i];user_message_fold::long_user(m,self.message_display_text(m))});
@@ -790,6 +859,8 @@ impl State {
         for entry in &self.tool_timeline {
             if let crate::tool_timeline::Entry::Tools(group)=entry && group.calls.iter().any(|call|call.id==mid) {
                 let gid=group.id();self.expanded_tool_groups.insert(gid);self.expanded_tools.insert(mid,gid);
+                self.history_structure_version=self.history_structure_version.wrapping_add(1);
+                self.detail_version=self.detail_version.wrapping_add(1);
                 target=format!("history-rows/tool-entry-{mid}");break;
             }
         }
@@ -1469,8 +1540,10 @@ fn signing_icon(remaining:u64,hello:Option<&crate::pool::DeviceView>)->El {
         (button,hint.to_owned())
     }else{
         let tip=if active {
-            format!("{} {:02}:{:02}:{:02}",tr("Signing active. Time remaining:"),
-                    remaining/3600,(remaining/60)%60,remaining%60)
+            match hello.and_then(|device|device.lease_expires_local.as_deref()){
+                Some(until)=>format!("{} {until}",tr("Signing active until")),
+                None=>tr("Signing active. Open app signing settings.").into(),
+            }
         }else{
             tr("Messages are unsigned. Open app signing settings.").into()
         };
@@ -1709,6 +1782,31 @@ fn retain_visible_history(s:&mut State,token:crate::history_visibility::ViewToke
 /// No per-call presentation descriptors are allocated here.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Hash)]
 struct PassOverlay { head:Option<i64>, tail:Option<i64>, quiet:Option<i64>, quiet_footer:bool, before:bool, after:bool, hidden:bool, reference:Option<usize>, hoisted:bool }
+#[derive(Default)]
+struct FlatHistoryCache { structure:Option<(u64,u64)>, rows:Option<std::rc::Rc<FlatHistoryRows>> }
+impl State {
+    fn flat_structure_token(&self)->u64 {
+        let mut x=self.timeline_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.history_structure_version.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x^=x>>32;x
+    }
+    fn flat_estimate_version(&self)->u64 {
+        let mut x=self.flat_structure_token().wrapping_add(self.detail_version.wrapping_mul(0x94D0_49BB_1331_11EB));
+        if self.language==UiLanguage::Russian{x^=0x5255_5353;}
+        x
+    }
+    /// One immutable flat projection per structural timeline change. Lazy
+    /// virtual-row callbacks compare its scalar version and never rebuild it.
+    fn flat_history(&self)->std::rc::Rc<FlatHistoryRows> {
+        let structure=(self.timeline_epoch,self.history_structure_version);
+        let mut cache=self.flat_history.borrow_mut();
+        if cache.structure!=Some(structure)||cache.rows.is_none() {
+            cache.rows=Some(std::rc::Rc::new(FlatHistoryRows::new(self)));
+            cache.structure=Some(structure);
+        }
+        cache.rows.clone().expect("flat history cache populated")
+    }
+}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
 struct FlatHistoryRows { ends:Vec<usize>, pass:Vec<PassOverlay> }
 #[derive(Clone,Copy)]
@@ -1859,7 +1957,7 @@ impl FlatHistoryRows {
             FlatPart::Reference(_)=>22.,FlatPart::Header(_)=>28.,FlatPart::Footer(_)=>38.,FlatPart::Earlier|FlatPart::Later=>1.,
             FlatPart::Body(sub)=>{
                 let height=match &s.tool_timeline[i]{
-                    crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.child(sub-1).id)=>300.,
+                    crate::tool_timeline::Entry::Tools(g) if sub>0&&s.expanded_tools.contains_key(&g.child(sub-1).id)=>tool_timeline_ui::expanded_height_estimate(g.child(sub-1)),
                     crate::tool_timeline::Entry::Tools(_)=>28.,crate::tool_timeline::Entry::Message(idx)=>{let m=&s.history.rows[*idx];let text=&m.text;crate::store::visible_prose_weight(text.len() as u64,1+text.bytes().filter(|b|*b==b'\n').count() as u64,user_message_fold::long_user(m,text)&&!s.expanded_user_messages.contains(&m.id)) as f32},
                 };
                 height+self.body_spacing(s,index,i,sub)
@@ -1869,9 +1967,10 @@ impl FlatHistoryRows {
 }
 
 fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
-    let rows=std::rc::Rc::new(FlatHistoryRows::new(s));
+    let rows=s.flat_history();
+    let structure=s.flat_structure_token();let epoch=s.history_view_epoch;let k=k.clone();
     let key_rows=rows.clone();let build_rows=rows.clone();let estimate_rows=rows.clone();let observe_rows=rows.clone();
-    let token=s.history_visibility.view_token(s.timeline_epoch);let epoch=s.history_view_epoch;let k=k.clone();
+    let view_token=s.history_visibility.view_token(s.timeline_epoch);
     // Keep inter-row space stable when the flat projection gains tool rows.
     // Lazy builders run after view() returns and must re-enter the UI locale.
     let body=body.gap(0.).growth(rune::GrowthSpec::default())
@@ -1879,11 +1978,11 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
             let _language=i18n::enter(s.language);
             build_rows.build(s,i,&k)
         })
-        .virtual_rows_version((s.timeline_epoch,s.language.code(),&*rows))
+        .virtual_rows_version((structure,s.language.code()))
         .virtual_row_estimates(move|s:&State,i|estimate_rows.estimate(s,i))
-        .virtual_row_estimates_version((s.timeline_epoch,&*rows));
+        .virtual_row_estimates_version(s.flat_estimate_version());
     body.on_visible_rows(move|s:&mut State,range|{
-            if epoch!=s.history_view_epoch||token!=s.history_visibility.view_token(s.timeline_epoch)||*observe_rows!=FlatHistoryRows::new(s){return false;}
+            if epoch!=s.history_view_epoch||view_token!=s.history_visibility.view_token(s.timeline_epoch)||structure!=s.flat_structure_token(){return false;}
             // Rune may report the previously mounted range on the first frame
             // after a fold reduced the flat row count. The current projection
             // owns all row indices; never interpret an outgoing row as data.
@@ -1894,11 +1993,11 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
             // reported ranges. Remember the crossed boundaries, not merely
             // the ones still mounted after the gesture. A real scroll source
             // is still required by the consumer.
-            let crossed=s.inner_range.as_ref().filter(|(t,_)|*t==token).map_or(range.clone(),|(_,old)|old.start.min(range.start).min(len)..old.end.max(range.end).min(len));
+            let crossed=s.inner_range.as_ref().filter(|(t,_)|*t==view_token).map_or(range.clone(),|(_,old)|old.start.min(range.start).min(len)..old.end.max(range.end).min(len));
             let crossed=crossed.filter_map(&edge_at).collect::<Vec<_>>();
             let visible=range.clone().filter_map(edge_at).collect();
             for edge in crossed{if !s.recent_inner_edges.contains(&edge){s.recent_inner_edges.push(edge);}}
-            s.inner_range=Some((token,range.clone()));
+            s.inner_range=Some((view_token,range.clone()));
             s.visible_inner_edges=visible;
             s.history_motion.note_inner_edges(&s.visible_inner_edges);
             s.visible_inner_anchors=range.clone().filter_map(|row|{let (i,sub)=observe_rows.at(row);match observe_rows.part(i,sub){FlatPart::Body(n)=>match &entries[i]{crate::tool_timeline::Entry::Tools(g) if n>0=>(n<=g.child_count()).then(||g.child(n-1).id),e=>Some(e.id(messages))},_=>None}}).collect();
@@ -1911,7 +2010,7 @@ fn continuous_history_rows(s:&State,k:&Kit,body:El)->El {
             }
             s.tool_viewport.retain(|surface|observe_rows.tool_index(entries,messages,surface)
                 .is_some_and(|row|range.contains(&row)));
-            retain_visible_history(s,token,observe_rows.logical_range(range))
+            retain_visible_history(s,view_token,observe_rows.logical_range(range))
         })
 }
 
@@ -2061,12 +2160,11 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
             }
         }
     }
+    let now=std::time::Instant::now();
     let visual_animate=s.visual.graphics.active(s.visible,&s.active_message_ids);
     let animate=visual_animate;
     let speech_changed=s.poll_speech();
     let search_changed=s.poll_history_search(tx)|global_search::poll(s,tx);
-    let artifact_preview_changed=s.poll_artifact_preview(tx);
-    let now=std::time::Instant::now();
     s.pass_clocks.tick(s.visible);
     const REPLY_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f52504c59);
     let show=s.visible&&s.focused&&!s.history_visibility.preserve_window();
@@ -2078,46 +2176,78 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
     if let Some(after)=s.tool_viewport.tick(now,s.visible) {
         tx.wake_after_key(TOOL_CLOCK_WAKE,after);
     }else{tx.cancel_wake(TOOL_CLOCK_WAKE);}
-    // Tool wakes can interleave with data refreshes, but cannot pull a data
-    // refresh forward or request a view rebuild. Keep the existing data cadence.
-    let cadence=Duration::from_millis(if visual_animate{75}else{150});
-    let data_in=s.last_tick.map_or(Duration::ZERO,|last|cadence.saturating_sub(now.saturating_duration_since(last)));
-    let paint_in=if s.search_pending.is_some(){Duration::from_millis(16)}
-        else if animate{Duration::from_millis(33)}else{cadence};
-    tx.wake_after(if data_in.is_zero(){paint_in}else{paint_in.min(data_in)});
-    if !data_in.is_zero(){return reply_paint||animate||search_changed||artifact_preview_changed||speech_changed;}
-    s.last_tick=Some(now);
-    if let Err(e)=s.visual.flush(&s.store){s.error=e;}
+    const PASS_CLOCK_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f50415353);
+    if s.visible&&s.pass_clocks.has_visible(){tx.wake_after_key(PASS_CLOCK_WAKE,Duration::from_millis(250));}
+    else{tx.cancel_wake(PASS_CLOCK_WAKE);}
+
+    // Channel and in-memory worker polls never query SQLite. They run on
+    // ordinary frames and on their own short keyed wake while active.
+    let mut changed=speech_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
+    if let Err(e)=s.visual.flush(&s.store){s.error=e;changed=true;}
     let unsaved=!s.draft.text.trim().is_empty()||s.drafts.values().any(|d|!d.trim().is_empty())||!s.draft_attachments.is_empty()||s.attachment_drafts.values().any(|d|!d.is_empty())||!s.question_draft.text.trim().is_empty()||s.question_drafts.values().any(|(_,d)|!d.trim().is_empty())||s.image_pick_open||s.artifacts.unsaved();
-    match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
-    let prior_incoming=s.last_incoming;
-    let prior_chat=s.active.clone();
-    let incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
-    s.last_incoming=incoming.0;
-    let mut changed=speech_changed | artifact_preview_changed | s.poll_hello() | s.poll_codex_mcp() | s.poll_private_handoff() | s.poll_artifact_import() | s.poll_artifact_io(tx) | s.refresh_artifact_browser() | s.refresh_from_poll(tx) | changes::poll(s) | s.visual.review_cache.get_mut().poll() | s.math.changed() | crate::inline_image::changed();
-    if incoming.1>0 {
-        if s.focused&&prior_chat.is_some() && prior_chat==s.active {
-            let prior_reveals=s.reply_reveals.len();
-            s.begin_reply_reveals(prior_incoming,incoming.0,now);
-            changed|=prior_reveals!=s.reply_reveals.len();
-            if !s.reply_reveals.is_empty(){tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
+    let unsaved_changed=s.last_unsaved!=unsaved;
+    let revision=s.store.ui_revision();
+    let revision_changed=s.last_data_revision!=Some(revision);
+    let deadline_due=s.next_data_deadline.is_some_and(|deadline|now>=deadline);
+    let data_due=revision_changed||deadline_due;
+    if data_due||unsaved_changed {
+        s.last_unsaved=unsaved;
+        match s.store.take_close(unsaved) {Ok(true)=>{tx.quit();return true;},Ok(false)=>{},Err(e)=>s.error=e}
+    }
+    let mut incoming=(s.last_incoming,0,0);
+    if data_due {
+        let prior_incoming=s.last_incoming;
+        let prior_chat=s.active.clone();
+        incoming=s.store.incoming_since(s.last_incoming).unwrap_or((s.last_incoming,0,0));
+        s.last_incoming=incoming.0;
+        changed|=s.refresh_from_poll(tx);
+        if incoming.1>0 {
+            if s.focused&&prior_chat.is_some() && prior_chat==s.active {
+                let prior_reveals=s.reply_reveals.len();
+                s.begin_reply_reveals(prior_incoming,incoming.0,now);
+                changed|=prior_reveals!=s.reply_reveals.len();
+                if !s.reply_reveals.is_empty(){tx.wake_after_key(REPLY_WAKE,Duration::from_millis(16));}
+            }
         }
+        // Coalesce turns arriving in the same poll, never replay historical alerts.
+        if incoming.2>0 {
+            crate::notifications::sound_if_final(incoming.2,s.store.desktop_sound());
+        }
+        changed|=changes::poll(s);
     }
-    // Coalesce turns arriving in the same poll, never replay historical alerts.
-    if incoming.2>0 {
-        crate::notifications::sound_if_final(incoming.2,s.store.desktop_sound());
-    }
+    // One coalesced background query per changed DB revision; the GUI receives
+    // both artifact views together and never blocks on the catalog scan.
+    changed|=s.poll_artifact_browser();
     // Badge is independently derived from durable unread final replies; progress
     // and tool events do not increment it and no receipt is synthesized here.
     if s.unread_final_badge.is_none()||s.title_unread!=Some(s.unread_total)||incoming.1>0 {
-        if let Ok(count)=s.store.unread_final_reply_count(){s.unread_final_badge=Some(count);}
+        if let Ok(count)=s.store.unread_final_reply_count(){
+            if s.unread_final_badge!=Some(count){s.unread_final_badge=Some(count);crate::notifications::badge(count);}
+        }
     }
-    if let Some(count)=s.unread_final_badge{crate::notifications::badge(count);}
     if s.title_unread!=Some(s.unread_total) {
         s.title_unread=Some(s.unread_total);
         tx.set_title(if s.unread_total>0{format!("Agent Chat ({})",s.unread_total)}else{"Agent Chat".into()});
     }
-    crate::notifications::progress(s.taskbar_progress());
+    let progress=s.taskbar_progress();
+    if s.last_taskbar_progress!=Some(progress) {
+        s.last_taskbar_progress=Some(progress);
+        crate::notifications::progress(progress);
+    }
+    const DATA_DEADLINE_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f44454144);
+    if let Some(deadline)=s.next_data_deadline {
+        let delay=deadline.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(1));
+        tx.wake_after_key(DATA_DEADLINE_WAKE,delay);
+    }else{tx.cancel_wake(DATA_DEADLINE_WAKE);}
+    const WORKER_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f574f524b);
+    if let Some(delay)=s.worker_poll_delay(){tx.wake_after_key(WORKER_WAKE,delay);}
+    else{tx.cancel_wake(WORKER_WAKE);}
+    const ANIMATION_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f414e494d);
+    if animate{tx.wake_after_key(ANIMATION_WAKE,Duration::from_millis(33));}
+    else{tx.cancel_wake(ANIMATION_WAKE);}
+    const SEARCH_WAKE:rune::WakeKey=rune::WakeKey::new(0x41435f53454152);
+    if s.search_pending.is_some(){tx.wake_after_key(SEARCH_WAKE,Duration::from_millis(16));}
+    else{tx.cancel_wake(SEARCH_WAKE);}
     changed || reply_paint || animate || search_changed
 }
 // Rune selects rasterization at the window/app level, not per text element.
@@ -2133,20 +2263,26 @@ pub fn run(store: Store, endpoint: String, enable_codex_settings:bool) {
     let mut spec=AppSpec::new("Agent Chat",(1200.,850.),||panic!("initialized by app"),view);
     spec.on_key=Some(global_search::key);
     spec.poll=Some(poll_ui);
+    spec.setup=Some(|s,waker|{
+        s.math.set_waker(waker.clone());
+        crate::inline_image::set_waker(waker);
+    });
     let mut app=App::new(spec).font_smoothing(chat_font_smoothing()).on_key_capture(speech_ui::key_capture).on_focus(|s,focused,tx|{
-        s.focused=focused;s.last_tick=None;
+        s.focused=focused;s.last_data_revision=None;
         poll_ui(s,0.,tx);
-    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_tick=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.speech.shutdown();s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
+    }).on_visibility(|s,visible,tx|{s.visible=visible;s.last_data_revision=None;poll_ui(s,0.,tx);}).on_quit(|s,_|{s.speech.shutdown();s.store.begin_app_shutdown();let _=s.visual.flush(&s.store);});
     if std::env::var_os("AGENT_CHAT_CPU_ONLY").is_some(){app=app.cpu_first(rune::CpuFirst::Only);}
     app=crate::frame_profile::attach(app);
-    let h=app.handle();let notify=store.notifier();
+    let h=app.handle();let notify=store.notifier();let wake_store=store.clone();
     let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let running=stop.clone();
     let thread=std::thread::spawn(move||{
         let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().expect("GUI wake runtime");
+        let mut last=wake_store.ui_revision();
         rt.block_on(async move{
             while !running.load(std::sync::atomic::Ordering::Acquire){
-                let _=tokio::time::timeout(Duration::from_millis(150),notify.notified()).await;
-                h.wake();
+                let _=tokio::time::timeout(Duration::from_millis(200),notify.notified()).await;
+                let revision=wake_store.ui_revision();
+                if revision!=last {last=revision;h.wake();}
             }
         });
     });
@@ -4485,6 +4621,28 @@ mod history_ui_tests {
         assert!(more_idle.opacity>0.9,"hover reveals idle row actions: {}",more_idle.opacity);
         assert!(busy_row[3]>0.);
         save(&mut rt,"sidebar-idle-hover.png");
+    }
+
+    #[test]
+    fn flat_history_projection_is_cached_until_structure_changes_and_reads_keep_quiet_token(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let auth=store.connect("projection-fixture","Projection",None).unwrap();
+        store.send_agent("projection-fixture",&auth.session_token,"First line","projection-one").unwrap();
+        let mut s=State::new(store.clone(),"fixture".into());
+        s.select("projection-fixture".into());
+        let first=s.flat_history();
+        let structure=s.flat_structure_token();
+        assert!(std::rc::Rc::ptr_eq(&first,&s.flat_history()),"unchanged structure must reuse one immutable projection");
+        let quiet=s.last_data_revision.expect("refresh records the O(1) token");
+        assert_eq!(store.ui_revision(),quiet,"read-only refresh must not dirty itself");
+        assert_eq!(s.flat_history().len(),1);
+        store.send_agent("projection-fixture",&auth.session_token,"Second line","projection-two").unwrap();
+        assert_ne!(store.ui_revision(),quiet);
+        s.refresh();
+        let second=s.flat_history();
+        assert!(!std::rc::Rc::ptr_eq(&first,&second));
+        assert_eq!(second.len(),2);
+        assert_ne!(s.flat_structure_token(),structure);
     }
 
     #[test]

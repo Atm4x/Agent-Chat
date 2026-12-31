@@ -246,6 +246,7 @@ impl ReviewCache {
         self.mode_errors.get(&((scope,key.to_owned()),mode)).map(String::as_str)
     }
 
+    pub(crate) fn busy(&self) -> bool { self.jobs.busy() }
     pub(crate) fn poll(&mut self) -> bool {
         let Some(completion) = self.jobs.poll() else { return false; };
         match completion {

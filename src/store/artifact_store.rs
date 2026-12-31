@@ -585,23 +585,28 @@ impl Store {
             AND source='attached_file' ORDER BY sort_key")).map_err(err)?;
         q.query_map(params![chat,mid],row).map_err(err)?.collect::<rusqlite::Result<_>>().map_err(err)
     }
-    pub(crate) fn list_chat_artifact_references(&self,chat:&str)->Result<Vec<ChatArtifact>>{
+    /// One query serves both the message attachment references and the
+    /// artifact browser's deduplicated list on the same revision.
+    pub(crate) fn list_chat_artifact_views(&self,chat:&str)->Result<(Vec<ChatArtifact>,Vec<ChatArtifact>)>{
         let db=self.0.lock().unwrap();
         let mut q=db.prepare("SELECT a.id,a.name,a.kind,a.source,a.mime,a.size,a.sha256,coalesce(l.message_id,a.message_id),a.storage
             FROM artifact_catalog a LEFT JOIN artifact_reply_links l ON l.artifact_id=a.id
             WHERE a.chat=?1 ORDER BY CASE a.source WHEN 'attached_file' THEN 0 WHEN 'assistant_publish' THEN 0 ELSE 1 END,
                 a.sort_key DESC,l.message_id DESC").map_err(err)?;
-        let mut rows=q.query_map([chat],row).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
+        let mut refs=q.query_map([chat],row).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         let mut seen=std::collections::HashSet::new();
-        rows.retain(|a|a.message_id.is_none()||
+        refs.retain(|a|a.message_id.is_none()||
             seen.insert((a.message_id,a.name.clone(),a.mime.clone(),a.size,a.sha256.clone())));
-        Ok(rows)
+        let mut artifacts=refs.clone();
+        let mut unique=std::collections::HashSet::new();
+        artifacts.retain(|a|unique.insert((a.name.clone(),a.mime.clone(),a.size,a.sha256.clone())));
+        Ok((artifacts,refs))
+    }
+    pub(crate) fn list_chat_artifact_references(&self,chat:&str)->Result<Vec<ChatArtifact>>{
+        self.list_chat_artifact_views(chat).map(|(_,refs)|refs)
     }
     pub(crate) fn list_chat_artifacts(&self,chat:&str)->Result<Vec<ChatArtifact>>{
-        let mut artifacts=self.list_chat_artifact_references(chat)?;
-        let mut seen=std::collections::HashSet::new();
-        artifacts.retain(|a|seen.insert((a.name.clone(),a.mime.clone(),a.size,a.sha256.clone())));
-        Ok(artifacts)
+        self.list_chat_artifact_views(chat).map(|(artifacts,_)|artifacts)
     }
     pub(crate) fn chat_artifact_metadata(&self,chat:&str,id:&str)->Result<ChatArtifact>{
         self.0.lock().unwrap().query_row(&format!("SELECT {FIELDS} FROM artifact_catalog WHERE chat=?1 AND id=?2"),params![chat,id],row)

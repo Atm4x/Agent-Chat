@@ -913,11 +913,14 @@ impl Store {
             return Err("A Leader poll is already active".into());
         }
         waiting.insert(key.clone(), deadline);
+        drop(waiting);
+        self.bump_ui_runtime();
         self.2.notify_waiters();
         Ok(WaitGuard {
             waiting: self.1.clone(),
             token: key,
             notify: self.2.clone(),
+            revision: self.6.clone(),
         })
     }
 

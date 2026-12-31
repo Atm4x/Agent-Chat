@@ -220,17 +220,31 @@ impl TextViewport {
     }
     fn busy(&self)->bool{self.index_job.is_some()||self.window_job.is_some()||self.verify_job.is_some()||
         (self.error.is_none()&&self.wanted_columns!=0&&self.wanted_columns!=self.columns)}
+    fn poll_delay(&self,now:Instant)->Option<Duration>{
+        if self.busy(){return Some(Duration::from_millis(16));}
+        if self.error.is_some(){return None;}
+        let due=self.verified_at+Duration::from_secs(1);
+        Some(if now>=due{Duration::from_millis(16)}else{due.saturating_duration_since(now)})
+    }
 }
 impl Drop for TextViewport {fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed);}}
 const SMALL_TEXT_BYTES:usize=64*1024;
 const TEXT_ROW_HEIGHT:f32=20.;
+struct ArtifactRefreshJob {
+    chat: String,
+    changes: u64,
+    receive: mpsc::Receiver<crate::store::Result<(Vec<ChatArtifact>,Vec<ChatArtifact>)>>,
+}
 #[derive(Default)]
 pub(super) struct Artifacts {
     owner: Option<String>,
     cached: Vec<ChatArtifact>,
     message_refs: Vec<ChatArtifact>,
     cached_chat: Option<String>,
-    last_refresh: Option<std::time::Instant>,
+    browser_job: Option<ArtifactRefreshJob>,
+    browser_checked_chat: Option<String>,
+    browser_checked_changes: Option<u64>,
+    browser_force: bool,
     preview: Option<(ChatArtifact, Preview)>,
     tabs: HashMap<String,(ChatArtifact,Bookmark)>,
     menu: Option<String>,
@@ -258,7 +272,19 @@ impl Artifacts {
         self.message_refs.iter().filter(move |a| current && a.message_id == Some(message))
     }
 
-    pub fn invalidate(&mut self) { self.last_refresh = None; }
+    pub fn invalidate(&mut self) {
+        self.browser_force=true;
+        self.browser_job=None;
+        self.browser_checked_changes=None;
+    }
+    pub fn worker_poll_delay(&self)->Option<Duration> {
+        let now=Instant::now();
+        let mut delay=None;
+        let mut add=|d:Duration|{delay=Some(delay.map_or(d,|old:Duration|old.min(d)));};
+        if self.job.is_some()||self.io_job.is_some()||self.browser_job.is_some(){add(Duration::from_millis(25));}
+        if let Some((_,Preview::Text(text)))=self.preview.as_ref(){if let Some(d)=text.poll_delay(now){add(d);}}
+        delay
+    }
 
     pub fn draft(&self, chat: &str) -> &[ArtifactDraft] {
         self.drafts.get(chat).map_or(&[], Vec::as_slice)
@@ -351,31 +377,78 @@ impl State {
         true
     }
 
-    pub(super) fn refresh_artifact_browser(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        if self.artifacts.last_refresh.is_some_and(|last| now.duration_since(last)<Duration::from_secs(1)) {
-            return false;
+    fn adopt_artifact_views(&mut self,chat:&str,rows:Vec<ChatArtifact>,refs:Vec<ChatArtifact>)->bool {
+        let new_chat=self.artifacts.cached_chat.as_deref() != Some(chat);
+        let changed = new_chat
+            || !self.artifacts.cached.iter().map(|a| (&a.id,a.message_id)).eq(rows.iter().map(|a| (&a.id,a.message_id)))
+            || !self.artifacts.message_refs.iter().map(|a| (&a.id,a.message_id)).eq(refs.iter().map(|a| (&a.id,a.message_id)));
+        if changed {
+            if new_chat { self.artifacts.thumbnails.clear(); }
+            self.artifacts.cached_chat = Some(chat.into());
+            self.artifacts.cached = rows;
+            self.artifacts.message_refs = refs;
         }
-        self.artifacts.last_refresh = Some(now);
-        let Some(chat) = self.active.as_deref() else { return false; };
-        if self.is_draft_chat(chat){return false;}
-        match self.store.list_chat_artifacts(chat).and_then(|rows|
-            self.store.list_chat_artifact_references(chat).map(|refs|(rows,refs))) {
+        changed
+    }
+    /// Explicit action path (chat switch, send, opening the browser): one
+    /// synchronous query refreshes both views immediately.
+    pub(super) fn refresh_artifact_browser(&mut self) -> bool {
+        let Some(chat) = self.active.clone().filter(|chat|!self.is_draft_chat(chat)) else { return false; };
+        let changes=self.store.data_changes();
+        match self.store.list_chat_artifact_views(&chat) {
             Ok((rows,refs)) => {
-                let new_chat=self.artifacts.cached_chat.as_deref() != Some(chat);
-                let changed = new_chat
-                    || !self.artifacts.cached.iter().map(|a| (&a.id,a.message_id)).eq(rows.iter().map(|a| (&a.id,a.message_id)))
-                    || !self.artifacts.message_refs.iter().map(|a| (&a.id,a.message_id)).eq(refs.iter().map(|a| (&a.id,a.message_id)));
-                if changed {
-                    if new_chat { self.artifacts.thumbnails.clear(); }
-                    self.artifacts.cached_chat = Some(chat.into());
-                    self.artifacts.cached = rows;
-                    self.artifacts.message_refs = refs;
-                }
+                let changed=self.adopt_artifact_views(&chat,rows,refs);
+                self.artifacts.browser_job=None;
+                self.artifacts.browser_checked_chat=Some(chat);
+                self.artifacts.browser_checked_changes=Some(changes);
+                self.artifacts.browser_force=false;
                 changed
             }
             Err(e) => { self.error = e; true }
         }
+    }
+    /// Quiet polling path: one background query on a real DB revision change,
+    /// coalesced to one in-flight job and never run from animation wakeups.
+    pub(super) fn poll_artifact_browser(&mut self) -> bool {
+        let mut changed=false;
+        if let Some(job)=self.artifacts.browser_job.as_ref() {
+            let result=match job.receive.try_recv() {
+                Ok(result)=>Some(result),
+                Err(mpsc::TryRecvError::Empty)=>None,
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err("Artifact browser worker stopped".into())),
+            };
+            if let Some(result)=result {
+                let job=self.artifacts.browser_job.take().expect("artifact browser job");
+                self.artifacts.browser_checked_chat=Some(job.chat.clone());
+                self.artifacts.browser_checked_changes=Some(job.changes);
+                if self.active.as_deref()==Some(job.chat.as_str())&&!self.is_draft_chat(&job.chat) {
+                    match result {
+                        Ok((rows,refs))=>changed|=self.adopt_artifact_views(&job.chat,rows,refs),
+                        Err(e)=>{self.error=e;changed=true;}
+                    }
+                }
+            }
+        }
+        let Some(chat)=self.active.clone().filter(|chat|!self.is_draft_chat(chat)) else { return changed; };
+        let changes=self.store.data_changes();
+        let current=self.artifacts.browser_checked_chat.as_deref()==Some(chat.as_str())
+            && self.artifacts.browser_checked_changes==Some(changes)
+            && self.artifacts.cached_chat.as_deref()==Some(chat.as_str());
+        if current&&!self.artifacts.browser_force { return changed; }
+        if let Some(job)=self.artifacts.browser_job.as_ref() {
+            if job.chat==chat { return changed; }
+        }
+        self.artifacts.browser_job=None;
+        self.artifacts.browser_force=false;
+        let store=self.store.clone();let target=chat.clone();
+        let (send,receive)=mpsc::channel();
+        match std::thread::Builder::new().name("artifact-browser".into()).spawn(move||{
+            let _=send.send(store.list_chat_artifact_views(&target));
+        }) {
+            Ok(_)=>self.artifacts.browser_job=Some(ArtifactRefreshJob{chat,changes,receive}),
+            Err(e)=>{self.error=e.to_string();self.artifacts.browser_checked_chat=Some(chat);self.artifacts.browser_checked_changes=Some(changes);changed=true;}
+        }
+        changed
     }
 }
 

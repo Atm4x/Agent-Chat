@@ -14,6 +14,7 @@ pub struct Observation {
 pub(crate) struct ContactGuard {
     calls: Arc<Mutex<HashMap<String,usize>>>,
     token: String,
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Drop for ContactGuard {
     fn drop(&mut self) {
@@ -21,6 +22,8 @@ impl Drop for ContactGuard {
         if let Some(n)=calls.get_mut(&self.token) {
             *n-=1;
             if *n==0 {calls.remove(&self.token);}
+            drop(calls);
+            self.revision.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
         }
     }
 }
@@ -35,7 +38,9 @@ impl Store {
         let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;
         Self::record_contact(&db,id,name)?;
         let mut calls=self.5.lock().unwrap();*calls.entry(t.to_owned()).or_default()+=1;
-        Ok(ContactGuard{calls:self.5.clone(),token:t.to_owned()})
+        drop(calls);
+        self.bump_ui_runtime();
+        Ok(ContactGuard{calls:self.5.clone(),token:t.to_owned(),revision:self.6.clone()})
     }
     pub(crate) fn observation(&self,id:&str,t:&str)->Result<Observation> {
         let db=self.0.lock().unwrap();Self::auth(&db,id,t)?;

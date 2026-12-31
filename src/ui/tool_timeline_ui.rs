@@ -148,6 +148,8 @@ fn group_header(group:&ToolGroup,s:&State)->El {
             // arbitrary first call of a retained slice. Start at its first
             // children instead of silently showing only the newest calls.
             if let Some(p)=s.pass_by_row.get(&gid){s.inner_requests.insert(p.id,crate::store::InnerRequest::Around(gid));}
+            s.history_structure_version=s.history_structure_version.wrapping_add(1);
+            s.detail_version=s.detail_version.wrapping_add(1);
             s.refresh();
         });
     line
@@ -180,6 +182,7 @@ fn call_body(entry:&ToolEntry,gid:i64,s:&State)->El {
             tx.keep_on_screen(format!("tool-line-{mid}"));
             s.history_motion.discard_intent();
             if s.expanded_tools.remove(&mid).is_none(){s.expanded_tools.insert(mid,gid);}else{s.tool_output_pages.remove(&mid);}
+            s.detail_version=s.detail_version.wrapping_add(1);
             s.refresh();
         });
     let body=col().w_full().min_w(0.).gap(2.).child(line);
@@ -194,6 +197,46 @@ fn code_block(value:&str,cap:f32)->El {
     let height=(rows as f32*17.+14.).clamp(31.,cap);
     col().w_full().min_w(0.).h(height).radius(6.).fill(c(BG)).scroll(ScrollSpec{stick_bottom:false})
         .child(col().w_full().min_w(0.).padding(7.).child(rune::text(value).font(TextStyle::new(12.,400.).mono().lh(17.)).color(c(INK)).wrap_anywhere().selectable(true)))
+}
+fn code_height_estimate(value:&str,cap:f32)->f32 {
+    if value.trim().is_empty(){return 0.;}
+    let limit=value.len().min(4096);
+    let end=value.floor_char_boundary(limit);
+    let slice=&value[..end];
+    let rows=slice.trim_end_matches('\n').split('\n').map(|line|line.chars().count().max(1).div_ceil(65)).sum::<usize>().max(1);
+    let height=(rows as f32*17.+14.).clamp(31.,cap);
+    if end<value.len(){cap}else{height}
+}
+/// Conservative lower-bound estimate for an expanded tool row. Rune keeps
+/// exact measured heights once a row mounts; this only guides offscreen
+/// prefetch so opening a call does not leave a viewport-sized gap.
+pub(super) fn expanded_height_estimate(entry:&ToolEntry)->f32 {
+    let Some(call)=entry.call.as_ref() else{return 32.;};
+    let external=external(call);
+    let mut height=24.; // result summary row
+    if !external {
+        let input=match &call.operation {
+            Operation::Coding{tool:Tool::ExecCommand{cmd,..}}|Operation::Terminal{command:cmd,..}=>Some(cmd.as_str()),
+            _=>None,
+        };
+        height+=if let Some(input)=input {
+            let mut end=input.len().min(MAX_INPUT_RENDER);while !input.is_char_boundary(end){end-=1;}
+            20.+code_height_estimate(&input[..end],112.)+if end<input.len(){17.}else{0.}
+        } else if entry.is_cell(){20.+31.} else {28.};
+        height+=3.;
+        let diagnostics=(call.diagnostics.len() as f32*20.).min(172.);
+        if diagnostics>0.{height+=diagnostics+3.;}
+        for (stream,text,cap,toolbar) in [(0,call.stdout.as_str(),158.,false),
+            (1,call.stderr.as_str(),108.,true)] {
+            let estimated=code_height_estimate(text,cap);
+            if estimated>0. {
+                height+=estimated+3.+if toolbar{20.}else{0.};
+            } else if entry.summary_only()&&(if stream==0{entry.has_stdout()}else{entry.has_stderr()}) {
+                height+=31.+3.+if toolbar{20.}else{0.};
+            }
+        }
+    }
+    height
 }
 const MAX_INPUT_RENDER:usize=16*1024;
 fn input_preview(value:&str)->(&str,bool){

@@ -10,7 +10,20 @@ use std::{
 use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, Arc<tokio::sync::Notify>, Arc<OwnerRuntime>, Arc<Mutex<HashMap<String, Activity>>>, Arc<Mutex<HashMap<String,usize>>>);
+pub struct Store(Arc<Mutex<Connection>>, Arc<Mutex<HashMap<String, Instant>>>, Arc<tokio::sync::Notify>, Arc<OwnerRuntime>, Arc<Mutex<HashMap<String, Activity>>>, Arc<Mutex<HashMap<String,usize>>>, Arc<std::sync::atomic::AtomicU64>);
+
+/// O(1) UI change token. SQLite's connection-local total row changes catches
+/// committed and rolled-back writes without scanning any table; generation
+/// counters and the runtime revision cover in-memory state that never writes
+/// SQLite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiRevision {
+    db_changes: u64,
+    runtime: u64,
+    plan: u64,
+    passes: u64,
+    preferences: u64,
+}
 
 struct OwnerRuntime {
     bridge: crate::codex_mcp::bridge::Pool,
@@ -45,6 +58,9 @@ pub struct Activity {
 }
 impl Activity {
     fn current(&self) -> bool { self.until > Instant::now() }
+    pub(crate) fn remaining_ms(&self, now: Instant) -> u64 {
+        self.until.saturating_duration_since(now).as_millis().min(u64::MAX as u128) as u64
+    }
 }
 fn json<T: serde::Serialize>(value: &T) -> Result<String> { serde_json::to_string(value).map_err(|e|e.to_string()) }
 fn from_json<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> { serde_json::from_str(value).map_err(|e|e.to_string()) }
@@ -53,10 +69,12 @@ pub struct WaitGuard {
     waiting: Arc<Mutex<HashMap<String, Instant>>>,
     token: String,
     notify: Arc<tokio::sync::Notify>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         self.waiting.lock().unwrap().remove(&self.token);
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.notify.notify_waiters();
     }
 }
@@ -230,7 +248,45 @@ impl Store {
             #[cfg(test)] fixture_process_timeout_ms_per_second:std::sync::atomic::AtomicU64::new(0),
             closing_at:std::sync::OnceLock::new(),
             _artifact_root:artifact_root,
-        }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new()))))
+        }), Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashMap::new())), Arc::new(std::sync::atomic::AtomicU64::new(0))))
+    }
+    pub(crate) fn ui_revision(&self) -> UiRevision {
+        let db_changes = self.0.lock().unwrap().total_changes();
+        UiRevision {
+            db_changes,
+            runtime: self.6.load(std::sync::atomic::Ordering::Acquire),
+            plan: self.3.plan_generation.load(std::sync::atomic::Ordering::Acquire),
+            passes: self.3.agent_pass_generation.load(std::sync::atomic::Ordering::Acquire),
+            preferences: self.3.desktop_preferences_generation.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    pub(crate) fn data_changes(&self) -> u64 {
+        self.0.lock().unwrap().total_changes()
+    }
+    pub(crate) fn bump_ui_runtime(&self) {
+        self.6.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    /// Next stored-time boundary that can change visible runtime state without
+    /// a write. Only called after a real data refresh, never while quiet.
+    pub(crate) fn next_ui_deadline_unix(&self) -> Option<u64> {
+        let db=self.0.lock().unwrap();
+        let now=approval::now() as i64;
+        let heartbeat=crate::pool::HEARTBEAT_SECONDS;
+        let active=pool_store::ACTIVE;
+        let sql=format!("SELECT min(t) FROM (
+            SELECT min(expires) AS t FROM owner_approvals WHERE status IN ('pending','authorized','running')
+            UNION ALL SELECT min(expires) FROM owner_identity WHERE status IN ('pending','proof_ready','close_reserved')
+            UNION ALL SELECT min(expires_at) FROM operation_permissions WHERE status='pending'
+            UNION ALL SELECT min(expires) FROM proxy_calls WHERE status IN ('pending','queued') AND expires>?1
+            UNION ALL SELECT min(expires_at) FROM pool_device_lease WHERE singleton=1 AND expires_at>?1
+            UNION ALL SELECT min(lease_expires_at) FROM pool_runs WHERE phase='connected' AND lease_expires_at>?1
+            UNION ALL SELECT min(last_seen+?2) FROM pool_runs WHERE phase='connected' AND last_seen IS NOT NULL AND last_seen+?2>?1
+            UNION ALL SELECT min(expires_at) FROM pool_hello_requests WHERE dismissed=0 AND expires_at>?1
+            UNION ALL SELECT min(expires_at) FROM pool_runs WHERE phase IN ({active}) AND invitation_expires_at>?1
+            UNION ALL SELECT min(expires_at) FROM pool_change_tickets WHERE expires_at>?1
+        ) WHERE t IS NOT NULL AND t>?1");
+        let next:Option<i64>=db.query_row(&sql,params![now,heartbeat],|r|r.get(0)).map_err(err).ok().flatten();
+        next.and_then(|t|u64::try_from(t).ok())
     }
     #[cfg(test)]
     pub(crate) fn fixture_process_timeout_scale(&self,ms_per_second:u64){self.3.fixture_process_timeout_ms_per_second.store(ms_per_second,std::sync::atomic::Ordering::Release);}
@@ -445,8 +501,9 @@ impl Store {
             return Err("An active wait already exists for this session".into());
         }
         waiting.insert(t.to_owned(), deadline);
+        self.bump_ui_runtime();
         self.2.notify_waiters();
-        Ok(WaitGuard { waiting: self.1.clone(), token: t.to_owned(), notify: self.2.clone() })
+        Ok(WaitGuard { waiting: self.1.clone(), token: t.to_owned(), notify: self.2.clone(), revision: self.6.clone() })
     }
     pub fn notifier(&self) -> Arc<tokio::sync::Notify> { self.2.clone() }
     pub fn presence(&self, id: &str, t: &str) -> Result<bool> {
@@ -522,6 +579,8 @@ impl Store {
         let db=self.0.lock().unwrap(); Self::auth(&db,id,t)?;
         let mut activities=self.4.lock().unwrap();activities.retain(|_,a|a.current());
         if state=="idle" {activities.remove(t);} else {activities.insert(t.to_owned(),Activity{state:state.into(),detail:detail.into(),source:"agent_report",reported_at_unix:approval::now(),until:Instant::now()+Duration::from_millis(ttl_ms)});}
+        drop(activities);
+        self.bump_ui_runtime();
         self.2.notify_waiters();Ok(())
     }
     pub fn activity(&self,id:&str,t:&str)->Result<Option<Activity>> {
@@ -533,6 +592,8 @@ impl Store {
         let mut activities=self.4.lock().unwrap();activities.retain(|_,a|a.current());
         if !activities.get(t).is_some_and(|a|a.current() && a.state!="polling") {
             activities.insert(t.to_owned(),Activity{state:"polling".into(),detail:String::new(),source:"observed_poll",reported_at_unix:approval::now(),until:Instant::now()+Duration::from_secs(5)});
+            drop(activities);
+            self.bump_ui_runtime();
             self.2.notify_waiters();
         }
         Ok(())
@@ -914,6 +975,27 @@ mod tests {
         {let db=s.0.lock().unwrap();db.execute("DELETE FROM messages WHERE id=?1",[incoming]).unwrap();assert_eq!(db.query_row("SELECT count(*) FROM message_times WHERE message_id=?1",[incoming],|r|r.get::<_,i64>(0)).unwrap(),0);}
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn ui_revision_is_o1_for_reads_and_tracks_writes_and_runtime() {
+        let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let a=s.connect("revision","Revision",None).unwrap();
+        let base=s.ui_revision();
+        assert_eq!(s.ui_revision(),base);
+        let _=s.agents().unwrap();
+        let _=s.history("revision").unwrap();
+        assert_eq!(s.ui_revision(),base,"read-only queries must keep the quiet token");
+        let guard=s.begin_wait_until("revision",&a.session_token,Instant::now()+Duration::from_secs(30)).unwrap();
+        assert_ne!(s.ui_revision(),base);
+        let waiting=s.ui_revision();
+        drop(guard);
+        assert_ne!(s.ui_revision(),waiting);
+        let after_wait=s.ui_revision();
+        s.set_activity("revision",&a.session_token,"working","fixture",30_000).unwrap();
+        assert_ne!(s.ui_revision(),after_wait);
+        let after_activity=s.ui_revision();
+        s.send_user("revision","new owner message").unwrap();
+        assert_ne!(s.ui_revision(),after_activity);
     }
     #[test]
     fn routing() {

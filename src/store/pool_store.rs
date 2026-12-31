@@ -1708,9 +1708,11 @@ impl Store {
         let mut waiting=self.1.lock().unwrap();
         if waiting.contains_key(&key){return Err("Managed wait already active".into());}
         waiting.insert(key.clone(),deadline);
+        drop(waiting);
         self.clear_pool_activity(&r,assignment);
+        self.bump_ui_runtime();
         self.2.notify_waiters();
-        Ok(WaitGuard{waiting:self.1.clone(),token:key,notify:self.2.clone()})
+        Ok(WaitGuard{waiting:self.1.clone(),token:key,notify:self.2.clone(),revision:self.6.clone()})
     }
 
     pub(crate) fn reserved_historical_context(&self,run:&str,token:&str,assignment:&str)->Result<Value>{

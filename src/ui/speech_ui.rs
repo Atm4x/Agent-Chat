@@ -139,6 +139,11 @@ impl SpeechUi {
         }
         Ok(self.service.as_mut().unwrap())
     }
+    pub(super) fn poll_delay(&self)->Option<Duration>{
+        if self.phase!=Phase::Idle{Some(Duration::from_millis(50))}
+        else if self.service.is_some(){Some(Duration::from_secs(1))}
+        else{None}
+    }
     pub(super) fn recording(&self) -> bool {
         matches!(
             self.phase,

@@ -14,6 +14,15 @@ struct Cache {
 }
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
+static WAKER: Mutex<Option<rune::Waker>> = Mutex::new(None);
+pub fn set_waker(waker: rune::Waker) {
+    if let Ok(mut slot)=WAKER.lock(){*slot=Some(waker);}
+}
+fn mark_dirty() {
+    DIRTY.store(true, Ordering::Release);
+    let wake=WAKER.lock().ok().and_then(|slot|slot.clone());
+    if let Some(wake)=wake{wake();}
+}
 pub fn changed() -> bool {
     DIRTY.swap(false, Ordering::AcqRel)
 }
@@ -33,9 +42,7 @@ pub fn load(src: &str) -> Option<Image> {
     let mut cache = CACHE
         .get_or_init(|| {
             Mutex::new(Cache {
-                decoder: ImageCache::new(Arc::new(|| {
-                    DIRTY.store(true, Ordering::Release);
-                })),
+                decoder: ImageCache::new(Arc::new(mark_dirty)),
                 recent: VecDeque::new(),
             })
         })
@@ -81,7 +88,7 @@ mod tests {
 /// Persistent local attachment preview. No file path is accepted by the presentation DSL.
 pub fn attachment_preview(bytes: Vec<u8>) -> Image {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(|| DIRTY.store(true, Ordering::Release))));
+    let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(mark_dirty)));
     cache.load_scaled_with_limits(bytes, 1536., 1., ImageLimits::new().with_max_side(8192).with_max_pixels(16 * 1024 * 1024).with_max_alloc(64 * 1024 * 1024))
 }
 
@@ -89,7 +96,7 @@ pub fn attachment_preview(bytes: Vec<u8>) -> Image {
 /// decompression bounds as the full attachment preview.
 pub fn attachment_thumbnail(bytes: Vec<u8>) -> Image {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(|| DIRTY.store(true, Ordering::Release))));
+    let cache = CACHE.get_or_init(|| ImageCache::new(Arc::new(mark_dirty)));
     cache.load_scaled_with_limits(bytes, 64., 1., ImageLimits::new().with_max_side(8192)
         .with_max_pixels(16 * 1024 * 1024).with_max_alloc(64 * 1024 * 1024))
 }

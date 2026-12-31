@@ -765,6 +765,8 @@ pub(super) fn tr(text: &str) -> &str {
             "Одно подтверждение подписывает ваши сообщения агентам до 24 часов в этом процессе. Доступ к проекту и разрешения платформы действуют отдельно."
         }
         "Signing active. Time remaining:" => "Подпись активна. Осталось:",
+        "Signing active until" => "Подпись активна до",
+        "Signing active. Open app signing settings." => "Подпись активна. Откройте настройки подписи в приложении.",
         "Owner messages are signed in the active device session." => "Сообщения владельца подписываются в авторизованной сессии устройства.",
         "Owner messages are unsigned without device authorization." => "Без авторизации устройства сообщения владельца не подписываются.",
         "Isolated fixture identity; Windows Hello was not used." => {

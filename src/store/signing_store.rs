@@ -181,6 +181,7 @@ impl Store {
     pub fn local_stop_message_signing(&self,id:&str){
         let _db=self.0.lock().unwrap();
         self.3.signing.lock().unwrap().stop_agent(id);
+        self.bump_ui_runtime();
         self.2.notify_waiters();
     }
 }

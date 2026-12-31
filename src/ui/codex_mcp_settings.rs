@@ -43,6 +43,7 @@ impl Pane {
             Err(_)=>{self.report=Report::new(Status::CheckFailed,Detail::None);self.configured_tools=None;self.open_tool=None;self.usage=None;},
         }
     }
+    pub(super) fn busy(&self) -> bool { self.job.is_some() || self.retry_sync.is_some() }
     pub(super) fn poll(&mut self) -> bool {
         let Some(job)=self.job.as_ref() else {return false;};
         let (result,usage)=match job.try_recv() {

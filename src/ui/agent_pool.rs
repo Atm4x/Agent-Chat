@@ -410,6 +410,7 @@ impl State {
         self.pool_ui.notice=tr("Copying private request…").into();
     }
 
+    pub(super) fn handoff_busy(&self)->bool{self.pool_ui.private_handoff.is_some()}
     pub(super) fn poll_private_handoff(&mut self)->bool{
         let Some(pending)=self.pool_ui.private_handoff.as_ref()else{return false;};
         let state=pending.copy.state();
