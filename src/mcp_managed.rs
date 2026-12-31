@@ -78,7 +78,7 @@ const DEFS: &[Definition] = &[
     },
     Definition {
         name:"managed_goal_create",effects:ToolEffects::A("Creates model-authored goal metadata and a local logical turn in the exact assigned chat."),
-        description:"Create a durable chat goal without a synthetic owner message. goal_parameters={objective,request_id?,tasks?}. Any agent may target any available chats; no owner approval is required. Starts a local work turn, never a host or effect.",
+        description:"Create a durable goal owned by this chat without a synthetic owner message. goal_parameters={objective,request_id?,tasks?}. Other chats keep independent goals; no owner approval is required. Starts a local work turn, never a host or effect.",
         required:&["run_id","runtime_token","assignment_id","goal_parameters"],optional:&[],
     },
     Definition {

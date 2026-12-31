@@ -1,15 +1,17 @@
 # Durable Goal Coordination
 
-A Goal is durable chat-level work organization. It is independent of any message, Plan,
-transport connection, slot generation or active work turn. It survives disconnect/reconnect
-and app restart. One unfinished goal at a time; terminal goals remain stored and the previous
-terminal board is archived when a new one replaces it.
+A Goal is a durable primitive owned by exactly one chat. It is independent of any message,
+Plan, transport connection, slot generation or active work turn. It survives
+disconnect/reconnect and app restart. Each chat has its own independent goal and at most one
+unfinished goal at a time; terminal goals remain stored and the previous terminal board is
+archived when a new one replaces it in that chat. A goal in one chat is never shown or
+operated from another chat.
 
 ## Five MCP tools
 
 - `managed_goal_create(goal_parameters={objective,request_id?,tasks?})`: creates model-authored
-  metadata and starts/returns a local work turn. Any agent may target any available chats;
-  no owner approval is required. `request_id` is generated when omitted.
+  metadata owned by the assigned chat and starts/returns a local work turn. Other chats keep
+  their own goals; no owner approval is required. `request_id` is generated when omitted.
 - `managed_goal_edit(action=propose|refine|prioritize|claim,goal_parameters)`: add an initial
   task tree, refine waiting nodes, reorder priorities, bind a ready task to an exact connected
   worker assignment. No host dispatch.
@@ -37,9 +39,11 @@ unsettled effects.
 
 Verification is explicit coordinator review backed by a new exact final message or succeeded
 operation receipt from the claimed assignment. No `owner_message_id` is required. Agents have
-the same goal capabilities as the local user: multi-chat goals, activate, edit, claim,
-progress, finish and cancel. A goal is complete when the agent finishes or cancels it.
-Execution remains limited only by the active chat environment; a goal is not a tool permission.
+the same goal capabilities as the local user for their own chat's goal: activate, edit, claim,
+progress, finish and cancel. Goals in different chats are independent; tasks may name worker
+chats for delegated work, but the goal board and its lifecycle remain owned by its chat. A goal
+is complete when the agent finishes or cancels it. Execution remains limited only by the active
+chat environment; a goal is not a tool permission.
 
 ## Desktop
 

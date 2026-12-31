@@ -311,12 +311,45 @@ mod tests {
 
         let goal_id=store.local_goal(&chat).unwrap().unwrap().id;let ordinary=store.send_user_composed_to(&chat,Some(&a.id),"Ordinary fixture message",&[],None).unwrap();rt.update(|s,_|{s.refresh();});settle(&mut rt);assert_eq!(rt.state.goal_board.as_ref().unwrap().id,goal_id);assert!(has(&rt,"goal-summary"));
         if let Some(dir)=std::env::var_os("AGENT_CHAT_GOAL_CAPTURE_DIR"){let mut painter=rune::render::cpu_boot::CpuPainter::new(1);for key in ["chat-center","chat-changes-panel"]{let path=std::path::PathBuf::from(&dir).join(format!("{key}.png"));painter.capture_subtree(&mut rt,key).unwrap().with_rgba(|w,h,bytes|image::save_buffer(path,bytes,w,h,image::ColorType::Rgba8).unwrap()).unwrap();}}
-        rt.update(|s,_|s.select(target.clone()));settle(&mut rt);assert!(has(&rt,"goal-summary"));assert!(has(&rt,"goal-action-pause"));
+        rt.update(|s,_|s.select(target.clone()));settle(&mut rt);assert!(!has(&rt,"goal-summary"));assert!(!has(&rt,"goal-action-pause"));
+        rt.update(|s,_|s.select(chat.clone()));settle(&mut rt);assert!(has(&rt,"goal-summary"));assert!(!has(&rt,"goal-action-pause"));
+        press(&mut rt,"goal-open-preview");settle(&mut rt);assert!(has(&rt,"goal-action-pause"));
 
         press(&mut rt,"goal-action-pause");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"paused");
         press(&mut rt,"goal-action-stop");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"stopped");press(&mut rt,"goal-action-resume");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"active");assert_eq!(store.local_goal(&chat).unwrap().unwrap().resume_request.unwrap().state,"requested");
         press(&mut rt,"goal-action-cancel");assert_eq!(store.local_goal(&chat).unwrap().unwrap().state,"cancelled");
         assert_eq!(store.history(&chat).unwrap().iter().filter(|m|m.role=="user").map(|m|m.id).collect::<Vec<_>>(),vec![ordinary]);
+    }
+    #[test]
+    fn native_goals_are_independent_per_chat(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let first=store.create_pool_chat("First goal chat",false).unwrap();
+        let second=store.create_pool_chat("Second goal chat",false).unwrap();
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"fixture".into()),super::super::view,(1000.,760.),rune::Env::new(true,1.));
+        rt.update(|s,_|{s.select(first.clone());s.draft.replace_text("/goal First objective");s.send();});
+        settle(&mut rt);
+        let first_goal=store.local_goal(&first).unwrap().unwrap();
+        assert_eq!(first_goal.objective,"First objective");
+        assert!(store.local_goal(&second).unwrap().is_none());
+        assert!(has(&rt,"goal-summary"));
+        rt.update(|s,_|s.select(second.clone()));settle(&mut rt);
+        assert!(rt.state.goal_board.is_none());
+        assert!(!has(&rt,"goal-summary"));
+        assert!(!has(&rt,"goal-action-pause"));
+        rt.update(|s,_|{s.draft.replace_text("/goal Second objective");s.send();});
+        settle(&mut rt);
+        let second_goal=store.local_goal(&second).unwrap().unwrap();
+        assert_eq!(second_goal.objective,"Second objective");
+        assert_ne!(second_goal.id,first_goal.id);
+        assert!(has(&rt,"goal-summary"));
+        assert_eq!(rt.state.goal_board.as_ref().unwrap().id,second_goal.id);
+        rt.update(|s,_|{s.draft.replace_text("/goal Duplicate objective");s.send();});
+        settle(&mut rt);
+        assert_eq!(store.local_goal(&second).unwrap().unwrap().id,second_goal.id);
+        assert!(rt.state.error.contains("current goal in this chat"));
+        rt.update(|s,_|s.select(first.clone()));settle(&mut rt);
+        assert!(has(&rt,"goal-summary"));
+        assert_eq!(rt.state.goal_board.as_ref().unwrap().id,first_goal.id);
     }
     #[test]
     fn native_informational_plan_rows_and_cancel_confirmation_at_two_widths() {

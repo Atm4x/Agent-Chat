@@ -192,10 +192,6 @@ fn open_document(s:&mut State,key:DocumentKey,title:String){
     select_document(s,key);
 }
 pub(super) fn open_goal(s:&mut State){if let Some(g)=&s.goal_board{let id=g.id.clone();let title=g.objective.chars().take(80).collect::<String>();open_document(s,DocumentKey::Goal(id),title);}}
-pub(super) fn retain_goal_on_switch(s:&mut State,new_chat:&str){
-    let selected=s.changes.selected.clone();let visible=s.changes.visible;let tabs=std::mem::take(&mut s.changes.tabs).into_iter().filter(|t|matches!(t.key,DocumentKey::Goal(_))).collect::<Vec<_>>();s.changes.close();
-    if !tabs.is_empty(){s.changes.chat=Some(new_chat.into());s.changes.selected=selected.filter(|k|matches!(k,DocumentKey::Goal(_))).or_else(||tabs.first().map(|t|t.key.clone()));s.changes.visible=visible&&s.changes.selected.is_some();s.changes.tabs=tabs;}
-}
 pub(super) fn open_artifact(s:&mut State,id:&str,name:&str){open_document(s,DocumentKey::Artifact(id.into()),name.into());}
 fn open_pass(s:&mut State,pass:i64,title:String){
     if s.changes.pass_summaries.get(&pass).copied().unwrap_or(0)==0{return;}

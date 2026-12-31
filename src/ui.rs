@@ -932,7 +932,7 @@ impl State {
         });
     }
     fn select(&mut self, id: String) {
-        if self.active.as_deref()!=Some(id.as_str()){self.speech.cancel_recording();changes::retain_goal_on_switch(self,&id);}
+        if self.active.as_deref()!=Some(id.as_str()){self.speech.cancel_recording();self.changes.close();}
         if self.active.as_ref() == Some(&id) {
             return;
         }

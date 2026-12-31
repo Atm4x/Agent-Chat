@@ -81,12 +81,12 @@ environment profile, workspace and settings.
   target any existing chat with `target_chat_id`. `expected_revision` and `request_id` are
   optional (current revision is used and a UUID is generated when omitted).
 - Five durable Goal tools: `managed_goal_create`, `managed_goal_edit`, `managed_goal_status`,
-  `managed_goal_current_task`, `managed_goal_control`. A goal lives in its chat and survives
-  slot disconnects and reconnects.
-- Any agent has the same goal capabilities as the local user: create goals across any
-  available chats, activate/edit/prioritize/claim, report progress, finish or cancel. No owner
-  approval is required for multi-chat goals. `verified` evidence uses a real new final message
-  or succeeded operation receipt from the claimed Worker; no owner message is required.
+  `managed_goal_current_task`, `managed_goal_control`. A goal is owned by exactly one chat;
+  other chats keep independent goals. It survives slot disconnects and reconnects.
+- Any agent has the same goal capabilities as the local user for its own chat's goal:
+  activate/edit/prioritize/claim, report progress, finish or cancel. No owner approval is
+  required. `verified` evidence uses a real new final message or succeeded operation receipt
+  from the claimed Worker; no owner message is required.
 - A goal becomes done when the agent finishes or cancels it. `goal_parameters` mutations accept
   missing `request_id`/`expected_revision` by generating a request id and using current state.
 

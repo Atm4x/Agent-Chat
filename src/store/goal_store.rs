@@ -54,15 +54,13 @@ impl Store {
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn visible_local_goal(&self,chat:&str)->Result<Option<(String,GoalBoard)>>{
         let db=self.0.lock().unwrap();
-        let mut q=db.prepare("SELECT chat,payload FROM work_goals WHERE json_extract(payload,'$.state') IN ('draft','active','paused','stopped') ORDER BY json_extract(payload,'$.updated') DESC LIMIT 2").map_err(err)?;
-        let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
-        if rows.len()==1{let (scope,p)=&rows[0];return Ok(Some((scope.clone(),from_json(p)?)));}Ok(Self::goal_at(&db,chat)?.map(|g|(chat.into(),g)))
+        Ok(Self::goal_at(&db,chat)?.map(|g|(chat.into(),g)))
     }
     #[cfg(any(feature="desktop",test))]
     pub(crate) fn create_local_goal(&self,chat:&str,objective:&str)->Result<()> {
         self.require_pool_owner()?;self.require_app_running()?;if !valid_text(objective,16000){return Err("Goal objective is empty or too large".into());}
         let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;if !Self::is_pool_chat(&tx,chat)?{return Err("Choose an existing managed coordinator chat".into());}
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_goals WHERE json_extract(payload,'$.state') IN ('draft','active','paused','stopped'))",[],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Complete or cancel the current organizational goal before creating another".into());}
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_goals WHERE chat=?1 AND json_extract(payload,'$.state') IN ('draft','active','paused','stopped'))",[chat],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Complete or cancel the current goal in this chat before creating another".into());}
         if let Some(old)=Self::goal_at(&tx,chat)?{tx.execute("INSERT INTO work_goal_archive(goal,chat,payload) VALUES(?1,?2,?3)",params![old.id,chat,json(&old)?]).map_err(err)?;}
         let g=GoalBoard{id:Uuid::new_v4().to_string(),objective:objective.into(),revision:0,state:"draft".into(),tasks:vec![],progress:Default::default(),updated:crate::approval::now(),approved_revision:None,created_by:Some("owner".into()),resume_request:None};Self::save_goal(&tx,chat,&g)?;tx.commit().map_err(err)?;drop(db);self.notify_goal();Ok(())
     }
@@ -70,7 +68,7 @@ impl Store {
         self.require_app_running()?;let generated=Uuid::new_v4().to_string();let request=p["request_id"].as_str().filter(|x|valid_text(x,128)).unwrap_or(&generated);let objective=p["objective"].as_str().filter(|x|valid_text(x,16000)).ok_or("Goal objective is empty or too large")?;
         let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;let r=super::pool_store::check_runtime(&tx,run,token)?;let a=super::pool_store::check_assignment(&tx,&r,assignment)?;let key=format!("create:{}:{request}",a.chat_id);let input=json(p)?;
         if let Some((old,result))=tx.query_row("SELECT input,result FROM work_goal_receipts WHERE request=?1 ORDER BY rowid DESC LIMIT 1",[&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(err)?{if old!=input{return Err("Goal creation request_id collision".into());}return from_json(&result);}
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_goals WHERE json_extract(payload,'$.state') IN ('draft','active','paused','stopped'))",[],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("An organizational goal already exists; read status or finish/cancel it first".into());}
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_goals WHERE chat=?1 AND json_extract(payload,'$.state') IN ('draft','active','paused','stopped'))",[&a.chat_id],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("A goal already exists in this chat; read status or finish/cancel it first".into());}
         if let Some(old)=Self::goal_at(&tx,&a.chat_id)?{tx.execute("INSERT INTO work_goal_archive(goal,chat,payload) VALUES(?1,?2,?3)",params![old.id,a.chat_id,json(&old)?]).map_err(err)?;}
         let mut g=GoalBoard{id:Uuid::new_v4().to_string(),objective:objective.into(),revision:0,state:"draft".into(),tasks:vec![],progress:Default::default(),updated:crate::approval::now(),approved_revision:None,created_by:Some("agent".into()),resume_request:None};
         if let Some(tasks)=p.get("tasks"){g.tasks=serde_json::from_value(tasks.clone()).map_err(|e|e.to_string())?;g.validate()?;for t in &g.tasks{if !Self::is_pool_chat(&tx,&t.worker_chat)?{return Err("Goal task references an unavailable worker chat".into());}}g.state="active".into();}
@@ -124,17 +122,10 @@ impl Store {
     }
     pub(crate) fn managed_goal(&self,run:&str,token:&str,assignment:&str,action:&str,p:&Value)->Result<Value>{
         self.require_app_running()?;let mut db=self.0.lock().unwrap();let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let r=super::pool_store::check_runtime(&tx,run,token)?;let a=super::pool_store::check_assignment(&tx,&r,assignment)?;let mut goal_chat=a.chat_id.clone();let existing=Self::goal_at(&tx,&a.chat_id)?;
-        let (mut g,coordinator)=if let Some(g)=existing.as_ref().filter(|g|!matches!(g.state.as_str(),"done"|"cancelled")){(g.clone(),true)}else{
-            let mut q=tx.prepare("SELECT chat,payload FROM work_goals WHERE json_extract(payload,'$.state') IN ('active','paused','stopped') AND EXISTS(SELECT 1 FROM json_each(json_extract(payload,'$.tasks')) t WHERE json_extract(t.value,'$.worker_chat')=?1) LIMIT 2").map_err(err)?;
-            let rows=q.query_map([&a.chat_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;if rows.len()==1{goal_chat=rows[0].0.clone();(from_json(&rows[0].1)?,false)}else if rows.is_empty(){(existing.ok_or("No unique approved goal in this assigned worker chat")?,true)}else{return Err("Multiple approved goals in this worker chat".into());}
-        };
-        if action=="current_task"{let target=p["chat_id"].as_str().unwrap_or(&a.chat_id);if target!=a.chat_id&&(!coordinator||g.state=="draft"||!g.tasks.iter().any(|t|t.worker_chat==target)){return Err("Current task lookup is outside this goal's approved participant scope".into());}
+        let r=super::pool_store::check_runtime(&tx,run,token)?;let a=super::pool_store::check_assignment(&tx,&r,assignment)?;let goal_chat=a.chat_id.clone();
+        let Some(mut g)=Self::goal_at(&tx,&goal_chat)? else {return Err("No goal in this chat".into());};
+        if action=="current_task"{let target=p["chat_id"].as_str().unwrap_or(&a.chat_id);if target!=a.chat_id&&(g.state=="draft"||!g.tasks.iter().any(|t|t.worker_chat==target)){return Err("Current task lookup is outside this goal's approved participant scope".into());}
             let tasks=g.tasks.iter().filter(|t|t.worker_chat==target&&g.state_of(&t.id)=="active").map(|t|j!({"task":t,"progress":g.progress.get(&t.id)})).collect::<Vec<_>>();let route=tx.query_row("SELECT a.id,a.run_id,r.phase FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.chat_id=?1 AND a.ended_at IS NULL",[target],|r|Ok(j!({"assignment_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"phase":r.get::<_,String>(2)?}))).optional().map_err(err)?;return Ok(j!({"goal_id":g.id,"objective":g.objective,"goal_state":g.state,"revision":g.revision,"chat_id":target,"current_tasks":tasks,"route":route,"owner_message_signed":false}));}
-        if !coordinator{
-            if action=="status"{let mut visible=g.clone();visible.tasks.retain(|t|t.worker_chat==a.chat_id);visible.progress.retain(|id,x|visible.tasks.iter().any(|t|&t.id==id)&&x.assignment.as_deref()==Some(&a.id));let mut out=visible.output();out["ready"]=j!([]);out["acceptance_met"]=j!(g.done());out["cursor"]=j!(super::pool_control::hash(&json(&out)?));return Ok(out);}
-            if action!="progress"&&action!="start_next"&&!(action=="report"&&matches!(p["status"].as_str(),Some("blocked"|"failed"))){return Err("Worker may report progress/blocker/failure only for its own claimed goal task; coordinator owns acceptance and scheduling".into());}
-        }
         if action=="status"{return Self::goal_observed(&tx,&g);}
         if p["goal_id"].as_str()!=Some(g.id.as_str()){return Err("Goal identity changed; read status".into());}
         let generated=Uuid::new_v4().to_string();
@@ -145,14 +136,14 @@ impl Store {
         if let Some(expected)=p["expected_revision"].as_i64(){if expected!=g.revision{return Err("Goal revision changed; read status".into());}}
         let mut started_turn=None;
         match action {
-            "activate" if coordinator&&g.state=="draft"=>{g.validate()?;for t in &g.tasks{if !Self::is_pool_chat(&tx,&t.worker_chat)?{return Err("Goal task references an unavailable worker chat".into());}}g.state="active".into();started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);},
-            "pause" if coordinator&&g.state=="active"=>g.state="paused".into(),
-            "stop" if coordinator&&matches!(g.state.as_str(),"active"|"paused")=>g.state="stopped".into(),
-            "resume" if coordinator&&matches!(g.state.as_str(),"paused"|"stopped")=>{g.state="active".into();started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);},
-            "cancel" if coordinator&&matches!(g.state.as_str(),"active"|"paused"|"stopped"|"draft")=>g.state="cancelled".into(),
-            "finish" if coordinator=>g.state="done".into(),
-            "start_next" if g.state=="active"=>{if !coordinator&&!g.progress.values().any(|x|x.state=="active"&&x.assignment.as_deref()==Some(&a.id)){return Err("Start next requires an active exact goal claim".into());}started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);if coordinator{if let Some(req)=g.resume_request.as_mut(){req.state="local_turn_started".into();req.logical_turn_id=started_turn;}}},
-            "progress" if matches!(g.state.as_str(),"active"|"paused"|"stopped")=>{let id=p["task_id"].as_str().ok_or("task_id required")?;let text=p["evidence"].as_str().filter(|s|valid_text(s,8000)).ok_or("Progress evidence required")?;let x=g.progress.get_mut(id).ok_or("Task has not been claimed")?;if x.state!="active"||!coordinator&&x.assignment.as_deref()!=Some(&a.id){return Err("Progress requires exact active claim".into());}x.evidence=Some(text.into());},
+            "activate" if g.state=="draft"=>{g.validate()?;for t in &g.tasks{if !Self::is_pool_chat(&tx,&t.worker_chat)?{return Err("Goal task references an unavailable worker chat".into());}}g.state="active".into();started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);},
+            "pause" if g.state=="active"=>g.state="paused".into(),
+            "stop" if matches!(g.state.as_str(),"active"|"paused")=>g.state="stopped".into(),
+            "resume" if matches!(g.state.as_str(),"paused"|"stopped")=>{g.state="active".into();started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);},
+            "cancel" if matches!(g.state.as_str(),"active"|"paused"|"stopped"|"draft")=>g.state="cancelled".into(),
+            "finish"=>g.state="done".into(),
+            "start_next" if g.state=="active"=>{started_turn=Some(Self::start_agent_pass_in(&tx,&a,run)?);if let Some(req)=g.resume_request.as_mut(){req.state="local_turn_started".into();req.logical_turn_id=started_turn;}},
+            "progress" if matches!(g.state.as_str(),"active"|"paused"|"stopped")=>{let id=p["task_id"].as_str().ok_or("task_id required")?;let text=p["evidence"].as_str().filter(|s|valid_text(s,8000)).ok_or("Progress evidence required")?;let x=g.progress.get_mut(id).ok_or("Task has not been claimed")?;if x.state!="active"{return Err("Progress requires exact active claim".into());}x.evidence=Some(text.into());},
             "propose" if g.state=="draft"=>{g.tasks=serde_json::from_value(p["tasks"].clone()).map_err(|e|e.to_string())?;g.validate()?;g.progress.clear();},
             "refine" if g.state=="active"=>{let additions:Vec<GoalTask>=serde_json::from_value(p["tasks"].clone()).map_err(|e|e.to_string())?;for t in &additions{let parent=t.parent.as_ref().and_then(|id|g.task(id)).ok_or("Refinement must belong to an existing approved task")?;if g.state_of(&parent.id)!="waiting"||t.worker_chat!=parent.worker_chat||t.stage!=parent.stage||t.fallback_for.is_some(){return Err("Refinement cannot change the approved task scope or an active task".into());}}g.tasks.extend(additions);g.validate()?;},
             "prioritize" if g.state=="active"=>{let ids:Vec<String>=serde_json::from_value(p["order"].clone()).map_err(|e|e.to_string())?;if ids.len()!=g.tasks.len()||ids.iter().collect::<std::collections::BTreeSet<_>>().len()!=ids.len(){return Err("Supply every task exactly once".into());}g.tasks=ids.iter().map(|id|g.task(id).cloned().ok_or("Unknown task".to_owned())).collect::<Result<Vec<_>>>()?;},
@@ -161,7 +152,7 @@ impl Store {
                 let route=tx.query_row("SELECT a.run_id FROM pool_assignments a JOIN pool_runs r ON r.id=a.run_id WHERE a.id=?1 AND a.chat_id=?2 AND a.ended_at IS NULL AND r.phase='connected' AND r.role='worker'",params![worker,t.worker_chat],|r|r.get::<_,String>(0)).optional().map_err(err)?.ok_or("Approved worker chat currently has no matching connected assignment")?;
                 if g.progress.values().any(|x|x.state=="active"&&x.assignment.as_deref()==Some(worker)){return Err("Worker already has an active goal task".into());}if tx.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status IN ('pending','queued','running','unknown'))",[worker],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Worker has unsettled operation receipts; reconcile before claiming another task".into());}
                 let floor=tx.query_row("SELECT coalesce(max(id),0) FROM messages WHERE agent=?1",[&t.worker_chat],|r|r.get::<_,i64>(0)).map_err(err)?;g.progress.insert(id.into(),TaskProgress{state:"active".into(),assignment:Some(worker.into()),run:Some(route),started:Some(crate::approval::now()),claim_after:floor,..Default::default()});},
-            "report" if matches!(g.state.as_str(),"active"|"paused"|"stopped")=>{let id=p["task_id"].as_str().ok_or("task_id required")?;let t=g.task(id).ok_or("Unknown task")?.clone();let state=p["status"].as_str().ok_or("status required")?;let note=p["evidence"].as_str().filter(|s|valid_text(s,8000)).ok_or("Specific evidence or blocker required")?;let ready=g.ready(&t);let used_final=p["final_message_id"].as_i64().is_some_and(|mid|g.progress.values().any(|v|v.final_message==Some(mid)));let used_operation=p["operation_id"].as_i64().is_some_and(|op|g.progress.values().any(|v|v.operation_receipt==Some(op)));let x=g.progress.entry(id.into()).or_default();if !coordinator&&(x.state!="active"||x.assignment.as_deref()!=Some(&a.id)){return Err("Worker report requires exact active claim".into());}
+            "report" if matches!(g.state.as_str(),"active"|"paused"|"stopped")=>{let id=p["task_id"].as_str().ok_or("task_id required")?;let t=g.task(id).ok_or("Unknown task")?.clone();let state=p["status"].as_str().ok_or("status required")?;let note=p["evidence"].as_str().filter(|s|valid_text(s,8000)).ok_or("Specific evidence or blocker required")?;let ready=g.ready(&t);let used_final=p["final_message_id"].as_i64().is_some_and(|mid|g.progress.values().any(|v|v.final_message==Some(mid)));let used_operation=p["operation_id"].as_i64().is_some_and(|op|g.progress.values().any(|v|v.operation_receipt==Some(op)));let x=g.progress.entry(id.into()).or_default();
                 if !matches!(state,"verified"|"blocked"|"failed")||!matches!(x.state.as_str(),"active"|"waiting")||x.state=="waiting"&&(state!="blocked"||!ready){return Err("Invalid task transition".into());}
                 if let Some(aid)=x.assignment.as_deref(){if tx.query_row("SELECT EXISTS(SELECT 1 FROM proxy_calls pc JOIN pool_message_origin o ON o.message_id=pc.message_id WHERE o.assignment_id=?1 AND pc.status IN ('pending','queued','running','unknown'))",[aid],|r|r.get::<_,bool>(0)).map_err(err)?{return Err("Claimed task has unsettled effects; reconcile before marking terminal or activating its reserve".into());}}
                 if state=="verified"{let aid=x.assignment.as_deref().ok_or("Task was not claimed")?;let rid=x.run.as_deref().ok_or("Missing route")?;
@@ -175,6 +166,51 @@ impl Store {
                 }x.state=state.into();x.evidence=Some(note.into());x.ended=Some(crate::approval::now());},
             _=>return Err("Goal action unavailable; use local owner controls for approval/pause/cancel/finish".into())
         }
-        g.revision+=1;g.updated=crate::approval::now();if g.state=="active"&&g.done(){g.state="done".into();}Self::save_goal(&tx,&goal_chat,&g)?;let mut result=if coordinator{g.output()}else{j!({"goal_id":g.id,"revision":g.revision,"recorded":true,"owner_message_signed":false})};if let Some(turn)=started_turn{result["logical_turn_id"]=j!(turn);}tx.execute("INSERT INTO work_goal_receipts VALUES(?1,?2,?3,?4)",params![g.id,request,input,json(&result)?]).map_err(err)?;tx.commit().map_err(err)?;drop(db);if started_turn.is_some(){self.bump_agent_pass_generation();}self.notify_goal();Ok(result)
+        g.revision+=1;g.updated=crate::approval::now();if g.state=="active"&&g.done(){g.state="done".into();}Self::save_goal(&tx,&goal_chat,&g)?;let mut result=g.output();if let Some(turn)=started_turn{result["logical_turn_id"]=j!(turn);}tx.execute("INSERT INTO work_goal_receipts VALUES(?1,?2,?3,?4)",params![g.id,request,input,json(&result)?]).map_err(err)?;tx.commit().map_err(err)?;drop(db);if started_turn.is_some(){self.bump_agent_pass_generation();}self.notify_goal();Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_goals_are_independent_per_chat(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let first=store.create_pool_chat("First goal chat",false).unwrap();
+        let second=store.create_pool_chat("Second goal chat",false).unwrap();
+        store.create_local_goal(&first,"First local goal").unwrap();
+        store.create_local_goal(&second,"Second local goal").unwrap();
+        let a=store.local_goal(&first).unwrap().unwrap();
+        let b=store.local_goal(&second).unwrap().unwrap();
+        assert_ne!(a.id,b.id);
+        assert_eq!(store.visible_local_goal(&first).unwrap().unwrap().0,first);
+        assert_eq!(store.visible_local_goal(&second).unwrap().unwrap().0,second);
+        assert!(store.create_local_goal(&first,"Duplicate local goal").is_err());
+        store.local_goal_action(&first,&a.id,a.revision,"cancel").unwrap();
+        store.create_local_goal(&first,"Replacement local goal").unwrap();
+        assert_eq!(store.local_goal(&first).unwrap().unwrap().objective,"Replacement local goal");
+        assert_eq!(store.local_goal(&second).unwrap().unwrap().id,b.id);
+    }
+    #[test]
+    fn managed_goals_are_scoped_to_their_owning_chat(){
+        let store=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();
+        let first=store.create_pool_chat("First managed goal chat",false).unwrap();
+        let second=store.create_pool_chat("Second managed goal chat",false).unwrap();
+        let third=store.create_pool_chat("No-goal chat",false).unwrap();
+        let (_,ra)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
+        let aa=store.assign_pool_runtime(&ra.run_id,&first).unwrap();
+        let (_,rb)=store.connect_fresh_worker("gpt-6.2-sol",Some(2),None,None).unwrap();
+        let ab=store.assign_pool_runtime(&rb.run_id,&second).unwrap();
+        let (_,rc)=store.connect_fresh_worker("gpt-6.2-sol",Some(3),None,None).unwrap();
+        let ac=store.assign_pool_runtime(&rc.run_id,&third).unwrap();
+        let ga=store.managed_goal_create(&ra.run_id,&ra.runtime_token,&aa.id,&j!({"objective":"First managed goal","tasks":[{"id":"t","stage":"S","title":"T","criterion":"C","worker_chat":third}]})).unwrap();
+        let gb=store.managed_goal_create(&rb.run_id,&rb.runtime_token,&ab.id,&j!({"objective":"Second managed goal"})).unwrap();
+        assert_eq!(store.local_goal(&first).unwrap().unwrap().id,ga["id"]);
+        assert_eq!(store.local_goal(&second).unwrap().unwrap().id,gb["id"]);
+        assert_eq!(store.managed_goal(&ra.run_id,&ra.runtime_token,&aa.id,"status",&j!({})).unwrap()["id"],ga["id"]);
+        assert_eq!(store.managed_goal(&rb.run_id,&rb.runtime_token,&ab.id,"status",&j!({})).unwrap()["id"],gb["id"]);
+        assert_eq!(store.managed_goal(&rc.run_id,&rc.runtime_token,&ac.id,"status",&j!({})).unwrap_err(),"No goal in this chat");
+        assert!(store.managed_goal_create(&ra.run_id,&ra.runtime_token,&aa.id,&j!({"objective":"Duplicate managed goal"})).is_err());
+        assert_eq!(store.local_goal(&first).unwrap().unwrap().id,ga["id"]);
     }
 }
