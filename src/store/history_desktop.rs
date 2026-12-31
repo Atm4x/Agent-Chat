@@ -157,7 +157,7 @@ fn inner_page(db:&Connection,chat:&str,pass:i64,last:i64,request:Option<InnerReq
     let (begin,end)=match request{
         Some(InnerRequest::From(mid))=>{let a=start_at(mid).min(all.len()-1);(a,forward(a,INNER_WINDOW_PX))},
         Some(InnerRequest::Through(mid))=>{let b=end_at(mid).max(1);(backward(b,INNER_WINDOW_PX),b)},
-        Some(InnerRequest::Around(mid))=>{let a=start_at(mid).min(all.len()-1);let mut b=backward(a,INNER_OVERLAP_PX);let mut preceding=all[b..a].iter().fold(0u32,|x,u|x.saturating_add(u.px));if preceding>INNER_OVERLAP_PX||preceding.saturating_add(all[a].px)>INNER_WINDOW_PX{b=a;preceding=0;}(b,forward(a,INNER_WINDOW_PX.saturating_sub(preceding)))},
+        Some(InnerRequest::Around(mid))=>{let a=start_at(mid).min(all.len()-1);let mut b=backward(a,INNER_OVERLAP_PX);let mut preceding=all[b..a].iter().fold(0u32,|x,u|x.saturating_add(u.px));if preceding.saturating_add(all[a].px)>INNER_WINDOW_PX{b=a;preceding=0;}(b,forward(a,INNER_WINDOW_PX.saturating_sub(preceding)))},
         None if ended=>(0,forward(0,INNER_WINDOW_PX)),
         None=>(backward(all.len(),INNER_WINDOW_PX),all.len()),
     };

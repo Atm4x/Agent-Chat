@@ -66,7 +66,7 @@ python -X utf8 (Join-Path $root 'tools/prepare_rune_wheel_preview.py') $vendor -
 Assert-Native 'Pinned native Rune history support'
 # Cargo's Git unit fingerprint does not include altered vendor bytes.
 # Use a distinct Cargo target for each verified patch, even when reusing builds.
-$overlay = Get-Content -Raw (Join-Path $root 'tools/rune_preview/e6d03e3.json') | ConvertFrom-Json
+$overlay = Get-Content -Raw (Join-Path $root 'tools/rune_preview/0923d43.json') | ConvertFrom-Json
 $nativeKey = 'native-history-' + $overlay.patch_sha256.Substring(0,16)
 function Set-NativeBuildStamp([string]$path) {
     New-Item -ItemType Directory -Force -Path $path | Out-Null

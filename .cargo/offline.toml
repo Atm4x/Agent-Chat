@@ -2,9 +2,9 @@
 [source.crates-io]
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/anomalyco/rune?rev=e6d03e395f578aa3ee6542eb86e49da08e25012e"]
+[source."git+https://github.com/anomalyco/rune?rev=0923d43a23f5d0b846db416328bfa67d36d8c8de"]
 git = "https://github.com/anomalyco/rune"
-rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e"
+rev = "0923d43a23f5d0b846db416328bfa67d36d8c8de"
 replace-with = "vendored-sources"
 
 [source.vendored-sources]

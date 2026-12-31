@@ -31,7 +31,7 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = "1.13.3"
 unicode-width = "=0.2.3"
-rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e", optional = true, features = ["tooling", "native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "0923d43a23f5d0b846db416328bfa67d36d8c8de", optional = true, features = ["tooling", "native-file-dialog"] }
 
 rune-kit = { path = "extensions/rune-kit", features = ["markdown", "math"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }

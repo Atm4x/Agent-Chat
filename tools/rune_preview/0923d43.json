@@ -1,0 +1,98 @@
+{
+  "revision": "0923d43a23f5d0b846db416328bfa67d36d8c8de",
+  "patch_sha256": "695eac8b00315789803822001f7b581a6297b03deefbb7bf68c6d7a3ad16cad3",
+  "files": {
+    "rune-el-0.0.1/src/el/handler_set.rs": {
+      "before": "58b2586d770a22042ba67c3a5d4dfd3a8313229d77d2e6b829fb9e90cdf4ce6c",
+      "after": "0dcaa3151445df0a4023dfb3e50aea47a9c3097ec349a5a1363499ea366dadb5"
+    },
+    "rune-el-0.0.1/src/el/handlers/closure_bytes.rs": {
+      "before": "c0a4b491849153244709d428ffb4d8188834e80ed5c4772e2339e3b97dbdc05c",
+      "after": "65c3baba41b4cc23f5de60c2220e66645fe43f22136e682f14f223bf834a77cb"
+    },
+    "rune-el-0.0.1/src/el/layout_watch.rs": {
+      "before": "0fe51f4ccb85cde0be66dfcf8ddd260fca290d53d95635a91beb104f68c7c967",
+      "after": "4d5f1326a9b905797d2a58440c0b823732bb2bd650e2816800b84642c6aeacad"
+    },
+    "rune-el-0.0.1/src/el/tx/cold.rs": {
+      "before": "28599c69f982170f8eee2f4ead8ec4b28fe3c6fd59b527daad86f04124c19180",
+      "after": "dbe9fa4c237ee29eb45250a5927d1de52ec812aea9af389ebb8c2cbbe043aed4"
+    },
+    "rune-el-0.0.1/src/el/tx/focus.rs": {
+      "before": "eb4fb1c16ca9decebd7c0c4933a3787f70bba11c764e6282dc3007e8b355b025",
+      "after": "b3b3ca1d1c84890ef1950d28330ec49d11f8497f6f1c50af38f7688a2788f553"
+    },
+    "rune-el-0.0.1/src/memo/verify/diff/handlers.rs": {
+      "before": "27d260f0849f747462ae31678ef55be4aabcf07623e1143d5af6f15ab09f5417",
+      "after": "f625b47ad2c7b92ab822bfd9f39b6fbff0cfffe28a864789c66e3712faaa1ef4"
+    },
+    "rune-el-0.0.1/src/runtime/pins.rs": {
+      "before": "c098504e323c5e5c895097d760229b73461d127fb4a83154a9a67c0eab5a3f4f",
+      "after": "b0111d25fe24fe32b289beaa1430a34105b1a4bea3614b64e3e6e3bed221b47c"
+    },
+    "rune-runtime-0.0.1/src/runtime/commit.rs": {
+      "before": "601ca7b070c9ebdfa582e6878523042546d849413361e00b1ec7540fcfb39396",
+      "after": "71e160cd7575d2d52d96770e9a9a393210b45b40a4e6e68367b90c42bbb5c205"
+    },
+    "rune-runtime-0.0.1/src/runtime/commit/apply/keep_epoch/handler_eq.rs": {
+      "before": "1387eea2005a72b8398efa8abfe797ed1cd616d7e0e0a47d5a244232cd215cb5",
+      "after": "5c08e134a3f9942d15acb571826746530c2aae137a250b026477f83ef8e0e557"
+    },
+    "rune-runtime-0.0.1/src/runtime/commit/memo_reuse/same/handlers.rs": {
+      "before": "1f10562cb02d0fb3f2f7aa326182f51afca412c3f2377873afb5753cfea1fc44",
+      "after": "89995579b28aa7e8068d9648818fe3b55e93f0b905504489ba38d5c5e0e9363d"
+    },
+    "rune-runtime-0.0.1/src/runtime/input/gesture.rs": {
+      "before": "7440f17206274c8c2e21aa21be8f4dc3da618c389e6ecdefedc0ae1864c57f6f",
+      "after": "105021f2c384560dc19766621b7e6d08f0d92e4232a331970fda97259880c004"
+    },
+    "rune-runtime-0.0.1/src/runtime/input/gesture/wheel.rs": {
+      "before": "1a37fc521b99a96f72023c40fc33eff51004007a8e859badde5e81ba66235e3a",
+      "after": "d84abf55cd94c8553669e9855ee6f0b4ff77e8caecb1aff30e7c8d0ac75e266a"
+    },
+    "rune-runtime-0.0.1/src/runtime/input/pointer/wheel.rs": {
+      "before": "a6f10efc701e838dcfd2104a9bb34250f884edae08514b82713f81d50e237749",
+      "after": "89fe4b0cca76633531aa1edf59850a918aa4724ec086bb9dc1964541fac85c33"
+    },
+    "rune-runtime-0.0.1/src/runtime/scroll/trackpad.rs": {
+      "before": "49743e2abd72724d9649ec7b662850b79729a057cb1dee69d81f490ac506c10d",
+      "after": "6afced75407a958df08025aab42a9f1e64aef77d6f3fdf48cfca806eada15685"
+    },
+    "rune-runtime-0.0.1/src/runtime/scroll/trackpad/host.rs": {
+      "before": "fc3d4b983ee35d078ea94a642c7c3f431c679f1ea98d41094069647ceeda7cc7",
+      "after": "0966b23b50cfea051aadf4241638d121546e2b43d4470b1ad44f3338aee40cc1"
+    },
+    "rune-runtime-0.0.1/src/runtime/scroll/x.rs": {
+      "before": "fa8bd5ad1c24e6eefae228d94ac9620eafeb32ab78e25331752e2f5ab112f7f6",
+      "after": "5f18ced4f4045e01eb3d900801aa60804cb82d523a926f250e0d94fa9df242d7"
+    },
+    "rune-runtime-0.0.1/src/runtime/scroll/x/lock.rs": {
+      "before": "ffed163effb96bfc8feaf21683725a292b7ede7818b96546a7c327188d789c53",
+      "after": "814763a8065d9ce55d4df7b1967ca7eb0cb5ec771bafd7d445a2ecf002e6f621"
+    },
+    "rune-runtime-0.0.1/src/runtime/selection/phase.rs": {
+      "before": "70199adf5205133c2d8232cff48f68d3dd882696dea5118ada33a140fa418326",
+      "after": "a54451831ce0ff35f2c82d3911621eed8dd27189fd4c58f5e510be7d4d61394d"
+    },
+    "rune-runtime-0.0.1/src/runtime/selection/selectable.rs": {
+      "before": "ca2b7cb8df75391923638ee25c318484aa7178459f5c995c433a86c17d78bce7",
+      "after": "f0c88a032684036d2ee0ff3e006773cc5d41ff02149b4dcd4eaa5423015f6dbd"
+    },
+    "rune-runtime-0.0.1/src/runtime/virtual_list/document_copy.rs": {
+      "before": "3b3327d2f102ae247872db1ad5f8db6fd16730a1d688133fe3ea5c15d9c5cee5",
+      "after": "6b336357dbe6ee79110ba9b26ed7042d4e714bde39dd87afc1f137ddceae46c3"
+    },
+    "rune-runtime-0.0.1/src/runtime/virtual_list/selection.rs": {
+      "before": "051beeccff90f27cd9af02097c77156bc570e54ec86e8f0865df982e85226ee7",
+      "after": "9c10b3b2a84dff7badcf7ee3b2a259ffb83e3e6e9419cdaa1110bb984f939c63"
+    },
+    "rune-runtime-0.0.1/src/runtime/virtual_list/selection/row_walk.rs": {
+      "before": "3640aeb05a8d4c3a17a8bfb0be12fbbc7a3bf7998997491ba17262de908a6ee0",
+      "after": "24161d01c05d06cc9077d4be48fc8382dcb563a0ee01342ccad2858692aa939c"
+    },
+    "rune-runtime-0.0.1/src/runtime/virtual_list/selection_collect/pinned.rs": {
+      "before": "7ef9cdf5945a0f1cb5c577b1eb79b4586e547a5c37aa70ebea2628acad9cd5f2",
+      "after": "0a9fc196faae0f91e2d63a1dafebf9e6548b05569a0fd58e6dca3f70c9de9832"
+    }
+  }
+}

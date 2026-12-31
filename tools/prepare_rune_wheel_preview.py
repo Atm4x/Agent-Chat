@@ -15,7 +15,7 @@ vendor=a.vendor.resolve(strict=True)
 if not vendor.is_relative_to(root/'target') or vendor==root/'target':
     p.error('vendor must be a dedicated cargo vendor directory under target')
 assets = root / 'tools' / 'rune_preview'
-patch = assets / 'e6d03e3.patch.txt'
+patch = assets / '0923d43.patch.txt'
 content=patch.read_bytes()
 letters=r'(?:rune|rune-el|rune-runtime)-0\.0\.1/src/[A-Za-z0-9_./-]+\.rs'
 paths_a=re.findall(rb'^--- a/([^\r\n]+)$',content,re.M)
@@ -25,8 +25,8 @@ if not paths or paths_a!=paths_b or len(set(paths))!=len(paths) or any(
     not re.fullmatch(letters,x) or '..' in Path(x).parts for x in paths):
     p.error('patch must target only existing, unique Rune source paths')
 sha=lambda b:hashlib.sha256(b).hexdigest()
-revision='e6d03e395f578aa3ee6542eb86e49da08e25012e'
-expected=json.loads((assets / 'e6d03e3.json').read_bytes())
+revision='0923d43a23f5d0b846db416328bfa67d36d8c8de'
+expected=json.loads((assets / '0923d43.json').read_bytes())
 if expected['revision'] != revision or expected['patch_sha256'] != sha(content) or set(expected['files']) != set(paths):
     p.error('overlay patch does not match the pinned manifest')
 def verified_path(rel):
