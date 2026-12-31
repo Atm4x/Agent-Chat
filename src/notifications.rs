@@ -38,11 +38,12 @@ mod platform {
         unsafe{PlaySoundW(super::NOTIFICATION_WAV.as_ptr().cast(),std::ptr::null_mut(),SND_MEMORY|SND_ASYNC|SND_NODEFAULT);}
     }
     pub fn badge(count:i64){crate::taskbar_badge::update(count,main_window)}
+    pub fn progress(progress:crate::taskbar_badge::Progress){crate::taskbar_badge::update_progress(progress,main_window)}
 
 }
 #[cfg(not(windows))]
-mod platform {pub fn sound(){} pub fn badge(_:i64){}}
-pub use platform::badge;
+mod platform {pub fn sound(){} pub fn badge(_:i64){} pub fn progress(_:crate::taskbar_badge::Progress){}}
+pub use platform::{badge,progress};
 
 #[cfg(test)]
 mod tests {

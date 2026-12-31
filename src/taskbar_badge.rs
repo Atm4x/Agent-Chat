@@ -1,5 +1,17 @@
 //! Windows taskbar numeric unread-final badge, independent of sound and receipts.
 //! The original executable icon remains unchanged; Explorer owns the overlay.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) enum Progress {
+    #[default]
+    None,
+    Busy,
+    Paused,
+    Error,
+}
+impl Progress {
+    fn code(self)->u8{match self{Self::None=>0,Self::Busy=>1,Self::Paused=>2,Self::Error=>3}}
+    fn from_code(code:u8)->Self{match code{1=>Self::Busy,2=>Self::Paused,3=>Self::Error,_=>Self::None}}
+}
 fn digits(count:i64)->String{if count>99{"99+".into()}else{count.max(0).to_string()}}
 
 const GLYPHS:[[u8;5];11]=[
@@ -43,16 +55,23 @@ mod win {
     use super::*;
     use std::{cell::Cell,sync::OnceLock,time::{Duration,Instant}};
     use windows::{core::{HSTRING,w},Win32::{Foundation::{HWND,WPARAM,LPARAM,LRESULT,RPC_E_CHANGED_MODE},
-        UI::{WindowsAndMessaging::*,Shell::{ITaskbarList3,TaskbarList,SetWindowSubclass,RemoveWindowSubclass,DefSubclassProc}},
+        UI::{WindowsAndMessaging::*,Shell::{ITaskbarList3,TaskbarList,TBPFLAG,TBPF_ERROR,TBPF_INDETERMINATE,TBPF_NOPROGRESS,TBPF_PAUSED,SetWindowSubclass,RemoveWindowSubclass,DefSubclassProc}},
         System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,COINIT_APARTMENTTHREADED,CLSCTX_INPROC_SERVER}}};
     const SUBCLASS_ID:usize=0xAC84;
     static CREATED:OnceLock<u32>=OnceLock::new();
     thread_local!{
         static WINDOW:Cell<isize>=const{Cell::new(0)};
         static DESIRED:Cell<i64>=const{Cell::new(0)};
-        static APPLIED:Cell<Option<i64>>=const{Cell::new(None)};
+        static DESIRED_PROGRESS:Cell<u8>=const{Cell::new(0)};
+        static APPLIED:Cell<Option<(i64,u8)>>=const{Cell::new(None)};
         static LAST_ATTEMPT:Cell<Option<Instant>>=const{Cell::new(None)};
     }
+    fn flag(progress:Progress)->TBPFLAG{match progress{
+        Progress::None=>TBPF_NOPROGRESS,
+        Progress::Busy=>TBPF_INDETERMINATE,
+        Progress::Paused=>TBPF_PAUSED,
+        Progress::Error=>TBPF_ERROR,
+    }}
     fn make_icon(count:i64)->windows::core::Result<HICON>{
         // RT_ICON DIB: BITMAPINFOHEADER then bottom-up BGRA XOR data and
         // padded one-bit AND mask. No GDI bitmap handles or font resources.
@@ -72,7 +91,7 @@ mod win {
     }
     struct ComGuard(bool);
     impl Drop for ComGuard{fn drop(&mut self){if self.0{unsafe{CoUninitialize()}}}}
-    fn apply(hwnd:HWND,count:i64)->windows::core::Result<()>{
+    fn apply(hwnd:HWND,count:i64,progress:Progress)->windows::core::Result<()>{
         unsafe{
             let hr=CoInitializeEx(None,COINIT_APARTMENTTHREADED);
             if hr!=RPC_E_CHANGED_MODE {hr.ok()?;}
@@ -83,16 +102,18 @@ mod win {
             let description=HSTRING::from(format!("{count} unread final replies"));
             let result=taskbar.SetOverlayIcon(hwnd,icon,&description);
             if count>0{let _=DestroyIcon(icon);}
-            result
+            if matches!(progress,Progress::Paused|Progress::Error){let _=taskbar.SetProgressValue(hwnd,1,1);}
+            let state=taskbar.SetProgressState(hwnd,flag(progress));
+            result.and(state)
         }
     }
     fn retry(hwnd:HWND,force:bool){
-        let target=DESIRED.get();
+        let target=(DESIRED.get(),DESIRED_PROGRESS.get());
         if !force&&APPLIED.get()==Some(target){return;}
         let now=Instant::now();
         if !force&&APPLIED.get().is_none()&&LAST_ATTEMPT.get().is_some_and(|last|last.elapsed()<Duration::from_secs(1)){return;}
         LAST_ATTEMPT.set(Some(now));
-        if apply(hwnd,target).is_ok(){APPLIED.set(Some(target));}else{APPLIED.set(None);}
+        if apply(hwnd,target.0,Progress::from_code(target.1)).is_ok(){APPLIED.set(Some(target));}else{APPLIED.set(None);}
     }
     unsafe extern "system" fn subclass(hwnd:HWND,msg:u32,wparam:WPARAM,lparam:LPARAM,_id:usize,_data:usize)->LRESULT{
         if msg==WM_NCDESTROY{
@@ -104,18 +125,25 @@ mod win {
         if CREATED.get().copied().filter(|x|*x!=0)==Some(msg){APPLIED.set(None);retry(hwnd,true);}
         result
     }
-    pub(crate) fn update(count:i64,find_window:impl FnOnce()->Option<HWND>){
-        DESIRED.set(count.max(0));
+    fn ensure_window(find_window:impl FnOnce()->Option<HWND>)->Option<HWND>{
         let mut raw=WINDOW.get();
         if raw==0{
-            let Some(hwnd)=find_window() else{return;};
+            let Some(hwnd)=find_window() else{return None;};
             // Caller only supplies own GUI-thread HWND. Register once, then
             // use the actual TaskbarButtonCreated broadcast for shell reset.
             CREATED.get_or_init(||unsafe{RegisterWindowMessageW(w!("TaskbarButtonCreated"))});
-            if !unsafe{SetWindowSubclass(hwnd,Some(subclass),SUBCLASS_ID,0)}.as_bool(){return;}
+            if !unsafe{SetWindowSubclass(hwnd,Some(subclass),SUBCLASS_ID,0)}.as_bool(){return None;}
             raw=hwnd.0 as isize;WINDOW.set(raw);APPLIED.set(None);LAST_ATTEMPT.set(None);
         }
-        retry(HWND(raw as *mut _),false);
+        Some(HWND(raw as *mut _))
+    }
+    pub(crate) fn update(count:i64,find_window:impl FnOnce()->Option<HWND>){
+        DESIRED.set(count.max(0));
+        if let Some(hwnd)=ensure_window(find_window){retry(hwnd,false);}
+    }
+    pub(crate) fn update_progress(progress:Progress,find_window:impl FnOnce()->Option<HWND>){
+        DESIRED_PROGRESS.set(progress.code());
+        if let Some(hwnd)=ensure_window(find_window){retry(hwnd,false);}
     }
     #[cfg(test)]
     #[test]
@@ -124,7 +152,11 @@ mod win {
     }
 }
 #[cfg(windows)]
-pub(crate) use win::update;
+pub(crate) use win::{update,update_progress};
+#[cfg(not(windows))]
+pub(crate) fn update(_count:i64,_find_window:impl FnOnce()->Option<()>){}
+#[cfg(not(windows))]
+pub(crate) fn update_progress(_progress:Progress,_find_window:impl FnOnce()->Option<()>){}
 
 #[cfg(test)]
 mod tests{

@@ -35,7 +35,6 @@ pub(super) struct PoolUi {
     pub name: TextEdit,
     pub model: usize,
     pub pick_chat: Option<String>,
-    pub clock: u64,
     pub notice: String,
 }
 
@@ -139,7 +138,6 @@ impl Default for PoolUi {
             name: TextEdit::new(""),
             model: 0,
             pick_chat: None,
-            clock: 0,
             notice: String::new(),
         }
     }

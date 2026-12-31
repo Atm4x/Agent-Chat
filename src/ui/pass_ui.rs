@@ -1,6 +1,6 @@
 //! Presentation-only pass viewport and retained clocks.
 use crate::ui::action_style::ChromeControl;
-use super::{State, UiLanguage, tr, l, c, MUTED, INK};
+use super::{State, UiLanguage, tr, l, c, MUTED};
 use crate::store::AgentPass;
 use rune::{El, Shape, TextStyle, canvas, col, row};
 use std::{cell::RefCell,collections::{HashMap,HashSet},time::Instant};
@@ -9,7 +9,6 @@ use std::{cell::RefCell,collections::{HashMap,HashSet},time::Instant};
 pub(super) struct PassClocks {
     clocks:RefCell<HashMap<i64,Clock>>,
     visible:HashSet<i64>,
-    hovered:Option<i64>,
 }
 struct Clock { since:Instant, at_start:u64, locale:UiLanguage, text:rune::LiveText }
 
@@ -97,7 +96,7 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
     let closed=s.pass_is_closed(p);
     let running=p.ended_ms.is_none();
     let expandable=has_activity(p);
-    let ink=if expandable&&s.pass_clocks.hovered==Some(id){INK}else{MUTED};
+    let ink=MUTED;
     let waiting=p.outcome=="waiting";
     let label=tr(if waiting{"Waiting for reconnection"}else if running{"Working for"}else{"Worked for"});
     let arrow=if closed{vec![[5.,4.],[9.,8.],[5.,12.]]}else{vec![[4.,6.],[8.,10.],[12.,6.]]};
@@ -106,7 +105,7 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
         let live=s.pass_clocks.clock(p,s.language);
         let epoch=s.history_view_epoch;
         rune::text(live.get().to_string()).font(TextStyle::new(12.,500.).mono()).color(c(ink)).truncate()
-            .key(format!("pass-clock-{id}")).min_w(0.).live_text(&live)
+            .key(format!("pass-clock-{id}")).w(82.).shrink().live_text(&live)
             .on_visible(move|s:&mut State,on,tx|{
                 if s.history_view_epoch==epoch{s.pass_clocks.observe(id,on);}
                 tx.live_only();
@@ -126,10 +125,6 @@ pub(super) fn header(s:&State,p:&AgentPass,with_reference:bool)->El {
             .label(if p.steering_count>0 {format!("{}, {}",tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}),steering_label(p.steering_count,s.language))}else{tr(if closed{"Expand agent activity"}else{"Collapse agent activity"}).into()})
             .child(arrow)
             .help(format!("{}: {} · {}: {}",tr("Tool calls"),p.tool_count,tr("Activity records"),p.member_count+p.steering_count))
-            .on_hover_change(move|s:&mut State,on,_|{
-                if on{s.pass_clocks.hovered=Some(id);}
-                else if s.pass_clocks.hovered==Some(id){s.pass_clocks.hovered=None;}
-            })
             .on_press(move|s:&mut State,tx:&mut rune::Tx|{
                 s.history_motion.discard_intent();
                 tx.keep_on_screen(header_key(id,with_reference));

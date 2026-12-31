@@ -154,6 +154,30 @@ pub(crate) struct State {
     title_unread: Option<i64>,
     unread_final_badge: Option<i64>,
 }
+fn agents_visible_eq(a:&[Agent],b:&[Agent])->bool{
+    a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|{
+        a.id==b.id&&a.name==b.name&&a.online==b.online&&a.listening==b.listening
+            &&a.unread==b.unread&&a.activity==b.activity&&a.project_root==b.project_root
+            &&a.steering_mode==b.steering_mode&&a.steering_paused==b.steering_paused
+            &&a.pending_inbox==b.pending_inbox
+            &&a.observation.active_rpcs==b.observation.active_rpcs
+            &&a.observation.active_local_operations==b.observation.active_local_operations
+            &&a.observation.pending_local_approvals==b.observation.pending_local_approvals
+            &&a.pending_operation_permissions==b.pending_operation_permissions
+            &&a.pending_questions==b.pending_questions
+            &&a.managed==b.managed&&a.is_main==b.is_main&&a.archived==b.archived
+            &&a.execution_access==b.execution_access
+    })
+}
+fn snapshot_visible_view(s:&crate::pool::Snapshot,panel:bool,detail:bool)->crate::pool::Snapshot{
+    let mut view=s.clone();
+    for slot in &mut view.slots{slot.last_seen=None;}
+    if !panel||!detail{view.recent.clear();}
+    // These legacy control/recovery projections are not rendered by the desktop UI.
+    view.recovery_requests.clear();
+    view.control.clear();
+    view
+}
 const REPLY_REVEAL_MS:u128=240;
 struct ReplyReveal {
     start:std::time::Instant,
@@ -303,6 +327,20 @@ impl State {
         }
     }
 
+    fn taskbar_progress(&self)->crate::taskbar_badge::Progress{
+        if !self.error.is_empty(){return crate::taskbar_badge::Progress::Error;}
+        let needs_user=!self.questions.is_empty()||!self.permission_requests.is_empty()
+            ||self.approval.as_ref().is_some_and(|a|a.status=="pending")
+            ||self.agents.iter().any(|a|a.pending_questions>0||a.pending_operation_permissions>0);
+        if needs_user{return crate::taskbar_badge::Progress::Paused;}
+        let working=self.pool_ui.snapshot.slots.iter().any(|slot|
+                slot.phase=="connected"&&!slot.stale&&(
+                    slot.managed_operations_running>0||slot.active_tool.is_some()||slot.active_reads>0
+                    ||slot.worker_state.as_deref()==Some("working")
+                    ||slot.logical_turn_state.as_deref()==Some("active")))
+            ||self.agents.iter().any(|a|a.observation.active_local_operations>0);
+        if working{crate::taskbar_badge::Progress::Busy}else{crate::taskbar_badge::Progress::None}
+    }
     fn refresh(&mut self) -> bool { self.refresh_with_follow(false) }
     fn refresh_with_follow(&mut self, force_follow:bool) -> bool { self.refresh_history(force_follow,None) }
     fn refresh_from_poll(&mut self,tx:&mut rune::Tx)->bool { self.refresh_history(false,Some(tx)) }
@@ -310,12 +348,16 @@ impl State {
     fn refresh_history(&mut self,force_follow:bool,mut tx:Option<&mut rune::Tx>)->bool {
         let _refresh_profile=crate::history_profile::phase("refresh");
         let prev = (
-            self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full,
+            self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full,
         );
-        match self.store.agents() {
-            Ok(a) => self.agents = a,
+        let agents_changed=match self.store.agents() {
+            Ok(next) => {
+                let changed=!agents_visible_eq(&self.agents,&next);
+                self.agents = next;
+                changed
+            }
             Err(e) => { self.error=e;return true; }
-        }
+        };
         let project_changed=match self.store.local_projects(){Ok(next) if next!=self.projects.catalog=>{self.projects.catalog=next;true},Ok(_)=>false,Err(e)=>{self.error=e;true}};
         let recipient_changed=match self.store.chat_recipient_selections(){
             Ok(next) if next!=self.pool_ui.selected_identity=>{self.pool_ui.selected_identity=next;true},
@@ -328,8 +370,14 @@ impl State {
             Err(e)=>{self.error=e;true},
         };
         let pool_changed=project_changed | recipient_changed | enrollment_changed | match self.store.pool_snapshot(){
-            Ok(next) if next!=self.pool_ui.snapshot=>{self.pool_ui.snapshot=next;true},
-            Ok(_)=>false,Err(e)=>{self.error=e;true},
+            Ok(next) => {
+                let changed=next!=self.pool_ui.snapshot
+                    && snapshot_visible_view(&next,self.pool_ui.panel,self.pool_ui.detail.is_some())
+                        !=snapshot_visible_view(&self.pool_ui.snapshot,self.pool_ui.panel,self.pool_ui.detail.is_some());
+                self.pool_ui.snapshot=next;
+                changed
+            }
+            Err(e)=>{self.error=e;true},
         };
         if self.active.as_ref().is_some_and(|id| !self.is_draft_chat(id)&&!self.agents.iter().any(|a| &a.id == id)) {
             if let Some(id)=&self.active {self.artifacts.clear_draft(id);}
@@ -350,7 +398,11 @@ impl State {
             let plan=self.active.as_deref().and_then(|id|self.store.local_plan(id).ok()).unwrap_or_default();
             plan_changed|=self.task_plan!=plan;
             self.task_plan=plan;
-            let goal=self.active.as_deref().and_then(|id|self.store.visible_local_goal(id).ok().flatten());self.goal_chat=goal.as_ref().map(|(chat,_)|chat.clone());self.goal_board=goal.map(|(_,g)|g);
+            let prior_goal=(self.goal_chat.clone(),self.goal_board.clone());
+            let goal=self.active.as_deref().and_then(|id|self.store.visible_local_goal(id).ok().flatten());
+            self.goal_chat=goal.as_ref().map(|(chat,_)|chat.clone());
+            self.goal_board=goal.map(|(_,g)|g);
+            plan_changed|=prior_goal!=(self.goal_chat.clone(),self.goal_board.clone());
         }
         #[cfg(feature="rune-native-history")]
         let selected=self.window_selected_message(tx.as_deref());
@@ -464,8 +516,6 @@ impl State {
         self.managed_sign_request=managed_chat.and_then(|id|self.store.local_managed_sign_request(id).ok().flatten());
         self.managed_write_forbidden=managed_chat.and_then(|id|self.store.local_pool_project_write_forbidden(id).ok());
         self.managed_access_full=if let Some(d)=self.active_draft(){d.profile.as_deref().map(|p|p=="full").unwrap_or_else(||self.store.default_chat_access().is_ok_and(|(p,_)|p=="full"))}else{managed_chat.is_some_and(|id|self.store.local_composer_full_access(id).unwrap_or(false))};
-        let clock=crate::approval::now();let clock_changed=self.pool_ui.panel&&self.pool_ui.clock!=clock;
-        self.pool_ui.clock=clock;
         let preferences_generation=self.store.desktop_preferences_generation();
         let preferences_changed=self.preferences_generation!=preferences_generation;
         if preferences_changed {
@@ -474,7 +524,7 @@ impl State {
                 self.language=UiLanguage::with_default(value.as_deref(),self.store.desktop_locale_default());
             }
         }
-        let metadata_changed=preferences_changed || pool_changed || clock_changed || prev!=(self.agents.clone(),self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
+        let metadata_changed=preferences_changed || agents_changed || pool_changed || prev!=(self.active.clone(),self.pin.clone(),self.approval.clone(),self.approval_seconds,self.identity.clone(),self.owner_signing_remaining,self.permission_requests.clone(),self.questions.clone(),self.managed_sign_request.clone(),self.managed_write_forbidden,self.managed_access_full);
         let timeline_profile=crate::history_profile::phase("timeline");
         let prior_open_groups=if history_change.changed()&&self.history.desktop_spec.is_some(){self.tool_timeline.iter().filter_map(|entry|match entry{crate::tool_timeline::Entry::Tools(g) if self.expanded_tool_groups.contains(&g.id())=>Some((g.calls.first()?.id,g.calls.last()?.id)),_=>None}).collect::<Vec<_>>()}else{vec![]};
         match &history_change {
@@ -1104,14 +1154,28 @@ fn presence(a: &Agent) -> (&'static str, &'static str) {
 fn presence_dot(a: Option<&Agent>) -> El {
     col().size(6.,6.).radius(3.).fill(c(a.map(presence).map(|p| p.1).unwrap_or(MUTED)))
 }
+fn chat_working(s:&State,a:&Agent)->bool {
+    if a.observation.active_local_operations>0{return true;}
+    s.pool_slot_for_chat(&a.id).is_some_and(|slot|
+        slot.phase=="connected"&&!slot.stale&&(
+            slot.managed_operations_running>0||slot.active_tool.is_some()||slot.active_reads>0
+                ||slot.worker_state.as_deref()==Some("working")
+                ||slot.logical_turn_state.as_deref()==Some("active")))
+}
 fn tab(s:&State,a:&Agent,active:bool,nested:bool,k:&Kit)->El {
     let id=a.id.clone(); let right=id.clone(); let more=id.clone();
     let open=s.pool_ui.row_menu.as_ref().is_some_and(|(chat,_)|chat==&id);
     let name=a.name.clone();
+    let busy=chat_working(s,a);
     let overflow=rune_kit::Menu::new(format!("sidebar-row-actions-{id}")).open(open)
         .trigger(Icon::More.button(&format!("{} · {name}",tr("Chat actions"))).size(24.,26.)
-            .key(format!("chat-row-more-{id}")).opacity(if active||open {1.} else {0.64})
+            .key(format!("chat-row-more-{id}")).group_opacity(if open {1.} else {0.},1.)
             .on_press(move|s:&mut State|conversation_controls::open_row_menu(s,&more,None))).build_trigger(k);
+    let action_slot=col().key(format!("chat-row-action-{id}")).size(24.,26.).shrink()
+        .children(busy.then(||col().key(format!("chat-row-busy-{id}")).absolute(0.,0.).size(24.,26.)
+            .items_center().justify_center().inert().group_opacity(1.,0.)
+            .child(rune_kit::Spinner::new().size(14.).color(c(MUTED)).build(k).key(format!("chat-row-spinner-{id}")))))
+        .child(col().absolute(0.,0.).size(24.,26.).items_center().justify_center().child(overflow));
     let main=row().key(format!("agent-{id}")).grow(1.).min_w(0.).h_full().gap(8.).items_center()
         .pl(if nested {31.} else {7.}).chrome_button().label(&name).focusable(true).help(&name)
         .children((!nested).then(||Icon::Chat.draw(16.,if active {INK} else {MUTED})))
@@ -1121,9 +1185,9 @@ fn tab(s:&State,a:&Agent,active:bool,nested:bool,k:&Kit)->El {
         .on_press(move|s:&mut State|{s.select(id.clone());s.pool_ui.chat_list=false;s.pool_ui.row_menu=None;});
     row().key(format!("sidebar-chat-{}",a.id)).w_full().min_w(0.).h(if nested {29.} else {31.}).pr(3.).gap(3.)
         .items_center().radius(8.).fill(c(if active {SELECTED} else {SURFACE}))
-        .hover(c(if active {"#2b2b2b"} else {HOVER})).press(c(EDGE))
+        .hover(c(if active {"#2b2b2b"} else {HOVER})).press(c(EDGE)).hover_group()
         .on_secondary_press(move|s:&mut State,pt,_|conversation_controls::open_row_menu(s,&right,Some(pt)))
-        .child(main).child(overflow)
+        .child(main).child(action_slot)
 }
 
 
@@ -2053,6 +2117,7 @@ fn poll_ui(s:&mut State,_frame_time:f64,tx:&mut rune::Tx)->bool {
         s.title_unread=Some(s.unread_total);
         tx.set_title(if s.unread_total>0{format!("Agent Chat ({})",s.unread_total)}else{"Agent Chat".into()});
     }
+    crate::notifications::progress(s.taskbar_progress());
     changed || reply_paint || animate || search_changed
 }
 // Rune selects rasterization at the window/app level, not per text element.
@@ -4371,6 +4436,82 @@ mod history_ui_tests {
         for _ in 0..15{rt.frame(0.016);}
         assert!(rt.find("history-rows/tool-entry-5001").is_some());assert!(row_count(&rt)<200);
         println!("virtualized 5000 calls: initial mounted {initial}, after far reveal {after}, after append {}",row_count(&rt));
+    }
+
+    #[test]
+    fn native_sidebar_busy_loader_reveals_actions_on_hover(){
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let busy=store.create_pool_chat("Busy chat",false).unwrap();
+        let idle=store.create_pool_chat("Idle chat",false).unwrap();
+        let (_,runtime)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
+        let assignment=store.assign_pool_runtime(&runtime.run_id,&busy).unwrap();
+        store.start_managed_work(&runtime.run_id,&runtime.runtime_token,&assignment.id,None).unwrap();
+        let settle=|rt:&mut rune::Runtime<State>|{for _ in 0..28{rt.frame(0.016);}};
+        let mut rt=rune::Runtime::new(State::new(store.clone(),"fixture".into()),view,(1080.,760.),rune::Env::new(true,1.));
+        rt.update(|s,_|s.select(idle.clone()));
+        settle(&mut rt);
+        let element=|rt:&rune::Runtime<State>,key:&str|
+            rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key));
+        assert!(element(&rt,&format!("chat-row-busy-{busy}")).is_some());
+        assert!(element(&rt,&format!("chat-row-busy-{idle}")).is_none());
+        let spinner=element(&rt,&format!("chat-row-spinner-{busy}")).unwrap();
+        assert!(spinner.opacity>0.9,"busy loader must be visible at rest: {}",spinner.opacity);
+        let more=element(&rt,&format!("chat-row-more-{busy}")).unwrap();
+        assert!(more.opacity<0.1,"overflow actions must rest hidden: {}",more.opacity);
+        let more_idle=element(&rt,&format!("chat-row-more-{idle}")).unwrap();
+        assert!(more_idle.opacity<0.1,"idle row overflow actions must rest hidden: {}",more_idle.opacity);
+        let save=|rt:&mut rune::Runtime<State>,name:&str|{
+            if let Some(dir)=std::env::var_os("AGENT_CHAT_SIDEBAR_RENDER_DIR"){
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut painter=rune::render::cpu_boot::CpuPainter::new(1);
+                painter.capture_subtree(rt,"chat-sidebar").unwrap().with_rgba(|w,h,b|
+                    image::save_buffer(std::path::Path::new(&dir).join(name),b,w,h,image::ColorType::Rgba8).unwrap()).unwrap();
+            }
+        };
+        save(&mut rt,"sidebar-busy-rest.png");
+        let row=element(&rt,&format!("sidebar-chat-{busy}")).unwrap().rect;
+        rt.pointer_move(row[0]+row[2]*0.35,row[1]+row[3]*0.5);
+        settle(&mut rt);
+        let spinner=element(&rt,&format!("chat-row-spinner-{busy}")).unwrap();
+        assert!(spinner.opacity<0.1,"hover hides the loader: {}",spinner.opacity);
+        let more=element(&rt,&format!("chat-row-more-{busy}")).unwrap();
+        assert!(more.opacity>0.9,"hover reveals overflow actions: {}",more.opacity);
+        save(&mut rt,"sidebar-busy-hover.png");
+        let idle_row=element(&rt,&format!("sidebar-chat-{idle}")).unwrap().rect;
+        let busy_row=element(&rt,&format!("sidebar-chat-{busy}")).unwrap().rect;
+        rt.pointer_move(idle_row[0]+idle_row[2]*0.35,idle_row[1]+idle_row[3]*0.5);
+        settle(&mut rt);
+        let more_idle=element(&rt,&format!("chat-row-more-{idle}")).unwrap();
+        assert!(more_idle.opacity>0.9,"hover reveals idle row actions: {}",more_idle.opacity);
+        assert!(busy_row[3]>0.);
+        save(&mut rt,"sidebar-idle-hover.png");
+    }
+
+    #[test]
+    fn taskbar_progress_tracks_busy_user_attention_and_error(){
+        use crate::taskbar_badge::Progress;
+        let store=Store::open_with_desktop(std::path::Path::new(":memory:"),true).unwrap();
+        let chat=store.create_pool_chat("Taskbar progress chat",false).unwrap();
+        let mut s=State::new(store.clone(),"fixture".into());
+        s.select(chat.clone());
+        assert_eq!(s.taskbar_progress(),Progress::None);
+        let (_,runtime)=store.connect_fresh_worker("gpt-6.2-sol",Some(1),None,None).unwrap();
+        let assignment=store.assign_pool_runtime(&runtime.run_id,&chat).unwrap();
+        store.start_managed_work(&runtime.run_id,&runtime.runtime_token,&assignment.id,None).unwrap();
+        s.refresh();
+        assert_eq!(s.taskbar_progress(),Progress::Busy);
+        s.error="Synthetic failure".into();
+        assert_eq!(s.taskbar_progress(),Progress::Error);
+        s.error.clear();
+        s.questions.push(crate::store::QuestionRequest{
+            question_id:"q".into(),request_id:"r".into(),question:"Choose".into(),
+            options:vec!["A".into(),"B".into()],status:"pending".into(),response_message_id:None,
+        });
+        assert_eq!(s.taskbar_progress(),Progress::Paused);
+        s.questions.clear();
+        store.disconnect_managed_runtime(&runtime.run_id,&runtime.runtime_token,Some(&assignment.id),"stop_turn").unwrap();
+        s.refresh();
+        assert_eq!(s.taskbar_progress(),Progress::None);
     }
 }
 
