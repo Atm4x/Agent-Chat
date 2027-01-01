@@ -782,12 +782,13 @@ fn output_quota_does_not_replace_actual_outcome_and_incomplete_diff_is_rejected(
     use crate::local_tool::{CapturedOutput,CapturedStream};
     let s=Store::open_with_desktop(Path::new(":memory:"),true).unwrap();let a=s.connect("a","A",None).unwrap();
     let cap=CapturedOutput{stdout:CapturedStream{bytes:vec![b'a';crate::local_tool::MAX_STREAM_BYTES],observed:crate::local_tool::MAX_STREAM_BYTES as u64+1,limitation:Some("capture_limit")},stderr:CapturedStream{bytes:vec![b'b';crate::local_tool::MAX_STREAM_BYTES],observed:crate::local_tool::MAX_STREAM_BYTES as u64,limitation:None}};
-    for i in 0..17 {
+    let full_calls = super::output_store::CHAT_BYTES as usize / (2 * crate::local_tool::MAX_STREAM_BYTES);
+    for i in 0..=full_calls {
         let (mid,mut call)=s.request_local_tool_at("a",&a.session_token,&format!("quota-{i}"),Operation::Terminal{backend:crate::terminal::Backend::Sh,command:"fixture".into(),timeout_seconds:5},"/fixture".into()).unwrap();
         call.status="running".into();Store::set_proxy(&s.0.lock().unwrap(),mid,&call).unwrap();call.status="succeeded".into();call.exit_code=Some(0);
         s.finish_local_tool(mid,&mut call,Some(&cap)).unwrap();assert_eq!(call.status,"succeeded");assert_eq!(call.exit_code,Some(0));
         let summary=call.output.as_ref().unwrap();assert!(!summary.stdout.complete);assert!(s.terminal_review_source("a",&a.session_token,mid).is_err());
-        if i==16{assert_eq!(summary.stdout.limitation.as_deref(),Some("chat_storage_quota"));assert!(s.read_local_tool_output("a",&a.session_token,mid,"stdout",0,1).is_err());}
+        if i==full_calls{assert_eq!(summary.stdout.limitation.as_deref(),Some("chat_storage_quota"));assert!(s.read_local_tool_output("a",&a.session_token,mid,"stdout",0,1).is_err());}
         else{assert_eq!(summary.stdout.limitation.as_deref(),Some("capture_limit"));assert!(s.read_local_tool_output("a",&a.session_token,mid,"stdout",0,1).is_ok());}
     }
 }
